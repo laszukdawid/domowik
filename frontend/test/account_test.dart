@@ -620,7 +620,7 @@ void main() {
         ),
       );
 
-      if (!Platform.isWindows) {
+      if (!Platform.isWindows && !await _isPosixRoot()) {
         final chmodReadOnly = await Process.run('chmod', [
           '500',
           store.file.parent.path,
@@ -641,26 +641,26 @@ void main() {
           await Process.run('chmod', ['700', store.file.parent.path]);
         }
         expect(await store.read(endpoint.canonical), isNotNull);
-
-        // Once the directory is writable again, offline sign-out deletes the
-        // local token (throwing only the unconfirmed server revocation error)
-        // and a subsequent offline restart restores null.
-        await expectLater(
-          client.signOut(session),
-          throwsA(
-            isA<AccountException>().having(
-              (e) => e.code,
-              'code',
-              isNot('local-signout-failed'),
-            ),
-          ),
-        );
-        expect(await store.read(endpoint.canonical), isNull);
-        expect(
-          await NativeAccountClient(endpoint, tokenStore: store).restore(),
-          isNull,
-        );
       }
+
+      // Once the directory is writable (or when root bypasses 0500), offline
+      // sign-out deletes the local token (throwing only the unconfirmed server
+      // revocation error) and a subsequent offline restart restores null.
+      await expectLater(
+        client.signOut(session),
+        throwsA(
+          isA<AccountException>().having(
+            (e) => e.code,
+            'code',
+            isNot('local-signout-failed'),
+          ),
+        ),
+      );
+      expect(await store.read(endpoint.canonical), isNull);
+      expect(
+        await NativeAccountClient(endpoint, tokenStore: store).restore(),
+        isNull,
+      );
     });
 
     test('parses startup local-only and auth_error URL flags generically', () {
@@ -791,6 +791,16 @@ class RecordingServer {
 
 const _plan =
     '{"id":"p1","title":"Flat","revision":"7","updatedAtEpoch":1793059200}';
+
+Future<bool> _isPosixRoot() async {
+  if (Platform.isWindows) return false;
+  try {
+    final result = await Process.run('id', ['-u']);
+    return result.exitCode == 0 && (result.stdout as String).trim() == '0';
+  } on ProcessException {
+    return false;
+  }
+}
 
 class _UnwritableDesktopTokenStore implements DesktopTokenStore {
   _UnwritableDesktopTokenStore(this._persisted);
