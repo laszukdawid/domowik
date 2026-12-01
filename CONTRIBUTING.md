@@ -46,7 +46,7 @@ compatibility before treating them as settled.
 | `docs/AGENT-GUIDE.md`, `.claude/skills/domowik-plan` | How an AI agent drafts a plan with the CLI |
 | `crates/domowik-devtools/src/corpusgen` | Rust malformed-file fixture generator and corpus gates |
 
-`build/`, `target/`, `frontend/build/`, `frontend/target/` and `frontend/.tools/` (pinned test browser and `wasm-bindgen-cli`) hold ignored
+`build/`, `target/`, `frontend/build/`, `frontend/target/` and `frontend/.tools/` (pinned test browser, `wasm-bindgen-cli`, and Binaryen `wasm-opt`) hold ignored
 generated output or compiler caches, not source. There is no implemented server
 application under `backend/`; optional future services remain architectural
 proposals. Keep current technical documentation and necessary provenance in

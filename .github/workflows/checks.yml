@@ -31,7 +31,7 @@ jobs:
     name: checks (rust + catalog + flutter)
     runs-on: ubuntu-24.04
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
-    timeout-minutes: 30
+    timeout-minutes: 35
     steps:
       - name: Check out repository
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
@@ -72,11 +72,44 @@ jobs:
         shell: bash
         env:
           CI: "true"
+          DOMOWIK_REQUIRE_WOFF2_CMAP: "1"
         run: |
+          command -v brotli >/dev/null 2>&1 || command -v node >/dev/null 2>&1 || {
+            echo "error: brotli or node is required for WOFF2 cmap test" >&2
+            exit 1
+          }
           cd frontend
           flutter pub get
           flutter analyze --no-pub
           flutter test --no-pub --concurrency=2
+
+      - name: Build and probe browser editor (wasm-opt + WOFF2)
+        shell: bash
+        env:
+          DOMOWIK_REQUIRE_WASM_OPT: "1"
+          CARGO_PROFILE_WEB_LTO: thin
+          CARGO_PROFILE_WEB_CODEGEN_UNITS: "4"
+        run: |
+          cd frontend
+          ./scripts/build-web.sh
+          for mod in domowik_bridge.wasm domowik_renderer_bg.wasm; do
+            test -s "build/web/$mod"
+            magic=$(head -c 4 "build/web/$mod" | od -An -tx1 | tr -d ' \n')
+            test "$magic" = "0061736d"
+          done
+          raw_bridge=$(wc -c < target/wasm32-wasip1/web/domowik_bridge.wasm)
+          opt_bridge=$(wc -c < build/web/domowik_bridge.wasm)
+          echo "domowik_bridge.wasm: raw=${raw_bridge}B -> wasm-opt=${opt_bridge}B"
+          test "$opt_bridge" -lt "$raw_bridge"
+          for font in \
+            fallback-fonts/roboto/v32/KFOmCnqEu92Fr1Me4GZLCzYlKw.woff2 \
+            assets/fallback-fonts/roboto/v32/KFOmCnqEu92Fr1Me4GZLCzYlKw.woff2; do
+            test -s "build/web/$font"
+            test "$(head -c 4 "build/web/$font")" = "wOF2"
+            size=$(wc -c < "build/web/$font")
+            test "$size" -lt 150000
+          done
+          ./scripts/web-probe.sh
 
   notify-downstream:
     name: notify downstream (domowik-serve)

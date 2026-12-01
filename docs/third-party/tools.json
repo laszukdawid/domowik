@@ -121,6 +121,16 @@
       "usedIn": "frontend/scripts/chrome-for-testing.sh, frontend/scripts/test-web.sh, frontend/scripts/web-probe.sh: headless browser for the browser-backed editor tests and the release-build probe (issue 0088)",
       "provenance": "Downloaded on demand from storage.googleapis.com/chrome-for-testing-public into frontend/.tools (ignored) and checked against SHA-256 values pinned in frontend/scripts/chrome-for-testing.sh (mac-arm64, mac-x64, linux64). Used instead of an installed Chrome because a managed desktop Chrome can force a sign-in profile picker on start, which hangs headless test runs. Never distributed, never linked; the browser editor runs in whatever browser the user chooses.",
       "added": "2026-10-12"
+    },
+    {
+      "name": "binaryen",
+      "version": "version_133",
+      "sourceUrl": "https://github.com/WebAssembly/binaryen",
+      "license": "Apache-2.0",
+      "status": "dev-only",
+      "usedIn": "frontend/scripts/wasm-opt.sh, frontend/scripts/build-web-modules.sh, .github/workflows/checks.yml, .github/workflows/ci.yml: post-optimizes domowik_bridge.wasm and domowik_renderer_bg.wasm with wasm-opt",
+      "provenance": "Downloaded on demand from github.com/WebAssembly/binaryen/releases/download/version_133 into frontend/.tools/binaryen (ignored) and verified against pinned SHA-256 digests for both the official release archive and the extracted wasm-opt binary (plus libbinaryen.dylib on macOS) in frontend/scripts/wasm-opt.sh (x86_64-linux, aarch64-linux, arm64-macos, x86_64-macos). Strict mode (DOMOWIK_REQUIRE_WASM_OPT=1) fails closed on conflicting skip flags, tampered caches, download failures, or unverified WASM_OPT/PATH binaries. Dev-only WebAssembly optimizer, never distributed or linked.",
+      "added": "2026-12-01"
     }
   ],
   "revisitTriggers": [

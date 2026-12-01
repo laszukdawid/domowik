@@ -34,6 +34,13 @@ for f in index.html main.dart.js domowik_bridge.wasm domowik_renderer.js domowik
   assets/fallback-fonts/roboto/v32/KFOmCnqEu92Fr1Me4GZLCzYlKw.woff2; do
   test -f "$bundle/$f" || { echo "error: $bundle/$f missing; run scripts/build-web.sh" >&2; exit 1; }
 done
+for f in fallback-fonts/roboto/v32/KFOmCnqEu92Fr1Me4GZLCzYlKw.woff2 \
+  assets/fallback-fonts/roboto/v32/KFOmCnqEu92Fr1Me4GZLCzYlKw.woff2; do
+  if [ "$(head -c 4 "$bundle/$f")" != "wOF2" ]; then
+    echo "error: $bundle/$f is not a WOFF2 font (missing wOF2 signature)" >&2
+    exit 1
+  fi
+done
 chrome=$("$here/chrome-for-testing.sh")
 read -r -a webgpu <<<"$("$here/chrome-for-testing.sh" --webgpu-flags)"
 # Ubuntu 24.04 restricts the unprivileged user namespaces Chrome's sandbox

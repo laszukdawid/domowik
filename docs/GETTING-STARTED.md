@@ -40,7 +40,7 @@ The editor and CLI use the same document and geometry core. See
 | --- | --- |
 | CLI / Rust core | rustup and the toolchain selected by `rust-toolchain.toml` (currently Rust 1.98.0) |
 | Desktop editor | Flutter 3.47.7 or later stable (Dart 3.13.5+), Rust, and the native tools below |
-| Browser editor | The above, plus Python 3 to serve the build; `rust-toolchain.toml` installs the two WebAssembly targets, and the scripts fetch the pinned `wasm-bindgen-cli` and test browser on first use |
+| Browser editor | The above, plus Python 3 to serve the build; `rust-toolchain.toml` installs the two WebAssembly targets, and the scripts fetch the pinned `wasm-bindgen-cli`, Binaryen `wasm-opt`, and test browser on first use |
 | Full verification | Rust, Python 3, shell/native utilities used by `scripts/verify.sh`; Flutter for GUI checks |
 
 CI pins Flutter 3.47.7, and `frontend/pubspec.yaml` refuses older SDKs at
@@ -300,6 +300,10 @@ flutter test
 Tests expect the bridge in the frontend's `target/release/` directory. If you set
 `CARGO_TARGET_DIR` or `CARGO_BUILD_TARGET`, use a shell without those overrides
 for this recipe. Linux tests load a `.so`; macOS tests load a `.dylib`.
+`test/editor_fonts_test.dart` always checks the bundled `Roboto-Regular.woff2`
+header and table directory; have `brotli`, `node`, `woff2_decompress`, or
+Python's `brotli` module on PATH to also decode its Brotli-compressed `cmap`
+table (required in CI; skipped locally if none is installed).
 See [Contributing](../CONTRIBUTING.md) for full verification and CPU benchmarks.
 
 ## Troubleshooting

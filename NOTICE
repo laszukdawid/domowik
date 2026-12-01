@@ -23040,9 +23040,9 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 Roboto Regular 2.138
 Declared licence: Apache-2.0
 Source: https://github.com/googlefonts/roboto-2 @ ab4876f650a4aeb9b661c83fee47f908c739bb70
-Bundled at: frontend/assets/fonts/Roboto-Regular.ttf
-SHA-256: f3edb8058e523f5612bfd99d0745e661568ad85e1b6217bc62f786fabae624c6
-Modified: no
+Bundled at: frontend/assets/fonts/Roboto-Regular.woff2
+SHA-256: bbd2c01197c7d2d3d7bc3222d657a668e857c8bee4c731fe4e92025f4f8698f7
+Modified: yes
 
 --- Roboto-LICENSE.txt ---
                                  Apache License

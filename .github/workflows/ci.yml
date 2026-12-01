@@ -18,6 +18,8 @@ jobs:
     timeout-minutes: 45
     env:
       DOMOWIK_REQUIRE_LINUX_EDITOR: '1'
+      DOMOWIK_REQUIRE_WASM_OPT: '1'
+      DOMOWIK_REQUIRE_WOFF2_CMAP: '1'
     steps:
       # Issue 0061 acceptance: runner cost and wall-clock impact are RECORDED,
       # per run, so the choice to pay for a macOS runner can be revisited
@@ -169,6 +171,9 @@ jobs:
     # README table (confirmed 2026-09-07); flutter-action's `architecture`
     # input defaults to `runner.arch`.
     timeout-minutes: 45
+    env:
+      DOMOWIK_REQUIRE_WASM_OPT: '1'
+      DOMOWIK_REQUIRE_WOFF2_CMAP: '1'
     steps:
       # Issue 0061 acceptance: runner cost and wall-clock impact are RECORDED,
       # per run, so the choice to pay for a macOS runner can be revisited

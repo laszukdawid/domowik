@@ -193,10 +193,10 @@ declares the core module and the renderer module as two staged artifacts, and
 against the reviewed allow-list. The `rust-std` packages for both wasm targets
 are recorded with their channel-manifest hashes. The Flutter web engine
 (CanvasKit) ships in the bundle and, like the macOS engine, is listed from a
-built bundle rather than licence-resolved by scan. `wasm-bindgen-cli` (build)
-and Chrome for Testing (tests) are dev-only tools, recorded in
-`docs/third-party/tools.json` and never distributed; the glue `wasm-bindgen`
-emits is distributed under its MIT/Apache-2.0 terms.
+built bundle rather than licence-resolved by scan. `wasm-bindgen-cli` (build),
+Binaryen `wasm-opt` (post-optimization), and Chrome for Testing (tests) are
+dev-only tools, recorded in `docs/third-party/tools.json` and never distributed;
+the glue `wasm-bindgen` emits is distributed under its MIT/Apache-2.0 terms.
 
 ### 8. Verification
 
