@@ -87,7 +87,7 @@
       },
       "copiedAssets": [
         {
-          "path": "frontend/assets/fonts/Roboto-Regular.ttf",
+          "path": "frontend/assets/fonts/Roboto-Regular.woff2",
           "copiedBy": "frontend/scripts/build-web-modules.sh"
         }
       ],

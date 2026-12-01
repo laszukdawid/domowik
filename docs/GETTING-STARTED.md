@@ -40,7 +40,7 @@ The editor and CLI use the same document and geometry core. See
 | --- | --- |
 | CLI / Rust core | rustup and the toolchain selected by `rust-toolchain.toml` (currently Rust 1.98.0) |
 | Desktop editor | Flutter 3.47.7 or later stable (Dart 3.13.5+), Rust, and the native tools below |
-| Browser editor | The above, plus Python 3 to serve the build; `rust-toolchain.toml` installs the two WebAssembly targets, and the scripts fetch the pinned `wasm-bindgen-cli` and test browser on first use |
+| Browser editor | The above, plus Python 3 to serve the build; `rust-toolchain.toml` installs the two WebAssembly targets, and the scripts fetch the pinned `wasm-bindgen-cli`, Binaryen `wasm-opt`, and test browser on first use |
 | Full verification | Rust, Python 3, shell/native utilities used by `scripts/verify.sh`; Flutter for GUI checks |
 
 CI pins Flutter 3.47.7, and `frontend/pubspec.yaml` refuses older SDKs at
