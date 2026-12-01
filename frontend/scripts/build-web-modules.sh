@@ -28,6 +28,11 @@ cd "$app"
 roboto_dir=fallback-fonts/roboto/v32
 roboto_file=KFOmCnqEu92Fr1Me4GZLCzYlKw.woff2
 
+if [ "${DOMOWIK_REQUIRE_WASM_OPT:-0}" = "1" ] && [ "${DOMOWIK_SKIP_WASM_OPT:-0}" = "1" ]; then
+  echo "error: DOMOWIK_REQUIRE_WASM_OPT=1 and DOMOWIK_SKIP_WASM_OPT=1 cannot both be set" >&2
+  exit 1
+fi
+
 cargo build --profile web --locked -p domowik-frontend-bridge --target wasm32-wasip1
 cargo build --profile web --locked -p domowik-web-renderer --target wasm32-unknown-unknown
 out=$(mktemp -d)

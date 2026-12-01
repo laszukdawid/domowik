@@ -8,7 +8,9 @@
 # `wasm-bindgen`.
 #
 # Resolution order:
-#   1. $WASM_OPT if explicitly set by the caller (must be executable).
+#   1. $WASM_OPT if explicitly set by the caller (must be executable; under
+#      DOMOWIK_REQUIRE_WASM_OPT=1 it must also match the host's pinned SHA-256
+#      digest, plus macOS libbinaryen.dylib when applicable).
 #   2. Pinned Binaryen cached under frontend/.tools/binaryen/<version>/<platform>,
 #      verified against the pinned binary (and macOS dylib) SHA-256 on every run.
 #   3. Download and SHA-256-verify the pinned Binaryen release archive and
@@ -17,20 +19,6 @@
 #      unsupported host (DISABLED when DOMOWIK_REQUIRE_WASM_OPT=1, which fails
 #      closed on any verification or download error).
 set -euo pipefail
-
-if [ -n "${WASM_OPT:-}" ]; then
-  if [ -x "$WASM_OPT" ]; then
-    echo "$WASM_OPT"
-    exit 0
-  fi
-  resolved=$(command -v "$WASM_OPT" 2>/dev/null || true)
-  if [ -n "$resolved" ] && [ -x "$resolved" ]; then
-    echo "$resolved"
-    exit 0
-  fi
-  echo "error: WASM_OPT=$WASM_OPT is not executable" >&2
-  exit 1
-fi
 
 strict=${DOMOWIK_REQUIRE_WASM_OPT:-0}
 
@@ -100,6 +88,41 @@ verify_installed() {
   fi
   return 0
 }
+
+if [ -n "${WASM_OPT:-}" ]; then
+  candidate=""
+  if [ -x "$WASM_OPT" ]; then
+    candidate="$WASM_OPT"
+  else
+    resolved=$(command -v "$WASM_OPT" 2>/dev/null || true)
+    if [ -n "$resolved" ] && [ -x "$resolved" ]; then
+      candidate="$resolved"
+    fi
+  fi
+  if [ -z "$candidate" ]; then
+    echo "error: WASM_OPT=$WASM_OPT is not executable" >&2
+    exit 1
+  fi
+  if [ "$strict" = "1" ]; then
+    if [ -z "$bin_sha" ]; then
+      echo "error: cannot verify WASM_OPT=$candidate under DOMOWIK_REQUIRE_WASM_OPT=1 on unsupported host $(uname -s)-$(uname -m)" >&2
+      exit 1
+    fi
+    if ! verify_sha256 "$bin_sha" "$candidate"; then
+      echo "error: WASM_OPT=$candidate failed pinned SHA-256 verification under DOMOWIK_REQUIRE_WASM_OPT=1" >&2
+      exit 1
+    fi
+    if [ -n "$lib_rel" ]; then
+      override_root=$(cd -P "$(dirname "$candidate")/.." && pwd -P)
+      if ! verify_sha256 "$lib_sha" "$override_root/$lib_rel"; then
+        echo "error: sibling $override_root/$lib_rel failed pinned SHA-256 verification under DOMOWIK_REQUIRE_WASM_OPT=1" >&2
+        exit 1
+      fi
+    fi
+  fi
+  echo "$candidate"
+  exit 0
+fi
 
 if [ -z "$platform" ]; then
   if fallback_path; then

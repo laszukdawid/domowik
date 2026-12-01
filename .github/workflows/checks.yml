@@ -60,34 +60,6 @@ jobs:
           test -s frontend/target/release/libdomowik_bridge.so
           python3 -m unittest catalog/test_generate.py
 
-      - name: Build and verify web WASM modules (wasm-opt + WOFF2)
-        shell: bash
-        env:
-          DOMOWIK_REQUIRE_WASM_OPT: "1"
-          CARGO_PROFILE_WEB_LTO: thin
-          CARGO_PROFILE_WEB_CODEGEN_UNITS: "4"
-        run: |
-          out="$RUNNER_TEMP/web-modules"
-          rm -rf "$out"
-          frontend/scripts/build-web-modules.sh "$out"
-          for mod in domowik_bridge.wasm domowik_renderer_bg.wasm; do
-            test -s "$out/$mod"
-            magic=$(head -c 4 "$out/$mod" | od -An -tx1 | tr -d ' \n')
-            test "$magic" = "0061736d"
-          done
-          raw_bridge=$(wc -c < frontend/target/wasm32-wasip1/web/domowik_bridge.wasm)
-          opt_bridge=$(wc -c < "$out/domowik_bridge.wasm")
-          echo "domowik_bridge.wasm: raw=${raw_bridge}B -> wasm-opt=${opt_bridge}B"
-          test "$opt_bridge" -lt "$raw_bridge"
-          for font in \
-            fallback-fonts/roboto/v32/KFOmCnqEu92Fr1Me4GZLCzYlKw.woff2 \
-            assets/fallback-fonts/roboto/v32/KFOmCnqEu92Fr1Me4GZLCzYlKw.woff2; do
-            test -s "$out/$font"
-            test "$(head -c 4 "$out/$font")" = "wOF2"
-            size=$(wc -c < "$out/$font")
-            test "$size" -lt 150000
-          done
-
       - name: Set up Flutter
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
@@ -110,6 +82,34 @@ jobs:
           flutter pub get
           flutter analyze --no-pub
           flutter test --no-pub --concurrency=2
+
+      - name: Build and probe browser editor (wasm-opt + WOFF2)
+        shell: bash
+        env:
+          DOMOWIK_REQUIRE_WASM_OPT: "1"
+          CARGO_PROFILE_WEB_LTO: thin
+          CARGO_PROFILE_WEB_CODEGEN_UNITS: "4"
+        run: |
+          cd frontend
+          ./scripts/build-web.sh
+          for mod in domowik_bridge.wasm domowik_renderer_bg.wasm; do
+            test -s "build/web/$mod"
+            magic=$(head -c 4 "build/web/$mod" | od -An -tx1 | tr -d ' \n')
+            test "$magic" = "0061736d"
+          done
+          raw_bridge=$(wc -c < target/wasm32-wasip1/web/domowik_bridge.wasm)
+          opt_bridge=$(wc -c < build/web/domowik_bridge.wasm)
+          echo "domowik_bridge.wasm: raw=${raw_bridge}B -> wasm-opt=${opt_bridge}B"
+          test "$opt_bridge" -lt "$raw_bridge"
+          for font in \
+            fallback-fonts/roboto/v32/KFOmCnqEu92Fr1Me4GZLCzYlKw.woff2 \
+            assets/fallback-fonts/roboto/v32/KFOmCnqEu92Fr1Me4GZLCzYlKw.woff2; do
+            test -s "build/web/$font"
+            test "$(head -c 4 "build/web/$font")" = "wOF2"
+            size=$(wc -c < "build/web/$font")
+            test "$size" -lt 150000
+          done
+          ./scripts/web-probe.sh
 
   notify-downstream:
     name: notify downstream (domowik-serve)
