@@ -300,6 +300,10 @@ flutter test
 Tests expect the bridge in the frontend's `target/release/` directory. If you set
 `CARGO_TARGET_DIR` or `CARGO_BUILD_TARGET`, use a shell without those overrides
 for this recipe. Linux tests load a `.so`; macOS tests load a `.dylib`.
+`test/editor_fonts_test.dart` always checks the bundled `Roboto-Regular.woff2`
+header and table directory; have `brotli`, `node`, `woff2_decompress`, or
+Python's `brotli` module on PATH to also decode its Brotli-compressed `cmap`
+table (required in CI; skipped locally if none is installed).
 See [Contributing](../CONTRIBUTING.md) for full verification and CPU benchmarks.
 
 ## Troubleshooting

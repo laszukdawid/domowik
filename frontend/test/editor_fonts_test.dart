@@ -235,7 +235,7 @@ Future<Uint8List?> _tryDecompressStdin(
   return null;
 }
 
-Future<Set<int>> _cmapWoff2(Uint8List bytes) async {
+Future<Set<int>?> _cmapWoff2(Uint8List bytes) async {
   final header = _parseWoff2(bytes);
   final cmapEntry = header.tables['cmap'];
   if (cmapEntry == null) throw const FormatException('WOFF2 has no cmap table');
@@ -294,15 +294,12 @@ Future<Set<int>> _cmapWoff2(Uint8List bytes) async {
       }
     }
   } on ProcessException {
-    // Fall through to failure below.
+    // No external Brotli/WOFF2 decoder available on this host.
   } finally {
     await tmp.delete(recursive: true);
   }
 
-  throw StateError(
-    'no Brotli/WOFF2 decoder available (tried brotli, node, python3+brotli, '
-    'woff2_decompress) to inspect Roboto-Regular.woff2 cmap',
-  );
+  return null;
 }
 
 void main() {
@@ -391,17 +388,31 @@ void main() {
   });
 
   test('the bundled fonts have every character the editor source uses', () async {
-    final roboto = await _cmapWoff2(
-      File('assets/fonts/Roboto-Regular.woff2').readAsBytesSync(),
-    );
     final symbols = _cmap(
       File('assets/fonts/NotoSansSymbols2-Subset.ttf').readAsBytesSync(),
     );
+    expect(symbols, {0x2318});
+
+    final roboto = await _cmapWoff2(
+      File('assets/fonts/Roboto-Regular.woff2').readAsBytesSync(),
+    );
+    if (roboto == null) {
+      const diagnostic =
+          'install brotli, node, python3-brotli, or woff2_decompress on PATH '
+          'to decode Roboto-Regular.woff2 cmap coverage';
+      final requireDecode =
+          Platform.environment['CI'] == 'true' ||
+          Platform.environment['DOMOWIK_REQUIRE_WOFF2_CMAP'] == '1';
+      if (requireDecode) {
+        fail('WOFF2 cmap decode required in CI: $diagnostic');
+      }
+      markTestSkipped('no Brotli/WOFF2 decoder on PATH ($diagnostic)');
+      return;
+    }
     // A check of the reader itself: Polish letters, Greek and Cyrillic are in
     // Roboto, ⌘ is not, and the subset holds ⌘ alone.
     expect(roboto, containsAll('AzĄłŻΩЖ²—…'.runes));
     expect(roboto, isNot(contains(0x2318)));
-    expect(symbols, {0x2318});
     final covered = {...roboto, ...symbols};
 
     final missing = <String>[];
