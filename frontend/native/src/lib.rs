@@ -194,7 +194,13 @@ pub mod status {
 /// preview call, including free endpoint rotation and optional
 /// snapAngle for 15-degree end constraints. Width handles remain perpendicular.
 /// Earlier client/core revisions must be rebuilt together.
-const ABI_VERSION: i32 = 25;
+/// **26** adds read-only interactive room-fragment preview
+/// (`domowik_plan_room_preview`) and atomic room-fragment placement
+/// (`placeRoom` in `domowik_plan_edit`). Preview resolves optional door-to-door
+/// and wall-face snapping in Rust and runs authoritative scratch-session
+/// admission without mutating the plan or history. Existing ownership, panic
+/// transport, threading and platform support are unchanged.
+const ABI_VERSION: i32 = 26;
 
 /// An owned byte buffer handed to the caller.
 ///
@@ -1935,6 +1941,10 @@ enum EditRequest {
     ResizeStaircase {
         request: domowik_edit::architecture::ResizeStairRequest,
     },
+    /// ABI 26: atomically place one portable RoomFragment v1 into a level.
+    PlaceRoom {
+        request: domowik_edit::room_placement::RoomPlacementRequest,
+    },
     #[serde(rename_all = "camelCase")]
     AddStaircase {
         request: domowik_edit::architecture::StairRequest,
@@ -2211,6 +2221,11 @@ fn build_edit(doc: &Document, request: &EditRequest) -> Result<Vec<Operation>, S
         }
         EditRequest::ResizeStaircase { request } => {
             domowik_edit::architecture::resize_stair_operations(doc, request)
+        }
+        EditRequest::PlaceRoom { request } => {
+            domowik_edit::room_placement::place_room_operations(doc, request)
+                .map(|planned| planned.operations)
+                .map_err(|e| e.to_string())
         }
         EditRequest::TranslateSelection { entity_ids, delta } => {
             domowik_edit::translate_selection_operations(
@@ -3058,6 +3073,76 @@ pub unsafe extern "C" fn domowik_plan_stair_preview(
                     )
                 }
             }
+        };
+        match result.and_then(|v| serde_json::to_vec(&v).map_err(|e| e.to_string())) {
+            Ok(bytes) => release(bytes, out),
+            Err(e) => fail(&plan, status::REJECTED, e),
+        }
+    })
+}
+
+/// Read-only interactive room-fragment placement preview (ABI 26).
+///
+/// Accepts a JSON [`domowik_edit::room_placement::InteractiveRoomPreviewRequest`]
+/// (either an explicit `placement` or `cursorMm` + `rotationDeg` + `snap`),
+/// resolves optional door/wall snapping in Rust, and validates candidate batches
+/// against a cloned scratch [`Session`] so preview agrees bit-for-bit with
+/// `domowik_plan_edit { kind: "placeRoom" }` without mutating the plan or
+/// history. Synchronous, serialized per handle, native and WASI; no callbacks,
+/// retained pointers, cancellation jobs or GPU resources. Errors leave `out`
+/// untouched; panics use the usual guarded status transport.
+///
+/// # Safety
+///
+/// `req` must be readable for `req_len`; `out` must point to a writable buffer.
+/// The request is borrowed only for this call; successful output is caller-owned
+/// and must be released by `domowik_buffer_free`, never by a client allocator.
+#[no_mangle]
+pub unsafe extern "C" fn domowik_plan_room_preview(
+    handle: u64,
+    req: *const u8,
+    req_len: u64,
+    out: *mut DomowikBuf,
+) -> i32 {
+    guard(|| {
+        if out.is_null() {
+            return status::INVALID_ARGUMENT;
+        }
+        let Some((plan, _lease)) = resolve(handle) else {
+            return status::UNKNOWN_HANDLE;
+        };
+        const MAX_PREVIEW_REQ_BYTES: u64 =
+            (domowik_edit::room_placement::MAX_FRAGMENT_JSON_BYTES as u64) + 65_536;
+        if req_len > MAX_PREVIEW_REQ_BYTES {
+            return fail(
+                &plan,
+                status::MALFORMED_REQUEST,
+                format!("room preview request exceeds {MAX_PREVIEW_REQ_BYTES} bytes"),
+            );
+        }
+        let Some(bytes) = borrow(req, req_len) else {
+            return status::INVALID_ARGUMENT;
+        };
+        let request: domowik_edit::room_placement::InteractiveRoomPreviewRequest =
+            match serde_json::from_slice(bytes) {
+                Ok(r) => r,
+                Err(e) => return fail(&plan, status::MALFORMED_REQUEST, e.to_string()),
+            };
+        let result = {
+            let locked = plan.lock().unwrap_or_else(|e| e.into_inner());
+            let session = locked.session();
+            domowik_edit::room_placement::preview_room_placement_interactive(
+                session.document(),
+                &request,
+                |ops| {
+                    let mut scratch = session.clone();
+                    scratch
+                        .commit(ops.to_vec())
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                },
+            )
+            .map_err(|e| e.to_string())
         };
         match result.and_then(|v| serde_json::to_vec(&v).map_err(|e| e.to_string())) {
             Ok(bytes) => release(bytes, out),
@@ -9191,6 +9276,186 @@ mod tests {
         let builds = domowik_debug_hit_index_builds(h);
         assert!(hits_at(h, level, DERIVED_COORD_BOUND_MM + 121.0, 0.0, 120.0).is_empty());
         assert_eq!(domowik_debug_hit_index_builds(h), builds, "no index work");
+        assert_eq!(domowik_plan_close(h), status::OK);
+    }
+
+    #[test]
+    fn room_preview_snaps_to_wall_and_door_and_place_room_commits_atomically() {
+        let (h, level) = plan_with_a_level();
+        let call_preview = |payload: &serde_json::Value| -> (i32, Option<serde_json::Value>) {
+            let bytes = serde_json::to_vec(payload).unwrap();
+            let mut out = DomowikBuf {
+                data: std::ptr::null_mut(),
+                len: 0,
+                token: 0,
+            };
+            let code = unsafe {
+                domowik_plan_room_preview(h, bytes.as_ptr(), bytes.len() as u64, &mut out)
+            };
+            if code != status::OK {
+                return (code, None);
+            }
+            let body = unsafe { std::slice::from_raw_parts(out.data, out.len as usize) }.to_vec();
+            assert_eq!(domowik_buffer_free(out.token), status::OK);
+            (code, Some(serde_json::from_slice(&body).unwrap()))
+        };
+        let call_edit = |payload: &serde_json::Value| -> (i32, Option<serde_json::Value>) {
+            let bytes = serde_json::to_vec(payload).unwrap();
+            let mut out = DomowikBuf {
+                data: std::ptr::null_mut(),
+                len: 0,
+                token: 0,
+            };
+            let code =
+                unsafe { domowik_plan_edit(h, bytes.as_ptr(), bytes.len() as u64, &mut out) };
+            if code != status::OK {
+                return (code, None);
+            }
+            let body = unsafe { std::slice::from_raw_parts(out.data, out.len as usize) }.to_vec();
+            assert_eq!(domowik_buffer_free(out.token), status::OK);
+            (code, Some(serde_json::from_slice(&body).unwrap()))
+        };
+
+        let living = serde_json::json!({
+            "schemaVersion": 1,
+            "name": "Living",
+            "ceilingHeightMm": 2600.0,
+            "verticesMm": [[0.0, 0.0], [4000.0, 0.0], [4000.0, 3500.0], [0.0, 3500.0]],
+            "walls": [
+                {"thicknessMm": 200.0}, {"thicknessMm": 200.0},
+                {"thicknessMm": 200.0}, {"thicknessMm": 200.0}
+            ],
+            "openings": [{
+                "kind": "door",
+                "wallIndex": 1,
+                "nearJambMm": 1200.0,
+                "widthMm": 900.0,
+                "heightMm": 2050.0,
+                "sillMm": 0.0
+            }]
+        });
+
+        // 1. Free preview on empty plan -> valid, snappedTo = "none", leaves history untouched.
+        let (code, prev1) = call_preview(&serde_json::json!({
+            "levelId": level,
+            "fragment": living,
+            "cursorMm": [2000.0, 1750.0],
+            "rotationDeg": 0.0,
+            "snap": true
+        }));
+        assert_eq!(code, status::OK);
+        let prev1 = prev1.unwrap();
+        assert_eq!(prev1["valid"], true);
+        assert_eq!(prev1["snappedTo"], "none");
+        assert_eq!(prev1["report"]["finalFace"]["outerMm"].as_array().unwrap().len(), 4);
+
+        // Commit Room 1 using the exact resolvedPlacement returned by preview.
+        let (code, edit1) = call_edit(&serde_json::json!({
+            "kind": "placeRoom",
+            "request": {
+                "levelId": level,
+                "fragment": living,
+                "placement": prev1["resolvedPlacement"]
+            }
+        }));
+        assert_eq!(code, status::OK);
+        let edit1 = edit1.unwrap();
+        assert_eq!(edit1["undo_depth"], 2);
+
+        // 2. Drag Bedroom near Living's east door -> snaps magnetically to "opening"!
+        let bedroom = serde_json::json!({
+            "schemaVersion": 1,
+            "name": "Bedroom",
+            "ceilingHeightMm": 2600.0,
+            "verticesMm": [[0.0, 0.0], [3200.0, 0.0], [3200.0, 3500.0], [0.0, 3500.0]],
+            "walls": [
+                {"thicknessMm": 120.0}, {"thicknessMm": 120.0},
+                {"thicknessMm": 120.0}, {"thicknessMm": 120.0}
+            ],
+            "openings": [{
+                "kind": "door",
+                "wallIndex": 3,
+                "nearJambMm": 1400.0,
+                "widthMm": 900.0,
+                "heightMm": 2050.0,
+                "sillMm": 0.0
+            }]
+        });
+        // Living east clear face is at x=4000, east wall thickness 200 -> free east face at x=4200.
+        // Bedroom width 3200 -> bbox center near x = 4200 + 1600 + 80 = 5880 (within 450 mm snap radius).
+        let (code, prev2) = call_preview(&serde_json::json!({
+            "levelId": level,
+            "fragment": bedroom,
+            "cursorMm": [5880.0, 1790.0],
+            "rotationDeg": 0.0,
+            "snap": true
+        }));
+        assert_eq!(code, status::OK);
+        let prev2 = prev2.unwrap();
+        assert_eq!(prev2["valid"], true);
+        assert_eq!(prev2["snappedTo"], "opening");
+        assert_eq!(prev2["report"]["openings"][0]["status"], "matchedExisting");
+        assert_eq!(prev2["ghostOpenings"][0]["matchedExisting"], true);
+
+        // Commit Room 2 -> undo depth becomes 2, then 1x undo restores depth 1!
+        let (code, edit2) = call_edit(&serde_json::json!({
+            "kind": "placeRoom",
+            "request": {
+                "levelId": level,
+                "fragment": bedroom,
+                "placement": prev2["resolvedPlacement"]
+            }
+        }));
+        assert_eq!(code, status::OK);
+        assert_eq!(edit2.unwrap()["undo_depth"], 3);
+
+        // 3. Preview overlapping Living directly -> valid=false with clear error & ghost ring!
+        let (code, prev_bad) = call_preview(&serde_json::json!({
+            "levelId": level,
+            "fragment": bedroom,
+            "cursorMm": [2000.0, 1750.0],
+            "rotationDeg": 0.0,
+            "snap": false
+        }));
+        assert_eq!(code, status::OK);
+        let prev_bad = prev_bad.unwrap();
+        assert_eq!(prev_bad["valid"], false);
+        assert!(prev_bad["error"].as_str().unwrap().contains("space-already-enclosed"));
+        assert_eq!(prev_bad["clearRingMm"].as_array().unwrap().len(), 4);
+
+        // 4. Drag a 3rd room (no doors) near Living's north wall -> snaps to "wall"!
+        let study = serde_json::json!({
+            "schemaVersion": 1,
+            "name": "Study",
+            "verticesMm": [[0.0, 0.0], [3000.0, 0.0], [3000.0, 2600.0], [0.0, 2600.0]],
+            "walls": [
+                {"thicknessMm": 120.0}, {"thicknessMm": 120.0},
+                {"thicknessMm": 120.0}, {"thicknessMm": 120.0}
+            ],
+            "openings": []
+        });
+        // Living north wall clear face is y=3500, thickness 200 -> free north face y=3700.
+        // Study height 2600 -> bbox center near y = 3700 + 1300 + 60 = 5060.
+        let (code, prev3) = call_preview(&serde_json::json!({
+            "levelId": level,
+            "fragment": study,
+            "cursorMm": [1800.0, 5060.0],
+            "rotationDeg": 0.0,
+            "snap": true
+        }));
+        assert_eq!(code, status::OK);
+        let prev3 = prev3.unwrap();
+        assert_eq!(prev3["valid"], true);
+        assert_eq!(prev3["snappedTo"], "wall");
+
+        // 5. Undo Room 2 in 1 step and close cleanly.
+        let mut undo_out = DomowikBuf {
+            data: std::ptr::null_mut(),
+            len: 0,
+            token: 0,
+        };
+        assert_eq!(unsafe { domowik_plan_undo(h, &mut undo_out) }, status::OK);
+        assert_eq!(domowik_buffer_free(undo_out.token), status::OK);
         assert_eq!(domowik_plan_close(h), status::OK);
     }
 }

@@ -70,7 +70,7 @@ typedef struct {
   uint64_t token;
 } domowik_buf;
 
-/* The ABI revision, currently 25. A caller reading a different number must
+/* The ABI revision, currently 26. A caller reading a different number must
  * not proceed.
  *
  * 10 is NOT backward-compatible, unlike every export- or field-only bump
@@ -118,6 +118,20 @@ int32_t domowik_abi_version(void);
  * it never edits the plan. Ownership, errors, threading and hosts are unchanged. */
 int32_t domowik_plan_stair_preview(uint64_t handle,const uint8_t *req,
                                  uint64_t req_len,domowik_buf *out);
+
+/* ABI 26: read-only interactive room-fragment preview. Request:
+ * {levelId,fragment,placement?,cursorMm?,rotationDeg?,anchor?,snap?,snapRadiusMm?}.
+ * Resolves optional Rust-authoritative opening/wall snapping and validates the
+ * candidate batch against a cloned scratch Session, returning
+ * {valid,snappedTo,resolvedPlacement,clearRingMm,ghostOpenings,report?,error?}.
+ * Passing {levelId,fragment,placement:resolvedPlacement} to domowik_plan_edit
+ * {kind:"placeRoom",request:{...}} commits the exact previewed room in one
+ * atomic undoable batch. Calls are synchronous and serialized per plan; no
+ * history on preview, no callbacks or retained pointers, standard panic/status
+ * and buffer ownership. Available on native and browser hosts. Invalid requests
+ * leave out untouched. */
+int32_t domowik_plan_room_preview(uint64_t handle,const uint8_t *req,
+                                uint64_t req_len,domowik_buf *out);
 
 /* ABI 18 adds architectural editing through domowik_plan_edit:
  * addStaircase {request:{name,from,to,widthMm,risers,guardHeightMm,cutUpperFloor}},

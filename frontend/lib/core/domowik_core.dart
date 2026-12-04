@@ -90,6 +90,9 @@ abstract interface class DomowikCore {
 
   /// Read-only Rust-derived graphics for an upper-to-lower stair drawing.
   CoreReply stairPreview(int handle, String request);
+
+  /// Read-only Rust-derived interactive room-fragment placement preview (ABI 26).
+  CoreReply roomPreview(int handle, String request);
   CoreReply undo(int handle);
   CoreReply redo(int handle);
   CoreReply state(int handle);

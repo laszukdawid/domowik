@@ -111,6 +111,10 @@ class _FakeCore implements DomowikCore {
       const CoreReply(ok, text: '{"lines":[]}');
 
   @override
+  CoreReply roomPreview(int handle, String request) =>
+      const CoreReply(ok, text: '{"valid":false,"snappedTo":"none","resolvedPlacement":{"mode":"free","positionMm":[0,0],"rotationDeg":0,"anchor":"bboxCenter"},"clearRingMm":[],"error":"unimplemented"}');
+
+  @override
   CoreReply undo(int handle) => const CoreReply(ok, text: '{"batch_id":""}');
 
   @override

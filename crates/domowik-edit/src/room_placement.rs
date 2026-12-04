@@ -2712,3 +2712,493 @@ fn segments_intersect_closed(a: Point, b: Point, c: Point, d: Point) -> bool {
         || (o3.abs() <= 1e-9 && on_segment(c, d, a))
         || (o4.abs() <= 1e-9 && on_segment(c, d, b))
 }
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_snap_radius_mm() -> f64 {
+    450.0
+}
+
+/// Interactive drag/hover preview request for [`preview_room_placement_interactive`].
+///
+/// Either provides an explicit `placement` mode, or provides `cursor_mm` +
+/// `rotation_deg` + optional `snap` assist so Rust resolves door-to-door and
+/// wall-face snaps authoritatively without duplicating geometry math in UI code.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InteractiveRoomPreviewRequest {
+    pub level_id: Uuid,
+    pub fragment: RoomFragment,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<RoomPlacementMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_mm: Option<[f64; 2]>,
+    #[serde(default)]
+    pub rotation_deg: f64,
+    #[serde(default)]
+    pub anchor: PlacementAnchor,
+    #[serde(default = "default_true")]
+    pub snap: bool,
+    #[serde(default = "default_snap_radius_mm")]
+    pub snap_radius_mm: f64,
+}
+
+/// What kind of magnetic target an interactive preview snapped to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RoomSnapKind {
+    None,
+    Wall,
+    Opening,
+}
+
+/// World-space segment of one fragment opening for ghost rendering.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GhostOpening {
+    pub fragment_opening_index: usize,
+    pub kind: OpeningKind,
+    pub start_mm: [f64; 2],
+    pub end_mm: [f64; 2],
+    pub matched_existing: bool,
+}
+
+/// Read-only interactive preview response for editor ghost rendering and commit.
+///
+/// When `valid == true`, passing `resolved_placement` straight to
+/// [`place_room_operations`] commits the exact previewed geometry. When
+/// `valid == false`, `clear_ring_mm` and `ghost_openings` still describe the
+/// ghost at the cursor and `error` explains why placement is refused.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomPreviewResponse {
+    pub valid: bool,
+    pub snapped_to: RoomSnapKind,
+    pub resolved_placement: RoomPlacementMode,
+    pub clear_ring_mm: Vec<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ghost_openings: Vec<GhostOpening>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<RoomPlacementReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+const INTERACTIVE_SNAP_ANGLE_DEG: f64 = 25.0;
+const INTERACTIVE_CORNER_DETENT_MM: f64 = 150.0;
+const MAX_SNAP_CANDIDATES_TRIED: usize = 4;
+
+/// Resolve an interactive room placement preview on `doc`, running optional
+/// Rust-authoritative opening/wall snapping and caller-supplied session
+/// admission validation (`validate_ops`) without mutating `doc`.
+pub fn preview_room_placement_interactive<F>(
+    doc: &Document,
+    request: &InteractiveRoomPreviewRequest,
+    validate_ops: F,
+) -> PlacementResult<RoomPreviewResponse>
+where
+    F: Fn(&[Operation]) -> Result<(), String>,
+{
+    validate_room_fragment(&request.fragment)?;
+    let level = doc
+        .level(request.level_id)
+        .ok_or(RoomPlacementError::UnknownLevel(request.level_id))?;
+    let level_id = level.id;
+    let fragment = &request.fragment;
+    let before_rooms = rooms::project_level(doc, level_id);
+
+    let eval_candidate = |mode: &RoomPlacementMode| -> Result<RoomPlacementReport, String> {
+        let req = RoomPlacementRequest {
+            level_id,
+            fragment: fragment.clone(),
+            placement: mode.clone(),
+        };
+        let planned = place_room_operations(doc, &req).map_err(|e| e.to_string())?;
+        validate_ops(&planned.operations)?;
+        Ok(planned.report)
+    };
+
+    // Explicit placement mode bypasses cursor snap search.
+    if let Some(mode) = &request.placement {
+        let fallback_ring = resolve_transformed_ring(
+            doc,
+            level_id,
+            &before_rooms,
+            &RoomPlacementRequest {
+                level_id,
+                fragment: fragment.clone(),
+                placement: mode.clone(),
+            },
+        )
+        .unwrap_or_else(|_| {
+            fragment
+                .vertices_mm
+                .iter()
+                .map(|&[x, y]| Point::new(x, y))
+                .collect()
+        });
+        let snapped_to = match mode {
+            RoomPlacementMode::Free { .. } => RoomSnapKind::None,
+            RoomPlacementMode::AttachWall { .. } => RoomSnapKind::Wall,
+            RoomPlacementMode::AttachOpening { .. } => RoomSnapKind::Opening,
+        };
+        return match eval_candidate(mode) {
+            Ok(report) => {
+                let ring: Vec<Point> = report.clear_ring_mm.iter().map(|&p| p.into()).collect();
+                let ghost_openings = build_ghost_openings(&ring, fragment, Some(&report));
+                Ok(RoomPreviewResponse {
+                    valid: true,
+                    snapped_to,
+                    resolved_placement: mode.clone(),
+                    clear_ring_mm: report.clear_ring_mm.clone(),
+                    ghost_openings,
+                    report: Some(report),
+                    error: None,
+                })
+            }
+            Err(err) => {
+                let ghost_openings = build_ghost_openings(&fallback_ring, fragment, None);
+                Ok(RoomPreviewResponse {
+                    valid: false,
+                    snapped_to,
+                    resolved_placement: mode.clone(),
+                    clear_ring_mm: fallback_ring.into_iter().map(Into::into).collect(),
+                    ghost_openings,
+                    report: None,
+                    error: Some(err),
+                })
+            }
+        };
+    }
+
+    let cursor_mm = request.cursor_mm.ok_or_else(|| {
+        RoomPlacementError::InvalidPose("provide either `placement` or `cursorMm`".into())
+    })?;
+    if !cursor_mm[0].is_finite() || !cursor_mm[1].is_finite() || !request.rotation_deg.is_finite() {
+        return Err(RoomPlacementError::InvalidPose(
+            "cursorMm and rotationDeg must be finite".into(),
+        ));
+    }
+
+    let free_mode = RoomPlacementMode::Free {
+        position_mm: cursor_mm,
+        rotation_deg: request.rotation_deg,
+        anchor: request.anchor,
+    };
+    let free_ring = resolve_transformed_ring(
+        doc,
+        level_id,
+        &before_rooms,
+        &RoomPlacementRequest {
+            level_id,
+            fragment: fragment.clone(),
+            placement: free_mode.clone(),
+        },
+    )?;
+
+    let snap_radius = if request.snap_radius_mm.is_finite() {
+        request.snap_radius_mm.clamp(50.0, 2000.0)
+    } else {
+        default_snap_radius_mm()
+    };
+
+    if request.snap {
+        let mut existing_walls: Vec<&Wall> = doc.walls_on_level(level_id).collect();
+        existing_walls.sort_by_key(|w| w.id);
+        let cos_win = INTERACTIVE_SNAP_ANGLE_DEG.to_radians().cos();
+        let n = free_ring.len();
+
+        // Priority 1: Opening-to-opening snap candidates.
+        let mut opening_candidates: Vec<(f64, usize, Uuid, RoomPlacementMode)> = Vec::new();
+        let mut level_openings: Vec<(&Opening, &Wall)> = doc
+            .openings
+            .iter()
+            .filter_map(|o| {
+                let w = doc.wall(o.host_wall_id)?;
+                (w.level_id == level_id).then_some((o, w))
+            })
+            .collect();
+        level_openings.sort_by_key(|(o, _)| o.id);
+
+        for (fop_idx, fop) in fragment.openings.iter().enumerate() {
+            let p0 = free_ring[fop.wall_index];
+            let p1 = free_ring[(fop.wall_index + 1) % n];
+            let Some((tx, ty, _)) = unit_vec(p0, p1) else {
+                continue;
+            };
+            let fc_along = fop.near_jamb_mm + fop.width_mm * 0.5;
+            let f_center = Point::new(p0.x + tx * fc_along, p0.y + ty * fc_along);
+
+            for &(hop, hw) in &level_openings {
+                if hop.kind != fop.kind {
+                    continue;
+                }
+                let Some((ux, uy, h_len)) = unit_vec(hw.start(), hw.end()) else {
+                    continue;
+                };
+                let dot = tx * ux + ty * uy;
+                if dot.abs() < cos_win {
+                    continue;
+                }
+                let side = if dot > 0.0 { Side::Left } else { Side::Right };
+                if resolve_free_host_side(hw, Some(side), &before_rooms).is_err() {
+                    continue;
+                }
+                let (face_nx, face_ny) = match side {
+                    Side::Left => (-uy, ux),
+                    Side::Right => (uy, -ux),
+                };
+                let half_h = hw.thickness_mm * 0.5;
+                let h_center = Point::new(
+                    hw.start().x + ux * (hop.u * h_len) + face_nx * half_h,
+                    hw.start().y + uy * (hop.u * h_len) + face_ny * half_h,
+                );
+                let dist = f_center.distance_to(h_center);
+                if dist <= snap_radius {
+                    opening_candidates.push((
+                        dist,
+                        fop_idx,
+                        hop.id,
+                        RoomPlacementMode::AttachOpening {
+                            fragment_opening_index: fop_idx,
+                            host_opening_id: hop.id,
+                            host_side: Some(side),
+                        },
+                    ));
+                }
+            }
+        }
+        opening_candidates.sort_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        for (_, _, _, mode) in opening_candidates
+            .into_iter()
+            .take(MAX_SNAP_CANDIDATES_TRIED)
+        {
+            if let Ok(report) = eval_candidate(&mode) {
+                let ring: Vec<Point> = report.clear_ring_mm.iter().map(|&p| p.into()).collect();
+                let ghost_openings = build_ghost_openings(&ring, fragment, Some(&report));
+                return Ok(RoomPreviewResponse {
+                    valid: true,
+                    snapped_to: RoomSnapKind::Opening,
+                    resolved_placement: mode,
+                    clear_ring_mm: report.clear_ring_mm.clone(),
+                    ghost_openings,
+                    report: Some(report),
+                    error: None,
+                });
+            }
+        }
+
+        // Priority 2: Wall-face snap candidates with optional flush-corner detent.
+        let mut wall_candidates: Vec<(f64, usize, Uuid, RoomPlacementMode)> = Vec::new();
+        for i in 0..n {
+            let p0 = free_ring[i];
+            let p1 = free_ring[(i + 1) % n];
+            let Some((tx, ty, f_len)) = unit_vec(p0, p1) else {
+                continue;
+            };
+            let p_mid = Point::new(0.5 * (p0.x + p1.x), 0.5 * (p0.y + p1.y));
+
+            for &hw in &existing_walls {
+                let Some((ux, uy, h_len)) = unit_vec(hw.start(), hw.end()) else {
+                    continue;
+                };
+                let dot = tx * ux + ty * uy;
+                if dot.abs() < cos_win {
+                    continue;
+                }
+                let side = if dot > 0.0 { Side::Left } else { Side::Right };
+                if resolve_free_host_side(hw, Some(side), &before_rooms).is_err() {
+                    continue;
+                }
+                let (face_nx, face_ny) = match side {
+                    Side::Left => (-uy, ux),
+                    Side::Right => (uy, -ux),
+                };
+                let d_clear =
+                    (p_mid.x - hw.start().x) * face_nx + (p_mid.y - hw.start().y) * face_ny;
+                let face_err = (d_clear - hw.thickness_mm * 0.5).abs();
+                if face_err > snap_radius {
+                    continue;
+                }
+                let mut s_mid = (p_mid.x - hw.start().x) * ux + (p_mid.y - hw.start().y) * uy;
+                // Require edge projection to overlap (or nearly touch) the host wall span.
+                if s_mid + f_len * 0.5 < -snap_radius || s_mid - f_len * 0.5 > h_len + snap_radius {
+                    continue;
+                }
+                // Apply gentle flush-corner detent when near host clear corners or centre.
+                let start_perp_half =
+                    perpendicular_join_half_thickness(doc, hw, domowik_format::Role::Start);
+                let end_perp_half =
+                    perpendicular_join_half_thickness(doc, hw, domowik_format::Role::End);
+                let detents = [
+                    start_perp_half + f_len * 0.5,
+                    h_len - end_perp_half - f_len * 0.5,
+                    h_len * 0.5,
+                ];
+                if let Some((best_dist, best_s)) = detents
+                    .into_iter()
+                    .map(|target| ((s_mid - target).abs(), target))
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                {
+                    if best_dist <= INTERACTIVE_CORNER_DETENT_MM {
+                        s_mid = best_s;
+                    }
+                }
+                // Clamp so the snapped edge always retains positive overlap with `hw`.
+                let min_s = -f_len * 0.5 + 50.0_f64.min(f_len * 0.25);
+                let max_s = h_len + f_len * 0.5 - 50.0_f64.min(f_len * 0.25);
+                s_mid = s_mid.clamp(min_s, max_s);
+
+                wall_candidates.push((
+                    face_err,
+                    i,
+                    hw.id,
+                    RoomPlacementMode::AttachWall {
+                        fragment_wall_index: i,
+                        host_wall_id: hw.id,
+                        host_side: Some(side),
+                        align: WallAlign::Center,
+                        slide_mm: s_mid - h_len * 0.5,
+                    },
+                ));
+            }
+        }
+        wall_candidates.sort_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        for (_, _, _, mode) in wall_candidates.into_iter().take(MAX_SNAP_CANDIDATES_TRIED) {
+            if let Ok(report) = eval_candidate(&mode) {
+                let ring: Vec<Point> = report.clear_ring_mm.iter().map(|&p| p.into()).collect();
+                let ghost_openings = build_ghost_openings(&ring, fragment, Some(&report));
+                return Ok(RoomPreviewResponse {
+                    valid: true,
+                    snapped_to: RoomSnapKind::Wall,
+                    resolved_placement: mode,
+                    clear_ring_mm: report.clear_ring_mm.clone(),
+                    ghost_openings,
+                    report: Some(report),
+                    error: None,
+                });
+            }
+        }
+    }
+
+    // Fallback: evaluate free pose directly at the cursor.
+    match eval_candidate(&free_mode) {
+        Ok(report) => {
+            let ring: Vec<Point> = report.clear_ring_mm.iter().map(|&p| p.into()).collect();
+            let ghost_openings = build_ghost_openings(&ring, fragment, Some(&report));
+            Ok(RoomPreviewResponse {
+                valid: true,
+                snapped_to: RoomSnapKind::None,
+                resolved_placement: free_mode,
+                clear_ring_mm: report.clear_ring_mm.clone(),
+                ghost_openings,
+                report: Some(report),
+                error: None,
+            })
+        }
+        Err(err) => {
+            let ghost_openings = build_ghost_openings(&free_ring, fragment, None);
+            Ok(RoomPreviewResponse {
+                valid: false,
+                snapped_to: RoomSnapKind::None,
+                resolved_placement: free_mode,
+                clear_ring_mm: free_ring.into_iter().map(Into::into).collect(),
+                ghost_openings,
+                report: None,
+                error: Some(err),
+            })
+        }
+    }
+}
+
+fn perpendicular_join_half_thickness(
+    doc: &Document,
+    host: &Wall,
+    role: domowik_format::Role,
+) -> f64 {
+    let Some((ux, uy, _)) = unit_vec(host.start(), host.end()) else {
+        return host.thickness_mm * 0.5;
+    };
+    let member = domowik_format::JoinMember::new(host.id, role);
+    let mut best = 0.0_f64;
+    for join in &doc.joins {
+        if !join.contains(member) {
+            continue;
+        }
+        for other in &join.members {
+            if other.wall_id == host.id {
+                continue;
+            }
+            let Some(ow) = doc.wall(other.wall_id) else {
+                continue;
+            };
+            let Some((ox, oy, _)) = unit_vec(ow.start(), ow.end()) else {
+                continue;
+            };
+            // Perpendicular member: |dot| < 0.25.
+            if (ux * ox + uy * oy).abs() < 0.25 {
+                best = best.max(ow.thickness_mm * 0.5);
+            }
+        }
+    }
+    if best > 0.0 {
+        best
+    } else {
+        host.thickness_mm * 0.5
+    }
+}
+
+fn build_ghost_openings(
+    clear_ring: &[Point],
+    fragment: &RoomFragment,
+    report: Option<&RoomPlacementReport>,
+) -> Vec<GhostOpening> {
+    let n = clear_ring.len();
+    let matched: HashSet<usize> = report
+        .map(|r| {
+            r.openings
+                .iter()
+                .filter_map(|o| match o {
+                    OpeningResolution::MatchedExisting {
+                        fragment_opening_index,
+                        ..
+                    } => Some(*fragment_opening_index),
+                    OpeningResolution::Created { .. } => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    fragment
+        .openings
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, op)| {
+            if op.wall_index >= n {
+                return None;
+            }
+            let p0 = clear_ring[op.wall_index];
+            let p1 = clear_ring[(op.wall_index + 1) % n];
+            let (tx, ty, _) = unit_vec(p0, p1)?;
+            let s0 = op.near_jamb_mm;
+            let s1 = op.near_jamb_mm + op.width_mm;
+            Some(GhostOpening {
+                fragment_opening_index: idx,
+                kind: op.kind,
+                start_mm: [p0.x + tx * s0, p0.y + ty * s0],
+                end_mm: [p0.x + tx * s1, p0.y + ty * s1],
+                matched_existing: matched.contains(&idx),
+            })
+        })
+        .collect()
+}

@@ -10,20 +10,23 @@ inline GtkFileChooserNative* create_file_chooser(GtkWindow* parent,
                                                 const gchar* method,
                                                 const gchar* initial) {
   const bool open = g_strcmp0(method, "openPlan") == 0;
+  const bool room = g_strcmp0(method, "openRoomFragment") == 0;
   const bool usdz = g_strcmp0(method, "saveUsdz") == 0;
   const bool save = usdz || g_strcmp0(method, "savePlan") == 0;
   const bool directory = g_strcmp0(method, "pickAssetDirectory") == 0;
-  if (!open && !save && !directory) return nullptr;
+  if (!open && !room && !save && !directory) return nullptr;
 
   auto* chooser = gtk_file_chooser_native_new(
       directory ? "Choose asset directory"
+      : room    ? "Import room fragment"
       : usdz    ? "Export 3D scene"
       : save    ? "Save plan"
                 : "Open plan",
       parent,
       directory ? GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER
                 : save ? GTK_FILE_CHOOSER_ACTION_SAVE : GTK_FILE_CHOOSER_ACTION_OPEN,
-      directory ? "Add directory" : usdz ? "Export" : save ? "Save" : "Open", "Cancel");
+      directory ? "Add directory" : room ? "Import" : usdz ? "Export" : save ? "Save" : "Open",
+      "Cancel");
   auto* files = GTK_FILE_CHOOSER(chooser);
   gtk_file_chooser_set_local_only(files, TRUE);
   gtk_file_chooser_set_select_multiple(files, FALSE);
@@ -32,8 +35,17 @@ inline GtkFileChooserNative* create_file_chooser(GtkWindow* parent,
     if (initial != nullptr) gtk_file_chooser_set_current_folder(files, initial);
   } else {
     auto* filter = gtk_file_filter_new();
-    gtk_file_filter_set_name(filter, usdz ? "USD 3D scenes (*.usdz)" : "Domowik plans (*.domo)");
-    gtk_file_filter_add_pattern(filter, usdz ? "*.usdz" : "*.domo");
+    gtk_file_filter_set_name(
+        filter,
+        room   ? "Domowik room fragments (*.domo-room.json, *.json)"
+        : usdz ? "USD 3D scenes (*.usdz)"
+               : "Domowik plans (*.domo)");
+    if (room) {
+      gtk_file_filter_add_pattern(filter, "*.domo-room.json");
+      gtk_file_filter_add_pattern(filter, "*.json");
+    } else {
+      gtk_file_filter_add_pattern(filter, usdz ? "*.usdz" : "*.domo");
+    }
     gtk_file_chooser_add_filter(files, filter);
     auto* all = gtk_file_filter_new();
     gtk_file_filter_set_name(all, "All files");

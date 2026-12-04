@@ -159,6 +159,10 @@ class FfiCore implements DomowikCore {
       _request(bridge.planStairPreview, handle, request);
 
   @override
+  CoreReply roomPreview(int handle, String request) =>
+      _request(bridge.planRoomPreview, handle, request);
+
+  @override
   CoreReply sceneFrame(int handle, String request) =>
       _request(bridge.planSceneFrame, handle, request, binary: true);
 
