@@ -2800,6 +2800,10 @@ pub struct RoomPreviewResponse {
     pub report: Option<RoomPlacementReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Diagnostic from the closest nearby snap target when snapping was
+    /// attempted and refused before falling back to a valid free placement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snap_warning: Option<String>,
 }
 
 const INTERACTIVE_SNAP_ANGLE_DEG: f64 = 25.0;
@@ -2873,6 +2877,7 @@ where
                     ghost_openings,
                     report: Some(report),
                     error: None,
+                    snap_warning: None,
                 })
             }
             Err(err) => {
@@ -2885,6 +2890,7 @@ where
                     ghost_openings,
                     report: None,
                     error: Some(err),
+                    snap_warning: None,
                 })
             }
         };
@@ -3032,6 +3038,7 @@ where
                         ghost_openings,
                         report: Some(report),
                         error: None,
+                        snap_warning: None,
                     });
                 }
                 Err(err) => {
@@ -3201,6 +3208,7 @@ where
                             ghost_openings,
                             report: Some(report),
                             error: None,
+                            snap_warning: None,
                         });
                     }
                     Err(err) => {
@@ -3222,6 +3230,7 @@ where
                         ghost_openings,
                         report: Some(report),
                         error: None,
+                        snap_warning: None,
                     });
                 }
                 Err(err) => {
@@ -3246,6 +3255,7 @@ where
                 ghost_openings,
                 report: Some(report),
                 error: None,
+                snap_warning: best_rejected_snap_error,
             })
         }
         Err(err) => {
@@ -3258,6 +3268,7 @@ where
                 ghost_openings,
                 report: None,
                 error: Some(best_rejected_snap_error.unwrap_or(err)),
+                snap_warning: None,
             })
         }
     }

@@ -130,8 +130,8 @@ int32_t domowik_plan_stair_preview(uint64_t handle,const uint8_t *req,
  * dirty flag, or undo/redo history.
  *
  * Returns DOMOWIK_OK with JSON {valid,snappedTo,resolvedPlacement,clearRingMm,
- * ghostOpenings,report?,error?} for both valid placements and placement
- * refusals (valid:false with error and cursor ghost geometry). Transport errors
+ * ghostOpenings,report?,error?,snapWarning?} for both valid placements and
+ * placement refusals (valid:false with error and cursor ghost geometry). Transport errors
  * (DOMOWIK_INVALID_ARGUMENT, DOMOWIK_UNKNOWN_HANDLE, DOMOWIK_MALFORMED_REQUEST,
  * or DOMOWIK_REJECTED for invalid fragment/unknown level/non-finite pose) leave
  * out untouched and record domowik_last_error. Passing

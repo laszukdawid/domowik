@@ -128,6 +128,7 @@ class RoomPreviewState {
     this.matchedOpeningsCount = 0,
     this.createdOpeningsCount = 0,
     this.error,
+    this.snapWarning,
     this.warnings = const [],
   });
 
@@ -146,6 +147,7 @@ class RoomPreviewState {
   final int matchedOpeningsCount;
   final int createdOpeningsCount;
   final String? error;
+  final String? snapWarning;
   final List<String> warnings;
 
   List<Offset> get displayRingMm =>
@@ -200,7 +202,16 @@ class RoomPreviewState {
     return parts.isEmpty ? null : parts.join(' · ');
   }
 
-  String? get primaryWarning => warnings.isEmpty ? null : warnings.first;
+  String? get primaryWarning {
+    if (warnings.isNotEmpty) return warnings.first;
+    final sw = snapWarning;
+    if (sw == null || sw.isEmpty) return null;
+    final colon = sw.indexOf(':');
+    final clean = (colon > 0 && colon + 1 < sw.length)
+        ? sw.substring(colon + 1).trim()
+        : sw;
+    return 'Snap skipped: $clean';
+  }
 
   bool sameResolvedPlacement(RoomPreviewState? other) {
     if (other == null) return false;
@@ -350,6 +361,7 @@ class RoomPreviewState {
       matchedOpeningsCount: matchedOps,
       createdOpeningsCount: createdOps,
       error: raw['error'] as String?,
+      snapWarning: raw['snapWarning'] as String?,
       warnings: warnings,
     );
   }
