@@ -88,6 +88,23 @@ impl From<domowik_edit::EditError> for CommandError {
     }
 }
 
+impl From<domowik_edit::room_placement::RoomPlacementError> for CommandError {
+    fn from(e: domowik_edit::room_placement::RoomPlacementError) -> Self {
+        use domowik_edit::room_placement::RoomPlacementError as E;
+        match &e {
+            E::PayloadTooLarge { .. }
+            | E::MalformedJson(_)
+            | E::UnsupportedVersion { .. }
+            | E::InvalidFragment(_)
+            | E::InvalidPose(_) => Self::usage(e.to_string()),
+            E::UnknownLevel(_) | E::UnknownHostWall(_) | E::UnknownHostOpening(_) => {
+                Self::not_found(e.to_string())
+            }
+            _ => Self::refused(e.to_string()),
+        }
+    }
+}
+
 impl From<domowik_document::session::CommandError> for CommandError {
     fn from(e: domowik_document::session::CommandError) -> Self {
         Self::refused(e.to_string())

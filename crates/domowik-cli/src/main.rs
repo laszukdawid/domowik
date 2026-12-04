@@ -459,6 +459,57 @@ enum Command {
         /// Output .usdz path
         out: PathBuf,
     },
+
+    /// Place a versioned room fragment (.domo-room.json) into an existing plan.
+    #[command(allow_negative_numbers = true)]
+    PlaceRoom {
+        /// Target .domo plan file.
+        path: PathBuf,
+        /// Room fragment JSON file (.domo-room.json).
+        fragment: PathBuf,
+        /// Level to place on (defaults to the first).
+        #[arg(long)]
+        level: Option<String>,
+        /// Free placement anchor X in mm (ignored with --attach-wall / --attach-opening).
+        #[arg(long, default_value_t = 0.0)]
+        x: f64,
+        /// Free placement anchor Y in mm (ignored with --attach-wall / --attach-opening).
+        #[arg(long, default_value_t = 0.0)]
+        y: f64,
+        /// Free placement CCW rotation in degrees.
+        #[arg(long, default_value_t = 0.0)]
+        rotate: f64,
+        /// Free placement anchor point: bbox-center or origin.
+        #[arg(long, value_parser = ["bbox-center", "origin"], default_value = "bbox-center")]
+        anchor: String,
+        /// Existing host wall to attach a fragment edge flush against (number, UUID, short ID or x,y).
+        #[arg(long, allow_hyphen_values = true, conflicts_with = "attach_opening")]
+        attach_wall: Option<String>,
+        /// Zero-based fragment wall index to attach when using --attach-wall.
+        #[arg(long, default_value_t = 0)]
+        fragment_wall: usize,
+        /// Existing host opening to match against a fragment opening (number, UUID, short ID or x,y).
+        #[arg(long, allow_hyphen_values = true, conflicts_with = "attach_wall")]
+        attach_opening: Option<String>,
+        /// Zero-based fragment opening index to match when using --attach-opening.
+        #[arg(long, default_value_t = 0)]
+        fragment_opening: usize,
+        /// Explicit host wall side (left or right); omitted picks the free non-room side automatically.
+        #[arg(long, value_parser = ["left", "right"])]
+        host_side: Option<String>,
+        /// Alignment along host wall for --attach-wall: start, center, or end.
+        #[arg(long, value_parser = ["start", "center", "end"], default_value = "center")]
+        align: String,
+        /// Slide offset in mm along host wall direction for --attach-wall.
+        #[arg(long, default_value_t = 0.0)]
+        slide: f64,
+        /// Validate and print the placement report without modifying the plan file.
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit a machine-readable JSON placement report.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Parses an `x,y` millimetre pair.
@@ -1269,6 +1320,72 @@ fn main() -> ExitCode {
             domowik_cli::cmd_export_svg(path, out, level.as_deref())
         }
         Command::ExportUsdz { path, out } => domowik_cli::cmd_export_usdz(path, out),
+        Command::PlaceRoom {
+            path,
+            fragment,
+            level,
+            x,
+            y,
+            rotate,
+            anchor,
+            attach_wall,
+            fragment_wall,
+            attach_opening,
+            fragment_opening,
+            host_side,
+            align,
+            slide,
+            dry_run,
+            json,
+        } => {
+            let parsed_side = match host_side.as_deref() {
+                Some("left") => Some(domowik_format::Side::Left),
+                Some("right") => Some(domowik_format::Side::Right),
+                _ => None,
+            };
+            let target = if let Some(host_wall) = attach_wall {
+                let wall_align = match align.as_str() {
+                    "start" => domowik_edit::room_placement::WallAlign::Start,
+                    "end" => domowik_edit::room_placement::WallAlign::End,
+                    _ => domowik_edit::room_placement::WallAlign::Center,
+                };
+                domowik_commands::edit::RoomPlacementTarget::AttachWall {
+                    fragment_wall_index: *fragment_wall,
+                    host_wall: host_wall.clone(),
+                    host_side: parsed_side,
+                    align: wall_align,
+                    slide_mm: *slide,
+                }
+            } else if let Some(host_opening) = attach_opening {
+                domowik_commands::edit::RoomPlacementTarget::AttachOpening {
+                    fragment_opening_index: *fragment_opening,
+                    host_opening: host_opening.clone(),
+                    host_side: parsed_side,
+                }
+            } else {
+                let parsed_anchor = if anchor == "origin" {
+                    domowik_edit::room_placement::PlacementAnchor::Origin
+                } else {
+                    domowik_edit::room_placement::PlacementAnchor::BboxCenter
+                };
+                domowik_commands::edit::RoomPlacementTarget::Free {
+                    x_mm: *x,
+                    y_mm: *y,
+                    rotation_deg: *rotate,
+                    anchor: parsed_anchor,
+                }
+            };
+            domowik_cli::cmd_place_room(
+                path,
+                fragment,
+                &domowik_cli::PlaceRoomArgs {
+                    level: level.clone(),
+                    target,
+                    dry_run: *dry_run,
+                    json: *json,
+                },
+            )
+        }
     };
 
     match result {

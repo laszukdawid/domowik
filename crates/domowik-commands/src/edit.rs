@@ -14,6 +14,10 @@ use crate::levels::{level_list, resolve_level, resolve_room};
 use crate::refs;
 use domowik_container::Plan;
 use domowik_document::operation::{Operation, OperationKind};
+use domowik_edit::room_placement::{
+    place_room_operations, PlacementAnchor, RoomFragment, RoomPlacementMode, RoomPlacementReport,
+    RoomPlacementRequest, WallAlign,
+};
 use domowik_edit::{FieldEdit, LevelFields, RoomFields};
 use domowik_format::{
     Entity, Hinge, Opening, OpeningKind, OpeningMechanism, Point, RoomRecord, Side, Wall,
@@ -821,6 +825,126 @@ pub fn room_remove(plan: &mut Plan, room: &str) -> Result<RoomRemoved> {
         batch_id,
         record_id,
         display_name,
+    })
+}
+
+// -------------------------------------------------------- room placement
+
+/// Target pose or host attachment for [`place_room`].
+#[derive(Debug, Clone)]
+pub enum RoomPlacementTarget {
+    Free {
+        x_mm: f64,
+        y_mm: f64,
+        rotation_deg: f64,
+        anchor: PlacementAnchor,
+    },
+    AttachWall {
+        fragment_wall_index: usize,
+        host_wall: String,
+        host_side: Option<Side>,
+        align: WallAlign,
+        slide_mm: f64,
+    },
+    AttachOpening {
+        fragment_opening_index: usize,
+        host_opening: String,
+        host_side: Option<Side>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomPlaced {
+    /// Committed batch id, or `None` for `--dry-run`.
+    pub batch_id: Option<Uuid>,
+    pub dry_run: bool,
+    pub report: RoomPlacementReport,
+}
+
+/// Validates, previews, and optionally commits a [`RoomFragment`] into `plan`
+/// as one atomic undoable batch.
+pub fn place_room(
+    plan: &mut Plan,
+    fragment: RoomFragment,
+    level: Option<&str>,
+    target: RoomPlacementTarget,
+    dry_run: bool,
+    label: &str,
+) -> Result<RoomPlaced> {
+    let level_id = resolve_level(plan.document(), level, label)?;
+    let placement = match target {
+        RoomPlacementTarget::Free {
+            x_mm,
+            y_mm,
+            rotation_deg,
+            anchor,
+        } => RoomPlacementMode::Free {
+            position_mm: [x_mm, y_mm],
+            rotation_deg,
+            anchor,
+        },
+        RoomPlacementTarget::AttachWall {
+            fragment_wall_index,
+            host_wall,
+            host_side,
+            align,
+            slide_mm,
+        } => {
+            let wall = refs::resolve_wall(plan.document(), &host_wall, label)?;
+            if wall.level_id != level_id {
+                return Err(CommandError::refused(format!(
+                    "host wall {} belongs to a different level than the requested target level",
+                    refs::wall_label(plan.document(), wall.id)
+                )));
+            }
+            RoomPlacementMode::AttachWall {
+                fragment_wall_index,
+                host_wall_id: wall.id,
+                host_side,
+                align,
+                slide_mm,
+            }
+        }
+        RoomPlacementTarget::AttachOpening {
+            fragment_opening_index,
+            host_opening,
+            host_side,
+        } => {
+            let opening = refs::resolve_opening(plan.document(), &host_opening, label)?;
+            let host = plan
+                .document()
+                .wall(opening.host_wall_id)
+                .ok_or_else(|| CommandError::not_found("host wall of opening not found"))?;
+            if host.level_id != level_id {
+                return Err(CommandError::refused(format!(
+                    "host opening {} belongs to a different level than the requested target level",
+                    refs::opening_label(plan.document(), opening)
+                )));
+            }
+            RoomPlacementMode::AttachOpening {
+                fragment_opening_index,
+                host_opening_id: opening.id,
+                host_side,
+            }
+        }
+    };
+
+    let req = RoomPlacementRequest {
+        level_id,
+        fragment,
+        placement,
+    };
+    let planned = place_room_operations(plan.document(), &req)?;
+    let batch_id = if dry_run {
+        None
+    } else {
+        Some(commit(plan, planned.operations)?)
+    };
+    Ok(RoomPlaced {
+        batch_id,
+        dry_run,
+        report: planned.report,
     })
 }
 
