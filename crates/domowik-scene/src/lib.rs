@@ -614,15 +614,29 @@ pub fn build_with_floors(
                 )
             };
             for (i, span) in cuts.windows(2).enumerate() {
-                let opening = openings
+                let mid = (span[0] + span[1]) / 2.;
+                let mut holes: Vec<(f64, f64)> = openings
                     .iter()
-                    .find(|(x, y, _)| {
-                        (span[0] + span[1]) / 2. > *x && (span[0] + span[1]) / 2. < *y
+                    .filter(|(x, y, _)| mid > *x && mid < *y)
+                    .map(|(_, _, o)| {
+                        (
+                            o.sill_mm.clamp(0., w.height_mm),
+                            (o.sill_mm + o.height_mm).clamp(0., w.height_mm),
+                        )
                     })
-                    .map(|(_, _, o)| *o);
-                let mut intervals = vec![(0., w.height_mm)];
-                if let Some(o) = opening {
-                    intervals = vec![(0., o.sill_mm), (o.sill_mm + o.height_mm, w.height_mm)];
+                    .filter(|(lo, hi)| hi > lo)
+                    .collect();
+                holes.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let mut intervals = Vec::new();
+                let mut cursor = 0.;
+                for (lo, hi) in holes {
+                    if lo > cursor {
+                        intervals.push((cursor, lo));
+                    }
+                    cursor = cursor.max(hi);
+                }
+                if w.height_mm > cursor {
+                    intervals.push((cursor, w.height_mm));
                 }
                 for (j, (bottom, top)) in intervals.into_iter().enumerate() {
                     b.wall_slab(

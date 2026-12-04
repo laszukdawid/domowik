@@ -2650,7 +2650,16 @@ pub struct PlaceRoomArgs {
 /// into an existing `.domo` plan as one atomic undoable batch (or prints a
 /// dry-run diagnostic report without modifying the file).
 pub fn cmd_place_room(path: &Path, fragment_path: &Path, args: &PlaceRoomArgs) -> Result<String> {
-    let bytes = std::fs::read(fragment_path).map_err(|e| {
+    use std::io::Read;
+    let file = std::fs::File::open(fragment_path).map_err(|e| {
+        CliError::Failure(format!(
+            "cannot read room fragment {}: {e}",
+            fragment_path.display()
+        ))
+    })?;
+    let max_read = (domowik_edit::room_placement::MAX_FRAGMENT_JSON_BYTES as u64) + 1;
+    let mut bytes = Vec::new();
+    file.take(max_read).read_to_end(&mut bytes).map_err(|e| {
         CliError::Failure(format!(
             "cannot read room fragment {}: {e}",
             fragment_path.display()

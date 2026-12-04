@@ -38,7 +38,7 @@ use domowik_geometry::polygon::{signed_double_area, Polygon};
 use domowik_geometry::rooms::{self, RoomStatus};
 use domowik_geometry::wall_polygon;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use uuid::Uuid;
 
 /// Current version of the [`RoomFragment`] wire format.
@@ -51,25 +51,34 @@ pub const MAX_FRAGMENT_OPENINGS: usize = 256;
 pub const MAX_FRAGMENT_JSON_BYTES: usize = 256 * 1024;
 
 /// Maximum perpendicular distance (mm) from an existing host wall's physical
-/// face for an incoming clear edge to be treated as flush with that host.
+/// face (measured at both ends of the shared interval and edge endpoints) for
+/// an incoming clear edge to be treated as flush with that host.
 pub const FACE_MATCH_TOL_MM: f64 = 1.0;
 /// Maximum angular deviation (degrees) between an incoming clear edge and a
 /// collinear existing host wall.
 pub const ANGLE_MATCH_TOL_DEG: f64 = 0.25;
+/// Angular window (degrees) within which a non-matching overlapping wall band
+/// is reported as an explicit incompatible wall contact.
+const NEAR_PARALLEL_ANGLE_DEG: f64 = 5.0;
 /// Minimum overlap length (mm) along a host axis for an edge to reuse that host.
 pub const MIN_HOST_OVERLAP_MM: f64 = 1.0;
-/// Minimum clear interior edge length (mm) accepted in a fragment.
-pub const MIN_FRAGMENT_EDGE_MM: f64 = 10.0;
-/// Minimum clear interior polygon area (mm²) accepted in a fragment.
-pub const MIN_FRAGMENT_AREA_MM2: f64 = 1000.0;
+/// Minimum clear interior edge length (mm) accepted in a fragment (v1 frozen limit).
+pub const MIN_FRAGMENT_EDGE_MM: f64 = 50.0;
+/// Minimum clear interior polygon area (mm²) accepted in a fragment (v1 frozen limit).
+pub const MIN_FRAGMENT_AREA_MM2: f64 = 10_000.0;
 /// Snap tolerance (mm) for snapping a computed host cut point onto an existing
 /// host wall's endpoint to avoid microscopic split slivers.
 const ENDPOINT_SNAP_TOL_MM: f64 = 1.0;
 /// Maximum miter offset multiple relative to `max(th_prev, th_next)`.
 const MAX_MITER_RATIO: f64 = 12.0;
-/// Minimum horizontal overlap ratio (of the narrower opening) to treat an
-/// incoming opening as matching an existing opening on a shared partition.
-const OPENING_MATCH_OVERLAP_RATIO: f64 = 0.25;
+/// Maximum horizontal jamb residual (mm) for automatic opening matching.
+const MAX_OPENING_JAMB_RESIDUAL_MM: f64 = 150.0;
+/// Maximum vertical sill/head residual (mm) for automatic opening matching.
+const MAX_OPENING_VERT_RESIDUAL_MM: f64 = 150.0;
+/// Minimum horizontal intersection-over-union for automatic opening matching.
+const MIN_OPENING_HORIZ_IOU: f64 = 0.65;
+/// Minimum vertical intersection-over-union for automatic opening matching.
+const MIN_OPENING_VERT_IOU: f64 = 0.65;
 
 /// A portable, versioned single-room description in clear interior coordinates.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -248,12 +257,40 @@ pub struct PlannedWall {
     pub height_mm: f64,
 }
 
+/// Final derived clear interior face admitted for the newly placed room.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FinalRoomFace {
+    pub outer_mm: Vec<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holes_mm: Vec<Vec<[f64; 2]>>,
+    pub area_m2: f64,
+}
+
+/// Final post-split, post-contact-resolution wall segment involved in placement.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FinalWallSegment {
+    pub id: Uuid,
+    pub start_mm: [f64; 2],
+    pub end_mm: [f64; 2],
+    pub thickness_mm: f64,
+    pub height_mm: f64,
+    pub is_new: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fragment_wall_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_wall_id: Option<Uuid>,
+}
+
 /// Read-only preview and diagnostic summary of a valid room placement.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoomPlacementReport {
     pub level_id: Uuid,
     pub clear_ring_mm: Vec<[f64; 2]>,
+    pub final_face: FinalRoomFace,
+    pub final_walls: Vec<FinalWallSegment>,
     pub planned_walls: Vec<PlannedWall>,
     pub edges: Vec<EdgeResolution>,
     pub openings: Vec<OpeningResolution>,
@@ -300,12 +337,13 @@ pub enum RoomPlacementError {
     InvalidPose(String),
     #[error(
         "incompatible-wall-contact: fragment edge {fragment_wall_index} misses host wall \
-         {host_wall_id} face by {residual_mm:.1} mm"
+         {host_wall_id} face (residuals: start {start_residual_mm:+.2} mm, end {end_residual_mm:+.2} mm)"
     )]
     IncompatibleWallContact {
         fragment_wall_index: usize,
         host_wall_id: Uuid,
-        residual_mm: f64,
+        start_residual_mm: f64,
+        end_residual_mm: f64,
     },
     #[error("collinear-thickness-step: {0}")]
     CollinearThicknessStep(String),
@@ -328,6 +366,8 @@ pub enum RoomPlacementError {
     },
     #[error("existing-room-altered: {0}")]
     ExistingRoomAltered(String),
+    #[error("footprint-mismatch: {0}")]
+    FootprintMismatch(String),
     #[error("no-enclosed-room: placement did not produce a valid enclosed room face")]
     NoEnclosedRoom,
     #[error(transparent)]
@@ -546,8 +586,10 @@ pub fn validate_room_fragment(fragment: &RoomFragment) -> PlacementResult<()> {
         let v_hi = op.sill_mm + op.height_mm;
         let siblings = by_wall.entry(op.wall_index).or_default();
         for other in siblings.iter() {
-            let h_ov = lo.max(other.lo) < hi.min(other.hi) - 1e-6;
-            let v_ov = v_lo.max(other.v_lo) < v_hi.min(other.v_hi) - 1e-6;
+            // Exact R4.1.4 rule: conflict iff BOTH horizontal and vertical intervals
+            // intersect with strictly positive length.
+            let h_ov = lo.max(other.lo) < hi.min(other.hi);
+            let v_ov = v_lo.max(other.v_lo) < v_hi.min(other.v_hi);
             if h_ov && v_ov {
                 return Err(RoomPlacementError::InvalidFragment(format!(
                     "openings {} and {idx} overlap on wallIndex {}",
@@ -627,6 +669,7 @@ pub fn place_room_operations(
     let mut edge_hosts: Vec<Vec<MatchedHost>> = vec![Vec::new(); n];
     let mut warnings: Vec<String> = Vec::new();
     let cos_tol = ANGLE_MATCH_TOL_DEG.to_radians().cos();
+    let cos_near = NEAR_PARALLEL_ANGLE_DEG.to_radians().cos();
 
     for i in 0..n {
         let p0 = clear_ring[i];
@@ -642,17 +685,14 @@ pub fn place_room_operations(
                 continue;
             };
             let dot = tx * ux + ty * uy;
-            if dot.abs() < cos_tol {
+            if dot.abs() < cos_near {
                 continue;
             }
             // Same direction (dot > 0) => incoming room sits on host's Left (+n_L) face.
             // Opposite direction (dot < 0) => incoming room sits on host's Right (-n_L) face.
             let same_dir = dot > 0.0;
             let (face_nx, face_ny) = if same_dir { (-uy, ux) } else { (uy, -ux) };
-            // Signed perpendicular distance from host centerline to incoming clear edge along face_n.
-            let d_clear = (p0.x - w.start().x) * face_nx + (p0.y - w.start().y) * face_ny;
             let half_w = w.thickness_mm * 0.5;
-            let face_residual = d_clear - half_w;
 
             // Check 1D span overlap along host axis (using edge endpoints projected onto host).
             let s0 = (p0.x - w.start().x) * ux + (p0.y - w.start().y) * uy;
@@ -665,7 +705,48 @@ pub fn place_room_operations(
                 continue;
             }
 
-            if face_residual.abs() <= FACE_MATCH_TOL_MM {
+            // Compute exact points on the incoming edge at both ends of the shared interval
+            // and measure signed perpendicular residuals at both shared ends and edge endpoints.
+            let ds = s1 - s0;
+            let alpha_lo = if ds.abs() > 1e-9 {
+                ((ov_lo - s0) / ds).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let alpha_hi = if ds.abs() > 1e-9 {
+                ((ov_hi - s0) / ds).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let q_lo = Point::new(
+                p0.x + alpha_lo * (p1.x - p0.x),
+                p0.y + alpha_lo * (p1.y - p0.y),
+            );
+            let q_hi = Point::new(
+                p0.x + alpha_hi * (p1.x - p0.x),
+                p0.y + alpha_hi * (p1.y - p0.y),
+            );
+            let signed_d = |q: Point| (q.x - w.start().x) * face_nx + (q.y - w.start().y) * face_ny;
+            let d_lo = signed_d(q_lo);
+            let d_hi = signed_d(q_hi);
+            let res_lo = d_lo - half_w;
+            let res_hi = d_hi - half_w;
+            let res_p0 = signed_d(p0) - half_w;
+            let res_p1 = signed_d(p1) - half_w;
+
+            // Report residuals ordered along the incoming fragment edge (p0 -> p1).
+            let (start_residual_mm, end_residual_mm) = if same_dir {
+                (res_lo, res_hi)
+            } else {
+                (res_hi, res_lo)
+            };
+
+            if dot.abs() >= cos_tol
+                && res_lo.abs() <= FACE_MATCH_TOL_MM
+                && res_hi.abs() <= FACE_MATCH_TOL_MM
+                && res_p0.abs() <= FACE_MATCH_TOL_MM
+                && res_p1.abs() <= FACE_MATCH_TOL_MM
+            {
                 edge_hosts[i].push(MatchedHost {
                     wall_id: w.id,
                     start: w.start(),
@@ -679,25 +760,25 @@ pub fn place_room_operations(
                     ov_hi,
                 });
             } else {
-                // Check if the incoming wall band (spanning [d_clear - frag_th, d_clear] along face_n,
-                // wait: incoming clear edge is at d_clear, its wall extends outward along -face_n by frag_th!)
-                // So incoming wall solid along face_n covers [d_clear - frag_th, d_clear].
-                // Existing wall solid along face_n covers [-half_w, +half_w].
+                // Check if the incoming wall band [d - frag_th, d] overlaps the existing wall band
+                // [-half_w, +half_w] anywhere over the shared interval [q_lo, q_hi].
                 let frag_th = fragment.walls[i].thickness_mm;
-                let inc_lo = d_clear - frag_th;
-                let inc_hi = d_clear;
+                let inc_lo = d_lo.min(d_hi) - frag_th;
+                let inc_hi = d_lo.max(d_hi);
                 let band_overlaps = inc_lo < half_w - 1e-3 && inc_hi > -half_w + 1e-3;
                 if band_overlaps {
                     return Err(RoomPlacementError::IncompatibleWallContact {
                         fragment_wall_index: i,
                         host_wall_id: w.id,
-                        residual_mm: face_residual,
+                        start_residual_mm,
+                        end_residual_mm,
                     });
                 }
             }
         }
 
-        // Verify all matched collinear hosts along edge i share one centerline & thickness.
+        // Verify all matched collinear hosts along edge i share one centerline & thickness
+        // at BOTH of each segment's endpoints (prevents oblique/stepped multi-host drift).
         if edge_hosts[i].len() > 1 {
             let ref_h = &edge_hosts[i][0];
             for other in &edge_hosts[i][1..] {
@@ -708,18 +789,58 @@ pub fn place_room_operations(
                         ref_h.wall_id, ref_h.thickness_mm, other.wall_id, other.thickness_mm
                     )));
                 }
-                let perp = ((other.start.x - ref_h.start.x) * (-ref_h.uy)
+                let perp_s = ((other.start.x - ref_h.start.x) * (-ref_h.uy)
                     + (other.start.y - ref_h.start.y) * ref_h.ux)
                     .abs();
-                if perp > FACE_MATCH_TOL_MM {
+                let perp_e = ((other.end.x - ref_h.start.x) * (-ref_h.uy)
+                    + (other.end.y - ref_h.start.y) * ref_h.ux)
+                    .abs();
+                if perp_s > FACE_MATCH_TOL_MM || perp_e > FACE_MATCH_TOL_MM {
                     return Err(RoomPlacementError::CollinearThicknessStep(format!(
-                        "fragment edge {i} matches offset host axes {} and {}",
+                        "fragment edge {i} matches offset host axes {} and {} ({perp_s:.2} / {perp_e:.2} mm)",
                         ref_h.wall_id, other.wall_id
                     )));
                 }
             }
         }
         let _ = (out_x, out_y, edge_len);
+    }
+
+    // Require positive reuse of the explicitly targeted host wall in AttachWall / AttachOpening.
+    match &request.placement {
+        RoomPlacementMode::AttachWall {
+            fragment_wall_index,
+            host_wall_id,
+            ..
+        } => {
+            if !edge_hosts[*fragment_wall_index]
+                .iter()
+                .any(|h| h.wall_id == *host_wall_id)
+            {
+                return Err(RoomPlacementError::InvalidPose(format!(
+                    "attachment slide/alignment detached fragment edge {fragment_wall_index} from host wall {host_wall_id}"
+                )));
+            }
+        }
+        RoomPlacementMode::AttachOpening {
+            fragment_opening_index,
+            host_opening_id,
+            ..
+        } => {
+            let fop = &fragment.openings[*fragment_opening_index];
+            if let Some(host_op) = doc.openings.iter().find(|o| o.id == *host_opening_id) {
+                if !edge_hosts[fop.wall_index]
+                    .iter()
+                    .any(|h| h.wall_id == host_op.host_wall_id)
+                {
+                    return Err(RoomPlacementError::InvalidPose(format!(
+                        "opening attachment detached fragment opening {fragment_opening_index} from host wall {}",
+                        host_op.host_wall_id
+                    )));
+                }
+            }
+        }
+        RoomPlacementMode::Free { .. } => {}
     }
 
     // 3. Build effective centerline support lines for all n edges and intersect adjacent lines.
@@ -758,8 +879,11 @@ pub fn place_room_operations(
             }
             let same_dir = dot > 0.0;
             let (face_nx, face_ny) = if same_dir { (-uy, ux) } else { (uy, -ux) };
-            let d_clear = (p0.x - w.start().x) * face_nx + (p0.y - w.start().y) * face_ny;
-            if (d_clear - w.thickness_mm * 0.5).abs() > FACE_MATCH_TOL_MM {
+            let d_clear0 = (p0.x - w.start().x) * face_nx + (p0.y - w.start().y) * face_ny;
+            let d_clear1 = (p1.x - w.start().x) * face_nx + (p1.y - w.start().y) * face_ny;
+            if (d_clear0 - w.thickness_mm * 0.5).abs() > FACE_MATCH_TOL_MM
+                || (d_clear1 - w.thickness_mm * 0.5).abs() > FACE_MATCH_TOL_MM
+            {
                 continue;
             }
             // Must be adjacent across the shared partition (non-overlapping, small gap <= half partition).
@@ -958,11 +1082,26 @@ pub fn place_room_operations(
             )));
         };
 
+        // Determine whether vertex `k` is a redundant collinear vertex sitting strictly inside
+        // a continuous shared run along `host_id` (no branch or non-collinear corner meets it).
+        let is_redundant_collinear_on = |k: usize, host_id: Uuid| -> bool {
+            let prev = (k + n - 1) % n;
+            let l_prev = &support_lines[prev];
+            let l_curr = &support_lines[k];
+            let cross = l_prev.dx * l_curr.dy - l_prev.dy * l_curr.dx;
+            let dot = l_prev.dx * l_curr.dx + l_prev.dy * l_curr.dy;
+            if cross.abs() > 1e-6 || dot <= 0.0 {
+                return false;
+            }
+            edge_hosts[prev].iter().any(|h| h.wall_id == host_id)
+                && edge_hosts[k].iter().any(|h| h.wall_id == host_id)
+        };
+
         let mut covered_intervals: Vec<(f64, f64)> = Vec::new();
         let mut edge_reused_ids: Vec<Uuid> = Vec::new();
 
         for h in &edge_hosts[i] {
-            let mut snap_or_cut = |pt: &mut Point| {
+            let mut snap_or_cut = |pt: &mut Point, vert_idx: usize| {
                 if pt.distance_to(h.start) <= ENDPOINT_SNAP_TOL_MM {
                     *pt = h.start;
                     return;
@@ -980,11 +1119,13 @@ pub fn place_room_operations(
                         h.start.y + t * (h.end.y - h.start.y),
                     );
                     *pt = on_axis;
-                    host_cuts.entry(h.wall_id).or_default().push(on_axis);
+                    if !is_redundant_collinear_on(vert_idx, h.wall_id) {
+                        host_cuts.entry(h.wall_id).or_default().push(on_axis);
+                    }
                 }
             };
-            snap_or_cut(&mut c0);
-            snap_or_cut(&mut c1);
+            snap_or_cut(&mut c0, i);
+            snap_or_cut(&mut c1, (i + 1) % n);
 
             // Project host endpoints onto edge centerline c0 -> c1.
             let p_hs = (h.start.x - c0.x) * ex + (h.start.y - c0.y) * ey;
@@ -1003,8 +1144,12 @@ pub fn place_room_operations(
         center_verts[i] = c0;
         center_verts[(i + 1) % n] = c1;
 
-        // Also update any already-planned adjacent wall sharing vertex i or (i + 1) % n.
+        // Also update any already-planned full (non-host) adjacent wall sharing vertex i or (i + 1) % n.
+        // Never overwrite partial uncovered tails on edges that share a host wall!
         for pw in &mut planned_walls {
+            if !edge_hosts[pw.fragment_wall_index].is_empty() {
+                continue;
+            }
             if (pw.fragment_wall_index + 1) % n == i {
                 pw.end_mm = c0.into();
             }
@@ -1100,13 +1245,51 @@ pub fn place_room_operations(
         }
     }
 
+    // Gather incidental contact cuts (T-endpoints and proper crossings) from every planned new
+    // wall onto original existing walls BEFORE splitting so every original host wall is split
+    // at most once and every existing opening is remapped directly to its final child (no
+    // chained `u` remaps across two split passes).
+    for pw in &planned_walls {
+        let pa: Point = pw.start_mm.into();
+        let pb: Point = pw.end_mm.into();
+        for &ew in &existing_walls {
+            let Some((_, _, w_len)) = unit_vec(ew.start(), ew.end()) else {
+                continue;
+            };
+            let mut maybe_record_cut = |pt: Point| {
+                let t = param_along(ew.start(), ew.end(), pt);
+                let d_start = t * w_len;
+                let d_end = (1.0 - t) * w_len;
+                if d_start <= ENDPOINT_SNAP_TOL_MM || d_end <= ENDPOINT_SNAP_TOL_MM {
+                    return;
+                }
+                let on_axis = Point::new(
+                    ew.start().x + t * (ew.end().x - ew.start().x),
+                    ew.start().y + t * (ew.end().y - ew.start().y),
+                );
+                if pt.distance_to(on_axis) <= ENDPOINT_SNAP_TOL_MM {
+                    host_cuts.entry(ew.id).or_default().push(on_axis);
+                }
+            };
+            maybe_record_cut(pa);
+            maybe_record_cut(pb);
+            if let Some(cross_pt) = proper_segment_intersection(pa, pb, ew.start(), ew.end()) {
+                maybe_record_cut(cross_pt);
+            }
+        }
+    }
+
     // 5. Build scratch document and execute ONE whole-gesture split + create + resolve_contacts!
     let mut projected = doc.clone();
     let mut edit = WallEdit::default();
     let mut split_host_wall_ids: Vec<Uuid> = Vec::new();
     let mut affected_wall_ids: Vec<Uuid> = Vec::new();
+    let mut ancestry: HashMap<Uuid, WallAncestry> = HashMap::new();
+    for &ew in &existing_walls {
+        ancestry.insert(ew.id, WallAncestry::Original(ew.id));
+    }
 
-    // 5a. Deduplicate cuts per host by topology cell and split each matched host once.
+    // 5a. Deduplicate cuts per host by topology cell and split each matched/contacted host once.
     for (host_id, raw_pts) in &host_cuts {
         let mut seen_cells: HashSet<(i64, i64)> = HashSet::new();
         let mut deduped: Vec<Point> = Vec::new();
@@ -1130,6 +1313,7 @@ pub fn place_room_operations(
                 } = &op.kind
                 {
                     affected_wall_ids.push(child.id);
+                    ancestry.insert(child.id, WallAncestry::Original(*host_id));
                 }
             }
             edit.operations.extend(split_ops);
@@ -1148,20 +1332,75 @@ pub fn place_room_operations(
         );
         wall.id = pw.id;
         new_wall_id_set.insert(wall.id);
+        ancestry.insert(wall.id, WallAncestry::Incoming(pw.fragment_wall_index));
         affected_wall_ids.push(wall.id);
         let op = Operation::create(Entity::Wall(wall));
         apply_preview(&mut projected, &op);
         edit.operations.push(op);
     }
 
+    // Snapshot wall geometry + ancestry before contact resolution so any split children minted
+    // inside `resolve_contacts` inherit their exact parent ancestry.
+    let pre_resolve_walls: Vec<(Uuid, Point, Point, WallAncestry)> = projected
+        .walls_on_level(level_id)
+        .filter_map(|w| {
+            ancestry
+                .get(&w.id)
+                .map(|&anc| (w.id, w.start(), w.end(), anc))
+        })
+        .collect();
+
     // 5c. Resolve all remaining contacts, incidental splits, and joins across the whole gesture.
     if !affected_wall_ids.is_empty() {
         resolve_contacts(doc, level_id, &mut projected, &mut edit, &affected_wall_ids)?;
     }
 
-    // 5d. Guard against newly introduced unintended solid-band overlaps (both SAT check on new
-    //     walls and Domowik's exact wall-area-overlap diagnostic across the whole level).
-    check_new_wall_band_overlaps(doc, &projected, level_id, &planned_walls, &new_wall_id_set)?;
+    // Populate ancestry for any child wall created by `resolve_contacts`.
+    for w in projected.walls_on_level(level_id) {
+        if ancestry.contains_key(&w.id) {
+            continue;
+        }
+        if let Some((_, _, _, parent_anc)) = pre_resolve_walls
+            .iter()
+            .filter_map(|entry| {
+                let (ux, uy, w_len) = unit_vec(entry.1, entry.2)?;
+                let (wx, wy, _) = unit_vec(w.start(), w.end())?;
+                if (ux * wx + uy * wy).abs() < cos_tol {
+                    return None;
+                }
+                let perp_s =
+                    ((w.start().x - entry.1.x) * (-uy) + (w.start().y - entry.1.y) * ux).abs();
+                let perp_e = ((w.end().x - entry.1.x) * (-uy) + (w.end().y - entry.1.y) * ux).abs();
+                let t_s = param_along(entry.1, entry.2, w.start()) * w_len;
+                let t_e = param_along(entry.1, entry.2, w.end()) * w_len;
+                if perp_s <= ENDPOINT_SNAP_TOL_MM
+                    && perp_e <= ENDPOINT_SNAP_TOL_MM
+                    && t_s.min(t_e) >= -ENDPOINT_SNAP_TOL_MM
+                    && t_s.max(t_e) <= w_len + ENDPOINT_SNAP_TOL_MM
+                {
+                    Some((perp_s + perp_e, entry))
+                } else {
+                    None
+                }
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, entry)| entry)
+        {
+            ancestry.insert(w.id, *parent_anc);
+            match *parent_anc {
+                WallAncestry::Incoming(_) => {
+                    new_wall_id_set.insert(w.id);
+                }
+                WallAncestry::Original(orig_id) => {
+                    split_host_wall_ids.push(orig_id);
+                }
+            }
+        }
+    }
+
+    // 5d. Guard against newly introduced unintended solid-band overlaps (ancestry-aware
+    //     `wall-area-overlap` plus SAT + shallow-angle joined overlap check on all final walls).
+    check_new_wall_band_overlaps(doc, &projected, level_id, &ancestry)?;
 
     // 6. Reconcile fragment openings against the post-split, post-join projected walls.
     let mut opening_resolutions: Vec<OpeningResolution> =
@@ -1214,21 +1453,144 @@ pub fn place_room_operations(
         let new_v_hi = fop.sill_mm + fop.height_mm;
 
         let is_existing_host = !new_wall_id_set.contains(&host_wall_id);
+        let incoming_side = if same_dir { Side::Left } else { Side::Right };
         let host_openings: Vec<&Opening> = {
             let mut os: Vec<&Opening> = projected.openings_on_wall(host_wall_id);
             os.sort_by_key(|o| o.id);
             os
         };
 
-        // Check vertical and horizontal overlap against existing openings on this final host.
+        // Helper checking whether an existing opening on `host_wall` represents the same physical
+        // cut as `fop`: matching kind, compatible cut depth & side, strictly positive 2D overlap,
+        // and bounded horizontal/vertical jamb residuals & IoU.
+        let check_same_physical_opening = |existing: &Opening| -> PlacementResult<(f64, f64)> {
+            if existing.kind != fop.kind {
+                return Err(RoomPlacementError::OpeningConflict(format!(
+                    "opening {op_idx} ({:?}) conflicts with existing {:?} {} on wall {host_wall_id}",
+                    fop.kind, existing.kind, existing.id
+                )));
+            }
+            // A partial-depth recess on the opposite face of a shared partition is not the same
+            // physical cut as an incoming aperture from this room.
+            if existing.depth_mm < host_wall_thickness - 0.5 && existing.side != incoming_side {
+                return Err(RoomPlacementError::OpeningConflict(format!(
+                    "opening {op_idx} on {:?} face conflicts with partial-depth opening {} ({:.0}/{:.0} mm) on {:?} face of wall {host_wall_id}",
+                    incoming_side, existing.id, existing.depth_mm, host_wall_thickness, existing.side
+                )));
+            }
+            let ex_c = existing.u * h_len;
+            let ex_lo = ex_c - existing.width_mm * 0.5;
+            let ex_hi = ex_c + existing.width_mm * 0.5;
+            let ex_v_lo = existing.sill_mm;
+            let ex_v_hi = existing.sill_mm + existing.height_mm;
+
+            let h_ov = new_hi.min(ex_hi) - new_lo.max(ex_lo);
+            let v_ov = new_v_hi.min(ex_v_hi) - new_v_lo.max(ex_v_lo);
+            if h_ov <= 0.0 || v_ov <= 0.0 {
+                return Err(RoomPlacementError::OpeningConflict(format!(
+                    "opening {op_idx} does not share a physical 2D aperture with existing opening {} on wall {host_wall_id}",
+                    existing.id
+                )));
+            }
+
+            let h_union = new_hi.max(ex_hi) - new_lo.min(ex_lo);
+            let v_union = new_v_hi.max(ex_v_hi) - new_v_lo.min(ex_v_lo);
+            let h_iou = if h_union > 0.0 { h_ov / h_union } else { 0.0 };
+            let v_iou = if v_union > 0.0 { v_ov / v_union } else { 0.0 };
+
+            let (start_res, end_res) = if same_dir {
+                (ex_lo - new_lo, ex_hi - new_hi)
+            } else {
+                (new_hi - ex_hi, new_lo - ex_lo)
+            };
+            let max_w = fop.width_mm.max(existing.width_mm);
+            let jamb_tol = MAX_OPENING_JAMB_RESIDUAL_MM.min(0.25 * max_w);
+            let sill_diff = (new_v_lo - ex_v_lo).abs();
+            let head_diff = (new_v_hi - ex_v_hi).abs();
+
+            if start_res.abs() > jamb_tol
+                || end_res.abs() > jamb_tol
+                || h_iou < MIN_OPENING_HORIZ_IOU
+                || sill_diff > MAX_OPENING_VERT_RESIDUAL_MM
+                || head_diff > MAX_OPENING_VERT_RESIDUAL_MM
+                || v_iou < MIN_OPENING_VERT_IOU
+            {
+                return Err(RoomPlacementError::OpeningConflict(format!(
+                    "opening {op_idx} does not match existing opening {} on wall {host_wall_id} \
+                     (jamb residuals {start_res:+.1}/{end_res:+.1} mm, hIoU {h_iou:.2}, \
+                      sill/head diff {sill_diff:.1}/{head_diff:.1} mm, vIoU {v_iou:.2})",
+                    existing.id
+                )));
+            }
+            Ok((start_res, end_res))
+        };
+
+        // Explicit `AttachOpening`: resolve by original opening ID on its final split child and
+        // require retention as the same physical aperture (never fall through to creating a second
+        // opening on the shared partition).
+        if let Some((exp_idx, target_opening_id)) = explicit_opening_pair {
+            if exp_idx == op_idx {
+                let target = projected
+                    .openings
+                    .iter()
+                    .find(|o| o.id == target_opening_id)
+                    .ok_or_else(|| {
+                        RoomPlacementError::OpeningConflict(format!(
+                            "explicit target opening {target_opening_id} was lost during host splitting"
+                        ))
+                    })?;
+                if target.host_wall_id != host_wall_id {
+                    return Err(RoomPlacementError::OpeningConflict(format!(
+                        "explicit target opening {target_opening_id} sits on wall {}, not final host {host_wall_id}",
+                        target.host_wall_id
+                    )));
+                }
+                let (start_res, end_res) = check_same_physical_opening(target)?;
+                // Ensure no *other* existing opening on this final host overlaps `fop`.
+                for &ex in &host_openings {
+                    if ex.id == target.id {
+                        continue;
+                    }
+                    let ex_c = ex.u * h_len;
+                    let ex_lo = ex_c - ex.width_mm * 0.5;
+                    let ex_hi = ex_c + ex.width_mm * 0.5;
+                    if new_lo.max(ex_lo) < new_hi.min(ex_hi)
+                        && new_v_lo.max(ex.sill_mm) < new_v_hi.min(ex.sill_mm + ex.height_mm)
+                    {
+                        return Err(RoomPlacementError::OpeningConflict(format!(
+                            "explicitly attached opening {op_idx} also overlaps existing opening {} on wall {host_wall_id}",
+                            ex.id
+                        )));
+                    }
+                }
+                if !matched_existing_openings.insert(target.id) {
+                    return Err(RoomPlacementError::OpeningConflict(format!(
+                        "multiple fragment openings match the same existing opening {}",
+                        target.id
+                    )));
+                }
+                opening_resolutions.push(OpeningResolution::MatchedExisting {
+                    fragment_opening_index: op_idx,
+                    existing_opening_id: target.id,
+                    host_wall_id,
+                    start_jamb_residual_mm: start_res,
+                    end_jamb_residual_mm: end_res,
+                    width_diff_mm: fop.width_mm - target.width_mm,
+                });
+                continue;
+            }
+        }
+
+        // Check vertical and horizontal overlap against existing openings on this final host
+        // using the exact R4.1.4 positive-length intersection rule.
         let mut overlapping: Vec<&Opening> = Vec::new();
         for &ex in &host_openings {
             let ex_c = ex.u * h_len;
             let ex_lo = ex_c - ex.width_mm * 0.5;
             let ex_hi = ex_c + ex.width_mm * 0.5;
-            let h_ov = (new_lo.max(ex_lo), new_hi.min(ex_hi));
-            let v_ov = new_v_lo.max(ex.sill_mm) < new_v_hi.min(ex.sill_mm + ex.height_mm) - 1e-6;
-            if h_ov.1 - h_ov.0 > 1e-6 && v_ov {
+            let h_ov = new_lo.max(ex_lo) < new_hi.min(ex_hi);
+            let v_ov = new_v_lo.max(ex.sill_mm) < new_v_hi.min(ex.sill_mm + ex.height_mm);
+            if h_ov && v_ov {
                 overlapping.push(ex);
             }
         }
@@ -1246,36 +1608,13 @@ pub fn place_room_operations(
                 )));
             }
             let existing = overlapping[0];
-            if existing.kind != fop.kind {
-                return Err(RoomPlacementError::OpeningConflict(format!(
-                    "opening {op_idx} ({:?}) conflicts with existing {:?} {} on wall {host_wall_id}",
-                    fop.kind, existing.kind, existing.id
-                )));
-            }
-            let ex_c = existing.u * h_len;
-            let ex_lo = ex_c - existing.width_mm * 0.5;
-            let ex_hi = ex_c + existing.width_mm * 0.5;
-            let ov_len = new_hi.min(ex_hi) - new_lo.max(ex_lo);
-            let min_w = fop.width_mm.min(existing.width_mm);
-            let is_explicit_pair = explicit_opening_pair == Some((op_idx, existing.id));
-            if !is_explicit_pair && ov_len < min_w * OPENING_MATCH_OVERLAP_RATIO {
-                return Err(RoomPlacementError::OpeningConflict(format!(
-                    "opening {op_idx} clips existing opening {} on wall {host_wall_id} without matching it",
-                    existing.id
-                )));
-            }
+            let (start_res, end_res) = check_same_physical_opening(existing)?;
             if !matched_existing_openings.insert(existing.id) {
                 return Err(RoomPlacementError::OpeningConflict(format!(
                     "multiple fragment openings match the same existing opening {}",
                     existing.id
                 )));
             }
-            // Preserve the existing physical opening untouched; report jamb residuals in fragment direction.
-            let (start_res, end_res) = if same_dir {
-                (ex_lo - new_lo, ex_hi - new_hi)
-            } else {
-                (new_hi - ex_hi, new_lo - ex_lo)
-            };
             opening_resolutions.push(OpeningResolution::MatchedExisting {
                 fragment_opening_index: op_idx,
                 existing_opening_id: existing.id,
@@ -1287,15 +1626,11 @@ pub fn place_room_operations(
             continue;
         }
 
-        // No existing opening matched -> create a new opening hosted on `host_wall`.
-        if new_lo <= 0.0 || new_hi >= h_len {
+        // No existing opening matched -> create a new opening hosted on `host_wall`, checking
+        // the exact document admission rules (R4.1.2 strict fit, R4.1.3 inclusive top).
+        if new_v_hi > host_wall_height {
             return Err(RoomPlacementError::OpeningConflict(format!(
-                "opening {op_idx} span [{new_lo:.1}, {new_hi:.1}] mm does not fit strictly inside host wall {host_wall_id} ({h_len:.1} mm)"
-            )));
-        }
-        if new_v_hi > host_wall_height + 1e-6 {
-            return Err(RoomPlacementError::OpeningConflict(format!(
-                "opening {op_idx} top ({new_v_hi:.1} mm) exceeds host wall {host_wall_id} height ({host_wall_height:.1} mm)"
+                "opening {op_idx} top ({new_v_hi:.3} mm) exceeds host wall {host_wall_id} height ({host_wall_height:.3} mm)"
             )));
         }
 
@@ -1332,6 +1667,18 @@ pub fn place_room_operations(
             style_refs: Vec::new(),
             unknown: Default::default(),
         };
+        let Some((span_s, span_e)) = opening.span(h_len) else {
+            return Err(RoomPlacementError::OpeningConflict(format!(
+                "opening {op_idx} has invalid span on host wall {host_wall_id}"
+            )));
+        };
+        if span_s <= 0.0 || span_e >= 1.0 {
+            return Err(RoomPlacementError::OpeningConflict(format!(
+                "opening {op_idx} span [{:.1}, {:.1}] mm does not fit strictly inside host wall {host_wall_id} ({h_len:.1} mm)",
+                span_s * h_len,
+                span_e * h_len
+            )));
+        }
         let op = Operation::create(Entity::Opening(opening));
         apply_preview(&mut projected, &op);
         edit.operations.push(op);
@@ -1345,12 +1692,13 @@ pub fn place_room_operations(
         });
     }
 
-    // 7. Prove room enclosure and verify pre-existing rooms retain clear faces & effective UUIDs.
+    // 7. Prove room enclosure against the intended footprint and verify every pre-existing room
+    //    retains its canonical clear boundary, holes, and effective UUID.
     let clear_poly = Polygon::new(clear_ring.clone());
     let probe = rooms::interior_point(&clear_poly).ok_or(RoomPlacementError::NoEnclosedRoom)?;
 
-    // Check if the target space was ALREADY enclosed before placement (e.g. a hall bounded by
-    // surrounding rooms). Reject cleanly instead of dropping a duplicate ring or superseding seed.
+    // 7a. Check if the intended footprint is already enclosed or contains/overlaps an existing
+    //     enclosed room before placement.
     if let Some(existing_face_idx) = find_containing_face(&before_rooms.faces, probe) {
         let area_m2 = before_rooms.faces[existing_face_idx].area_mm2() / 1_000_000.0;
         return Err(RoomPlacementError::SpaceAlreadyEnclosed {
@@ -1358,10 +1706,51 @@ pub fn place_room_operations(
             existing_record_id: before_rooms.effective_record(existing_face_idx),
         });
     }
+    for (before_idx, before_face) in before_rooms.faces.iter().enumerate() {
+        let overlaps_footprint = rooms::interior_point(before_face)
+            .is_some_and(|bp| classify_point(bp, &clear_poly.outer) == Containment::Inside)
+            || clear_ring.iter().enumerate().any(|(i, &p)| {
+                let next = clear_ring[(i + 1) % n];
+                let mid = Point::new(0.5 * (p.x + next.x), 0.5 * (p.y + next.y));
+                find_containing_face(std::slice::from_ref(before_face), p).is_some()
+                    || find_containing_face(std::slice::from_ref(before_face), mid).is_some()
+            });
+        if overlaps_footprint {
+            let area_m2 = before_face.area_mm2() / 1_000_000.0;
+            return Err(RoomPlacementError::SpaceAlreadyEnclosed {
+                area_m2,
+                existing_record_id: before_rooms.effective_record(before_idx),
+            });
+        }
+    }
+
+    // Also refuse if any pre-existing non-boundary wall penetrates the strict interior of the
+    // incoming clear footprint (e.g. a partition bisecting the incoming room).
+    for &ew in &existing_walls {
+        if reused_host_set.contains(&ew.id) {
+            continue;
+        }
+        let clearance_margin = ew.thickness_mm * 0.5 + FACE_MATCH_TOL_MM;
+        for frac in [0.25, 0.5, 0.75] {
+            let sample = Point::new(
+                ew.start().x + frac * (ew.end().x - ew.start().x),
+                ew.start().y + frac * (ew.end().y - ew.start().y),
+            );
+            if classify_point(sample, &clear_poly.outer) == Containment::Inside
+                && point_to_ring_distance(sample, &clear_poly.outer) > clearance_margin
+            {
+                return Err(RoomPlacementError::FootprintMismatch(format!(
+                    "pre-existing wall {} penetrates the interior of the incoming room footprint",
+                    ew.id
+                )));
+            }
+        }
+    }
 
     let after_rooms = rooms::project_level(&projected, level_id);
 
-    // Protect every pre-existing face: its clear area, holes, and effective record ID must survive.
+    // 7b. Protect every pre-existing face: canonical outer boundary, holes, area, and effective
+    //     record ID must survive unchanged.
     for (before_idx, before_face) in before_rooms.faces.iter().enumerate() {
         let Some(before_pt) = rooms::interior_point(before_face) else {
             continue;
@@ -1372,10 +1761,13 @@ pub fn place_room_operations(
             )));
         };
         let after_face = &after_rooms.faces[after_idx];
-        let area_diff = (after_face.area_mm2() - before_face.area_mm2()).abs();
-        if area_diff > 1.0 || after_face.holes.len() != before_face.holes.len() {
+        if !polygons_match_canonical(before_face, after_face, 1.5, 1.0) {
             return Err(RoomPlacementError::ExistingRoomAltered(format!(
-                "pre-existing room face #{before_idx} clear geometry changed (area delta {area_diff:.1} mm²)"
+                "pre-existing room face #{before_idx} clear boundary or holes changed \
+                 (area delta {:.1} mm², holes {} -> {})",
+                (after_face.area_mm2() - before_face.area_mm2()).abs(),
+                before_face.holes.len(),
+                after_face.holes.len()
             )));
         }
         if after_rooms.effective_record(after_idx) != before_rooms.effective_record(before_idx) {
@@ -1385,7 +1777,8 @@ pub fn place_room_operations(
         }
     }
 
-    // Locate the newly enclosed face containing `probe`.
+    // 7c. Locate the newly enclosed face containing `probe` and prove it matches the transformed
+    //     incoming fragment bidirectionally (with localized reflex-join allowance).
     let Some(new_face_idx) = find_containing_face(&after_rooms.faces, probe) else {
         return Err(RoomPlacementError::NoEnclosedRoom);
     };
@@ -1396,6 +1789,8 @@ pub fn place_room_operations(
     }
 
     let new_face = &after_rooms.faces[new_face_idx];
+    verify_derived_face_matches_fragment(&clear_ring, &effective_thickness, new_face)?;
+
     let seed = rooms::interior_point(new_face).ok_or(RoomPlacementError::NoEnclosedRoom)?;
     let mut record = RoomRecord::new(Uuid::now_v7(), level_id, seed);
     if let Some(name) = fragment
@@ -1425,16 +1820,62 @@ pub fn place_room_operations(
     if final_rooms.effective_record(final_face_idx) != Some(room_record_id) {
         return Err(RoomPlacementError::NoEnclosedRoom);
     }
-    let enclosed_area_m2 = final_rooms.faces[final_face_idx].area_mm2() / 1_000_000.0;
+    let final_poly = &final_rooms.faces[final_face_idx];
+    let enclosed_area_m2 = final_poly.area_mm2() / 1_000_000.0;
+    let final_face = FinalRoomFace {
+        outer_mm: final_poly.outer.iter().copied().map(Into::into).collect(),
+        holes_mm: final_poly
+            .holes
+            .iter()
+            .map(|h| h.iter().copied().map(Into::into).collect())
+            .collect(),
+        area_m2: enclosed_area_m2,
+    };
 
-    let mut reused_host_wall_ids: Vec<Uuid> = reused_host_set.into_iter().collect();
+    let mut reused_host_wall_ids: Vec<Uuid> = reused_host_set.iter().copied().collect();
     reused_host_wall_ids.sort();
     split_host_wall_ids.sort();
     split_host_wall_ids.dedup();
+    let split_host_set: HashSet<Uuid> = split_host_wall_ids.iter().copied().collect();
+
+    // Collect every final post-split/post-join wall segment created or reused/split by placement.
+    let mut final_walls: Vec<FinalWallSegment> = projected
+        .walls_on_level(level_id)
+        .filter_map(|w| match ancestry.get(&w.id).copied() {
+            Some(WallAncestry::Incoming(edge_idx)) => Some(FinalWallSegment {
+                id: w.id,
+                start_mm: w.start().into(),
+                end_mm: w.end().into(),
+                thickness_mm: w.thickness_mm,
+                height_mm: w.height_mm,
+                is_new: true,
+                fragment_wall_index: Some(edge_idx),
+                origin_wall_id: None,
+            }),
+            Some(WallAncestry::Original(orig_id))
+                if reused_host_set.contains(&orig_id) || split_host_set.contains(&orig_id) =>
+            {
+                Some(FinalWallSegment {
+                    id: w.id,
+                    start_mm: w.start().into(),
+                    end_mm: w.end().into(),
+                    thickness_mm: w.thickness_mm,
+                    height_mm: w.height_mm,
+                    is_new: false,
+                    fragment_wall_index: None,
+                    origin_wall_id: Some(orig_id),
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    final_walls.sort_by_key(|w| w.id);
 
     let report = RoomPlacementReport {
         level_id,
         clear_ring_mm: clear_ring.into_iter().map(Into::into).collect(),
+        final_face,
+        final_walls,
         planned_walls,
         edges: edge_resolutions,
         openings: opening_resolutions,
@@ -1455,6 +1896,12 @@ pub fn place_room_operations(
         operations: edit.operations,
         report,
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WallAncestry {
+    Original(Uuid),
+    Incoming(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -1746,58 +2193,121 @@ fn find_final_host_wall_for_opening<'a>(
     candidates.into_iter().next()
 }
 
-/// Detect newly introduced solid-band overlaps (both SAT check on new walls and
-/// Domowik's authoritative `wall-area-overlap` diagnostic on `level_id`).
+/// Detect newly introduced solid-band overlaps across final post-split segments:
+/// - Ancestry-aware `wall-area-overlap` check (never falsely blames a pre-existing overlap
+///   whose host wall got split into new UUIDs, and reports the exact incoming fragment edge).
+/// - SAT check on all non-joined final pairs involving an incoming wall.
+/// - Shallow-angle overlap check on joined pairs involving an incoming wall (catches walls
+///   that share a join yet double back and overlap well beyond the intended junction).
 fn check_new_wall_band_overlaps(
     before: &Document,
     projected: &Document,
     level_id: Uuid,
-    planned_walls: &[PlannedWall],
-    new_wall_ids: &HashSet<Uuid>,
+    ancestry: &HashMap<Uuid, WallAncestry>,
 ) -> PlacementResult<()> {
-    let mut joined_pairs: HashSet<(Uuid, Uuid)> = HashSet::new();
+    let mut joined_pairs: HashMap<(Uuid, Uuid), Point> = HashMap::new();
     for join in &projected.joins {
         for i in 0..join.members.len() {
+            let ma = &join.members[i];
+            let Some(wa) = projected.wall(ma.wall_id) else {
+                continue;
+            };
+            let j_pt = match ma.role {
+                domowik_format::Role::Start => wa.start(),
+                domowik_format::Role::End => wa.end(),
+            };
             for j in (i + 1)..join.members.len() {
                 let a = join.members[i].wall_id;
                 let b = join.members[j].wall_id;
-                joined_pairs.insert((a.min(b), a.max(b)));
+                joined_pairs.insert((a.min(b), a.max(b)), j_pt);
             }
         }
     }
 
-    let mut existing_on_level: Vec<&Wall> = projected
-        .walls_on_level(level_id)
-        .filter(|w| !new_wall_ids.contains(&w.id))
-        .collect();
-    existing_on_level.sort_by_key(|w| w.id);
+    let mut all_walls: Vec<&Wall> = projected.walls_on_level(level_id).collect();
+    all_walls.sort_by_key(|w| w.id);
 
-    for pw in planned_walls {
-        let Some(new_w) = projected.wall(pw.id) else {
-            continue;
-        };
+    let incoming_walls: Vec<(&Wall, usize)> = all_walls
+        .iter()
+        .filter_map(|&w| match ancestry.get(&w.id) {
+            Some(WallAncestry::Incoming(edge_idx)) => Some((w, *edge_idx)),
+            _ => None,
+        })
+        .collect();
+
+    let cos_30 = 30.0_f64.to_radians().cos();
+    let cos_10 = 10.0_f64.to_radians().cos();
+
+    for &(new_w, edge_idx) in &incoming_walls {
         let Some(rect_a) = wall_polygon(new_w.start(), new_w.end(), new_w.thickness_mm) else {
             continue;
         };
-        for &ex_w in &existing_on_level {
-            let key = (new_w.id.min(ex_w.id), new_w.id.max(ex_w.id));
-            if joined_pairs.contains(&key) {
+        for &other_w in &all_walls {
+            if other_w.id == new_w.id {
                 continue;
             }
-            let Some(rect_b) = wall_polygon(ex_w.start(), ex_w.end(), ex_w.thickness_mm) else {
+            // Avoid checking an incoming-incoming pair twice.
+            if matches!(ancestry.get(&other_w.id), Some(WallAncestry::Incoming(_)))
+                && other_w.id < new_w.id
+            {
+                continue;
+            }
+            let Some(rect_b) = wall_polygon(other_w.start(), other_w.end(), other_w.thickness_mm)
+            else {
                 continue;
             };
-            if convex_quads_strictly_overlap(&rect_a, &rect_b, 0.5) {
+            let key = (new_w.id.min(other_w.id), new_w.id.max(other_w.id));
+            if let Some(&j_pt) = joined_pairs.get(&key) {
+                // Check for shallow/acute fold-back overlap beyond the intended junction.
+                let other_end_a =
+                    if new_w.start().distance_to(j_pt) <= new_w.end().distance_to(j_pt) {
+                        new_w.end()
+                    } else {
+                        new_w.start()
+                    };
+                let other_end_b =
+                    if other_w.start().distance_to(j_pt) <= other_w.end().distance_to(j_pt) {
+                        other_w.end()
+                    } else {
+                        other_w.start()
+                    };
+                if let (Some((ax, ay, _)), Some((bx, by, _))) =
+                    (unit_vec(j_pt, other_end_a), unit_vec(j_pt, other_end_b))
+                {
+                    let cos_theta = ax * bx + ay * by;
+                    if cos_theta > 0.0 {
+                        let inter = clip_convex_polygons(&rect_a, &rect_b);
+                        let inter_area = unsigned_polygon_area(&inter);
+                        let max_dist = inter
+                            .iter()
+                            .map(|p| p.distance_to(j_pt))
+                            .fold(0.0_f64, f64::max);
+                        let max_th = new_w.thickness_mm.max(other_w.thickness_mm);
+                        let shallow_excess = (cos_theta > cos_10 && inter_area > 1.0)
+                            || (cos_theta > cos_30
+                                && (max_dist > 2.2 * max_th
+                                    || inter_area
+                                        > 2.5 * new_w.thickness_mm * other_w.thickness_mm));
+                        if shallow_excess {
+                            return Err(RoomPlacementError::WallBandOverlap {
+                                fragment_wall_index: edge_idx,
+                                existing_wall_id: other_w.id,
+                            });
+                        }
+                    }
+                }
+            } else if convex_quads_strictly_overlap(&rect_a, &rect_b, 0.5) {
                 return Err(RoomPlacementError::WallBandOverlap {
-                    fragment_wall_index: pw.fragment_wall_index,
-                    existing_wall_id: ex_w.id,
+                    fragment_wall_index: edge_idx,
+                    existing_wall_id: other_w.id,
                 });
             }
         }
     }
 
-    // Also ensure no new Domowik `wall-area-overlap` warning was introduced on this level
-    // (for example, a split child overlapping a perpendicular wall's solid band).
+    // Also ensure no new Domowik `wall-area-overlap` warning was introduced on this level,
+    // comparing original wall ancestry so splitting a wall with a pre-existing warning does not
+    // masquerade as a brand-new overlap.
     let before_overlaps: HashSet<(Uuid, Uuid)> = wall_area_overlap_warnings(before)
         .into_iter()
         .filter_map(
@@ -1812,22 +2322,275 @@ fn check_new_wall_band_overlaps(
         if level != level_id {
             continue;
         }
-        let pair = (wall.min(other), wall.max(other));
-        if !before_overlaps.contains(&pair) {
-            let frag_idx = planned_walls
-                .iter()
-                .find(|pw| pw.id == wall || pw.id == other)
-                .map_or(0, |pw| pw.fragment_wall_index);
-            let other_id = if new_wall_ids.contains(&wall) {
-                other
-            } else {
-                wall
-            };
-            return Err(RoomPlacementError::WallBandOverlap {
-                fragment_wall_index: frag_idx,
-                existing_wall_id: other_id,
-            });
+        let anc_a = ancestry.get(&wall).copied();
+        let anc_b = ancestry.get(&other).copied();
+        if let (Some(WallAncestry::Original(orig_a)), Some(WallAncestry::Original(orig_b))) =
+            (anc_a, anc_b)
+        {
+            if orig_a == orig_b
+                || before_overlaps.contains(&(orig_a.min(orig_b), orig_a.max(orig_b)))
+            {
+                continue;
+            }
         }
+        let (frag_idx, other_id) = match (anc_a, anc_b) {
+            (Some(WallAncestry::Incoming(idx)), _) => (idx, other),
+            (_, Some(WallAncestry::Incoming(idx))) => (idx, wall),
+            _ => (0, other),
+        };
+        return Err(RoomPlacementError::WallBandOverlap {
+            fragment_wall_index: frag_idx,
+            existing_wall_id: other_id,
+        });
+    }
+    Ok(())
+}
+
+/// Proper interior intersection of two segments (excludes endpoint-only touches and collinearity).
+fn proper_segment_intersection(a: Point, b: Point, c: Point, d: Point) -> Option<Point> {
+    let rx = b.x - a.x;
+    let ry = b.y - a.y;
+    let sx = d.x - c.x;
+    let sy = d.y - c.y;
+    let denom = rx * sy - ry * sx;
+    if denom.abs() <= 1e-9 {
+        return None;
+    }
+    let qpx = c.x - a.x;
+    let qpy = c.y - a.y;
+    let t = (qpx * sy - qpy * sx) / denom;
+    let u = (qpx * ry - qpy * rx) / denom;
+    if t > 1e-6 && t < 1.0 - 1e-6 && u > 1e-6 && u < 1.0 - 1e-6 {
+        Some(Point::new(a.x + t * rx, a.y + t * ry))
+    } else {
+        None
+    }
+}
+
+/// Sutherland-Hodgman intersection of two CCW convex polygons.
+fn clip_convex_polygons(subject: &[Point], clip: &[Point]) -> Vec<Point> {
+    if subject.len() < 3 || clip.len() < 3 {
+        return Vec::new();
+    }
+    let mut output = subject.to_vec();
+    let clip_ccw = signed_double_area(clip) >= 0.0;
+    for i in 0..clip.len() {
+        let a = clip[i];
+        let b = clip[(i + 1) % clip.len()];
+        let input = output;
+        output = Vec::new();
+        if input.is_empty() {
+            break;
+        }
+        let is_inside = |p: Point| {
+            let o = orient_2d(a, b, p);
+            if clip_ccw {
+                o >= -1e-9
+            } else {
+                o <= 1e-9
+            }
+        };
+        let intersect = |p1: Point, p2: Point| -> Point {
+            let d1 = orient_2d(a, b, p1);
+            let d2 = orient_2d(a, b, p2);
+            let denom = d1 - d2;
+            if denom.abs() <= 1e-12 {
+                p1
+            } else {
+                let t = (d1 / denom).clamp(0.0, 1.0);
+                Point::new(p1.x + t * (p2.x - p1.x), p1.y + t * (p2.y - p1.y))
+            }
+        };
+        let mut s = *input.last().unwrap();
+        for &e in &input {
+            let e_in = is_inside(e);
+            let s_in = is_inside(s);
+            if e_in {
+                if !s_in {
+                    output.push(intersect(s, e));
+                }
+                output.push(e);
+            } else if s_in {
+                output.push(intersect(s, e));
+            }
+            s = e;
+        }
+    }
+    output
+}
+
+fn unsigned_polygon_area(pts: &[Point]) -> f64 {
+    if pts.len() < 3 {
+        0.0
+    } else {
+        signed_double_area(pts).abs() * 0.5
+    }
+}
+
+fn point_to_segment_distance(p: Point, a: Point, b: Point) -> f64 {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let len2 = dx * dx + dy * dy;
+    if len2 <= 1e-12 {
+        return p.distance_to(a);
+    }
+    let t = (((p.x - a.x) * dx + (p.y - a.y) * dy) / len2).clamp(0.0, 1.0);
+    let proj = Point::new(a.x + t * dx, a.y + t * dy);
+    p.distance_to(proj)
+}
+
+fn point_to_ring_distance(p: Point, ring: &[Point]) -> f64 {
+    let n = ring.len();
+    if n == 0 {
+        return f64::INFINITY;
+    }
+    let mut best = f64::INFINITY;
+    for i in 0..n {
+        let d = point_to_segment_distance(p, ring[i], ring[(i + 1) % n]);
+        if d < best {
+            best = d;
+        }
+    }
+    best
+}
+
+fn ring_perimeter(ring: &[Point]) -> f64 {
+    let n = ring.len();
+    (0..n).map(|i| ring[i].distance_to(ring[(i + 1) % n])).sum()
+}
+
+/// Bidirectional closed-polyline comparison invariant to cyclic shifts and collinear vertex splits.
+fn rings_match_within_tol(a: &[Point], b: &[Point], tol_mm: f64) -> bool {
+    if a.len() < 3 || b.len() < 3 {
+        return false;
+    }
+    let one_way = |src: &[Point], dst: &[Point]| {
+        let m = src.len();
+        for i in 0..m {
+            let p0 = src[i];
+            let p1 = src[(i + 1) % m];
+            let mid = Point::new(0.5 * (p0.x + p1.x), 0.5 * (p0.y + p1.y));
+            if point_to_ring_distance(p0, dst) > tol_mm || point_to_ring_distance(mid, dst) > tol_mm
+            {
+                return false;
+            }
+        }
+        true
+    };
+    one_way(a, b) && one_way(b, a)
+}
+
+/// Canonical polygon comparison: outer boundary, hole set, and clear area all match within bounds.
+fn polygons_match_canonical(
+    a: &Polygon,
+    b: &Polygon,
+    boundary_tol_mm: f64,
+    area_tol_mm2: f64,
+) -> bool {
+    if (a.area_mm2() - b.area_mm2()).abs() > area_tol_mm2 {
+        return false;
+    }
+    if a.holes.len() != b.holes.len() {
+        return false;
+    }
+    if !rings_match_within_tol(&a.outer, &b.outer, boundary_tol_mm) {
+        return false;
+    }
+    let mut used = vec![false; b.holes.len()];
+    for ha in &a.holes {
+        let Some(pos) = b
+            .holes
+            .iter()
+            .enumerate()
+            .position(|(j, hb)| !used[j] && rings_match_within_tol(ha, hb, boundary_tol_mm))
+        else {
+            return false;
+        };
+        used[pos] = true;
+    }
+    true
+}
+
+/// Verify that the derived room face matches the transformed incoming fragment footprint
+/// bidirectionally, forbidding holes and allowing only localized reflex-join corner bevels.
+fn verify_derived_face_matches_fragment(
+    clear_ring: &[Point],
+    effective_thickness: &[f64],
+    derived: &Polygon,
+) -> PlacementResult<()> {
+    if !derived.holes.is_empty() {
+        return Err(RoomPlacementError::FootprintMismatch(format!(
+            "derived room face contains {} interior hole(s); incoming footprint encloses existing geometry",
+            derived.holes.len()
+        )));
+    }
+    let n = clear_ring.len();
+    // Collect reflex corners (interior angle > 180 deg) with a measured local join allowance.
+    let mut reflex_zones: Vec<(Point, f64, f64)> = Vec::new();
+    let mut reflex_area_allow = 0.0;
+    for i in 0..n {
+        let prev = (i + n - 1) % n;
+        let next = (i + 1) % n;
+        if orient_2d(clear_ring[prev], clear_ring[i], clear_ring[next]) < -1e-6 {
+            let max_th = effective_thickness[prev].max(effective_thickness[i]);
+            let radius = 1.5 * max_th;
+            let bevel_allow = 0.85 * max_th;
+            reflex_zones.push((clear_ring[i], radius, bevel_allow));
+            reflex_area_allow += 0.5 * effective_thickness[prev] * effective_thickness[i];
+        }
+    }
+
+    let base_tol: f64 = 2.5;
+    let allowed_dist = |pt: Point| -> f64 {
+        let mut tol: f64 = base_tol;
+        for &(rp, radius, bevel_allow) in &reflex_zones {
+            if pt.distance_to(rp) <= radius {
+                tol = tol.max(bevel_allow);
+            }
+        }
+        tol
+    };
+
+    // Bidirectional boundary check (vertices + edge midpoints of both rings).
+    for i in 0..n {
+        let p0 = clear_ring[i];
+        let p1 = clear_ring[(i + 1) % n];
+        let mid = Point::new(0.5 * (p0.x + p1.x), 0.5 * (p0.y + p1.y));
+        for pt in [p0, mid] {
+            let d = point_to_ring_distance(pt, &derived.outer);
+            if d > allowed_dist(pt) {
+                return Err(RoomPlacementError::FootprintMismatch(format!(
+                    "derived room face omits fragment boundary near ({:.0}, {:.0}) by {d:.1} mm",
+                    pt.x, pt.y
+                )));
+            }
+        }
+    }
+    let m = derived.outer.len();
+    for i in 0..m {
+        let p0 = derived.outer[i];
+        let p1 = derived.outer[(i + 1) % m];
+        let mid = Point::new(0.5 * (p0.x + p1.x), 0.5 * (p0.y + p1.y));
+        for pt in [p0, mid] {
+            let d = point_to_ring_distance(pt, clear_ring);
+            if d > allowed_dist(pt) {
+                return Err(RoomPlacementError::FootprintMismatch(format!(
+                    "derived room face diverges from fragment boundary near ({:.0}, {:.0}) by {d:.1} mm",
+                    pt.x, pt.y
+                )));
+            }
+        }
+    }
+
+    let expected_area = signed_double_area(clear_ring).abs() * 0.5;
+    let actual_area = derived.area_mm2();
+    let max_area_delta = ring_perimeter(clear_ring) * base_tol + reflex_area_allow;
+    if (actual_area - expected_area).abs() > max_area_delta {
+        return Err(RoomPlacementError::FootprintMismatch(format!(
+            "derived room area ({:.2} m²) disagrees with fragment footprint ({:.2} m²)",
+            actual_area / 1_000_000.0,
+            expected_area / 1_000_000.0
+        )));
     }
     Ok(())
 }

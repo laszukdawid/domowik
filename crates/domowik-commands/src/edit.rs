@@ -872,6 +872,23 @@ pub fn place_room(
     dry_run: bool,
     label: &str,
 ) -> Result<RoomPlaced> {
+    if level.is_none() && plan.document().levels.len() > 1 {
+        let candidates = crate::levels::display_levels(plan.document())
+            .into_iter()
+            .map(|l| crate::error::Candidate {
+                id: l.id,
+                label: l.name.clone(),
+                level: None,
+            })
+            .collect();
+        return Err(CommandError::ambiguous(
+            format!(
+                "{label} has multiple levels ({}); pass --level to choose the target level",
+                level_list(plan.document())
+            ),
+            candidates,
+        ));
+    }
     let level_id = resolve_level(plan.document(), level, label)?;
     let placement = match target {
         RoomPlacementTarget::Free {
@@ -891,7 +908,7 @@ pub fn place_room(
             align,
             slide_mm,
         } => {
-            let wall = refs::resolve_wall(plan.document(), &host_wall, label)?;
+            let wall = refs::resolve_wall_on_level(plan.document(), level_id, &host_wall, label)?;
             if wall.level_id != level_id {
                 return Err(CommandError::refused(format!(
                     "host wall {} belongs to a different level than the requested target level",
@@ -911,7 +928,8 @@ pub fn place_room(
             host_opening,
             host_side,
         } => {
-            let opening = refs::resolve_opening(plan.document(), &host_opening, label)?;
+            let opening =
+                refs::resolve_opening_on_level(plan.document(), level_id, &host_opening, label)?;
             let host = plan
                 .document()
                 .wall(opening.host_wall_id)
@@ -937,6 +955,10 @@ pub fn place_room(
     };
     let planned = place_room_operations(plan.document(), &req)?;
     let batch_id = if dry_run {
+        // Run the exact same authoritative Session::commit admission on a cloned scratch session
+        // so dry-run agrees bit-for-bit with commit without mutating `plan` or undo history.
+        let mut scratch = plan.session_ref().clone();
+        scratch.commit(planned.operations)?;
         None
     } else {
         Some(commit(plan, planned.operations)?)

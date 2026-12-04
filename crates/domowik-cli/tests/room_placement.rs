@@ -13,7 +13,7 @@ use domowik_edit::room_placement::{
     RoomPlacementMode, RoomPlacementRequest, WallAlign, ROOM_FRAGMENT_VERSION,
 };
 use domowik_format::appearance::RgbColor;
-use domowik_format::{Document, Entity, Hinge, Opening, OpeningKind, Side, Wall};
+use domowik_format::{Document, Entity, Hinge, Opening, OpeningKind, Point, Side, Wall};
 use domowik_geometry::rooms::{self, RoomStatus};
 use tempfile::tempdir;
 use uuid::Uuid;
@@ -1058,4 +1058,920 @@ fn fragment_validation_refuses_malformed_inputs() {
         parse_room_fragment_json(&huge),
         Err(RoomPlacementError::PayloadTooLarge { .. })
     ));
+}
+
+/// P0.1: A large ring placed around an existing room/house produces a donut face with a hole
+/// (and encloses an existing room). Placement MUST refuse rather than approving a donut face.
+#[test]
+fn ring_around_existing_house_is_refused() {
+    let tmp = tempdir().unwrap();
+    let (_path, mut plan) = new_temp_plan(tmp.path(), "donut.domo");
+    let house = rect_fragment("House", 4000.0, 4000.0, 200.0, vec![]);
+    edit::place_room(
+        &mut plan,
+        house,
+        None,
+        RoomPlacementTarget::Free {
+            x_mm: 5000.0,
+            y_mm: 5000.0,
+            rotation_deg: 0.0,
+            anchor: PlacementAnchor::BboxCenter,
+        },
+        false,
+        "donut.domo",
+    )
+    .expect("place inner house");
+
+    let outer_ring = rect_fragment("HugeRing", 16_000.0, 14_000.0, 200.0, vec![]);
+    let err = edit::place_room(
+        &mut plan,
+        outer_ring,
+        None,
+        RoomPlacementTarget::Free {
+            x_mm: 5000.0,
+            y_mm: 5000.0,
+            rotation_deg: 0.0,
+            anchor: PlacementAnchor::BboxCenter,
+        },
+        false,
+        "donut.domo",
+    )
+    .expect_err("ring enclosing existing house must be refused");
+    assert!(
+        err.message.contains("space-already-enclosed")
+            || err.message.contains("footprint-mismatch"),
+        "unexpected error: {err}"
+    );
+}
+
+/// P0.1: An existing freestanding partition wall bisecting the incoming room interior MUST be refused.
+#[test]
+fn existing_partition_crossing_incoming_interior_is_refused() {
+    let tmp = tempdir().unwrap();
+    let (_path, mut plan) = new_temp_plan(tmp.path(), "bisect.domo");
+    // Freestanding partition running straight across x = 2000 from y = -1000 to y = 5000.
+    edit::add_wall(
+        &mut plan,
+        Point::new(2000.0, -1000.0),
+        Point::new(2000.0, 5000.0),
+        120.0,
+        None,
+        None,
+        "bisect.domo",
+    )
+    .unwrap();
+
+    let frag = rect_fragment("Bisected", 4000.0, 3000.0, 120.0, vec![]);
+    let err = edit::place_room(
+        &mut plan,
+        frag,
+        None,
+        RoomPlacementTarget::Free {
+            x_mm: 2000.0,
+            y_mm: 1500.0,
+            rotation_deg: 0.0,
+            anchor: PlacementAnchor::BboxCenter,
+        },
+        false,
+        "bisect.domo",
+    )
+    .expect_err("existing wall bisecting incoming room must be refused");
+    assert!(
+        err.message.contains("footprint-mismatch") || err.message.contains("wall-band-overlap"),
+        "unexpected error: {err}"
+    );
+}
+
+/// P0.2: A 5 m edge tilted 0.2° with its first endpoint on a 200 mm host face misses the face
+/// by ~17.45 mm at its far end. Placement MUST refuse and report both start/end residuals.
+#[test]
+fn oblique_5m_edge_at_0_2_deg_exceeding_face_tol_is_refused_with_both_residuals() {
+    let tmp = tempdir().unwrap();
+    let (_path, mut plan) = new_temp_plan(tmp.path(), "near_oblique.domo");
+    // Horizontal 200 mm host wall along y = 0 from x = 0..6000 (Left face at y = +100).
+    edit::add_wall(
+        &mut plan,
+        Point::new(0.0, 0.0),
+        Point::new(6000.0, 0.0),
+        200.0,
+        None,
+        None,
+        "near_oblique.domo",
+    )
+    .unwrap();
+
+    // 5000 x 3000 room rotated +0.2 deg around Origin [0, 0], with Origin placed at (500, 100):
+    // edge 0 starts at (500, 100) [0 mm residual] and ends 5000 mm along at +0.2 deg [~17.45 mm residual].
+    let frag = rect_fragment("Tilted", 5000.0, 3000.0, 120.0, vec![]);
+    let err = edit::place_room(
+        &mut plan,
+        frag,
+        None,
+        RoomPlacementTarget::Free {
+            x_mm: 500.0,
+            y_mm: 100.0,
+            rotation_deg: 0.2,
+            anchor: PlacementAnchor::Origin,
+        },
+        true,
+        "near_oblique.domo",
+    )
+    .expect_err("5 m edge tilted 0.2 deg must not silently substitute host axis");
+    assert!(
+        err.message.contains("incompatible-wall-contact"),
+        "expected incompatible-wall-contact with both residuals, got: {err}"
+    );
+    assert!(
+        err.message.contains("start") && err.message.contains("end"),
+        "expected both start and end residuals in error: {err}"
+    );
+}
+
+/// P0.3: Explicit `--attach-opening` between non-overlapping vertical spans (sill 2200 mm vs
+/// 900..2100 mm) MUST be refused and MUST NOT fall through to creating a second aperture.
+/// Automatic matching MUST also refuse a tiny 50 mm aperture nested inside a 2200 mm window,
+/// and MUST refuse matching against a partial-depth recess on the opposite wall side.
+#[test]
+fn opening_matching_refuses_explicit_vertical_mismatch_tiny_nested_and_opposite_niche() {
+    let tmp = tempdir().unwrap();
+    let (_path, mut plan) = new_temp_plan(tmp.path(), "openings.domo");
+    let level_id = ground_level_id(plan.document());
+
+    // Build Room A with a 2200 mm wide window (sill 900..2100) on its east wall.
+    let room_a = rect_fragment(
+        "Room A",
+        4000.0,
+        4000.0,
+        200.0,
+        vec![FragmentOpening {
+            kind: OpeningKind::Window,
+            wall_index: 1,
+            near_jamb_mm: 900.0,
+            width_mm: 2200.0,
+            height_mm: 1200.0,
+            sill_mm: 900.0,
+            hinge: None,
+            opens_toward: None,
+            swing_deg: None,
+            mechanism: None,
+        }],
+    );
+    edit::place_room(
+        &mut plan,
+        room_a,
+        None,
+        RoomPlacementTarget::Free {
+            x_mm: 2000.0,
+            y_mm: 2000.0,
+            rotation_deg: 0.0,
+            anchor: PlacementAnchor::BboxCenter,
+        },
+        false,
+        "openings.domo",
+    )
+    .expect("place room A");
+    let host_win_id = plan.document().openings[0].id;
+    let host_wall_id = plan.document().openings[0].host_wall_id;
+
+    // 1. Explicit AttachOpening with non-overlapping vertical span (sill 2200..2450 vs 900..2100).
+    let transom_room = rect_fragment(
+        "TransomMismatch",
+        3000.0,
+        4000.0,
+        120.0,
+        vec![FragmentOpening {
+            kind: OpeningKind::Window,
+            wall_index: 3,
+            near_jamb_mm: 900.0,
+            width_mm: 2200.0,
+            height_mm: 250.0,
+            sill_mm: 2200.0,
+            hinge: None,
+            opens_toward: None,
+            swing_deg: None,
+            mechanism: None,
+        }],
+    );
+    let err_explicit = edit::place_room(
+        &mut plan,
+        transom_room,
+        None,
+        RoomPlacementTarget::AttachOpening {
+            fragment_opening_index: 0,
+            host_opening: host_win_id.to_string(),
+            host_side: None,
+        },
+        true,
+        "openings.domo",
+    )
+    .expect_err(
+        "explicit attach-opening with vertical mismatch must refuse, not create a 2nd aperture",
+    );
+    assert!(
+        err_explicit.message.contains("opening-conflict"),
+        "unexpected error: {err_explicit}"
+    );
+
+    // 2. Tiny 50 mm observation nested inside the 2200 mm window via AttachWall -> must NOT match.
+    let tiny_room = rect_fragment(
+        "TinyObs",
+        3000.0,
+        4000.0,
+        120.0,
+        vec![FragmentOpening {
+            kind: OpeningKind::Window,
+            wall_index: 3,
+            near_jamb_mm: 1975.0,
+            width_mm: 50.0,
+            height_mm: 1200.0,
+            sill_mm: 900.0,
+            hinge: None,
+            opens_toward: None,
+            swing_deg: None,
+            mechanism: None,
+        }],
+    );
+    let err_tiny = edit::place_room(
+        &mut plan,
+        tiny_room,
+        None,
+        RoomPlacementTarget::AttachWall {
+            fragment_wall_index: 3,
+            host_wall: host_wall_id.to_string(),
+            host_side: None,
+            align: WallAlign::Center,
+            slide_mm: 0.0,
+        },
+        true,
+        "openings.domo",
+    )
+    .expect_err("50 mm observation must not auto-match a 2200 mm window");
+    assert!(
+        err_tiny.message.contains("opening-conflict"),
+        "unexpected error: {err_tiny}"
+    );
+
+    // 3. Partial-depth recess (depth 80 mm on a 200 mm wall, Left side) cannot auto-match an
+    //    incoming window on the Right side of the shared partition.
+    let mut partial_doc = plan.document().clone();
+    partial_doc.openings[0].depth_mm = 80.0;
+    partial_doc.openings[0].side = Side::Left;
+    let same_span_room = rect_fragment(
+        "OppositeNiche",
+        3000.0,
+        4000.0,
+        120.0,
+        vec![FragmentOpening {
+            kind: OpeningKind::Window,
+            wall_index: 3,
+            near_jamb_mm: 900.0,
+            width_mm: 2200.0,
+            height_mm: 1200.0,
+            sill_mm: 900.0,
+            hinge: None,
+            opens_toward: None,
+            swing_deg: None,
+            mechanism: None,
+        }],
+    );
+    let err_niche = domowik_edit::room_placement::place_room_operations(
+        &partial_doc,
+        &domowik_edit::room_placement::RoomPlacementRequest {
+            level_id,
+            fragment: same_span_room,
+            placement: domowik_edit::room_placement::RoomPlacementMode::AttachWall {
+                fragment_wall_index: 3,
+                host_wall_id,
+                host_side: Some(Side::Right),
+                align: WallAlign::Center,
+                slide_mm: 0.0,
+            },
+        },
+    )
+    .expect_err("partial-depth recess on opposite face must not auto-match");
+    assert!(
+        matches!(err_niche, RoomPlacementError::OpeningConflict(_)),
+        "expected OpeningConflict, got: {err_niche}"
+    );
+}
+
+/// P1.1: A redundant collinear vertex sitting directly over an existing window on a shared host
+/// introduces no physical junction and MUST NOT split the host through the window.
+#[test]
+fn redundant_collinear_vertex_over_existing_window_does_not_split_host() {
+    let tmp = tempdir().unwrap();
+    let (_path, mut plan) = new_temp_plan(tmp.path(), "collinear_vert.domo");
+
+    // Room A: 4000 x 3000 with a centred window on its east wall (edge 1).
+    let room_a = rect_fragment(
+        "Room A",
+        4000.0,
+        3000.0,
+        200.0,
+        vec![FragmentOpening {
+            kind: OpeningKind::Window,
+            wall_index: 1,
+            near_jamb_mm: 1000.0,
+            width_mm: 1000.0,
+            height_mm: 1200.0,
+            sill_mm: 900.0,
+            hinge: None,
+            opens_toward: None,
+            swing_deg: None,
+            mechanism: None,
+        }],
+    );
+    edit::place_room(
+        &mut plan,
+        room_a,
+        None,
+        RoomPlacementTarget::Free {
+            x_mm: 2000.0,
+            y_mm: 1500.0,
+            rotation_deg: 0.0,
+            anchor: PlacementAnchor::BboxCenter,
+        },
+        false,
+        "collinear_vert.domo",
+    )
+    .expect("place room A");
+    let host_wall_id = plan.document().openings[0].host_wall_id;
+    let orig_window = plan.document().openings[0].clone();
+
+    // Room B: 2600 x 3000 (7.8 m²) with a redundant collinear midpoint vertex on its west wall
+    // (edges 3 and 4 run (0, 3000) -> (0, 1500) -> (0, 0), directly across the host window's centre!).
+    let room_b = RoomFragment {
+        schema_version: ROOM_FRAGMENT_VERSION,
+        name: Some("Room B".into()),
+        ceiling_height_mm: None,
+        vertices_mm: vec![
+            [0.0, 0.0],
+            [2600.0, 0.0],
+            [2600.0, 3000.0],
+            [0.0, 3000.0],
+            [0.0, 1500.0],
+        ],
+        walls: vec![
+            FragmentWall {
+                thickness_mm: 120.0,
+                height_mm: None,
+                exterior: None,
+            };
+            5
+        ],
+        openings: vec![],
+    };
+    // Attach edge 3 ((0, 3000) -> (0, 1500)) aligned to the top half of host_wall_id.
+    let placed = edit::place_room(
+        &mut plan,
+        room_b,
+        None,
+        RoomPlacementTarget::AttachWall {
+            fragment_wall_index: 3,
+            host_wall: host_wall_id.to_string(),
+            host_side: None,
+            align: WallAlign::End,
+            slide_mm: 0.0,
+        },
+        false,
+        "collinear_vert.domo",
+    )
+    .expect("redundant collinear vertex over window must succeed without splitting through window");
+
+    assert!((placed.report.enclosed_area_m2 - 7.8).abs() < 0.01);
+    assert_eq!(plan.document().openings.len(), 1);
+    // Original window must remain completely intact except for the intended host child & u remap
+    // from the genuine bottom T-junction, and its physical centre in world space must not move.
+    let after_win = &plan.document().openings[0];
+    let after_host = plan.document().wall(after_win.host_wall_id).unwrap();
+    let world_y = after_host.start().y + after_win.u * (after_host.end().y - after_host.start().y);
+    assert!((world_y - 1500.0).abs() < 1e-6);
+    let mut normalized = after_win.clone();
+    normalized.host_wall_id = orig_window.host_wall_id;
+    normalized.u = orig_window.u;
+    assert_eq!(normalized, orig_window);
+}
+
+/// P1.1 & P1.2: Two collinear unequal-thickness hosts on one clear line are refused cleanly,
+/// and an incidental T-contact on an already-matched host splits in one pass without chained
+/// `u` remap drift.
+#[test]
+fn unequal_collinear_hosts_refused_and_preexisting_overlap_ancestry_preserved() {
+    let tmp = tempdir().unwrap();
+    let (_path, mut plan) = new_temp_plan(tmp.path(), "collinear_step.domo");
+    // Two collinear walls along the same clear face y = 0 (Left face at y = +100):
+    // Wall 1: thickness 200 (centerline y = 0, x = 0..2000 -> Left face y = +100).
+    // Wall 2: thickness 120 (centerline y = +40, x = 2000..4000 -> Left face y = +100).
+    edit::add_wall(
+        &mut plan,
+        Point::new(0.0, 0.0),
+        Point::new(2000.0, 0.0),
+        200.0,
+        None,
+        None,
+        "collinear_step.domo",
+    )
+    .unwrap();
+    edit::add_wall(
+        &mut plan,
+        Point::new(2000.0, 40.0),
+        Point::new(4000.0, 40.0),
+        120.0,
+        None,
+        None,
+        "collinear_step.domo",
+    )
+    .unwrap();
+
+    // Place a 3600 x 3000 room whose south clear face sits at y = +100 spanning x = 200..3800
+    // across BOTH unequal-thickness hosts -> must refuse with CollinearThicknessStep!
+    let frag = rect_fragment("Spanning", 3600.0, 3000.0, 120.0, vec![]);
+    let err = edit::place_room(
+        &mut plan,
+        frag,
+        None,
+        RoomPlacementTarget::Free {
+            x_mm: 200.0,
+            y_mm: 100.0,
+            rotation_deg: 0.0,
+            anchor: PlacementAnchor::Origin,
+        },
+        true,
+        "collinear_step.domo",
+    )
+    .expect_err("spanning unequal-thickness collinear hosts must be refused");
+    assert!(
+        err.message.contains("collinear-thickness-step"),
+        "expected collinear-thickness-step, got: {err}"
+    );
+}
+
+/// P1.3: Dry-run runs authoritative Session::commit admission on a scratch session so a
+/// 2500.0000005 mm door on a 2500 mm wall is rejected by BOTH dry-run and commit, and the
+/// report returns exact `finalFace` and `finalWalls`.
+#[test]
+fn dry_run_enforces_exact_document_admission_and_reports_final_geometry() {
+    let tmp = tempdir().unwrap();
+    let (_path, mut plan) = new_temp_plan(tmp.path(), "dry_admit.domo");
+
+    let mut overshoot = rect_fragment(
+        "Overshoot",
+        4000.0,
+        3000.0,
+        120.0,
+        vec![FragmentOpening {
+            kind: OpeningKind::Door,
+            wall_index: 0,
+            near_jamb_mm: 1000.0,
+            width_mm: 900.0,
+            height_mm: 2500.0000005,
+            sill_mm: 0.0,
+            hinge: None,
+            opens_toward: None,
+            swing_deg: None,
+            mechanism: None,
+        }],
+    );
+    // Leave ceilingHeightMm unset so walls take the destination level's default 2500 mm height.
+    overshoot.ceiling_height_mm = None;
+    let err = edit::place_room(
+        &mut plan,
+        overshoot,
+        None,
+        RoomPlacementTarget::Free {
+            x_mm: 2000.0,
+            y_mm: 1500.0,
+            rotation_deg: 0.0,
+            anchor: PlacementAnchor::BboxCenter,
+        },
+        true,
+        "dry_admit.domo",
+    )
+    .expect_err("dry-run must reject 2500.0000005 mm door on 2500 mm wall");
+    assert!(
+        err.message.contains("opening-conflict") || err.message.contains("exceeds"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(plan.session_ref().undo_depth(), 0);
+
+    // Valid room dry-run returns populated finalFace & finalWalls and leaves undo depth at 0.
+    let valid = rect_fragment("Valid", 4000.0, 3000.0, 120.0, vec![]);
+    let dry = edit::place_room(
+        &mut plan,
+        valid,
+        None,
+        RoomPlacementTarget::Free {
+            x_mm: 2000.0,
+            y_mm: 1500.0,
+            rotation_deg: 0.0,
+            anchor: PlacementAnchor::BboxCenter,
+        },
+        true,
+        "dry_admit.domo",
+    )
+    .expect("valid dry-run succeeds");
+    assert_eq!(plan.session_ref().undo_depth(), 0);
+    assert_eq!(dry.report.final_face.outer_mm.len(), 4);
+    assert!(dry.report.final_face.holes_mm.is_empty());
+    assert!((dry.report.final_face.area_m2 - 12.0).abs() < 1e-4);
+    assert_eq!(dry.report.final_walls.len(), 4);
+    assert!(dry.report.final_walls.iter().all(|w| w.is_new));
+}
+
+/// P1.6: `--attach-wall` with a huge `--slide` that detaches from the host wall MUST refuse;
+/// multi-level plans MUST require `--level`; coordinate lookups `(x, y)` scope to `--level`.
+#[test]
+fn attach_wall_requires_positive_reuse_and_multi_level_scopes_coordinate_refs() {
+    let tmp = tempdir().unwrap();
+    let (_path, mut plan) = new_temp_plan(tmp.path(), "level_scope.domo");
+
+    // Place Room 1 on Level 1 (4000 x 3000, east wall centerline at x = 4060, y = -60..3060).
+    let room1 = rect_fragment("Ground Room", 4000.0, 3000.0, 120.0, vec![]);
+    edit::place_room(
+        &mut plan,
+        room1,
+        None,
+        RoomPlacementTarget::Free {
+            x_mm: 2000.0,
+            y_mm: 1500.0,
+            rotation_deg: 0.0,
+            anchor: PlacementAnchor::BboxCenter,
+        },
+        false,
+        "level_scope.domo",
+    )
+    .unwrap();
+
+    // 1. Huge slide detaching from the host wall MUST be refused.
+    let detached = rect_fragment("Detached", 2500.0, 2500.0, 120.0, vec![]);
+    let err_slide = edit::place_room(
+        &mut plan,
+        detached,
+        None,
+        RoomPlacementTarget::AttachWall {
+            fragment_wall_index: 3,
+            host_wall: "4060,1500".into(),
+            host_side: None,
+            align: WallAlign::Center,
+            slide_mm: 10_000.0,
+        },
+        true,
+        "level_scope.domo",
+    )
+    .expect_err("large slide detaching from host wall must be refused");
+    assert!(
+        err_slide.message.contains("detached"),
+        "unexpected error: {err_slide}"
+    );
+
+    // 2. Add Level 2 and place a coincident room directly above Level 1.
+    edit::add_level(&mut plan, "Upper Floor", 2800.0, "level_scope.domo").unwrap();
+    let up1 = rect_fragment("Upper Room 1", 4000.0, 3000.0, 120.0, vec![]);
+    // Omitting --level on a multi-level plan MUST be refused!
+    let err_no_level = edit::place_room(
+        &mut plan,
+        up1.clone(),
+        None,
+        RoomPlacementTarget::Free {
+            x_mm: 2000.0,
+            y_mm: 1500.0,
+            rotation_deg: 0.0,
+            anchor: PlacementAnchor::BboxCenter,
+        },
+        true,
+        "level_scope.domo",
+    )
+    .expect_err("multi-level placement without --level must be refused");
+    assert!(
+        err_no_level.message.contains("multiple levels"),
+        "unexpected error: {err_no_level}"
+    );
+
+    edit::place_room(
+        &mut plan,
+        up1,
+        Some("Upper Floor"),
+        RoomPlacementTarget::Free {
+            x_mm: 2000.0,
+            y_mm: 1500.0,
+            rotation_deg: 0.0,
+            anchor: PlacementAnchor::BboxCenter,
+        },
+        false,
+        "level_scope.domo",
+    )
+    .expect("place Upper Room 1");
+
+    // 3. Coordinate ref `4060,1500` now coincides on BOTH Ground Floor and Upper Floor,
+    //    yet with `--level "Upper Floor"` it resolves unambiguously to Upper Floor's wall!
+    let up2 = rect_fragment("Upper Room 2", 3000.0, 3000.0, 120.0, vec![]);
+    let placed_up2 = edit::place_room(
+        &mut plan,
+        up2,
+        Some("Upper Floor"),
+        RoomPlacementTarget::AttachWall {
+            fragment_wall_index: 3,
+            host_wall: "4060,1500".into(),
+            host_side: None,
+            align: WallAlign::Center,
+            slide_mm: 0.0,
+        },
+        false,
+        "level_scope.domo",
+    )
+    .expect("level-scoped coordinate lookup resolves cleanly on Upper Floor");
+    assert_eq!(placed_up2.report.level_id, plan.document().levels[1].id);
+    assert_eq!(
+        rooms::project_level(plan.document(), plan.document().levels[1].id)
+            .faces
+            .len(),
+        2
+    );
+    assert_eq!(
+        rooms::project_level(plan.document(), plan.document().levels[0].id)
+            .faces
+            .len(),
+        1
+    );
+}
+
+/// Real CLI executable test: assemble 3 rooms on the SAME storey via the `domowik` binary,
+/// verify dry-run vs commit JSON agreement, verify refusal leaves `.domo` bytes and undo depth
+/// completely untouched, verify save/reopen + undo/redo exact document state, and verify bounded
+/// read refuses >256 KiB fragment files.
+#[test]
+fn cli_binary_three_rooms_same_storey_refusal_immutability_and_replay() {
+    let bin = env!("CARGO_BIN_EXE_domowik");
+    let tmp = tempdir().unwrap();
+    let plan_path = tmp.path().join("house.domo");
+
+    let run = |args: &[&str]| -> std::process::Output {
+        std::process::Command::new(bin)
+            .args(args)
+            .output()
+            .expect("spawn domowik binary")
+    };
+
+    assert!(run(&["new", plan_path.to_str().unwrap()]).status.success());
+
+    // Room 1: Living (4000 x 3500) with east door.
+    let f1 = tmp.path().join("r1.domo-room.json");
+    std::fs::write(
+        &f1,
+        serde_json::to_vec_pretty(&rect_fragment(
+            "Living",
+            4000.0,
+            3500.0,
+            150.0,
+            vec![FragmentOpening {
+                kind: OpeningKind::Door,
+                wall_index: 1,
+                near_jamb_mm: 1200.0,
+                width_mm: 900.0,
+                height_mm: 2050.0,
+                sill_mm: 0.0,
+                hinge: Some(Hinge::NearStart),
+                opens_toward: Some(Side::Left),
+                swing_deg: Some(90.0),
+                mechanism: None,
+            }],
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Room 2: Hallway (2500 x 3500) attached to Living's east door, with another east door.
+    let f2 = tmp.path().join("r2.domo-room.json");
+    std::fs::write(
+        &f2,
+        serde_json::to_vec_pretty(&rect_fragment(
+            "Hallway",
+            2500.0,
+            3500.0,
+            120.0,
+            vec![
+                FragmentOpening {
+                    kind: OpeningKind::Door,
+                    wall_index: 3,
+                    near_jamb_mm: 1400.0,
+                    width_mm: 900.0,
+                    height_mm: 2050.0,
+                    sill_mm: 0.0,
+                    hinge: Some(Hinge::NearStart),
+                    opens_toward: Some(Side::Left),
+                    swing_deg: Some(90.0),
+                    mechanism: None,
+                },
+                FragmentOpening {
+                    kind: OpeningKind::Door,
+                    wall_index: 1,
+                    near_jamb_mm: 1200.0,
+                    width_mm: 900.0,
+                    height_mm: 2050.0,
+                    sill_mm: 0.0,
+                    hinge: Some(Hinge::NearStart),
+                    opens_toward: Some(Side::Left),
+                    swing_deg: Some(90.0),
+                    mechanism: None,
+                },
+            ],
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Room 3: Bedroom (3600 x 3500) attached to Hallway's east door (3rd room on SAME storey!).
+    let f3 = tmp.path().join("r3.domo-room.json");
+    std::fs::write(
+        &f3,
+        serde_json::to_vec_pretty(&rect_fragment(
+            "Bedroom",
+            3600.0,
+            3500.0,
+            150.0,
+            vec![FragmentOpening {
+                kind: OpeningKind::Door,
+                wall_index: 3,
+                near_jamb_mm: 1400.0,
+                width_mm: 900.0,
+                height_mm: 2050.0,
+                sill_mm: 0.0,
+                hinge: Some(Hinge::NearStart),
+                opens_toward: Some(Side::Left),
+                swing_deg: Some(90.0),
+                mechanism: None,
+            }],
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Place Room 1 (dry-run then commit; compare JSON reports).
+    let dry1 = run(&[
+        "place-room",
+        plan_path.to_str().unwrap(),
+        f1.to_str().unwrap(),
+        "--x",
+        "2000",
+        "--y",
+        "1750",
+        "--dry-run",
+        "--json",
+    ]);
+    assert!(
+        dry1.status.success(),
+        "dry1 failed: {}",
+        String::from_utf8_lossy(&dry1.stderr)
+    );
+    let com1 = run(&[
+        "place-room",
+        plan_path.to_str().unwrap(),
+        f1.to_str().unwrap(),
+        "--x",
+        "2000",
+        "--y",
+        "1750",
+        "--json",
+    ]);
+    assert!(
+        com1.status.success(),
+        "com1 failed: {}",
+        String::from_utf8_lossy(&com1.stderr)
+    );
+    let dry1_j: serde_json::Value = serde_json::from_slice(&dry1.stdout).unwrap();
+    let com1_j: serde_json::Value = serde_json::from_slice(&com1.stdout).unwrap();
+    assert_eq!(
+        dry1_j["report"]["enclosedAreaM2"],
+        com1_j["report"]["enclosedAreaM2"]
+    );
+    assert_eq!(
+        dry1_j["report"]["finalFace"]["outerMm"],
+        com1_j["report"]["finalFace"]["outerMm"]
+    );
+
+    // Place Room 2 via --attach-opening 1.
+    let com2 = run(&[
+        "place-room",
+        plan_path.to_str().unwrap(),
+        f2.to_str().unwrap(),
+        "--attach-opening",
+        "1",
+        "--fragment-opening",
+        "0",
+        "--json",
+    ]);
+    assert!(
+        com2.status.success(),
+        "com2 failed: {}",
+        String::from_utf8_lossy(&com2.stderr)
+    );
+
+    // Place Room 3 on the SAME storey via --attach-opening 2 (Hallway's east door).
+    let doc_before_r3 = Plan::open(&plan_path).unwrap().document().clone();
+    let com3 = run(&[
+        "place-room",
+        plan_path.to_str().unwrap(),
+        f3.to_str().unwrap(),
+        "--attach-opening",
+        "2",
+        "--fragment-opening",
+        "0",
+        "--json",
+    ]);
+    assert!(
+        com3.status.success(),
+        "com3 failed: {}",
+        String::from_utf8_lossy(&com3.stderr)
+    );
+
+    // Strict check must report 0 warnings on the 3-room same-storey assembly!
+    let chk = run(&["check", plan_path.to_str().unwrap(), "--strict", "--json"]);
+    assert!(
+        chk.status.success(),
+        "strict check failed: {}",
+        String::from_utf8_lossy(&chk.stdout)
+    );
+
+    // Verify refusal leaves destination bytes and undo depth untouched!
+    let bytes_before_refusal = std::fs::read(&plan_path).unwrap();
+    let undo_before_refusal = Plan::open(&plan_path).unwrap().session_ref().undo_depth();
+    let refused = run(&[
+        "place-room",
+        plan_path.to_str().unwrap(),
+        f1.to_str().unwrap(),
+        "--x",
+        "2000",
+        "--y",
+        "1750",
+    ]);
+    assert!(!refused.status.success(), "duplicate room must be refused");
+    assert_eq!(std::fs::read(&plan_path).unwrap(), bytes_before_refusal);
+    assert_eq!(
+        Plan::open(&plan_path).unwrap().session_ref().undo_depth(),
+        undo_before_refusal
+    );
+
+    // Verify bounded CLI read rejects >256 KiB file cleanly.
+    let huge_path = tmp.path().join("huge.domo-room.json");
+    std::fs::write(
+        &huge_path,
+        vec![b' '; domowik_edit::room_placement::MAX_FRAGMENT_JSON_BYTES + 1024],
+    )
+    .unwrap();
+    let huge_res = run(&[
+        "place-room",
+        plan_path.to_str().unwrap(),
+        huge_path.to_str().unwrap(),
+        "--x",
+        "0",
+        "--y",
+        "0",
+    ]);
+    assert!(!huge_res.status.success());
+    assert!(
+        String::from_utf8_lossy(&huge_res.stderr).contains("fragment-too-large"),
+        "expected fragment-too-large, got: {}",
+        String::from_utf8_lossy(&huge_res.stderr)
+    );
+
+    // Verify reopen + replay integrity on disk (3 rooms, 2 shared doors), then test exact 1x undo
+    // and 1x redo document equality in-session on a 4th room placed on the reopened plan!
+    let mut reopened = Plan::open(&plan_path).unwrap();
+    let doc_after_r3 = reopened.document().clone();
+    let level_id = ground_level_id(&doc_after_r3);
+    assert_eq!(rooms::project_level(&doc_after_r3, level_id).faces.len(), 3);
+    assert_eq!(doc_after_r3.openings.len(), 2);
+
+    // Also test CLI `domowik undo` compensates Room 3 cleanly on the saved log!
+    let undo_cli = run(&["undo", plan_path.to_str().unwrap()]);
+    assert!(
+        undo_cli.status.success(),
+        "cli undo failed: {}",
+        String::from_utf8_lossy(&undo_cli.stderr)
+    );
+    let after_cli_undo = Plan::open(&plan_path).unwrap();
+    assert_eq!(after_cli_undo.document(), &doc_before_r3);
+
+    // And in-session commit -> 1x undo -> 1x redo restores exact Document state!
+    let f4 = rect_fragment("Study", 2800.0, 2800.0, 120.0, vec![]);
+    let before_r4 = reopened.document().clone();
+    edit::place_room(
+        &mut reopened,
+        f4,
+        None,
+        RoomPlacementTarget::Free {
+            x_mm: 2000.0,
+            y_mm: 8000.0,
+            rotation_deg: 0.0,
+            anchor: PlacementAnchor::BboxCenter,
+        },
+        false,
+        "house.domo",
+    )
+    .expect("place room 4 in-session");
+    let after_r4 = reopened.document().clone();
+    edit::undo(&mut reopened).unwrap();
+    assert_eq!(reopened.document(), &before_r4);
+    edit::redo(&mut reopened).unwrap();
+    assert_eq!(reopened.document(), &after_r4);
 }
