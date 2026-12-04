@@ -268,6 +268,14 @@ class BrowserAccountClient extends HostedPlanProtocol
     return true;
   }
 
+  @override
+  Future<bool> openSameOriginRoomSource(String relativePath) async {
+    final safe = validatedSameOriginRelativePath(relativePath);
+    if (safe == null) return false;
+    _openWindow(safe, '_blank', 'noopener,noreferrer');
+    return true;
+  }
+
   static String _roomPath(String planId, String roomId) =>
       '${HostedPlanProtocol.planPath(planId)}/rooms/${Uri.encodeComponent(roomId)}';
 

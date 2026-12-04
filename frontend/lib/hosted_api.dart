@@ -60,7 +60,8 @@ class HostedResponse {
 /// The hosted plan routes, shared by the browser and desktop clients. A client
 /// supplies the transport, its credentials and its lease label; routes,
 /// payloads, revision headers and error codes live only here.
-abstract class HostedPlanProtocol implements HostedPlanClient {
+abstract class HostedPlanProtocol
+    implements HostedPlanClient, HostedRoomDraftClient {
   ServerEndpoint get server;
 
   /// The writer lease's label: `browser` for the page, `api` for the app.
@@ -275,6 +276,86 @@ abstract class HostedPlanProtocol implements HostedPlanClient {
       updatedAt: DateTime.fromMillisecondsSinceEpoch(
         (value['updatedAtEpoch'] as int) * 1000,
       ),
+    );
+  }
+
+  @override
+  Future<HostedRoomDraftList> listRoomDrafts(AccountSession session) async {
+    final decoded = await requestJson(session, 'GET', 'room-drafts');
+    if (decoded is! Map || decoded['drafts'] is! List) {
+      throw const AccountException(
+        'The server sent an unexpected room draft list',
+      );
+    }
+    final rawSource = decoded['source'];
+    final source = rawSource is Map
+        ? HostedRoomDraftSource(
+            enabled: rawSource['enabled'] == true,
+            launchPath: rawSource['launchPath'] is String
+                ? rawSource['launchPath'] as String
+                : null,
+            label: rawSource['label'] is String
+                ? rawSource['label'] as String
+                : null,
+          )
+        : const HostedRoomDraftSource(enabled: false);
+    return HostedRoomDraftList(
+      drafts: [for (final item in decoded['drafts'] as List) _roomDraft(item)],
+      source: source,
+    );
+  }
+
+  @override
+  Future<HostedRoomDraftDetail> getRoomDraft(
+    AccountSession session,
+    String draftId,
+  ) async {
+    final decoded = await requestJson(
+      session,
+      'GET',
+      'room-drafts/${Uri.encodeComponent(draftId)}',
+    );
+    if (decoded is! Map || decoded['fragment'] is! Map) {
+      throw const AccountException('The server sent an unexpected room draft');
+    }
+    return HostedRoomDraftDetail(
+      summary: _roomDraft(decoded),
+      fragment: Map<String, Object?>.from(decoded['fragment'] as Map),
+    );
+  }
+
+  @override
+  Future<void> deleteRoomDraft(AccountSession session, String draftId) =>
+      requestNoContent(
+        session,
+        'DELETE',
+        'room-drafts/${Uri.encodeComponent(draftId)}',
+      );
+
+  @override
+  Future<bool> openSameOriginRoomSource(String relativePath) async => false;
+
+  static HostedRoomDraftSummary _roomDraft(Object? value) {
+    if (value is! Map ||
+        value['id'] is! String ||
+        value['name'] is! String ||
+        value['vertexCount'] is! num ||
+        value['openingCount'] is! num ||
+        value['clearAreaM2'] is! num) {
+      throw const AccountException('The server sent an unexpected room draft');
+    }
+    return HostedRoomDraftSummary(
+      id: value['id'] as String,
+      name: value['name'] as String,
+      vertexCount: (value['vertexCount'] as num).toInt(),
+      openingCount: (value['openingCount'] as num).toInt(),
+      clearAreaM2: (value['clearAreaM2'] as num).toDouble(),
+      createdAt: value['createdAt'] is String
+          ? value['createdAt'] as String
+          : '',
+      expiresAt: value['expiresAt'] is String
+          ? value['expiresAt'] as String
+          : '',
     );
   }
 

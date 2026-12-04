@@ -9,6 +9,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:domowik_editor/account.dart';
 import 'package:domowik_editor/core/ffi_core.dart';
 import 'package:domowik_editor/main.dart';
 import 'package:domowik_editor/room_placement.dart';
@@ -213,6 +214,26 @@ void main() {
       expect(withResiduals.sameResolvedPlacement(valid), isTrue);
       expect(withResiduals.sameResolvedPlacement(refused), isFalse);
     });
+
+    test(
+      'validatedSameOriginRelativePath accepts only safe relative paths',
+      () {
+        expect(
+          validatedSameOriginRelativePath('/room-source/'),
+          '/room-source/',
+        );
+        expect(validatedSameOriginRelativePath('/a/b?x=1'), '/a/b?x=1');
+        expect(
+          validatedSameOriginRelativePath('https://evil.example/'),
+          isNull,
+        );
+        expect(validatedSameOriginRelativePath('//evil.example/'), isNull);
+        expect(validatedSameOriginRelativePath('/../etc/passwd'), isNull);
+        expect(validatedSameOriginRelativePath('relative/path'), isNull);
+        expect(validatedSameOriginRelativePath('/bad\\path'), isNull);
+        expect(validatedSameOriginRelativePath(''), isNull);
+      },
+    );
   });
 
   group('PlanPage interactive room placement (real ABI 26 core)', () {
@@ -598,5 +619,152 @@ void main() {
         );
       },
     );
+
+    testWidgets(
+      'hosted room drafts dialog lists, refreshes, opens safe source, places onto live plan, and deletes',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(1440, 960));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final client = _FakeRoomDraftClient({
+          'd-1': (
+            const HostedRoomDraftSummary(
+              id: 'd-1',
+              name: 'Hosted Kitchen',
+              vertexCount: 4,
+              openingCount: 1,
+              clearAreaM2: 12.0,
+              createdAt: '2026-12-04T00:00:00Z',
+              expiresAt: '2026-12-11T00:00:00Z',
+            ),
+            _rectFragment(
+              name: 'Hosted Kitchen',
+              widthMm: 4000,
+              heightMm: 3000,
+              thicknessMm: 150,
+              openings: [
+                {
+                  'kind': 'door',
+                  'wallIndex': 0,
+                  'nearJambMm': 1000.0,
+                  'widthMm': 900.0,
+                  'heightMm': 2050.0,
+                  'sillMm': 0.0,
+                },
+              ],
+            ),
+          ),
+        });
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: PlanPage(
+              bridgeLoader: () => FfiCore(bridge),
+              accountClient: client,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Click Room chip while signed in -> opens Hosted Room Drafts dialog.
+        await tester.tap(find.byKey(const ValueKey('tool-import-room')));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('room-drafts-dialog')),
+          findsOneWidget,
+        );
+        expect(find.text('Hosted Kitchen'), findsOneWidget);
+
+        // Open same-origin room source button works and receives validated relative path.
+        await tester.tap(find.byKey(const ValueKey('room-draft-open-source')));
+        await tester.pumpAndSettle();
+        expect(client.openedSources, ['/external-source/']);
+
+        // Click Place -> closes dialog and enters room placement on the live plan.
+        await tester.tap(find.byKey(const ValueKey('room-draft-place-d-1')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('room-drafts-dialog')), findsNothing);
+        expect(
+          find.byKey(const ValueKey('room-placement-hud')),
+          findsOneWidget,
+        );
+        expect(find.textContaining('Hosted Kitchen'), findsWidgets);
+
+        // Confirm placement via HUD Place button -> places room atomically.
+        await tester.tap(find.byKey(const ValueKey('room-placement-confirm')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('room-placement-hud')), findsNothing);
+        expect(find.textContaining('Placed Hosted Kitchen'), findsOneWidget);
+
+        // Reopen dialog -> draft is still retained until explicitly deleted.
+        await tester.tap(find.byKey(const ValueKey('tool-import-room')));
+        await tester.pumpAndSettle();
+        expect(find.text('Hosted Kitchen'), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('room-draft-delete-d-1')));
+        await tester.pumpAndSettle();
+        expect(find.text('Hosted Kitchen'), findsNothing);
+      },
+    );
   });
+}
+
+class _FakeRoomDraftClient implements AccountClient, HostedRoomDraftClient {
+  _FakeRoomDraftClient(this.drafts);
+
+  final Map<String, (HostedRoomDraftSummary, Map<String, Object?>)> drafts;
+  final List<String> openedSources = [];
+
+  @override
+  ServerEndpoint get server => ServerEndpoint('https://planner.example');
+
+  @override
+  bool get signInLeavesEditor => false;
+
+  @override
+  Future<AccountSession?> restore() async =>
+      const AccountSession(token: 'csrf-1');
+
+  @override
+  Future<AccountSession?> signIn() async =>
+      const AccountSession(token: 'csrf-1');
+
+  @override
+  Future<void> signOut(AccountSession session) async {}
+
+  @override
+  Future<AccountProfile> profile(AccountSession session) async =>
+      const AccountProfile(email: 'user@example.com', plans: []);
+
+  @override
+  Future<HostedRoomDraftList> listRoomDrafts(AccountSession session) async =>
+      HostedRoomDraftList(
+        drafts: [for (final entry in drafts.values) entry.$1],
+        source: const HostedRoomDraftSource(
+          enabled: true,
+          launchPath: '/external-source/',
+          label: 'Launch Room Source',
+        ),
+      );
+
+  @override
+  Future<HostedRoomDraftDetail> getRoomDraft(
+    AccountSession session,
+    String draftId,
+  ) async {
+    final found = drafts[draftId];
+    if (found == null)
+      throw const AccountException('not found', statusCode: 404);
+    return HostedRoomDraftDetail(summary: found.$1, fragment: found.$2);
+  }
+
+  @override
+  Future<void> deleteRoomDraft(AccountSession session, String draftId) async {
+    drafts.remove(draftId);
+  }
+
+  @override
+  Future<bool> openSameOriginRoomSource(String relativePath) async {
+    openedSources.add(relativePath);
+    return true;
+  }
 }
