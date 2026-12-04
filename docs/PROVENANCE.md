@@ -7,6 +7,19 @@ It is not a development diary or a claim of legal clearance. Follow the
 Dependency notices remain in [NOTICE](../NOTICE), the
 [Rust dependency inventory](RUST-DEPENDENCIES.md) and [third-party records](third-party/).
 
+## Room fragment import and interactive placement
+
+The portable `RoomFragment` v1 JSON contract, shared Rust placement and
+interactive snap-preview engine (`domowik-edit::room_placement`), CLI
+`place-room` command, ABI 26 preview/placement transport, and 2D editor
+**Room** placement workflow are original Domowik product behavior. Geometry
+uses elementary 2D rigid transforms, signed face-offset projection, existing
+wall-splitting and contact-resolution primitives, and journaled session commit
+validation. All Rust, CLI, C/Dart harness, browser WASM, and Flutter widget
+tests use original synthetic room polygons and opening fixtures; no external
+source, personal plan, photograph, new dependency, distributed content, or
+notice obligation was introduced.
+
 ## Browser graphics safety
 
 Safe 2D admission and its page-only overrides are original owner-approved product

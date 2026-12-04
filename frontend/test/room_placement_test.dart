@@ -1,16 +1,16 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi' hide Size;
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:domowik_bridge_plugin/domowik_bridge_plugin.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:domowik_editor/core/ffi_core.dart';
 import 'package:domowik_editor/main.dart';
-import 'package:domowik_editor/plan_painter.dart';
 import 'package:domowik_editor/room_placement.dart';
 
 Uint8List _encodeFragment(Map<String, Object?> frag) =>
@@ -60,7 +60,8 @@ void main() {
       expect(srcStem.name, 'master_bath');
 
       expect(
-        () => RoomFragmentSource.parseBytes('empty.domo-room.json', Uint8List(0)),
+        () =>
+            RoomFragmentSource.parseBytes('empty.domo-room.json', Uint8List(0)),
         throwsFormatException,
       );
       expect(
@@ -88,60 +89,57 @@ void main() {
     });
 
     test('parses RoomPreviewState valid and refused responses', () {
-      final valid = RoomPreviewState.fromJson(
-        {
-          'valid': true,
-          'snappedTo': 'opening',
-          'resolvedPlacement': {
-            'mode': 'attachOpening',
-            'fragmentOpeningIndex': 0,
-            'hostOpeningId': '00000000-0000-0000-0000-000000000001',
-          },
-          'clearRingMm': [
-            [0, 0],
-            [3000, 0],
-            [3000, 3000],
-            [0, 3000],
-          ],
-          'ghostOpenings': [
-            {
-              'fragmentOpeningIndex': 0,
-              'kind': 'door',
-              'startMm': [0, 1000],
-              'endMm': [0, 1900],
-              'matchedExisting': true,
-            },
-          ],
-          'report': {
-            'finalFace': {
-              'outerMm': [
-                [0, 0],
-                [3000, 0],
-                [3000, 3000],
-                [0, 3000],
-              ],
-              'areaM2': 9.0,
-            },
-            'finalWalls': [
-              {
-                'id': 'w1',
-                'startMm': [0, 0],
-                'endMm': [3000, 0],
-                'thicknessMm': 120.0,
-                'isNew': true,
-              },
-            ],
-            'reusedHostWallIds': ['host-1'],
-            'openings': [
-              {'status': 'matchedExisting'},
-            ],
-            'roomRecordId': 'room-1',
-            'roomSeedMm': [1500, 1500],
-            'enclosedAreaM2': 9.0,
-          },
+      final valid = RoomPreviewState.fromJson({
+        'valid': true,
+        'snappedTo': 'opening',
+        'resolvedPlacement': {
+          'mode': 'attachOpening',
+          'fragmentOpeningIndex': 0,
+          'hostOpeningId': '00000000-0000-0000-0000-000000000001',
         },
-        roomName: 'Study',
-      );
+        'clearRingMm': [
+          [0, 0],
+          [3000, 0],
+          [3000, 3000],
+          [0, 3000],
+        ],
+        'ghostOpenings': [
+          {
+            'fragmentOpeningIndex': 0,
+            'kind': 'door',
+            'startMm': [0, 1000],
+            'endMm': [0, 1900],
+            'matchedExisting': true,
+          },
+        ],
+        'report': {
+          'finalFace': {
+            'outerMm': [
+              [0, 0],
+              [3000, 0],
+              [3000, 3000],
+              [0, 3000],
+            ],
+            'areaM2': 9.0,
+          },
+          'finalWalls': [
+            {
+              'id': 'w1',
+              'startMm': [0, 0],
+              'endMm': [3000, 0],
+              'thicknessMm': 120.0,
+              'isNew': true,
+            },
+          ],
+          'reusedHostWallIds': ['host-1'],
+          'openings': [
+            {'status': 'matchedExisting'},
+          ],
+          'roomRecordId': 'room-1',
+          'roomSeedMm': [1500, 1500],
+          'enclosedAreaM2': 9.0,
+        },
+      }, roomName: 'Study');
       expect(valid.valid, isTrue);
       expect(valid.snappedTo, RoomSnapTarget.opening);
       expect(valid.snapLabel, 'Snapped to opening');
@@ -151,28 +149,69 @@ void main() {
         'Placed Study (9.00 m² · 1 shared wall · 1 matched opening)',
       );
 
-      final refused = RoomPreviewState.fromJson(
-        {
-          'valid': false,
-          'snappedTo': 'none',
-          'resolvedPlacement': {
-            'mode': 'free',
-            'positionMm': [0, 0],
-            'rotationDeg': 0,
-            'anchor': 'bboxCenter',
-          },
-          'clearRingMm': [
-            [0, 0],
-            [3000, 0],
-            [3000, 3000],
-            [0, 3000],
-          ],
-          'error': 'space-already-enclosed: target region is already enclosed',
+      final refused = RoomPreviewState.fromJson({
+        'valid': false,
+        'snappedTo': 'none',
+        'resolvedPlacement': {
+          'mode': 'free',
+          'positionMm': [0, 0],
+          'rotationDeg': 0,
+          'anchor': 'bboxCenter',
         },
-        roomName: 'Overlap',
-      );
+        'clearRingMm': [
+          [0, 0],
+          [3000, 0],
+          [3000, 3000],
+          [0, 3000],
+        ],
+        'error': 'space-already-enclosed: target region is already enclosed',
+      }, roomName: 'Overlap');
       expect(refused.valid, isFalse);
       expect(refused.shortError, 'target region is already enclosed');
+
+      // Matched opening residuals + thickness-adoption warning + sameResolvedPlacement.
+      final withResiduals = RoomPreviewState.fromJson({
+        'valid': true,
+        'snappedTo': 'opening',
+        'resolvedPlacement': {
+          'mode': 'attachOpening',
+          'fragmentOpeningIndex': 0,
+          'hostOpeningId': '00000000-0000-0000-0000-000000000001',
+        },
+        'clearRingMm': [
+          [0, 0],
+          [3000, 0],
+          [3000, 3000],
+          [0, 3000],
+        ],
+        'ghostOpenings': [
+          {
+            'fragmentOpeningIndex': 0,
+            'kind': 'door',
+            'startMm': [0, 1000],
+            'endMm': [0, 1900],
+            'matchedExisting': true,
+            'startJambResidualMm': -10.0,
+            'endJambResidualMm': 10.0,
+            'widthDiffMm': -20.0,
+          },
+        ],
+        'report': {
+          'warnings': [
+            'wall 3 adopted existing host wall thickness (200 mm vs 120 mm)',
+          ],
+        },
+      }, roomName: 'Study');
+      expect(
+        withResiduals.apertureResidualsSummary,
+        'Matched door (jamb 10 mm, width -20 mm)',
+      );
+      expect(
+        withResiduals.primaryWarning,
+        contains('adopted existing host wall thickness'),
+      );
+      expect(withResiduals.sameResolvedPlacement(valid), isTrue);
+      expect(withResiduals.sameResolvedPlacement(refused), isFalse);
     });
   });
 
@@ -189,153 +228,331 @@ void main() {
       );
     });
 
-    testWidgets('imports, previews, rotates, snaps, places, and undoes rooms via UI', (
-      tester,
-    ) async {
-      await tester.binding.setSurfaceSize(const Size(1440, 960));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
+    testWidgets(
+      'imports, previews, rotates, snaps, places, and undoes rooms via UI',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(1440, 960));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
 
-      final livingBytes = _encodeFragment(
-        _rectFragment(
-          name: 'Living',
-          widthMm: 4000,
-          heightMm: 3500,
-          thicknessMm: 200,
-          openings: [
-            {
-              'kind': 'door',
-              'wallIndex': 1,
-              'nearJambMm': 1200.0,
-              'widthMm': 900.0,
-              'heightMm': 2050.0,
-              'sillMm': 0.0,
-            },
-          ],
-        ),
-      );
-      final bedroomBytes = _encodeFragment(
-        _rectFragment(
-          name: 'Bedroom',
-          widthMm: 3200,
-          heightMm: 3500,
-          thicknessMm: 120,
-          openings: [
-            {
-              'kind': 'door',
-              'wallIndex': 3,
-              'nearJambMm': 1400.0,
-              'widthMm': 900.0,
-              'heightMm': 2050.0,
-              'sillMm': 0.0,
-            },
-          ],
-        ),
-      );
-
-      final queue = <(String, Uint8List)>[
-        ('living.domo-room.json', livingBytes),
-        ('bedroom.domo-room.json', bedroomBytes),
-        ('bedroom2.domo-room.json', bedroomBytes),
-      ];
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: PlanPage(
-            bridgeLoader: () => FfiCore(bridge),
-            roomFragmentPicker: () async =>
-                queue.isEmpty ? null : queue.removeAt(0),
+        final livingBytes = _encodeFragment(
+          _rectFragment(
+            name: 'Living',
+            widthMm: 4000,
+            heightMm: 3500,
+            thicknessMm: 200,
+            openings: [
+              {
+                'kind': 'door',
+                'wallIndex': 1,
+                'nearJambMm': 1200.0,
+                'widthMm': 900.0,
+                'heightMm': 2050.0,
+                'sillMm': 0.0,
+              },
+            ],
           ),
-        ),
-      );
-      await tester.pumpAndSettle();
+        );
+        final bedroomBytes = _encodeFragment(
+          _rectFragment(
+            name: 'Bedroom',
+            widthMm: 3200,
+            heightMm: 3500,
+            thicknessMm: 120,
+            openings: [
+              {
+                'kind': 'door',
+                'wallIndex': 3,
+                'nearJambMm': 1400.0,
+                'widthMm': 900.0,
+                'heightMm': 2050.0,
+                'sillMm': 0.0,
+              },
+            ],
+          ),
+        );
 
-      // 1. Click "Import Room" -> enters interactive room-placement mode with HUD.
-      final importBtn = find.byKey(const ValueKey('tool-import-room'));
-      expect(importBtn, findsOneWidget);
-      await tester.tap(importBtn);
-      await tester.pumpAndSettle();
+        final queue = <(String, Uint8List)>[
+          ('living.domo-room.json', livingBytes),
+          ('bedroom.domo-room.json', bedroomBytes),
+          ('bedroom2.domo-room.json', bedroomBytes),
+        ];
 
-      expect(find.byKey(const ValueKey('room-placement-hud')), findsOneWidget);
-      expect(find.textContaining('Living'), findsWidgets);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: PlanPage(
+              bridgeLoader: () => FfiCore(bridge),
+              roomFragmentPicker: () async =>
+                  queue.isEmpty ? null : queue.removeAt(0),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
 
-      // 2. Rotate via HUD buttons and click canvas center to commit Living.
-      await tester.tap(find.byKey(const ValueKey('room-rotate-ccw')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('room-rotate-cw')));
-      await tester.pumpAndSettle();
+        // 1. Click "Import Room" -> enters interactive room-placement mode with HUD.
+        final importBtn = find.byKey(const ValueKey('tool-import-room'));
+        expect(importBtn, findsOneWidget);
+        await tester.tap(importBtn);
+        await tester.pumpAndSettle();
 
-      final canvas = find.byKey(const ValueKey('plan-input'));
-      final center = tester.getCenter(canvas);
-      await tester.tapAt(center);
-      await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('room-placement-hud')),
+          findsOneWidget,
+        );
+        expect(find.textContaining('Living'), findsWidgets);
 
-      // HUD closes after commit and status reports placed area.
-      expect(find.byKey(const ValueKey('room-placement-hud')), findsNothing);
-      expect(find.textContaining('Placed Living (14.00 m²)'), findsOneWidget);
+        // 2. Rotate via HUD buttons and click canvas center to commit Living.
+        await tester.tap(find.byKey(const ValueKey('room-rotate-ccw')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('room-rotate-cw')));
+        await tester.pumpAndSettle();
 
-      // Zoom out once so there is plenty of canvas space east of Living for dragging Bedroom.
-      await tester.tap(find.byTooltip('Zoom out'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byTooltip('Zoom out'));
-      await tester.pumpAndSettle();
+        final canvas = find.byKey(const ValueKey('plan-input'));
+        final center = tester.getCenter(canvas);
+        await tester.tapAt(center);
+        await tester.pumpAndSettle();
 
-      // 3. Import Bedroom, move mouse to the east side of Living -> snaps to door, then click!
-      await tester.tap(importBtn);
-      await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('room-placement-hud')), findsOneWidget);
+        // HUD closes after commit and status reports placed area.
+        expect(find.byKey(const ValueKey('room-placement-hud')), findsNothing);
+        expect(find.textContaining('Placed Living (14.00 m²)'), findsOneWidget);
 
-      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
-      await mouse.addPointer(location: center);
-      await tester.pump();
-      // Compute Bedroom's exact door-adjacent target in world mm using the active PlanPainter viewport.
-      final paintWidget = tester
-          .widgetList<CustomPaint>(find.byType(CustomPaint))
-          .firstWhere((cp) => cp.painter is PlanPainter);
-      final painter = paintWidget.painter! as PlanPainter;
-      final canvasRect = tester.getRect(canvas);
-      // Living's derived room centroid is right at Living's centre!
-      final livingCenterMm = painter.derived.rooms.first.labelAnchorMm!;
-      // Living half-width 2000 + east wall 200 + Bedroom half-width 1600 = +3800 mm east (+40 mm offset to prove magnetic snap!).
-      final bedroomTargetScreen =
-          canvasRect.topLeft +
-          painter.toScreen(livingCenterMm + const Offset(3840, 20));
-      expect(canvasRect.contains(bedroomTargetScreen), isTrue);
-      await mouse.moveTo(bedroomTargetScreen);
-      await tester.pumpAndSettle();
-      expect(
-        find.textContaining('Snapped to opening'),
-        findsOneWidget,
-        reason: 'Dragging Bedroom east of Living should snap door-to-door',
-      );
-      await tester.tapAt(bedroomTargetScreen);
-      await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('room-placement-hud')), findsNothing);
-      expect(
-        find.textContaining(
-          'Placed Bedroom (11.20 m² · 1 shared wall · 1 matched opening)',
-        ),
-        findsOneWidget,
-      );
+        // Zoom out once so there is plenty of canvas space east of Living for dragging Bedroom.
+        await tester.tap(find.byTooltip('Zoom out'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byTooltip('Zoom out'));
+        await tester.pumpAndSettle();
 
-      // 4. Undo Bedroom in ONE single step via Undo button -> restores 1 room!
-      await tester.tap(find.byTooltip('Undo'));
-      await tester.pumpAndSettle();
-      final afterUndoPainter = tester
-          .widgetList<CustomPaint>(find.byType(CustomPaint))
-          .firstWhere((cp) => cp.painter is PlanPainter)
-          .painter! as PlanPainter;
-      expect(afterUndoPainter.derived.rooms.length, 1);
+        // 3. Import Bedroom, move mouse to the east side of Living -> snaps to door, then click!
+        await tester.tap(importBtn);
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('room-placement-hud')),
+          findsOneWidget,
+        );
 
-      // 5. Import a 3rd room, toggle Snap OFF, and cancel cleanly via HUD Cancel.
-      await tester.tap(importBtn);
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('room-snap-toggle')));
-      await tester.pumpAndSettle();
-      expect(find.text('Snap: OFF'), findsOneWidget);
-      await tester.tap(find.byKey(const ValueKey('room-placement-cancel')));
-      await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('room-placement-hud')), findsNothing);
-      expect(find.textContaining('Cancelled room placement'), findsOneWidget);
-    });
+        final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+        await mouse.addPointer(location: center);
+        await tester.pump();
+        // Compute Bedroom's exact door-adjacent target in world mm using the active PlanPainter viewport.
+        final paintWidget = tester
+            .widgetList<CustomPaint>(find.byType(CustomPaint))
+            .firstWhere((cp) => cp.painter is PlanPainter);
+        final painter = paintWidget.painter! as PlanPainter;
+        final canvasRect = tester.getRect(canvas);
+        // Living's derived room centroid is right at Living's centre!
+        final livingCenterMm = painter.derived.rooms.first.labelAnchorMm!;
+        // Living half-width 2000 + east wall 200 + Bedroom half-width 1600 = +3800 mm east (+40 mm offset to prove magnetic snap!).
+        final bedroomTargetScreen =
+            canvasRect.topLeft +
+            painter.toScreen(livingCenterMm + const Offset(4000, 20));
+        expect(canvasRect.contains(bedroomTargetScreen), isTrue);
+        await mouse.moveTo(bedroomTargetScreen);
+        await tester.pumpAndSettle();
+        expect(
+          find.textContaining('Snapped to opening'),
+          findsOneWidget,
+          reason: 'Dragging Bedroom east of Living should snap door-to-door',
+        );
+        await tester.tapAt(bedroomTargetScreen);
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('room-placement-hud')), findsNothing);
+        expect(
+          find.textContaining(
+            'Placed Bedroom (11.20 m² · 1 shared wall · 1 matched opening)',
+          ),
+          findsOneWidget,
+        );
+
+        // 4. Undo Bedroom in ONE single step via Undo button -> restores 1 room!
+        await tester.tap(find.byTooltip('Undo'));
+        await tester.pumpAndSettle();
+        final afterUndoPainter =
+            tester
+                    .widgetList<CustomPaint>(find.byType(CustomPaint))
+                    .firstWhere((cp) => cp.painter is PlanPainter)
+                    .painter!
+                as PlanPainter;
+        expect(afterUndoPainter.derived.rooms.length, 1);
+
+        // 5. Import a 3rd room, toggle Snap OFF, and cancel cleanly via HUD Cancel.
+        await tester.tap(importBtn);
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('room-snap-toggle')));
+        await tester.pumpAndSettle();
+        expect(find.text('Snap: OFF'), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('room-placement-cancel')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('room-placement-hud')), findsNothing);
+        expect(find.textContaining('Cancelled room placement'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'supports live Shift override, right-click rotation, touch preview-before-confirm, residuals HUD, and stale picker guard',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(1440, 960));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final livingBytes = _encodeFragment(
+          _rectFragment(
+            name: 'Living',
+            widthMm: 4000,
+            heightMm: 3500,
+            thicknessMm: 200,
+            openings: [
+              {
+                'kind': 'door',
+                'wallIndex': 1,
+                'nearJambMm': 1200.0,
+                'widthMm': 900.0,
+                'heightMm': 2050.0,
+                'sillMm': 0.0,
+              },
+            ],
+          ),
+        );
+        // Bedroom has 880 mm door (20 mm narrower than Living's 900 mm door)
+        // and 120 mm walls (vs Living's 200 mm) so HUD displays both jamb/width
+        // residuals and host wall thickness adoption warning!
+        final bedroomBytes = _encodeFragment(
+          _rectFragment(
+            name: 'Bedroom',
+            widthMm: 3200,
+            heightMm: 3500,
+            thicknessMm: 120,
+            openings: [
+              {
+                'kind': 'door',
+                'wallIndex': 3,
+                'nearJambMm': 1410.0,
+                'widthMm': 880.0,
+                'heightMm': 2050.0,
+                'sillMm': 0.0,
+              },
+            ],
+          ),
+        );
+        final delayedPicker = Completer<(String, Uint8List)?>();
+        var pickCall = 0;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: PlanPage(
+              bridgeLoader: () => FfiCore(bridge),
+              roomFragmentPicker: () {
+                pickCall++;
+                if (pickCall == 1) {
+                  return Future.value(('living.domo-room.json', livingBytes));
+                }
+                if (pickCall == 2) {
+                  return Future.value(('bedroom.domo-room.json', bedroomBytes));
+                }
+                return delayedPicker.future;
+              },
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final importBtn = find.byKey(const ValueKey('tool-import-room'));
+        final canvas = find.byKey(const ValueKey('plan-input'));
+
+        // 1. Place Living using touch preview-before-confirm + HUD Place button!
+        await tester.tap(importBtn);
+        await tester.pumpAndSettle();
+        final canvasRect = tester.getRect(canvas);
+        final offsetPoint = canvasRect.center + const Offset(120, 40);
+        // First touch tap at a new point moves the ghost without blindly committing.
+        await tester.tapAt(offsetPoint);
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('room-placement-hud')),
+          findsOneWidget,
+          reason: 'First touch tap at a new position should preview before committing',
+        );
+        // Right-click rotates +90° (4x returns to 0°) without opening context menu.
+        final rClick = await tester.createGesture(
+          kind: PointerDeviceKind.mouse,
+          buttons: kSecondaryMouseButton,
+        );
+        for (var i = 0; i < 4; i++) {
+          await rClick.down(offsetPoint);
+          await rClick.up();
+          await tester.pump();
+        }
+        await rClick.removePointer();
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('room-placement-hud')),
+          findsOneWidget,
+        );
+
+        // Confirm via HUD Place button.
+        await tester.tap(find.byKey(const ValueKey('room-placement-confirm')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('room-placement-hud')), findsNothing);
+        expect(find.textContaining('Placed Living (14.00 m²)'), findsOneWidget);
+
+        // Zoom out twice so east of Living is visible.
+        await tester.tap(find.byTooltip('Zoom out'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byTooltip('Zoom out'));
+        await tester.pumpAndSettle();
+
+        // 2. Import Bedroom, hover near Living's door -> snaps to opening & shows
+        //    jamb/width residuals + thickness warning in HUD.
+        await tester.tap(importBtn);
+        await tester.pumpAndSettle();
+        final painter =
+            tester
+                    .widgetList<CustomPaint>(find.byType(CustomPaint))
+                    .firstWhere((cp) => cp.painter is PlanPainter)
+                    .painter!
+                as PlanPainter;
+        final livingCenterMm = painter.derived.rooms.first.labelAnchorMm!;
+        final bedroomTargetScreen =
+            canvasRect.topLeft +
+            painter.toScreen(livingCenterMm + const Offset(4000, 20));
+        final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+        await mouse.addPointer(location: canvasRect.center);
+        await mouse.moveTo(bedroomTargetScreen);
+        await tester.pumpAndSettle();
+        expect(find.textContaining('Snapped to opening'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('room-placement-details')),
+          findsOneWidget,
+        );
+        expect(find.textContaining('Matched door'), findsOneWidget);
+
+        // Hold Shift -> immediately switches ghost to Free placement; release Shift -> back to Snapped to opening!
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+        await tester.pumpAndSettle();
+        expect(find.textContaining('Free placement'), findsOneWidget);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+        await tester.pumpAndSettle();
+        expect(find.textContaining('Snapped to opening'), findsOneWidget);
+
+        // Cancel cleanly.
+        await tester.tap(find.byKey(const ValueKey('room-placement-cancel')));
+        await tester.pumpAndSettle();
+
+        // 3. Delayed picker that resolves after starting New Plan is ignored (generation guard).
+        await tester.tap(importBtn);
+        await tester.pump();
+        await tester.tap(find.byTooltip('New plan'));
+        await tester.pumpAndSettle();
+        // Confirm discarding unsaved changes so the plan is actually replaced.
+        final dontSaveBtn = find.text("Don't save");
+        expect(dontSaveBtn, findsOneWidget);
+        await tester.tap(dontSaveBtn);
+        await tester.pumpAndSettle();
+        delayedPicker.complete(('late.domo-room.json', livingBytes));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('room-placement-hud')),
+          findsNothing,
+          reason: 'Stale async picker must not enter room placement on a replaced plan',
+        );
+      },
+    );
   });
 }

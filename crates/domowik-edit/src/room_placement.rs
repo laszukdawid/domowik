@@ -633,10 +633,20 @@ pub fn place_room_operations(
         .level(request.level_id)
         .ok_or(RoomPlacementError::UnknownLevel(request.level_id))?;
     let level_id = level.id;
-    let fragment = &request.fragment;
-
-    // Project the existing level once for free-side detection and pre-existing room protection.
     let before_rooms = rooms::project_level(doc, level_id);
+    place_room_operations_precomputed(doc, level_id, &before_rooms, request)
+}
+
+fn place_room_operations_precomputed(
+    doc: &Document,
+    level_id: Uuid,
+    before_rooms: &rooms::LevelRooms,
+    request: &RoomPlacementRequest,
+) -> PlacementResult<RoomPlacementEdit> {
+    let level = doc
+        .level(level_id)
+        .ok_or(RoomPlacementError::UnknownLevel(level_id))?;
+    let fragment = &request.fragment;
 
     // 1. Resolve rigid 2D transform of the clear interior ring.
     let explicit_opening_pair = match &request.placement {
@@ -647,7 +657,7 @@ pub fn place_room_operations(
         } => Some((*fragment_opening_index, *host_opening_id)),
         _ => None,
     };
-    let clear_ring = resolve_transformed_ring(doc, level_id, &before_rooms, request)?;
+    let clear_ring = resolve_transformed_ring(doc, level_id, before_rooms, request)?;
     let n = clear_ring.len();
     for (i, p) in clear_ring.iter().enumerate() {
         if !p.x.is_finite() || !p.y.is_finite() || !p.is_within_bounds() {
@@ -2763,6 +2773,12 @@ pub struct GhostOpening {
     pub start_mm: [f64; 2],
     pub end_mm: [f64; 2],
     pub matched_existing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_jamb_residual_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_jamb_residual_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width_diff_mm: Option<f64>,
 }
 
 /// Read-only interactive preview response for editor ghost rendering and commit.
@@ -2796,10 +2812,10 @@ const MAX_SNAP_CANDIDATES_TRIED: usize = 4;
 pub fn preview_room_placement_interactive<F>(
     doc: &Document,
     request: &InteractiveRoomPreviewRequest,
-    validate_ops: F,
+    mut validate_ops: F,
 ) -> PlacementResult<RoomPreviewResponse>
 where
-    F: Fn(&[Operation]) -> Result<(), String>,
+    F: FnMut(&[Operation]) -> Result<(), String>,
 {
     validate_room_fragment(&request.fragment)?;
     let level = doc
@@ -2809,13 +2825,14 @@ where
     let fragment = &request.fragment;
     let before_rooms = rooms::project_level(doc, level_id);
 
-    let eval_candidate = |mode: &RoomPlacementMode| -> Result<RoomPlacementReport, String> {
+    let mut eval_candidate = |mode: &RoomPlacementMode| -> Result<RoomPlacementReport, String> {
         let req = RoomPlacementRequest {
             level_id,
             fragment: fragment.clone(),
             placement: mode.clone(),
         };
-        let planned = place_room_operations(doc, &req).map_err(|e| e.to_string())?;
+        let planned = place_room_operations_precomputed(doc, level_id, &before_rooms, &req)
+            .map_err(|e| e.to_string())?;
         validate_ops(&planned.operations)?;
         Ok(planned.report)
     };
@@ -2847,7 +2864,7 @@ where
         return match eval_candidate(mode) {
             Ok(report) => {
                 let ring: Vec<Point> = report.clear_ring_mm.iter().map(|&p| p.into()).collect();
-                let ghost_openings = build_ghost_openings(&ring, fragment, Some(&report));
+                let ghost_openings = build_ghost_openings(doc, &ring, fragment, Some(&report));
                 Ok(RoomPreviewResponse {
                     valid: true,
                     snapped_to,
@@ -2859,7 +2876,7 @@ where
                 })
             }
             Err(err) => {
-                let ghost_openings = build_ghost_openings(&fallback_ring, fragment, None);
+                let ghost_openings = build_ghost_openings(doc, &fallback_ring, fragment, None);
                 Ok(RoomPreviewResponse {
                     valid: false,
                     snapped_to,
@@ -2904,13 +2921,19 @@ where
         default_snap_radius_mm()
     };
 
+    // Preserve the closest rejected snap diagnostic so that if every snap AND the
+    // free fallback fail, the user sees the actionable snap residual instead of a
+    // generic free-pose error.
+    let mut best_rejected_snap_error: Option<String> = None;
+
     if request.snap {
         let mut existing_walls: Vec<&Wall> = doc.walls_on_level(level_id).collect();
         existing_walls.sort_by_key(|w| w.id);
         let cos_win = INTERACTIVE_SNAP_ANGLE_DEG.to_radians().cos();
         let n = free_ring.len();
 
-        // Priority 1: Opening-to-opening snap candidates.
+        // Priority 1: Opening-to-opening snap candidates (prefiltered for physical
+        // aperture compatibility before capping candidates tried).
         let mut opening_candidates: Vec<(f64, usize, Uuid, RoomPlacementMode)> = Vec::new();
         let mut level_openings: Vec<(&Opening, &Wall)> = doc
             .openings
@@ -2925,7 +2948,7 @@ where
         for (fop_idx, fop) in fragment.openings.iter().enumerate() {
             let p0 = free_ring[fop.wall_index];
             let p1 = free_ring[(fop.wall_index + 1) % n];
-            let Some((tx, ty, _)) = unit_vec(p0, p1) else {
+            let Some((tx, ty, f_len)) = unit_vec(p0, p1) else {
                 continue;
             };
             let fc_along = fop.near_jamb_mm + fop.width_mm * 0.5;
@@ -2946,6 +2969,9 @@ where
                 if resolve_free_host_side(hw, Some(side), &before_rooms).is_err() {
                     continue;
                 }
+                if !openings_physically_compatible_for_snap(fop, hop, hw, side) {
+                    continue;
+                }
                 let (face_nx, face_ny) = match side {
                     Side::Left => (-uy, ux),
                     Side::Right => (uy, -ux),
@@ -2956,18 +2982,33 @@ where
                     hw.start().y + uy * (hop.u * h_len) + face_ny * half_h,
                 );
                 let dist = f_center.distance_to(h_center);
-                if dist <= snap_radius {
-                    opening_candidates.push((
-                        dist,
-                        fop_idx,
-                        hop.id,
-                        RoomPlacementMode::AttachOpening {
-                            fragment_opening_index: fop_idx,
-                            host_opening_id: hop.id,
-                            host_side: Some(side),
-                        },
-                    ));
+                if dist > snap_radius {
+                    continue;
                 }
+                let dir = if dot > 0.0 { 1.0 } else { -1.0 };
+                let target_p0 = Point::new(
+                    h_center.x - dir * ux * fc_along,
+                    h_center.y - dir * uy * fc_along,
+                );
+                let target_p1 = Point::new(
+                    target_p0.x + dir * ux * f_len,
+                    target_p0.y + dir * uy * f_len,
+                );
+                let max_edge_pull = p0.distance_to(target_p0).max(p1.distance_to(target_p1));
+                if max_edge_pull > snap_radius * 1.5 {
+                    continue;
+                }
+                let score = dist + 0.15 * max_edge_pull;
+                opening_candidates.push((
+                    score,
+                    fop_idx,
+                    hop.id,
+                    RoomPlacementMode::AttachOpening {
+                        fragment_opening_index: fop_idx,
+                        host_opening_id: hop.id,
+                        host_side: Some(side),
+                    },
+                ));
             }
         }
         opening_candidates.sort_by(|a, b| {
@@ -2979,23 +3020,37 @@ where
             .into_iter()
             .take(MAX_SNAP_CANDIDATES_TRIED)
         {
-            if let Ok(report) = eval_candidate(&mode) {
-                let ring: Vec<Point> = report.clear_ring_mm.iter().map(|&p| p.into()).collect();
-                let ghost_openings = build_ghost_openings(&ring, fragment, Some(&report));
-                return Ok(RoomPreviewResponse {
-                    valid: true,
-                    snapped_to: RoomSnapKind::Opening,
-                    resolved_placement: mode,
-                    clear_ring_mm: report.clear_ring_mm.clone(),
-                    ghost_openings,
-                    report: Some(report),
-                    error: None,
-                });
+            match eval_candidate(&mode) {
+                Ok(report) => {
+                    let ring: Vec<Point> = report.clear_ring_mm.iter().map(|&p| p.into()).collect();
+                    let ghost_openings = build_ghost_openings(doc, &ring, fragment, Some(&report));
+                    return Ok(RoomPreviewResponse {
+                        valid: true,
+                        snapped_to: RoomSnapKind::Opening,
+                        resolved_placement: mode,
+                        clear_ring_mm: report.clear_ring_mm.clone(),
+                        ghost_openings,
+                        report: Some(report),
+                        error: None,
+                    });
+                }
+                Err(err) => {
+                    if best_rejected_snap_error.is_none() {
+                        best_rejected_snap_error = Some(err);
+                    }
+                }
             }
         }
 
-        // Priority 2: Wall-face snap candidates with optional flush-corner detent.
-        let mut wall_candidates: Vec<(f64, usize, Uuid, RoomPlacementMode)> = Vec::new();
+        // Priority 2: Wall-face snap candidates with physical corner detents and
+        // undetented slide fallback when a detent conflicts (e.g. near a jamb).
+        let mut wall_candidates: Vec<(
+            f64,
+            usize,
+            Uuid,
+            Option<RoomPlacementMode>,
+            RoomPlacementMode,
+        )> = Vec::new();
         for i in 0..n {
             let p0 = free_ring[i];
             let p1 = free_ring[(i + 1) % n];
@@ -3026,47 +3081,87 @@ where
                 if face_err > snap_radius {
                     continue;
                 }
-                let mut s_mid = (p_mid.x - hw.start().x) * ux + (p_mid.y - hw.start().y) * uy;
-                // Require edge projection to overlap (or nearly touch) the host wall span.
-                if s_mid + f_len * 0.5 < -snap_radius || s_mid - f_len * 0.5 > h_len + snap_radius {
-                    continue;
-                }
-                // Apply gentle flush-corner detent when near host clear corners or centre.
-                let start_perp_half =
-                    perpendicular_join_half_thickness(doc, hw, domowik_format::Role::Start);
-                let end_perp_half =
-                    perpendicular_join_half_thickness(doc, hw, domowik_format::Role::End);
-                let detents = [
-                    start_perp_half + f_len * 0.5,
-                    h_len - end_perp_half - f_len * 0.5,
-                    h_len * 0.5,
-                ];
-                if let Some((best_dist, best_s)) = detents
-                    .into_iter()
-                    .map(|target| ((s_mid - target).abs(), target))
-                    .min_by(|a, b| a.0.total_cmp(&b.0))
-                {
-                    if best_dist <= INTERACTIVE_CORNER_DETENT_MM {
-                        s_mid = best_s;
-                    }
-                }
-                // Clamp so the snapped edge always retains positive overlap with `hw`.
+                let raw_s_mid = (p_mid.x - hw.start().x) * ux + (p_mid.y - hw.start().y) * uy;
+                // Clamp so the snapped edge always retains positive overlap with `hw`,
+                // and cap sideways pull to `snap_radius`.
                 let min_s = -f_len * 0.5 + 50.0_f64.min(f_len * 0.25);
                 let max_s = h_len + f_len * 0.5 - 50.0_f64.min(f_len * 0.25);
-                s_mid = s_mid.clamp(min_s, max_s);
+                let base_s = raw_s_mid.clamp(min_s, max_s);
+                let along_pull = (base_s - raw_s_mid).abs();
+                if along_pull > snap_radius {
+                    continue;
+                }
 
-                wall_candidates.push((
-                    face_err,
-                    i,
-                    hw.id,
-                    RoomPlacementMode::AttachWall {
-                        fragment_wall_index: i,
-                        host_wall_id: hw.id,
-                        host_side: Some(side),
-                        align: WallAlign::Center,
-                        slide_mm: s_mid - h_len * 0.5,
-                    },
-                ));
+                // Cap corner/endpoint swing from combined translation and rotation.
+                let dir = if dot > 0.0 { 1.0 } else { -1.0 };
+                let half_h = hw.thickness_mm * 0.5;
+                let target_mid = Point::new(
+                    hw.start().x + ux * base_s + face_nx * half_h,
+                    hw.start().y + uy * base_s + face_ny * half_h,
+                );
+                let target_p0 = Point::new(
+                    target_mid.x - dir * ux * (f_len * 0.5),
+                    target_mid.y - dir * uy * (f_len * 0.5),
+                );
+                let target_p1 = Point::new(
+                    target_mid.x + dir * ux * (f_len * 0.5),
+                    target_mid.y + dir * uy * (f_len * 0.5),
+                );
+                let max_edge_pull = p0.distance_to(target_p0).max(p1.distance_to(target_p1));
+                if max_edge_pull > snap_radius * 1.5 {
+                    continue;
+                }
+
+                let raw_ov =
+                    (raw_s_mid + f_len * 0.5).min(h_len) - (raw_s_mid - f_len * 0.5).max(0.0);
+                let ov_ratio = (raw_ov.max(0.0) / f_len.min(h_len).max(1.0)).clamp(0.0, 1.0);
+                let angle_deg = dot.abs().clamp(0.0, 1.0).acos().to_degrees();
+                let pose_move = (face_err * face_err + along_pull * along_pull).sqrt();
+                let score =
+                    pose_move + 0.2 * max_edge_pull + angle_deg * 4.0 + (1.0 - ov_ratio) * 60.0;
+
+                // Compute physical flush-corner detents from actual joined walls extending
+                // onto `side` (0.0 at bare open ends).
+                let start_setback =
+                    corner_face_setback_mm(doc, hw, domowik_format::Role::Start, side);
+                let end_setback = corner_face_setback_mm(doc, hw, domowik_format::Role::End, side);
+                let detents = [
+                    start_setback + f_len * 0.5,
+                    h_len - end_setback - f_len * 0.5,
+                    h_len * 0.5,
+                ];
+                let detented_mode = detents
+                    .into_iter()
+                    .map(|target| ((base_s - target).abs(), target))
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .and_then(|(best_dist, best_s)| {
+                        let clamped = best_s.clamp(min_s, max_s);
+                        if best_dist <= INTERACTIVE_CORNER_DETENT_MM
+                            && (clamped - base_s).abs() > 1e-3
+                            && (clamped - raw_s_mid).abs()
+                                <= snap_radius + INTERACTIVE_CORNER_DETENT_MM
+                        {
+                            Some(RoomPlacementMode::AttachWall {
+                                fragment_wall_index: i,
+                                host_wall_id: hw.id,
+                                host_side: Some(side),
+                                align: WallAlign::Center,
+                                slide_mm: clamped - h_len * 0.5,
+                            })
+                        } else {
+                            None
+                        }
+                    });
+
+                let base_mode = RoomPlacementMode::AttachWall {
+                    fragment_wall_index: i,
+                    host_wall_id: hw.id,
+                    host_side: Some(side),
+                    align: WallAlign::Center,
+                    slide_mm: base_s - h_len * 0.5,
+                };
+
+                wall_candidates.push((score, i, hw.id, detented_mode, base_mode));
             }
         }
         wall_candidates.sort_by(|a, b| {
@@ -3074,19 +3169,52 @@ where
                 .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| a.2.cmp(&b.2))
         });
-        for (_, _, _, mode) in wall_candidates.into_iter().take(MAX_SNAP_CANDIDATES_TRIED) {
-            if let Ok(report) = eval_candidate(&mode) {
-                let ring: Vec<Point> = report.clear_ring_mm.iter().map(|&p| p.into()).collect();
-                let ghost_openings = build_ghost_openings(&ring, fragment, Some(&report));
-                return Ok(RoomPreviewResponse {
-                    valid: true,
-                    snapped_to: RoomSnapKind::Wall,
-                    resolved_placement: mode,
-                    clear_ring_mm: report.clear_ring_mm.clone(),
-                    ghost_openings,
-                    report: Some(report),
-                    error: None,
-                });
+        for (_, _, _, detented_mode, base_mode) in
+            wall_candidates.into_iter().take(MAX_SNAP_CANDIDATES_TRIED)
+        {
+            if let Some(d_mode) = detented_mode {
+                match eval_candidate(&d_mode) {
+                    Ok(report) => {
+                        let ring: Vec<Point> =
+                            report.clear_ring_mm.iter().map(|&p| p.into()).collect();
+                        let ghost_openings =
+                            build_ghost_openings(doc, &ring, fragment, Some(&report));
+                        return Ok(RoomPreviewResponse {
+                            valid: true,
+                            snapped_to: RoomSnapKind::Wall,
+                            resolved_placement: d_mode,
+                            clear_ring_mm: report.clear_ring_mm.clone(),
+                            ghost_openings,
+                            report: Some(report),
+                            error: None,
+                        });
+                    }
+                    Err(err) => {
+                        if best_rejected_snap_error.is_none() {
+                            best_rejected_snap_error = Some(err);
+                        }
+                    }
+                }
+            }
+            match eval_candidate(&base_mode) {
+                Ok(report) => {
+                    let ring: Vec<Point> = report.clear_ring_mm.iter().map(|&p| p.into()).collect();
+                    let ghost_openings = build_ghost_openings(doc, &ring, fragment, Some(&report));
+                    return Ok(RoomPreviewResponse {
+                        valid: true,
+                        snapped_to: RoomSnapKind::Wall,
+                        resolved_placement: base_mode,
+                        clear_ring_mm: report.clear_ring_mm.clone(),
+                        ghost_openings,
+                        report: Some(report),
+                        error: None,
+                    });
+                }
+                Err(err) => {
+                    if best_rejected_snap_error.is_none() {
+                        best_rejected_snap_error = Some(err);
+                    }
+                }
             }
         }
     }
@@ -3095,7 +3223,7 @@ where
     match eval_candidate(&free_mode) {
         Ok(report) => {
             let ring: Vec<Point> = report.clear_ring_mm.iter().map(|&p| p.into()).collect();
-            let ghost_openings = build_ghost_openings(&ring, fragment, Some(&report));
+            let ghost_openings = build_ghost_openings(doc, &ring, fragment, Some(&report));
             Ok(RoomPreviewResponse {
                 valid: true,
                 snapped_to: RoomSnapKind::None,
@@ -3107,7 +3235,7 @@ where
             })
         }
         Err(err) => {
-            let ghost_openings = build_ghost_openings(&free_ring, fragment, None);
+            let ghost_openings = build_ghost_openings(doc, &free_ring, fragment, None);
             Ok(RoomPreviewResponse {
                 valid: false,
                 snapped_to: RoomSnapKind::None,
@@ -3115,19 +3243,63 @@ where
                 clear_ring_mm: free_ring.into_iter().map(Into::into).collect(),
                 ghost_openings,
                 report: None,
-                error: Some(err),
+                error: Some(best_rejected_snap_error.unwrap_or(err)),
             })
         }
     }
 }
 
-fn perpendicular_join_half_thickness(
+/// Fast physical aperture prefilter for interactive opening snap candidates.
+/// Matches the admission rules of `check_same_physical_opening` when centers align,
+/// so incompatible openings cannot crowd out compatible candidates in the top-N cap.
+fn openings_physically_compatible_for_snap(
+    fop: &FragmentOpening,
+    hop: &Opening,
+    hw: &Wall,
+    incoming_side: Side,
+) -> bool {
+    if hop.kind != fop.kind {
+        return false;
+    }
+    if hop.depth_mm < hw.thickness_mm - 0.5 && hop.side != incoming_side {
+        return false;
+    }
+    let half_w_diff = (fop.width_mm - hop.width_mm).abs() * 0.5;
+    let max_w = fop.width_mm.max(hop.width_mm);
+    let min_w = fop.width_mm.min(hop.width_mm);
+    let jamb_tol = MAX_OPENING_JAMB_RESIDUAL_MM.min(0.25 * max_w);
+    let h_iou = if max_w > 0.0 { min_w / max_w } else { 0.0 };
+    if half_w_diff > jamb_tol || h_iou < MIN_OPENING_HORIZ_IOU {
+        return false;
+    }
+    let f_top = fop.sill_mm + fop.height_mm;
+    let h_top = hop.sill_mm + hop.height_mm;
+    let v_ov = f_top.min(h_top) - fop.sill_mm.max(hop.sill_mm);
+    let v_union = f_top.max(h_top) - fop.sill_mm.min(hop.sill_mm);
+    let v_iou = if v_union > 0.0 { v_ov / v_union } else { 0.0 };
+    let sill_diff = (fop.sill_mm - hop.sill_mm).abs();
+    let head_diff = (f_top - h_top).abs();
+    v_ov > 0.0
+        && sill_diff <= MAX_OPENING_VERT_RESIDUAL_MM
+        && head_diff <= MAX_OPENING_VERT_RESIDUAL_MM
+        && v_iou >= MIN_OPENING_VERT_IOU
+}
+
+/// Interior-face setback along `host` at `role` caused by joined walls extending
+/// onto `side` of `host`. Returns `0.0` at a bare open end or when joined walls
+/// only lie on the opposite side.
+fn corner_face_setback_mm(
     doc: &Document,
     host: &Wall,
     role: domowik_format::Role,
+    side: Side,
 ) -> f64 {
     let Some((ux, uy, _)) = unit_vec(host.start(), host.end()) else {
-        return host.thickness_mm * 0.5;
+        return 0.0;
+    };
+    let (face_nx, face_ny) = match side {
+        Side::Left => (-uy, ux),
+        Side::Right => (uy, -ux),
     };
     let member = domowik_format::JoinMember::new(host.id, role);
     let mut best = 0.0_f64;
@@ -3142,37 +3314,57 @@ fn perpendicular_join_half_thickness(
             let Some(ow) = doc.wall(other.wall_id) else {
                 continue;
             };
-            let Some((ox, oy, _)) = unit_vec(ow.start(), ow.end()) else {
+            let Some((ox_raw, oy_raw, _)) = unit_vec(ow.start(), ow.end()) else {
                 continue;
             };
-            // Perpendicular member: |dot| < 0.25.
-            if (ux * ox + uy * oy).abs() < 0.25 {
-                best = best.max(ow.thickness_mm * 0.5);
+            // Outgoing direction of `other` away from the join.
+            let (ox, oy) = match other.role {
+                domowik_format::Role::Start => (ox_raw, oy_raw),
+                domowik_format::Role::End => (-ox_raw, -oy_raw),
+            };
+            // Only walls extending onto the incoming room's `side` create an
+            // interior clear-face setback on this side of `host`.
+            if ox * face_nx + oy * face_ny <= 0.1 {
+                continue;
+            }
+            let sin_theta = (ux * oy - uy * ox).abs();
+            if sin_theta > 0.2 {
+                let setback = ((ow.thickness_mm * 0.5) / sin_theta).min(ow.thickness_mm * 2.0);
+                best = best.max(setback);
             }
         }
     }
-    if best > 0.0 {
-        best
-    } else {
-        host.thickness_mm * 0.5
-    }
+    best
 }
 
 fn build_ghost_openings(
+    doc: &Document,
     clear_ring: &[Point],
     fragment: &RoomFragment,
     report: Option<&RoomPlacementReport>,
 ) -> Vec<GhostOpening> {
     let n = clear_ring.len();
-    let matched: HashSet<usize> = report
+    let matched: HashMap<usize, (Uuid, f64, f64, f64)> = report
         .map(|r| {
             r.openings
                 .iter()
-                .filter_map(|o| match o {
+                .filter_map(|o| match *o {
                     OpeningResolution::MatchedExisting {
                         fragment_opening_index,
+                        existing_opening_id,
+                        start_jamb_residual_mm,
+                        end_jamb_residual_mm,
+                        width_diff_mm,
                         ..
-                    } => Some(*fragment_opening_index),
+                    } => Some((
+                        fragment_opening_index,
+                        (
+                            existing_opening_id,
+                            start_jamb_residual_mm,
+                            end_jamb_residual_mm,
+                            width_diff_mm,
+                        ),
+                    )),
                     OpeningResolution::Created { .. } => None,
                 })
                 .collect()
@@ -3190,6 +3382,36 @@ fn build_ghost_openings(
             let p0 = clear_ring[op.wall_index];
             let p1 = clear_ring[(op.wall_index + 1) % n];
             let (tx, ty, _) = unit_vec(p0, p1)?;
+
+            if let Some(&(existing_id, start_res, end_res, width_diff)) = matched.get(&idx) {
+                // Draw the admitted existing aperture's physical endpoints projected
+                // onto this clear face rather than the fragment's raw observation.
+                if let Some(ex) = doc.openings.iter().find(|o| o.id == existing_id) {
+                    if let Some(hw) = doc.wall(ex.host_wall_id) {
+                        if let Some((ux, uy, h_len)) = unit_vec(hw.start(), hw.end()) {
+                            let c = ex.u * h_len;
+                            let lo = c - ex.width_mm * 0.5;
+                            let hi = c + ex.width_mm * 0.5;
+                            let ex_p0 = Point::new(hw.start().x + ux * lo, hw.start().y + uy * lo);
+                            let ex_p1 = Point::new(hw.start().x + ux * hi, hw.start().y + uy * hi);
+                            let t0 = (ex_p0.x - p0.x) * tx + (ex_p0.y - p0.y) * ty;
+                            let t1 = (ex_p1.x - p0.x) * tx + (ex_p1.y - p0.y) * ty;
+                            let (s0, s1) = (t0.min(t1), t0.max(t1));
+                            return Some(GhostOpening {
+                                fragment_opening_index: idx,
+                                kind: ex.kind,
+                                start_mm: [p0.x + tx * s0, p0.y + ty * s0],
+                                end_mm: [p0.x + tx * s1, p0.y + ty * s1],
+                                matched_existing: true,
+                                start_jamb_residual_mm: Some(start_res),
+                                end_jamb_residual_mm: Some(end_res),
+                                width_diff_mm: Some(width_diff),
+                            });
+                        }
+                    }
+                }
+            }
+
             let s0 = op.near_jamb_mm;
             let s1 = op.near_jamb_mm + op.width_mm;
             Some(GhostOpening {
@@ -3197,7 +3419,10 @@ fn build_ghost_openings(
                 kind: op.kind,
                 start_mm: [p0.x + tx * s0, p0.y + ty * s0],
                 end_mm: [p0.x + tx * s1, p0.y + ty * s1],
-                matched_existing: matched.contains(&idx),
+                matched_existing: matched.contains_key(&idx),
+                start_jamb_residual_mm: matched.get(&idx).map(|m| m.1),
+                end_jamb_residual_mm: matched.get(&idx).map(|m| m.2),
+                width_diff_mm: matched.get(&idx).map(|m| m.3),
             })
         })
         .collect()

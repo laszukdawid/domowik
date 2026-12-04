@@ -95,6 +95,9 @@ class GhostOpeningSegment {
     required this.startMm,
     required this.endMm,
     required this.matchedExisting,
+    this.startJambResidualMm,
+    this.endJambResidualMm,
+    this.widthDiffMm,
   });
 
   final int fragmentOpeningIndex;
@@ -102,6 +105,9 @@ class GhostOpeningSegment {
   final Offset startMm;
   final Offset endMm;
   final bool matchedExisting;
+  final double? startJambResidualMm;
+  final double? endJambResidualMm;
+  final double? widthDiffMm;
 }
 
 /// Read-only preview returned by `domowik_plan_room_preview` (ABI 26).
@@ -174,6 +180,57 @@ class RoomPreviewState {
     return msg;
   }
 
+  String? get apertureResidualsSummary {
+    final parts = <String>[];
+    for (final op in ghostOpenings) {
+      if (!op.matchedExisting) continue;
+      final sr = op.startJambResidualMm ?? 0.0;
+      final er = op.endJambResidualMm ?? 0.0;
+      final wd = op.widthDiffMm ?? 0.0;
+      final maxJamb = sr.abs() > er.abs() ? sr.abs() : er.abs();
+      if (maxJamb >= 0.5 || wd.abs() >= 0.5) {
+        final label = op.kind == 'window' ? 'window' : 'door';
+        final bits = <String>[
+          if (maxJamb >= 0.5) 'jamb ${maxJamb.round()} mm',
+          if (wd.abs() >= 0.5) 'width ${wd > 0 ? '+' : ''}${wd.round()} mm',
+        ];
+        parts.add('Matched $label (${bits.join(', ')})');
+      }
+    }
+    return parts.isEmpty ? null : parts.join(' · ');
+  }
+
+  String? get primaryWarning => warnings.isEmpty ? null : warnings.first;
+
+  bool sameResolvedPlacement(RoomPreviewState? other) {
+    if (other == null) return false;
+    if (valid != other.valid || snappedTo != other.snappedTo) return false;
+    return _jsonValuesClose(resolvedPlacement, other.resolvedPlacement);
+  }
+
+  static bool _jsonValuesClose(Object? a, Object? b) {
+    if (identical(a, b)) return true;
+    if (a is num && b is num) {
+      return (a.toDouble() - b.toDouble()).abs() <= 0.5;
+    }
+    if (a is List && b is List) {
+      if (a.length != b.length) return false;
+      for (var i = 0; i < a.length; i++) {
+        if (!_jsonValuesClose(a[i], b[i])) return false;
+      }
+      return true;
+    }
+    if (a is Map && b is Map) {
+      if (a.length != b.length) return false;
+      for (final entry in a.entries) {
+        if (!b.containsKey(entry.key)) return false;
+        if (!_jsonValuesClose(entry.value, b[entry.key])) return false;
+      }
+      return true;
+    }
+    return a == b;
+  }
+
   String get commitStatusSummary {
     final area = enclosedAreaM2 != null
         ? '${enclosedAreaM2!.toStringAsFixed(2)} m²'
@@ -219,6 +276,10 @@ class RoomPreviewState {
             startMm: start,
             endMm: end,
             matchedExisting: item['matchedExisting'] == true,
+            startJambResidualMm: (item['startJambResidualMm'] as num?)
+                ?.toDouble(),
+            endJambResidualMm: (item['endJambResidualMm'] as num?)?.toDouble(),
+            widthDiffMm: (item['widthDiffMm'] as num?)?.toDouble(),
           ),
         );
       }

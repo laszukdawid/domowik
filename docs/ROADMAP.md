@@ -48,6 +48,11 @@ later phase does not imply that earlier exit criteria are complete.
   The browser can discover 100 original generic models from a separate
   configurable public HTTPS catalog when Furniture opens; only chosen models
   are downloaded and embedded. Catalog content adds nothing to the initial app bundle.
+  The editor and CLI also support importing portable `.domo-room.json`
+  (`RoomFragment` v1) single-room footprints into an existing floor with
+  Rust-authoritative door-to-door and wall-face snapping, live read-only ghost
+  preview, rotation/free-override controls, and atomic single-undo placement
+  that reuses matched shared partition walls and openings.
 - **OpenUSD:** self-contained `.usda`, `.usdc` and `.usdz` furniture models
   import like GLB, keeping their declared units, materials and packaged
   textures. The CLI (`export-usdz`) and the editor's save menu export every

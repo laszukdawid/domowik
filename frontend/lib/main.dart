@@ -343,8 +343,16 @@ class _PlanPageState extends State<PlanPage>
   double _roomRotationDeg = 0.0;
   bool _roomSnap = true;
   Offset? _roomCursorMm;
+  Offset? _roomHoverScreen;
   Offset? _roomPendingHoverMm;
   bool _roomPreviewScheduled = false;
+  int _roomPlacementGen = 0;
+
+  double get _roomSnapRadiusMm {
+    final zoom = _view.zoom;
+    if (!zoom.isFinite || zoom <= 0) return 450.0;
+    return (32.0 / zoom).clamp(150.0, 900.0);
+  }
 
   List<Wall> _walls = const [];
   List<AssetFootprint> _assetInstances = const [];
@@ -1168,6 +1176,14 @@ class _PlanPageState extends State<PlanPage>
           _pointerPosition != null) {
         _updateAssetRotation(_view.toPlan(_pointerPosition!));
       }
+      if (shiftChanged && _placing == 'room' && _roomFragment != null) {
+        final at = _roomHoverScreen != null
+            ? _view.toPlan(_roomHoverScreen!)
+            : (_hoverPlanMm ?? _roomCursorMm);
+        if (at != null && _finite(at)) {
+          _updateRoomPreview(at);
+        }
+      }
       if (controlChanged && _placing == 'staircase') {
         final pointer = _mode == _DragMode.staircase && _dragClassified
             ? _pointerPosition
@@ -1195,6 +1211,10 @@ class _PlanPageState extends State<PlanPage>
       final typing =
           focus?.widget is EditableText ||
           focus?.findAncestorWidgetOfExactType<EditableText>() != null;
+      if (!typing && _placing == 'room' && _roomFragment != null) {
+        _rotateRoomPreview(keyboard.isShiftPressed ? -90 : 90);
+        return true;
+      }
       final asset = _activeAssets.where((a) => a.id == _selected).firstOrNull;
       if (!typing && asset != null) {
         _rotateAsset(asset, show3d: false);
@@ -1604,6 +1624,7 @@ class _PlanPageState extends State<PlanPage>
       if (!imported || !mounted || _handle != handle) return;
     }
     setState(() {
+      _clearRoomPlacement();
       _assetChoice = selected;
       _placing = 'asset';
       _wallChainTool = false;
@@ -1710,10 +1731,12 @@ class _PlanPageState extends State<PlanPage>
   }
 
   void _clearRoomPlacement() {
+    _roomPlacementGen++;
     _roomFragment = null;
     _roomPreview = null;
     _roomRotationDeg = 0.0;
     _roomCursorMm = null;
+    _roomHoverScreen = null;
     _roomPendingHoverMm = null;
     _roomPreviewScheduled = false;
     if (_placing == 'room') _placing = null;
@@ -1722,22 +1745,38 @@ class _PlanPageState extends State<PlanPage>
   Future<void> _importRoomFragment() async {
     if (!_acceptAssetPose()) return;
     final core = _bridge;
-    if (core == null || _levelId == null) return;
+    final handle = _handle;
+    final levelId = _levelId;
+    if (core == null || levelId == null) return;
+    final gen = ++_roomPlacementGen;
     final picker = widget.roomFragmentPicker ?? pickRoomFragmentFile;
     try {
       final picked = await picker();
-      if (!mounted || picked == null) return;
+      if (!mounted ||
+          picked == null ||
+          gen != _roomPlacementGen ||
+          _handle != handle ||
+          _levelId != levelId) {
+        return;
+      }
       final (fileName, bytes) = picked;
       final fragment = RoomFragmentSource.parseBytes(fileName, bytes);
       _beginRoomPlacement(fragment);
     } on FormatException catch (e) {
-      if (mounted) {
+      if (mounted &&
+          gen == _roomPlacementGen &&
+          _handle == handle &&
+          _levelId == levelId) {
         setState(
-          () => _setStatus('Invalid room fragment: ${e.message}', isError: true),
+          () =>
+              _setStatus('Invalid room fragment: ${e.message}', isError: true),
         );
       }
     } catch (e) {
-      if (mounted) {
+      if (mounted &&
+          gen == _roomPlacementGen &&
+          _handle == handle &&
+          _levelId == levelId) {
         setState(
           () => _setStatus('Could not import room fragment: $e', isError: true),
         );
@@ -1753,24 +1792,31 @@ class _PlanPageState extends State<PlanPage>
     final initialCursor =
         _hoverPlanMm ??
         (_contentBounds != null ? _contentBounds!.center : Offset.zero);
+    final effectiveSnap =
+        _roomSnap && !HardwareKeyboard.instance.isShiftPressed;
     final preview = _evaluateRoomPreview(
       fragment,
       initialCursor,
       rotationDeg: 0.0,
-      snap: _roomSnap,
+      snap: effectiveSnap,
     );
     if (preview == null) return;
     setState(() {
+      _roomPlacementGen++;
+      if (_viewMode == '3d') {
+        _viewMode = '2d';
+      }
       _wallChainTool = false;
       _chain.clear();
       _placing = 'room';
       _roomFragment = fragment;
       _roomRotationDeg = 0.0;
       _roomCursorMm = initialCursor;
+      _roomPendingHoverMm = null;
       _roomPreview = preview;
       _hoverCursor = SystemMouseCursors.basic;
       _setStatus(
-        'Move to position ${fragment.name}, press R to rotate, click to place',
+        'Move to position ${fragment.name}, press R or right-click to rotate, click to place',
         isError: false,
       );
     });
@@ -1795,6 +1841,7 @@ class _PlanPageState extends State<PlanPage>
         'rotationDeg': rotationDeg,
         'anchor': 'bboxCenter',
         'snap': snap,
+        'snapRadiusMm': _roomSnapRadiusMm,
       }),
     );
     if (!reply.succeeded || reply.text == null) {
@@ -1806,13 +1853,23 @@ class _PlanPageState extends State<PlanPage>
     return RoomPreviewState.fromJson(decoded, roomName: fragment.name);
   }
 
-  void _scheduleRoomPreview(Offset at) {
+  void _scheduleRoomPreview(Offset at, {Offset? screen}) {
+    if (screen != null) _roomHoverScreen = screen;
     _roomPendingHoverMm = at;
     if (_roomPreviewScheduled) return;
     _roomPreviewScheduled = true;
+    final gen = _roomPlacementGen;
+    final handle = _handle;
+    final levelId = _levelId;
     SchedulerBinding.instance.addPostFrameCallback((_) {
       _roomPreviewScheduled = false;
-      if (!mounted || _placing != 'room') return;
+      if (!mounted ||
+          _placing != 'room' ||
+          gen != _roomPlacementGen ||
+          _handle != handle ||
+          _levelId != levelId) {
+        return;
+      }
       final target = _roomPendingHoverMm;
       if (target != null) _updateRoomPreview(target);
     });
@@ -1830,7 +1887,13 @@ class _PlanPageState extends State<PlanPage>
       rotationDeg: _roomRotationDeg,
       snap: effectiveSnap,
     );
-    if (next == null || !mounted) return;
+    if (next == null) {
+      if (mounted && _roomPreview != null) {
+        setState(() => _roomPreview = null);
+      }
+      return;
+    }
+    if (!mounted) return;
     setState(() {
       _roomCursorMm = at;
       _roomPreview = next;
@@ -1840,36 +1903,19 @@ class _PlanPageState extends State<PlanPage>
   void _rotateRoomPreview(double deltaDeg) {
     if (_placing != 'room' || _roomFragment == null) return;
     _roomRotationDeg = normalizeRoomRotationDeg(_roomRotationDeg + deltaDeg);
-    final at = _hoverPlanMm ?? _roomCursorMm ?? Offset.zero;
+    final at = _roomHoverScreen != null
+        ? _view.toPlan(_roomHoverScreen!)
+        : (_hoverPlanMm ?? _roomCursorMm ?? Offset.zero);
     _updateRoomPreview(at);
   }
 
-  bool _placeRoomAt(Offset at) {
-    if (_placing != 'room') return false;
-    final fragment = _roomFragment;
+  void _commitRoomPreview(
+    RoomFragmentSource fragment,
+    RoomPreviewState preview,
+  ) {
     final core = _bridge;
     final levelId = _levelId;
-    if (fragment == null || core == null || levelId == null) return true;
-    final effectiveSnap =
-        _roomSnap && !HardwareKeyboard.instance.isShiftPressed;
-    final preview =
-        _evaluateRoomPreview(
-          fragment,
-          at,
-          rotationDeg: _roomRotationDeg,
-          snap: effectiveSnap,
-        ) ??
-        _roomPreview;
-    if (preview == null) return true;
-    if (!preview.valid) {
-      setState(() {
-        _roomCursorMm = at;
-        _roomPreview = preview;
-        _setStatus('Cannot place ${fragment.name}: ${preview.shortError}', isError: true);
-      });
-      return true;
-    }
-
+    if (core == null || levelId == null || !preview.valid) return;
     final existingRoomIds = _derived.roomRecords.map((r) => r.id).toSet();
     final reply = core.edit(
       _handle,
@@ -1888,20 +1934,71 @@ class _PlanPageState extends State<PlanPage>
         _roomPreview = preview;
         _setStatus('Room placement refused: $err', isError: true);
       });
-      return true;
+      return;
     }
+    _clearRoomPlacement();
     _refresh();
     final newRecordId = _derived.roomRecords
         .where((r) => !existingRoomIds.contains(r.id))
         .firstOrNull
         ?.id;
     setState(() {
-      _clearRoomPlacement();
       if (newRecordId != null) {
         _selection.selectForDrag(newRecordId);
       }
       _setStatus(preview.commitStatusSummary, isError: false);
     });
+  }
+
+  bool _placeRoomAt(
+    Offset at, {
+    PointerDeviceKind kind = PointerDeviceKind.mouse,
+  }) {
+    if (_placing != 'room') return false;
+    final fragment = _roomFragment;
+    final core = _bridge;
+    final levelId = _levelId;
+    if (fragment == null || core == null || levelId == null) return true;
+    _roomPendingHoverMm = null;
+    final effectiveSnap =
+        _roomSnap && !HardwareKeyboard.instance.isShiftPressed;
+    final preview = _evaluateRoomPreview(
+      fragment,
+      at,
+      rotationDeg: _roomRotationDeg,
+      snap: effectiveSnap,
+    );
+    // Fail closed if preview evaluation fails; never commit a stale cached pose.
+    if (preview == null) return true;
+    if (!preview.valid) {
+      setState(() {
+        _roomCursorMm = at;
+        _roomPreview = preview;
+        _setStatus(
+          'Cannot place ${fragment.name}: ${preview.shortError}',
+          isError: true,
+        );
+      });
+      return true;
+    }
+    // Click-vs-ghost parity & touch preview-before-confirm: if this click/tap
+    // resolves to a different placement than the ghost currently shown to the
+    // user, update the ghost first instead of blindly committing an unseen pose.
+    if (!preview.sameResolvedPlacement(_roomPreview)) {
+      setState(() {
+        _roomCursorMm = at;
+        _roomPreview = preview;
+        _setStatus(
+          kind == PointerDeviceKind.touch
+              ? 'Previewing ${fragment.name} — tap again or press Place to confirm'
+              : 'Preview updated — click again or press Place to confirm',
+          isError: false,
+        );
+      });
+      return true;
+    }
+
+    _commitRoomPreview(fragment, preview);
     return true;
   }
 
@@ -1913,7 +2010,7 @@ class _PlanPageState extends State<PlanPage>
       key: const ValueKey('tool-import-room'),
       avatar: const Icon(Icons.add_home_work_outlined, size: 18),
       label: const Text('Room'),
-      tooltip: 'Import a .domo-room.json fragment and snap it into this floor',
+      tooltip: 'Import Room… (.domo-room.json)',
       selected: _placing == 'room',
       showCheckmark: false,
       onSelected: enabled ? (_) => _importRoomFragment() : null,
@@ -1935,6 +2032,11 @@ class _PlanPageState extends State<PlanPage>
         : valid
         ? '${fragment.name}${preview.enclosedAreaM2 != null ? ' · ${preview.enclosedAreaM2!.toStringAsFixed(2)} m²' : ''} · ${preview.snapLabel}'
         : '${fragment.name} · ${preview.shortError}';
+    final detailParts = <String>[
+      if (valid && preview?.apertureResidualsSummary != null)
+        preview!.apertureResidualsSummary!,
+      if (valid && preview?.primaryWarning != null) preview!.primaryWarning!,
+    ];
     return Positioned(
       top: 12,
       left: 16,
@@ -1948,84 +2050,116 @@ class _PlanPageState extends State<PlanPage>
           color: Theme.of(context).colorScheme.surface.withValues(alpha: 0.96),
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-            child: Wrap(
-              spacing: 6,
-              runSpacing: 4,
-              crossAxisAlignment: WrapCrossAlignment.center,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
               children: [
-                Container(
-                  width: 10,
-                  height: 10,
-                  decoration: BoxDecoration(
-                    color: badgeColor,
-                    shape: BoxShape.circle,
-                  ),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Container(
+                      width: 10,
+                      height: 10,
+                      decoration: BoxDecoration(
+                        color: badgeColor,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 340),
+                      child: Text(
+                        badgeText,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.labelMedium
+                            ?.copyWith(
+                              color: badgeColor,
+                              fontWeight: FontWeight.w600,
+                            ),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    TextButton.icon(
+                      key: const ValueKey('room-rotate-ccw'),
+                      onPressed: () => _rotateRoomPreview(90),
+                      style: TextButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                      ),
+                      icon: const Icon(Icons.rotate_left, size: 16),
+                      label: const Text('90°'),
+                    ),
+                    TextButton.icon(
+                      key: const ValueKey('room-rotate-cw'),
+                      onPressed: () => _rotateRoomPreview(-90),
+                      style: TextButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                      ),
+                      icon: const Icon(Icons.rotate_right, size: 16),
+                      label: const Text('90°'),
+                    ),
+                    TextButton(
+                      key: const ValueKey('room-rotate-fine'),
+                      onPressed: () => _rotateRoomPreview(15),
+                      style: TextButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                      ),
+                      child: const Text('+15°'),
+                    ),
+                    FilterChip(
+                      key: const ValueKey('room-snap-toggle'),
+                      label: Text(_roomSnap ? 'Snap: ON' : 'Snap: OFF'),
+                      selected: _roomSnap,
+                      visualDensity: VisualDensity.compact,
+                      onSelected: (v) {
+                        setState(() => _roomSnap = v);
+                        final at = _roomHoverScreen != null
+                            ? _view.toPlan(_roomHoverScreen!)
+                            : (_hoverPlanMm ?? _roomCursorMm);
+                        if (at != null && _finite(at)) _updateRoomPreview(at);
+                      },
+                    ),
+                    FilledButton(
+                      key: const ValueKey('room-placement-confirm'),
+                      onPressed: valid && preview != null
+                          ? () => _commitRoomPreview(fragment, preview)
+                          : null,
+                      style: FilledButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                      ),
+                      child: const Text('Place'),
+                    ),
+                    TextButton(
+                      key: const ValueKey('room-placement-cancel'),
+                      onPressed: () => setState(() {
+                        _clearRoomPlacement();
+                        _setStatus('Cancelled room placement', isError: false);
+                      }),
+                      style: TextButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                      ),
+                      child: const Text('Cancel'),
+                    ),
+                  ],
                 ),
-                ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 340),
-                  child: Text(
-                    badgeText,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                      color: badgeColor,
-                      fontWeight: FontWeight.w600,
+                if (detailParts.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 3),
+                    child: Text(
+                      detailParts.join(' · '),
+                      key: const ValueKey('room-placement-details'),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      ),
                     ),
                   ),
-                ),
-                const SizedBox(width: 4),
-                TextButton.icon(
-                  key: const ValueKey('room-rotate-ccw'),
-                  onPressed: () => _rotateRoomPreview(90),
-                  style: TextButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
-                    padding: const EdgeInsets.symmetric(horizontal: 8),
-                  ),
-                  icon: const Icon(Icons.rotate_left, size: 16),
-                  label: const Text('90°'),
-                ),
-                TextButton.icon(
-                  key: const ValueKey('room-rotate-cw'),
-                  onPressed: () => _rotateRoomPreview(-90),
-                  style: TextButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
-                    padding: const EdgeInsets.symmetric(horizontal: 8),
-                  ),
-                  icon: const Icon(Icons.rotate_right, size: 16),
-                  label: const Text('90°'),
-                ),
-                TextButton(
-                  key: const ValueKey('room-rotate-fine'),
-                  onPressed: () => _rotateRoomPreview(15),
-                  style: TextButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
-                    padding: const EdgeInsets.symmetric(horizontal: 8),
-                  ),
-                  child: const Text('+15°'),
-                ),
-                FilterChip(
-                  key: const ValueKey('room-snap-toggle'),
-                  label: Text(_roomSnap ? 'Snap: ON' : 'Snap: OFF'),
-                  selected: _roomSnap,
-                  visualDensity: VisualDensity.compact,
-                  onSelected: (v) {
-                    setState(() => _roomSnap = v);
-                    final at = _hoverPlanMm ?? _roomCursorMm;
-                    if (at != null) _updateRoomPreview(at);
-                  },
-                ),
-                TextButton(
-                  key: const ValueKey('room-placement-cancel'),
-                  onPressed: () => setState(() {
-                    _clearRoomPlacement();
-                    _setStatus('Cancelled room placement', isError: false);
-                  }),
-                  style: TextButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
-                    padding: const EdgeInsets.symmetric(horizontal: 8),
-                  ),
-                  child: const Text('Cancel'),
-                ),
               ],
             ),
           ),
@@ -3185,6 +3319,27 @@ class _PlanPageState extends State<PlanPage>
       _hoverCursor = SystemMouseCursors.basic;
     }
     _hoverOnOpeningHost = _openingHostUnder(_hoverPlanMm);
+    if (_placing == 'room' && _roomFragment != null && _levelId != null) {
+      final at = _roomHoverScreen != null
+          ? _view.toPlan(_roomHoverScreen!)
+          : (_hoverPlanMm ?? _roomCursorMm);
+      if (at != null && _finite(at)) {
+        final effectiveSnap =
+            _roomSnap && !HardwareKeyboard.instance.isShiftPressed;
+        final updated = _evaluateRoomPreview(
+          _roomFragment!,
+          at,
+          rotationDeg: _roomRotationDeg,
+          snap: effectiveSnap,
+        );
+        if (mounted) {
+          setState(() {
+            _roomCursorMm = at;
+            _roomPreview = updated;
+          });
+        }
+      }
+    }
     _loadModelPreviews();
     _outstandingBuffers = bridge.outstandingBuffers();
   }
@@ -5667,6 +5822,14 @@ class _PlanPageState extends State<PlanPage>
         }
       });
     }
+    if (_placing == 'room' && _roomFragment != null && _activePointer == null) {
+      final screen = _roomHoverScreen;
+      final at = screen != null ? view.toPlan(screen) : _roomCursorMm;
+      if (at != null && _finite(at)) {
+        _hoverPlanMm = at;
+        _scheduleRoomPreview(at, screen: screen);
+      }
+    }
   }
 
   void _toggleSnap(String kind) {
@@ -6011,6 +6174,11 @@ class _PlanPageState extends State<PlanPage>
                 _finishChain();
                 return;
               }
+              if (_placing == 'room' &&
+                  event.buttons == kSecondaryMouseButton) {
+                _rotateRoomPreview(90);
+                return;
+              }
               if (event.buttons == kSecondaryMouseButton) {
                 _assetContextMenu(event);
                 return;
@@ -6137,7 +6305,7 @@ class _PlanPageState extends State<PlanPage>
                 if (!_finite(at)) return;
                 _hoverPlanMm = at;
                 if (_placing == 'room') {
-                  _scheduleRoomPreview(at);
+                  _scheduleRoomPreview(at, screen: event.localPosition);
                   return;
                 }
                 if (_placing == 'door' || _placing == 'window') {
@@ -7178,7 +7346,7 @@ class _PlanPageState extends State<PlanPage>
       final at = to ?? from;
       if (before != null) _selection.restoreSelection(before);
       if (at != null &&
-          !_placeRoomAt(at) &&
+          !_placeRoomAt(at, kind: _pointerKind) &&
           !_placeAssetAt(at) &&
           !_placeOpeningAt(at))
         _selectAt(at, logicalPosition);

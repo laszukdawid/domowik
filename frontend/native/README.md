@@ -126,10 +126,18 @@ no persistence fields, symbols or ownership/threading rules change.
 
 ABI 26 adds read-only `domowik_plan_room_preview` and atomic `placeRoom` in
 `domowik_plan_edit`. Preview evaluates a portable `RoomFragment` v1 (explicit
-placement or interactive `cursorMm`/`rotationDeg`/`snap`) against a cloned
-scratch session so ghost preview and commit agree bit-for-bit without mutating
-the document or undo history. Ownership, errors, threading and hosts are
-unchanged.
+placement or interactive `cursorMm`/`rotationDeg`/`snap`, `snapRadiusMm`
+clamped to `[50, 2000]` defaulting to `450`, request body capped at
+`MAX_FRAGMENT_JSON_BYTES + 65536` bytes) through the same editability gate
+(including read-only degraded plan refusal) and journaled commit validation as
+`placeRoom` so ghost preview and commit agree bit-for-bit without mutating the
+document, revision, dirty state, or undo/redo history. Valid poses and placement
+refusals both return `OK` (`valid: true` or `valid: false` with `error`);
+malformed JSON, oversized requests, invalid fragments, unknown levels, or
+non-finite poses return transport errors (`MALFORMED_REQUEST` / `REJECTED`) and
+leave `out` untouched. Native panics surface via guarded status transport while
+WASI traps per [ADR 0012](../../docs/decisions/0012-browser-editor.md).
+Ownership, errors, threading and hosts are unchanged.
 
 The plan-local model library embeds placed content by digest. Model decoding,
 texturing and preview limits are described in [Compatibility](../../docs/COMPATIBILITY.md).

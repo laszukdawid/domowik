@@ -13,8 +13,8 @@ void main() {
     core = await WebCore.instantiate(await fetchBytes('domowik_bridge.wasm'));
   });
 
-  test('the browser core is the ABI 25 bridge and round-trips a plan', () {
-    expect(core.abiVersion(), 25);
+  test('the browser core is the ABI 26 bridge and round-trips a plan', () {
+    expect(core.abiVersion(), 26);
     final plan = core.createDefault();
     expect(plan.code, ok);
     final snapshot = jsonDecode(core.snapshot(plan.handle).text!) as Map;
@@ -168,6 +168,129 @@ void main() {
     expect(core.redo(plan.handle).code, ok);
     expect(snapshot(), after);
     expect(core.close(plan.handle), ok);
+    expect(core.outstandingBuffers(), 0);
+    expect(core.openPlans(), 0);
+  });
+
+  test('ABI 26 roomPreview snaps to door and placeRoom commits in one undoable batch', () {
+    final plan = core.createDefault();
+    expect(plan.code, ok);
+    try {
+      Map snapshot() => jsonDecode(core.snapshot(plan.handle).text!) as Map;
+      final level = (snapshot()['levels'] as List).single['id'] as String;
+      final living = {
+        'schemaVersion': 1,
+        'name': 'Living',
+        'verticesMm': [
+          [0.0, 0.0],
+          [4000.0, 0.0],
+          [4000.0, 3500.0],
+          [0.0, 3500.0],
+        ],
+        'walls': [
+          {'thicknessMm': 200.0},
+          {'thicknessMm': 200.0},
+          {'thicknessMm': 200.0},
+          {'thicknessMm': 200.0},
+        ],
+        'openings': [
+          {
+            'kind': 'door',
+            'wallIndex': 1,
+            'nearJambMm': 1200.0,
+            'widthMm': 900.0,
+            'heightMm': 2050.0,
+            'sillMm': 0.0,
+          },
+        ],
+      };
+      final preview1 = core.roomPreview(
+        plan.handle,
+        jsonEncode({
+          'levelId': level,
+          'fragment': living,
+          'cursorMm': [2000.0, 1750.0],
+          'rotationDeg': 0.0,
+          'snap': true,
+        }),
+      );
+      expect(preview1.code, ok, reason: core.lastError(plan.handle));
+      final p1 = jsonDecode(preview1.text!) as Map<String, Object?>;
+      expect(p1['valid'], isTrue);
+      expect(p1['snappedTo'], 'none');
+
+      final commit1 = core.edit(
+        plan.handle,
+        jsonEncode({
+          'kind': 'placeRoom',
+          'request': {
+            'levelId': level,
+            'fragment': living,
+            'placement': p1['resolvedPlacement'],
+          },
+        }),
+      );
+      expect(commit1.code, ok, reason: core.lastError(plan.handle));
+      final afterLiving = snapshot();
+
+      final bedroom = {
+        'schemaVersion': 1,
+        'name': 'Bedroom',
+        'verticesMm': [
+          [0.0, 0.0],
+          [3200.0, 0.0],
+          [3200.0, 3500.0],
+          [0.0, 3500.0],
+        ],
+        'walls': [
+          {'thicknessMm': 120.0},
+          {'thicknessMm': 120.0},
+          {'thicknessMm': 120.0},
+          {'thicknessMm': 120.0},
+        ],
+        'openings': [
+          {
+            'kind': 'door',
+            'wallIndex': 3,
+            'nearJambMm': 1400.0,
+            'widthMm': 900.0,
+            'heightMm': 2050.0,
+            'sillMm': 0.0,
+          },
+        ],
+      };
+      final preview2 = core.roomPreview(
+        plan.handle,
+        jsonEncode({
+          'levelId': level,
+          'fragment': bedroom,
+          'cursorMm': [5880.0, 1790.0],
+          'rotationDeg': 0.0,
+          'snap': true,
+        }),
+      );
+      expect(preview2.code, ok, reason: core.lastError(plan.handle));
+      final p2 = jsonDecode(preview2.text!) as Map<String, Object?>;
+      expect(p2['valid'], isTrue);
+      expect(p2['snappedTo'], 'opening');
+
+      final commit2 = core.edit(
+        plan.handle,
+        jsonEncode({
+          'kind': 'placeRoom',
+          'request': {
+            'levelId': level,
+            'fragment': bedroom,
+            'placement': p2['resolvedPlacement'],
+          },
+        }),
+      );
+      expect(commit2.code, ok, reason: core.lastError(plan.handle));
+      expect(core.undo(plan.handle).code, ok);
+      expect(snapshot(), afterLiving);
+    } finally {
+      expect(core.close(plan.handle), ok);
+    }
     expect(core.outstandingBuffers(), 0);
     expect(core.openPlans(), 0);
   });

@@ -96,6 +96,13 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
         // cancelled dialog as a failure would put an error banner in front of
         // a user who simply changed their mind.
         result(panel.runModal() == .OK ? panel.url?.path : nil)
+      case "openRoomFragment":
+        let panel = NSOpenPanel()
+        panel.title = "Import Room Fragment"
+        panel.allowedFileTypes = ["json"]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        result(panel.runModal() == .OK ? panel.url?.path : nil)
       case "savePlan":
         let panel = NSSavePanel()
         panel.allowedFileTypes = ["domo"]

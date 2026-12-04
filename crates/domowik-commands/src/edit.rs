@@ -955,10 +955,9 @@ pub fn place_room(
     };
     let planned = place_room_operations(plan.document(), &req)?;
     let batch_id = if dry_run {
-        // Run the exact same authoritative Session::commit admission on a cloned scratch session
-        // so dry-run agrees bit-for-bit with commit without mutating `plan` or undo history.
-        let mut scratch = plan.session_ref().clone();
-        scratch.commit(planned.operations)?;
+        // Run the exact same authoritative Session::commit admission (including editability
+        // checks) via zero-clone rollback validation without mutating the document or history.
+        plan.session()?.validate_commit(&planned.operations)?;
         None
     } else {
         Some(commit(plan, planned.operations)?)

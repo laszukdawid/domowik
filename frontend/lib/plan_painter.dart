@@ -1401,10 +1401,7 @@ class PlanPainter extends CustomPainter {
         ),
         const Radius.circular(6),
       );
-      canvas.drawRRect(
-        bg,
-        Paint()..color = const Color(0xE8FFFFFF),
-      );
+      canvas.drawRRect(bg, Paint()..color = const Color(0xE8FFFFFF));
       canvas.drawRRect(
         bg,
         Paint()

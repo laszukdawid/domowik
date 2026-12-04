@@ -102,6 +102,9 @@ static int32_t (*plan_hit_test)(uint64_t, const uint8_t *, uint64_t,
 static int32_t (*plan_snap)(uint64_t, const uint8_t *, uint64_t, domowik_buf *);
 static int32_t (*plan_marquee)(uint64_t, const uint8_t *, uint64_t,
                                domowik_buf *);
+static int32_t (*plan_edit)(uint64_t, const uint8_t *, uint64_t, domowik_buf *);
+static int32_t (*plan_room_preview)(uint64_t, const uint8_t *, uint64_t,
+                                    domowik_buf *);
 static int64_t (*debug_hit_index_builds)(uint64_t);
 static int64_t (*debug_snap_index_builds)(uint64_t);
 static int32_t (*last_error)(uint64_t, domowik_buf *);
@@ -242,6 +245,8 @@ int main(int argc, char **argv) {
   RESOLVE(plan_hit_test, "domowik_plan_hit_test");
   RESOLVE(plan_snap, "domowik_plan_snap");
   RESOLVE(plan_marquee, "domowik_plan_marquee");
+  RESOLVE(plan_edit, "domowik_plan_edit");
+  RESOLVE(plan_room_preview, "domowik_plan_room_preview");
   RESOLVE(debug_hit_index_builds, "domowik_debug_hit_index_builds");
   RESOLVE(debug_snap_index_builds, "domowik_debug_snap_index_builds");
   RESOLVE(last_error, "domowik_last_error");
@@ -630,6 +635,60 @@ int main(int argc, char **argv) {
   check_eq(buffer_free(out.token), DOMOWIK_OK, "free the threaded snapshot");
   check_eq(plan_close(shared), DOMOWIK_OK, "close shared");
   check_eq(plan_close(h2), DOMOWIK_OK, "close h2");
+
+  /* ---- ABI 26 room preview and atomic placeRoom ---- */
+  {
+    uint64_t rh = 0;
+    check_eq(plan_create_default(&rh), DOMOWIK_OK, "room plan default");
+    domowik_buf snap = {NULL, 0, 0};
+    check_eq(plan_snapshot(rh, &snap), DOMOWIK_OK, "room plan snapshot");
+    char *snap_txt = as_cstring(&snap);
+    check_eq(buffer_free(snap.token), DOMOWIK_OK, "free room snapshot");
+    const char *id_key = strstr(snap_txt, "\"id\":\"");
+    check(id_key != NULL, "default plan has level id");
+    char lvl[40] = {0};
+    if (id_key != NULL) {
+      memcpy(lvl, id_key + 6, 36);
+      lvl[36] = '\0';
+    }
+    free(snap_txt);
+
+    char prev_req[1024];
+    snprintf(
+        prev_req, sizeof prev_req,
+        "{\"levelId\":\"%s\",\"fragment\":{\"schemaVersion\":1,\"name\":\"C\","
+        "\"verticesMm\":[[0,0],[4000,0],[4000,3000],[0,3000]],"
+        "\"walls\":[{\"thicknessMm\":200},{\"thicknessMm\":200},"
+        "{\"thicknessMm\":200},{\"thicknessMm\":200}],\"openings\":[]},"
+        "\"cursorMm\":[2000,1500],\"rotationDeg\":0,\"snap\":true}",
+        lvl);
+    domowik_buf prev_out = {NULL, 0, 0};
+    check_eq(plan_room_preview(rh, (const uint8_t *)prev_req, strlen(prev_req),
+                               &prev_out),
+             DOMOWIK_OK, "room_preview succeeds");
+    check_contains(&prev_out, "\"valid\":true", "room_preview is valid");
+    check_eq(buffer_free(prev_out.token), DOMOWIK_OK, "free room_preview");
+
+    char place_req[1024];
+    snprintf(
+        place_req, sizeof place_req,
+        "{\"kind\":\"placeRoom\",\"request\":{\"levelId\":\"%s\","
+        "\"fragment\":{\"schemaVersion\":1,\"name\":\"C\","
+        "\"verticesMm\":[[0,0],[4000,0],[4000,3000],[0,3000]],"
+        "\"walls\":[{\"thicknessMm\":200},{\"thicknessMm\":200},"
+        "{\"thicknessMm\":200},{\"thicknessMm\":200}],\"openings\":[]},"
+        "\"placement\":{\"mode\":\"free\",\"positionMm\":[2000,1500],"
+        "\"rotationDeg\":0}}}",
+        lvl);
+    domowik_buf place_out = {NULL, 0, 0};
+    check_eq(plan_edit(rh, (const uint8_t *)place_req, strlen(place_req),
+                       &place_out),
+             DOMOWIK_OK, "placeRoom succeeds");
+    check_contains(&place_out, "\"undo_depth\":1",
+                   "placeRoom commits one atomic batch");
+    check_eq(buffer_free(place_out.token), DOMOWIK_OK, "free placeRoom");
+    check_eq(plan_close(rh), DOMOWIK_OK, "close room plan");
+  }
 
   /* ---- nothing leaked ---- */
   check(outstanding_buffers() == 0, "no buffer was left outstanding");
