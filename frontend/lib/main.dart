@@ -2105,7 +2105,9 @@ class _PlanPageState extends State<PlanPage>
                   _accountSession?.token != session.token ||
                   _accountSession?.tokenId != session.tokenId ||
                   gen != _roomPlacementGen) {
-                Navigator.of(dialogContext).pop();
+                if (ModalRoute.of(dialogContext)?.isCurrent == true) {
+                  Navigator.of(dialogContext).pop();
+                }
                 return;
               }
               setDialogState(() {
@@ -2138,7 +2140,7 @@ class _PlanPageState extends State<PlanPage>
                 IconButton(
                   key: const ValueKey('room-drafts-refresh'),
                   tooltip: 'Refresh hosted room drafts',
-                  onPressed: loading ? null : refresh,
+                  onPressed: (loading || busyDraftId != null) ? null : refresh,
                   icon: const Icon(Icons.refresh, size: 20),
                 ),
               ],
@@ -2211,7 +2213,7 @@ class _PlanPageState extends State<PlanPage>
                         separatorBuilder: (_, _) => const Divider(height: 1),
                         itemBuilder: (_, index) {
                           final d = drafts[index];
-                          final busy = busyDraftId == d.id;
+                          final anyBusy = loading || busyDraftId != null;
                           return ListTile(
                             dense: true,
                             contentPadding: EdgeInsets.zero,
@@ -2225,7 +2227,7 @@ class _PlanPageState extends State<PlanPage>
                               children: [
                                 FilledButton(
                                   key: ValueKey('room-draft-place-${d.id}'),
-                                  onPressed: busy
+                                  onPressed: anyBusy
                                       ? null
                                       : () async {
                                           setDialogState(
@@ -2245,8 +2247,12 @@ class _PlanPageState extends State<PlanPage>
                                                   '${detail.summary.name}.domo-room.json',
                                                   bytes,
                                                 );
-                                            Navigator.of(dialogContext)
-                                                .pop(fragment);
+                                            if (ModalRoute.of(dialogContext)
+                                                    ?.isCurrent ==
+                                                true) {
+                                              Navigator.of(dialogContext)
+                                                  .pop(fragment);
+                                            }
                                           } catch (e) {
                                             if (!dialogContext.mounted) return;
                                             setDialogState(() {
@@ -2262,7 +2268,7 @@ class _PlanPageState extends State<PlanPage>
                                 IconButton(
                                   key: ValueKey('room-draft-delete-${d.id}'),
                                   tooltip: 'Delete draft',
-                                  onPressed: busy
+                                  onPressed: anyBusy
                                       ? null
                                       : () async {
                                           setDialogState(
