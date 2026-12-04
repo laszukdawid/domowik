@@ -211,7 +211,7 @@ class RoomPreviewState {
   static bool _jsonValuesClose(Object? a, Object? b) {
     if (identical(a, b)) return true;
     if (a is num && b is num) {
-      return (a.toDouble() - b.toDouble()).abs() <= 0.5;
+      return (a.toDouble() - b.toDouble()).abs() <= 1e-3;
     }
     if (a is List && b is List) {
       if (a.length != b.length) return false;

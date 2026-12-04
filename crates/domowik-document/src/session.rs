@@ -19,8 +19,8 @@ use crate::log::{Delivery, LogError, OperationLog};
 use crate::operation::{Batch, Operation, OperationKind};
 use crate::replay::{
     append_batch_journaled, merge_fields, prior_values, project_from_with_tombstones,
-    project_from_with_tombstones_guarding, rollback, AdmissionFailure, LevelDeletionBlock,
-    Projection,
+    project_from_with_tombstones_guarding, rollback, AdmissionFailure, BatchJournal,
+    LevelDeletionBlock, Projection,
 };
 use crate::wall_contact::{wall_contact_refusals, WallContactBlock};
 use domowik_format::{Document, Entity, ValidationError};
@@ -507,25 +507,43 @@ impl Session {
             operations.to_vec(),
         );
         self.log.would_accept(&batch)?;
+        struct RollbackGuard<'a> {
+            projection: &'a mut Projection,
+            journal: Option<BatchJournal>,
+        }
+        impl Drop for RollbackGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(journal) = self.journal.take() {
+                    rollback(self.projection, journal);
+                }
+            }
+        }
+
         let had_levels = !self.projection.document.levels.is_empty();
         let journal =
             append_batch_journaled(&mut self.projection, &batch).map_err(CommandError::from)?;
-        let result = if had_levels && self.projection.document.levels.is_empty() {
+        let guard = RollbackGuard {
+            projection: &mut self.projection,
+            journal: Some(journal),
+        };
+        if had_levels && guard.projection.document.levels.is_empty() {
             Err(CommandError::Invalid(vec![ValidationError::NoLevels]))
-        } else if journal.was_discarded() {
+        } else if guard
+            .journal
+            .as_ref()
+            .is_some_and(BatchJournal::was_discarded)
+        {
             Err(CommandError::NotApplied(
                 "the command's batch would be discarded at its canonical position",
             ))
         } else {
-            let errors = self.projection.document.validate();
+            let errors = guard.projection.document.validate();
             if errors.is_empty() {
                 Ok(())
             } else {
                 Err(CommandError::Invalid(errors))
             }
-        };
-        rollback(&mut self.projection, journal);
-        result
+        }
     }
 
     /// Undoes the most recent command, appending a compensating batch.

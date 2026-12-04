@@ -3136,21 +3136,35 @@ where
                     .min_by(|a, b| a.0.total_cmp(&b.0))
                     .and_then(|(best_dist, best_s)| {
                         let clamped = best_s.clamp(min_s, max_s);
-                        if best_dist <= INTERACTIVE_CORNER_DETENT_MM
-                            && (clamped - base_s).abs() > 1e-3
-                            && (clamped - raw_s_mid).abs()
-                                <= snap_radius + INTERACTIVE_CORNER_DETENT_MM
+                        if best_dist > INTERACTIVE_CORNER_DETENT_MM
+                            || (clamped - base_s).abs() <= 1e-3
+                            || (clamped - raw_s_mid).abs() > snap_radius
                         {
-                            Some(RoomPlacementMode::AttachWall {
-                                fragment_wall_index: i,
-                                host_wall_id: hw.id,
-                                host_side: Some(side),
-                                align: WallAlign::Center,
-                                slide_mm: clamped - h_len * 0.5,
-                            })
-                        } else {
-                            None
+                            return None;
                         }
+                        let d_mid = Point::new(
+                            hw.start().x + ux * clamped + face_nx * half_h,
+                            hw.start().y + uy * clamped + face_ny * half_h,
+                        );
+                        let d_p0 = Point::new(
+                            d_mid.x - dir * ux * (f_len * 0.5),
+                            d_mid.y - dir * uy * (f_len * 0.5),
+                        );
+                        let d_p1 = Point::new(
+                            d_mid.x + dir * ux * (f_len * 0.5),
+                            d_mid.y + dir * uy * (f_len * 0.5),
+                        );
+                        let d_edge_pull = p0.distance_to(d_p0).max(p1.distance_to(d_p1));
+                        if d_edge_pull > snap_radius * 1.5 {
+                            return None;
+                        }
+                        Some(RoomPlacementMode::AttachWall {
+                            fragment_wall_index: i,
+                            host_wall_id: hw.id,
+                            host_side: Some(side),
+                            align: WallAlign::Center,
+                            slide_mm: clamped - h_len * 0.5,
+                        })
                     });
 
                 let base_mode = RoomPlacementMode::AttachWall {

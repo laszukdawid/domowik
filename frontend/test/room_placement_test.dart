@@ -469,6 +469,37 @@ void main() {
           findsOneWidget,
           reason: 'First touch tap at a new position should preview before committing',
         );
+        // Pressing R once on the focused canvas rotates +90° (NOT 180°!).
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyR);
+        await tester.pumpAndSettle();
+        final rotatedPainter =
+            tester
+                    .widgetList<CustomPaint>(find.byType(CustomPaint))
+                    .firstWhere((cp) => cp.painter is PlanPainter)
+                    .painter!
+                as PlanPainter;
+        expect(
+          rotatedPainter.roomPreview?.resolvedPlacement['rotationDeg'],
+          90.0,
+          reason:
+              'Single R keypress must rotate once (+90°), not double-dispatch',
+        );
+        // Shift+R rotates -90° back to 0°.
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyR);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+        await tester.pumpAndSettle();
+        final unrotatedPainter =
+            tester
+                    .widgetList<CustomPaint>(find.byType(CustomPaint))
+                    .firstWhere((cp) => cp.painter is PlanPainter)
+                    .painter!
+                as PlanPainter;
+        expect(
+          unrotatedPainter.roomPreview?.resolvedPlacement['rotationDeg'],
+          0.0,
+        );
+
         // Right-click rotates +90° (4x returns to 0°) without opening context menu.
         final rClick = await tester.createGesture(
           kind: PointerDeviceKind.mouse,
@@ -530,6 +561,19 @@ void main() {
         await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
         await tester.pumpAndSettle();
         expect(find.textContaining('Snapped to opening'), findsOneWidget);
+
+        // Press Shift and click BEFORE pumping a frame: the Shift pose has NOT
+        // painted yet, so the click must update the ghost rather than committing!
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+        await mouse.down(bedroomTargetScreen);
+        await mouse.up();
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('room-placement-hud')),
+          findsOneWidget,
+          reason: 'Clicking before a Shift-changed ghost has painted must not commit',
+        );
 
         // Cancel cleanly.
         await tester.tap(find.byKey(const ValueKey('room-placement-cancel')));

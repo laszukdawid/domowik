@@ -130,13 +130,14 @@ placement or interactive `cursorMm`/`rotationDeg`/`snap`, `snapRadiusMm`
 clamped to `[50, 2000]` defaulting to `450`, request body capped at
 `MAX_FRAGMENT_JSON_BYTES + 65536` bytes) through the same editability gate
 (including read-only degraded plan refusal) and journaled commit validation as
-`placeRoom` so ghost preview and commit agree bit-for-bit without mutating the
-document, revision, dirty state, or undo/redo history. Valid poses and placement
-refusals both return `OK` (`valid: true` or `valid: false` with `error`);
-malformed JSON, oversized requests, invalid fragments, unknown levels, or
-non-finite poses return transport errors (`MALFORMED_REQUEST` / `REJECTED`) and
-leave `out` untouched. Native panics surface via guarded status transport while
-WASI traps per [ADR 0012](../../docs/decisions/0012-browser-editor.md).
+`placeRoom` so preview and commit agree on geometry, openings, and admission
+for an unchanged document revision (each run mints fresh entity UUIDs) without
+mutating the document, revision, dirty state, or undo/redo history. Valid poses
+and placement refusals both return `OK` (`valid: true` or `valid: false` with
+`error`); malformed JSON, oversized requests, invalid fragments, unknown levels,
+or non-finite poses return transport errors (`MALFORMED_REQUEST` / `REJECTED`)
+and leave `out` untouched. Native panics surface via guarded status transport
+while WASI traps per [ADR 0012](../../docs/decisions/0012-browser-editor.md).
 Ownership, errors, threading and hosts are unchanged.
 
 The plan-local model library embeds placed content by digest. Model decoding,

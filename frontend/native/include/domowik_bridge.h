@@ -136,7 +136,8 @@ int32_t domowik_plan_stair_preview(uint64_t handle,const uint8_t *req,
  * or DOMOWIK_REJECTED for invalid fragment/unknown level/non-finite pose) leave
  * out untouched and record domowik_last_error. Passing
  * {levelId,fragment,placement:resolvedPlacement} to domowik_plan_edit
- * {kind:"placeRoom",request:{...}} commits the exact previewed room in one
+ * {kind:"placeRoom",request:{...}} against an unchanged document revision
+ * commits the previewed geometry and openings (with fresh entity UUIDs) in one
  * atomic undoable batch. Synchronous, serialized per plan, native and browser
  * WASI; no callbacks or retained pointers; standard buffer ownership, guarded
  * panic status on native hosts, WASI trap on browser hosts. */

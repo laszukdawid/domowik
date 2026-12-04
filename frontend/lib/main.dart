@@ -340,6 +340,8 @@ class _PlanPageState extends State<PlanPage>
   // Interactive RoomFragment v1 placement state (ABI 26).
   RoomFragmentSource? _roomFragment;
   RoomPreviewState? _roomPreview;
+  RoomPreviewState? _paintedRoomPreview;
+  int _roomPreviewRevision = -1;
   double _roomRotationDeg = 0.0;
   bool _roomSnap = true;
   Offset? _roomCursorMm;
@@ -1734,12 +1736,42 @@ class _PlanPageState extends State<PlanPage>
     _roomPlacementGen++;
     _roomFragment = null;
     _roomPreview = null;
+    _paintedRoomPreview = null;
+    _roomPreviewRevision = -1;
     _roomRotationDeg = 0.0;
     _roomCursorMm = null;
     _roomHoverScreen = null;
     _roomPendingHoverMm = null;
     _roomPreviewScheduled = false;
     if (_placing == 'room') _placing = null;
+  }
+
+  /// Installs [next] as the active room preview and marks it as visibly painted
+  /// only after the current frame finishes painting, so pointer confirmation
+  /// never commits an unpainted ghost.
+  void _installRoomPreview(RoomPreviewState? next) {
+    _roomPreview = next;
+    _roomPreviewRevision = next == null ? -1 : _documentRevision;
+    if (next == null) {
+      _paintedRoomPreview = null;
+      return;
+    }
+    final gen = _roomPlacementGen;
+    final handle = _handle;
+    final levelId = _levelId;
+    final rev = _documentRevision;
+    SchedulerBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          !identical(_roomPreview, next) ||
+          gen != _roomPlacementGen ||
+          _handle != handle ||
+          _levelId != levelId ||
+          _documentRevision != rev) {
+        return;
+      }
+      _paintedRoomPreview = next;
+    });
+    SchedulerBinding.instance.scheduleFrame();
   }
 
   Future<void> _importRoomFragment() async {
@@ -1813,7 +1845,8 @@ class _PlanPageState extends State<PlanPage>
       _roomRotationDeg = 0.0;
       _roomCursorMm = initialCursor;
       _roomPendingHoverMm = null;
-      _roomPreview = preview;
+      _paintedRoomPreview = null;
+      _installRoomPreview(preview);
       _hoverCursor = SystemMouseCursors.basic;
       _setStatus(
         'Move to position ${fragment.name}, press R or right-click to rotate, click to place',
@@ -1888,15 +1921,15 @@ class _PlanPageState extends State<PlanPage>
       snap: effectiveSnap,
     );
     if (next == null) {
-      if (mounted && _roomPreview != null) {
-        setState(() => _roomPreview = null);
+      if (mounted && (_roomPreview != null || _paintedRoomPreview != null)) {
+        setState(() => _installRoomPreview(null));
       }
       return;
     }
     if (!mounted) return;
     setState(() {
       _roomCursorMm = at;
-      _roomPreview = next;
+      _installRoomPreview(next);
     });
   }
 
@@ -1931,7 +1964,7 @@ class _PlanPageState extends State<PlanPage>
     if (!reply.succeeded) {
       final err = core.lastError(_handle) ?? 'Placement refused';
       setState(() {
-        _roomPreview = preview;
+        _installRoomPreview(preview);
         _setStatus('Room placement refused: $err', isError: true);
       });
       return;
@@ -1968,12 +2001,18 @@ class _PlanPageState extends State<PlanPage>
       rotationDeg: _roomRotationDeg,
       snap: effectiveSnap,
     );
-    // Fail closed if preview evaluation fails; never commit a stale cached pose.
-    if (preview == null) return true;
+    // Fail closed if preview evaluation fails; clear stale ghosts so neither
+    // canvas click nor HUD Place can submit an older pose.
+    if (preview == null) {
+      if (mounted && (_roomPreview != null || _paintedRoomPreview != null)) {
+        setState(() => _installRoomPreview(null));
+      }
+      return true;
+    }
     if (!preview.valid) {
       setState(() {
         _roomCursorMm = at;
-        _roomPreview = preview;
+        _installRoomPreview(preview);
         _setStatus(
           'Cannot place ${fragment.name}: ${preview.shortError}',
           isError: true,
@@ -1981,13 +2020,16 @@ class _PlanPageState extends State<PlanPage>
       });
       return true;
     }
-    // Click-vs-ghost parity & touch preview-before-confirm: if this click/tap
-    // resolves to a different placement than the ghost currently shown to the
-    // user, update the ghost first instead of blindly committing an unseen pose.
-    if (!preview.sameResolvedPlacement(_roomPreview)) {
+    // Click-vs-ghost parity & touch preview-before-confirm: compare against the
+    // ghost that has actually painted on screen (`_paintedRoomPreview`), never
+    // an unpainted in-memory preview.
+    final painted = _paintedRoomPreview;
+    if (painted == null ||
+        _roomPreviewRevision != _documentRevision ||
+        !preview.sameResolvedPlacement(painted)) {
       setState(() {
         _roomCursorMm = at;
-        _roomPreview = preview;
+        _installRoomPreview(preview);
         _setStatus(
           kind == PointerDeviceKind.touch
               ? 'Previewing ${fragment.name} — tap again or press Place to confirm'
@@ -1998,8 +2040,24 @@ class _PlanPageState extends State<PlanPage>
       return true;
     }
 
-    _commitRoomPreview(fragment, preview);
+    _commitRoomPreview(fragment, painted);
     return true;
+  }
+
+  void _confirmRoomPlacement() {
+    final fragment = _roomFragment;
+    final painted = _paintedRoomPreview;
+    final at = _roomCursorMm;
+    if (_placing != 'room' ||
+        fragment == null ||
+        painted == null ||
+        !painted.valid ||
+        at == null ||
+        !identical(painted, _roomPreview) ||
+        _roomPreviewRevision != _documentRevision) {
+      return;
+    }
+    _placeRoomAt(at, kind: PointerDeviceKind.mouse);
   }
 
   Widget _roomImportTool() {
@@ -2125,7 +2183,7 @@ class _PlanPageState extends State<PlanPage>
                     FilledButton(
                       key: const ValueKey('room-placement-confirm'),
                       onPressed: valid && preview != null
-                          ? () => _commitRoomPreview(fragment, preview)
+                          ? _confirmRoomPlacement
                           : null,
                       style: FilledButton.styleFrom(
                         visualDensity: VisualDensity.compact,
@@ -3335,7 +3393,7 @@ class _PlanPageState extends State<PlanPage>
         if (mounted) {
           setState(() {
             _roomCursorMm = at;
-            _roomPreview = updated;
+            _installRoomPreview(updated);
           });
         }
       }
@@ -6071,10 +6129,6 @@ class _PlanPageState extends State<PlanPage>
                     _navigationStart == null &&
                     !chainActive,
               );
-            } else if (_placing == 'room' && key == LogicalKeyboardKey.keyR) {
-              _rotateRoomPreview(
-                HardwareKeyboard.instance.isShiftPressed ? -90 : 90,
-              );
             } else if (_placing == 'room' &&
                 key == LogicalKeyboardKey.bracketLeft) {
               _rotateRoomPreview(15);
@@ -7364,6 +7418,14 @@ class _PlanPageState extends State<PlanPage>
         }
         return;
       case _DragMode.pan:
+        if (_placing == 'room' && _roomFragment != null) {
+          final at = _view.toPlan(logicalPosition);
+          if (_finite(at)) {
+            _hoverPlanMm = at;
+            _scheduleRoomPreview(at, screen: logicalPosition);
+          }
+        }
+        return;
       case _DragMode.assetRotate:
       case _DragMode.poseAccept:
       case _DragMode.none:
