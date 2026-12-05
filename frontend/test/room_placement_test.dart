@@ -736,16 +736,74 @@ void main() {
         expect(find.text('Room (1)'), findsOneWidget);
       },
     );
+
+    testWidgets(
+      'Room chip lazily restores a session signed in from another tab before falling back to local file picker',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(1440, 960));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final client = _FakeRoomDraftClient({
+          'd-1': (
+            const HostedRoomDraftSummary(
+              id: 'd-1',
+              name: 'Late Sign-In Study',
+              vertexCount: 4,
+              openingCount: 2,
+              clearAreaM2: 15.0,
+              createdAt: '2026-12-05T00:00:00Z',
+              expiresAt: '2026-12-12T00:00:00Z',
+            ),
+            _rectFragment(
+              name: 'Late Sign-In Study',
+              widthMm: 5000,
+              heightMm: 3000,
+              thicknessMm: 120,
+            ),
+          ),
+        }, initiallySignedIn: false);
+
+        var localPickerCalled = false;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: PlanPage(
+              bridgeLoader: () => FfiCore(bridge),
+              accountClient: client,
+              roomFragmentPicker: () async {
+                localPickerCalled = true;
+                return null;
+              },
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('Room'), findsOneWidget);
+
+        // User signs in on another tab; clicking Room restores the session and
+        // opens the Hosted Room Drafts dialog instead of the local file picker.
+        client.signedIn = true;
+        await tester.tap(find.byKey(const ValueKey('tool-import-room')));
+        await tester.pumpAndSettle();
+        expect(localPickerCalled, isFalse);
+        expect(
+          find.byKey(const ValueKey('room-drafts-dialog')),
+          findsOneWidget,
+        );
+        expect(find.text('Late Sign-In Study'), findsOneWidget);
+      },
+    );
   });
 }
 
 class _FakeRoomDraftClient
     implements AccountClient, HostedRoomDraftClient, RoomDraftChangeSource {
-  _FakeRoomDraftClient(this.drafts);
+  _FakeRoomDraftClient(this.drafts, {bool initiallySignedIn = true})
+    : signedIn = initiallySignedIn;
 
   final Map<String, (HostedRoomDraftSummary, Map<String, Object?>)> drafts;
   final List<String> openedSources = [];
   final List<void Function()> _listeners = [];
+  bool signedIn;
 
   void notifyChange() {
     for (final listener in List<void Function()>.of(_listeners)) {
@@ -767,7 +825,7 @@ class _FakeRoomDraftClient
 
   @override
   Future<AccountSession?> restore() async =>
-      const AccountSession(token: 'csrf-1');
+      signedIn ? const AccountSession(token: 'csrf-1') : null;
 
   @override
   Future<AccountSession?> signIn() async =>

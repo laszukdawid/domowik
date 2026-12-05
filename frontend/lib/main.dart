@@ -2073,9 +2073,13 @@ class _PlanPageState extends State<PlanPage>
 
   Future<void> _onRoomToolPressed() async {
     if (!_acceptAssetPose()) return;
-    final session = _accountSession;
     final client = _hostedRoomDraftClient;
-    if (session != null && client != null) {
+    var session = _accountSession;
+    if (session == null && client != null) {
+      session = await _tryRestoreAccountSession();
+      if (!mounted) return;
+    }
+    if (session != null && client != null && _hostedRoomDraftClient == client) {
       await _openRoomDraftsDialog(client, session);
       return;
     }
@@ -4125,6 +4129,29 @@ class _PlanPageState extends State<PlanPage>
     }
   }
 
+  Future<AccountSession?> _tryRestoreAccountSession() async {
+    final existing = _accountSession;
+    if (existing != null) return existing;
+    final client = _accountClient;
+    if (client == null) return null;
+    final gen = _accountClientGeneration;
+    try {
+      final restored = await client.restore();
+      if (!mounted ||
+          restored == null ||
+          !identical(_accountClient, client) ||
+          gen != _accountClientGeneration) {
+        return null;
+      }
+      if (_accountSession != null) return _accountSession;
+      setState(() => _accountClientGeneration++);
+      _accountSessionChanged(restored);
+      return restored;
+    } catch (_) {
+      return null;
+    }
+  }
+
   void _syncRoomDraftChangeSubscription() {
     _unsubscribeRoomDraftChanges?.call();
     _unsubscribeRoomDraftChanges = null;
@@ -4133,6 +4160,16 @@ class _PlanPageState extends State<PlanPage>
       final source = client as RoomDraftChangeSource;
       _unsubscribeRoomDraftChanges = source.subscribeRoomDraftChanges(() {
         if (!mounted) return;
+        if (_accountSession == null) {
+          unawaited(
+            _tryRestoreAccountSession().then((restored) {
+              if (restored != null && mounted) {
+                unawaited(_refreshHostedRoomDraftCount(announceNew: true));
+              }
+            }),
+          );
+          return;
+        }
         _roomDraftsDialogRefresh?.call();
         unawaited(_refreshHostedRoomDraftCount(announceNew: true));
       });
