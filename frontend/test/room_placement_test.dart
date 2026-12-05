@@ -666,8 +666,22 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // On session restore, Room chip shows the live hosted draft count.
+        // On session restore, Room button sits on Row 1 next to Furniture with
+        // the live hosted draft count and quick-launch dropdown menu.
         expect(find.text('Room (1)'), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('header-actions-row')),
+            matching: find.byKey(const ValueKey('tool-import-room')),
+          ),
+          findsOneWidget,
+        );
+        await tester.tap(find.byKey(const ValueKey('tool-import-room-menu')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Launch Room Source'));
+        await tester.pumpAndSettle();
+        expect(client.openedSources, ['/external-source/']);
+        client.openedSources.clear();
 
         // Another same-origin tab publishing a draft updates the badge live.
         client.drafts['d-2'] = (

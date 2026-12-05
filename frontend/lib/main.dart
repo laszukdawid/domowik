@@ -263,6 +263,7 @@ class _PlanPageState extends State<PlanPage>
   int _accountClientGeneration = 0;
   AccountSession? _accountSession;
   int _hostedRoomDraftCount = 0;
+  HostedRoomDraftSource? _hostedRoomSource;
   int _roomDraftCountGen = 0;
   void Function()? _unsubscribeRoomDraftChanges;
   VoidCallback? _roomDraftsDialogRefresh;
@@ -2127,8 +2128,15 @@ class _PlanPageState extends State<PlanPage>
                   }
                   return;
                 }
-                if (mounted && _hostedRoomDraftCount != next.drafts.length) {
-                  setState(() => _hostedRoomDraftCount = next.drafts.length);
+                if (mounted &&
+                    (_hostedRoomDraftCount != next.drafts.length ||
+                        _hostedRoomSource?.launchPath !=
+                            next.source.launchPath ||
+                        _hostedRoomSource?.label != next.source.label)) {
+                  setState(() {
+                    _hostedRoomDraftCount = next.drafts.length;
+                    _hostedRoomSource = next.source;
+                  });
                 }
                 setDialogState(() {
                   data = next;
@@ -2182,16 +2190,8 @@ class _PlanPageState extends State<PlanPage>
                     spacing: 8,
                     runSpacing: 8,
                     children: [
-                      if (localImportAvailable)
-                        OutlinedButton.icon(
-                          key: const ValueKey('room-import-local-file'),
-                          onPressed: () =>
-                              Navigator.of(dialogContext).pop('local'),
-                          icon: const Icon(Icons.upload_file, size: 18),
-                          label: const Text('Import .domo-room.json…'),
-                        ),
                       if (sourcePath != null)
-                        FilledButton.tonalIcon(
+                        FilledButton.icon(
                           key: const ValueKey('room-draft-open-source'),
                           onPressed: () {
                             client.openSameOriginRoomSource(sourcePath);
@@ -2203,6 +2203,14 @@ class _PlanPageState extends State<PlanPage>
                                 ? sourceLabel.trim()
                                 : 'Open room source',
                           ),
+                        ),
+                      if (localImportAvailable)
+                        OutlinedButton.icon(
+                          key: const ValueKey('room-import-local-file'),
+                          onPressed: () =>
+                              Navigator.of(dialogContext).pop('local'),
+                          icon: const Icon(Icons.upload_file, size: 18),
+                          label: const Text('Import .domo-room.json…'),
                         ),
                     ],
                   ),
@@ -2363,23 +2371,92 @@ class _PlanPageState extends State<PlanPage>
     }
   }
 
-  Widget _roomImportTool() {
+  Widget _roomImportAction() {
+    final client = _hostedRoomDraftClient;
     final enabled =
         _levelId != null &&
         (widget.roomFragmentPicker != null ||
             roomFragmentImportAvailable ||
-            (_accountSession != null && _hostedRoomDraftClient != null));
+            (_accountSession != null && client != null));
     final count = _hostedRoomDraftCount;
-    return ChoiceChip(
-      key: const ValueKey('tool-import-room'),
-      avatar: const Icon(Icons.add_home_work_outlined, size: 18),
-      label: Text(count > 0 ? 'Room ($count)' : 'Room'),
-      tooltip: count > 0
-          ? 'Import Room ($count hosted ${count == 1 ? 'draft' : 'drafts'} ready)'
-          : 'Import Room… (.domo-room.json)',
-      selected: _placing == 'room',
-      showCheckmark: false,
-      onSelected: enabled ? (_) => _onRoomToolPressed() : null,
+    final sourcePath = _hostedRoomSource?.safeLaunchPath;
+    final sourceLabel = _hostedRoomSource?.label?.trim();
+    final effectiveSourceLabel =
+        (sourceLabel != null && sourceLabel.isNotEmpty)
+        ? sourceLabel
+        : 'Open room source';
+    final labelText = count > 0 ? 'Room ($count)' : 'Room';
+    final tooltipText = count > 0
+        ? 'Import Room ($count hosted ${count == 1 ? 'draft' : 'drafts'} ready)'
+        : sourcePath != null
+        ? 'Import or create a room'
+        : 'Import Room… (.domo-room.json)';
+    final primary = Tooltip(
+      message: tooltipText,
+      child: _placing == 'room'
+          ? FilledButton.tonalIcon(
+              key: const ValueKey('tool-import-room'),
+              onPressed: enabled ? _onRoomToolPressed : null,
+              icon: const Icon(Icons.add_home_work_outlined, size: 20),
+              label: Text(labelText),
+            )
+          : TextButton.icon(
+              key: const ValueKey('tool-import-room'),
+              onPressed: enabled ? _onRoomToolPressed : null,
+              icon: const Icon(Icons.add_home_work_outlined, size: 20),
+              label: Text(labelText),
+            ),
+    );
+    if (!enabled || client == null || sourcePath == null) {
+      return primary;
+    }
+    final localAvailable =
+        widget.roomFragmentPicker != null || roomFragmentImportAvailable;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        primary,
+        PopupMenuButton<String>(
+          key: const ValueKey('tool-import-room-menu'),
+          tooltip: 'More room options',
+          padding: EdgeInsets.zero,
+          constraints: const BoxConstraints(minWidth: 28, minHeight: 36),
+          icon: const Icon(Icons.arrow_drop_down, size: 18),
+          onSelected: (choice) {
+            if (choice == 'source') {
+              client.openSameOriginRoomSource(sourcePath);
+            } else if (choice == 'drafts') {
+              _onRoomToolPressed();
+            } else if (choice == 'local') {
+              _importRoomFragment();
+            }
+          },
+          itemBuilder: (_) => [
+            PopupMenuItem(
+              value: 'source',
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(Icons.open_in_new, size: 18),
+                  const SizedBox(width: 8),
+                  Text(effectiveSourceLabel),
+                ],
+              ),
+            ),
+            PopupMenuItem(
+              value: 'drafts',
+              child: Text(
+                count > 0 ? 'Hosted room drafts ($count)…' : 'Hosted room drafts…',
+              ),
+            ),
+            if (localAvailable)
+              const PopupMenuItem(
+                value: 'local',
+                child: Text('Import .domo-room.json…'),
+              ),
+          ],
+        ),
+      ],
     );
   }
 
@@ -4104,6 +4181,7 @@ class _PlanPageState extends State<PlanPage>
       _accountClient = _createAccountClient();
       _accountSession = null;
       _hostedRoomDraftCount = 0;
+      _hostedRoomSource = null;
       _roomDraftCountGen++;
       _setStatus(
         _accountClient == null
@@ -4181,8 +4259,12 @@ class _PlanPageState extends State<PlanPage>
     final client = _hostedRoomDraftClient;
     final gen = ++_roomDraftCountGen;
     if (session == null || client == null) {
-      if (mounted && _hostedRoomDraftCount != 0) {
-        setState(() => _hostedRoomDraftCount = 0);
+      if (mounted &&
+          (_hostedRoomDraftCount != 0 || _hostedRoomSource != null)) {
+        setState(() {
+          _hostedRoomDraftCount = 0;
+          _hostedRoomSource = null;
+        });
       }
       return;
     }
@@ -4196,6 +4278,7 @@ class _PlanPageState extends State<PlanPage>
       }
       setState(() {
         _hostedRoomDraftCount = list.drafts.length;
+        _hostedRoomSource = list.source;
         if (announceNew && list.drafts.isNotEmpty) {
           _setStatus(
             'Room draft ready — click Room (${list.drafts.length}) to place',
@@ -4216,6 +4299,7 @@ class _PlanPageState extends State<PlanPage>
       _accountSession = session;
       if (session == null) {
         _hostedRoomDraftCount = 0;
+        _hostedRoomSource = null;
       }
     });
     if (session != null) {
@@ -4401,6 +4485,7 @@ class _PlanPageState extends State<PlanPage>
           setState(() {
             _accountSession = null;
             _hostedRoomDraftCount = 0;
+            _hostedRoomSource = null;
             _roomDraftCountGen++;
             _activePlanPropertyId = null;
             _activePlanPropertyLookupFailed = false;
@@ -5602,6 +5687,7 @@ class _PlanPageState extends State<PlanPage>
         onSaveAsOnline: _onlineAvailable ? _requestSaveAsOnlinePlan : null,
         onExportUsdz: _fileDialogs is ExportDialogs ? _requestExportUsdz : null,
         onAssets: _openAssetLibrary,
+        roomAction: _roomImportAction(),
         onPreferences: _openPreferences,
         account: accountClient == null
             ? null
@@ -5729,8 +5815,6 @@ class _PlanPageState extends State<PlanPage>
               isSelected: _snapAngle,
               icon: const Icon(Icons.change_history),
             ),
-            const SizedBox(width: 8),
-            _roomImportTool(),
           ],
         ),
         inspector: _controls(context),
