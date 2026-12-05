@@ -262,6 +262,10 @@ class _PlanPageState extends State<PlanPage>
   late AccountClient? _accountClient = widget.accountClient;
   int _accountClientGeneration = 0;
   AccountSession? _accountSession;
+  int _hostedRoomDraftCount = 0;
+  int _roomDraftCountGen = 0;
+  void Function()? _unsubscribeRoomDraftChanges;
+  VoidCallback? _roomDraftsDialogRefresh;
   bool _initialPropertyHintHandled = false;
   late String? _pendingPropertyId = _propertyHint;
   bool _pendingPropertyDiscovery = false;
@@ -520,15 +524,17 @@ class _PlanPageState extends State<PlanPage>
     super.initState();
     _inspectorTabs = TabController(length: 2, vsync: this)
       ..addListener(_inspectorTabChanged);
+    _syncRoomDraftChangeSubscription();
     _configReady = _userConfig
         .load()
         .then((_) {
           if (mounted) {
             setState(() => _accountClient ??= _createAccountClient());
+            _syncRoomDraftChangeSubscription();
           }
         })
         .catchError((Object error) {
-          if (mounted)
+          if (mounted) {
             setState(() {
               // An unreadable preference turns accounts off unless
               // DOMOWIK_SERVER_URL names a server.
@@ -538,6 +544,8 @@ class _PlanPageState extends State<PlanPage>
                 isError: true,
               );
             });
+            _syncRoomDraftChangeSubscription();
+          }
         });
     WidgetsBinding.instance.addObserver(this);
     _modifierMask = _readModifierMask();
@@ -1124,6 +1132,9 @@ class _PlanPageState extends State<PlanPage>
   @override
   void dispose() {
     _catalogClient?.close();
+    _unsubscribeRoomDraftChanges?.call();
+    _unsubscribeRoomDraftChanges = null;
+    _roomDraftsDialogRefresh = null;
     _hostedWorkflow?.dispose().ignore();
     _livePropertyEdits.cancel();
     _inspectorTabs.dispose();
@@ -2088,45 +2099,57 @@ class _PlanPageState extends State<PlanPage>
     String? busyDraftId;
     bool startedLoad = false;
 
-    final result = await showDialog<Object?>(
-      context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (context, setDialogState) {
-          Future<void> refresh() async {
-            setDialogState(() {
-              loading = true;
-              error = null;
-            });
-            try {
-              final next = await client.listRoomDrafts(session);
-              if (!dialogContext.mounted) return;
-              if (_handle != handle ||
-                  _levelId != levelId ||
-                  _accountSession?.token != session.token ||
-                  _accountSession?.tokenId != session.tokenId ||
-                  gen != _roomPlacementGen) {
-                if (ModalRoute.of(dialogContext)?.isCurrent == true) {
-                  Navigator.of(dialogContext).pop();
+    Object? result;
+    try {
+      result = await showDialog<Object?>(
+        context: context,
+        builder: (dialogContext) => StatefulBuilder(
+          builder: (context, setDialogState) {
+            Future<void> refresh() async {
+              setDialogState(() {
+                loading = true;
+                error = null;
+              });
+              try {
+                final next = await client.listRoomDrafts(session);
+                if (!dialogContext.mounted) return;
+                if (_handle != handle ||
+                    _levelId != levelId ||
+                    _accountSession?.token != session.token ||
+                    _accountSession?.tokenId != session.tokenId ||
+                    gen != _roomPlacementGen) {
+                  if (ModalRoute.of(dialogContext)?.isCurrent == true) {
+                    Navigator.of(dialogContext).pop();
+                  }
+                  return;
                 }
+                if (mounted && _hostedRoomDraftCount != next.drafts.length) {
+                  setState(() => _hostedRoomDraftCount = next.drafts.length);
+                }
+                setDialogState(() {
+                  data = next;
+                  loading = false;
+                });
+              } catch (e) {
+                if (!dialogContext.mounted) return;
+                setDialogState(() {
+                  error = e is AccountException ? e.message : '$e';
+                  loading = false;
+                });
+              }
+            }
+
+            _roomDraftsDialogRefresh = () {
+              if (!dialogContext.mounted || loading || busyDraftId != null) {
                 return;
               }
-              setDialogState(() {
-                data = next;
-                loading = false;
-              });
-            } catch (e) {
-              if (!dialogContext.mounted) return;
-              setDialogState(() {
-                error = e is AccountException ? e.message : '$e';
-                loading = false;
-              });
-            }
-          }
+              unawaited(refresh());
+            };
 
-          if (!startedLoad) {
-            startedLoad = true;
-            Future.microtask(refresh);
-          }
+            if (!startedLoad) {
+              startedLoad = true;
+              Future.microtask(refresh);
+            }
 
           final sourcePath = data?.source.safeLaunchPath;
           final sourceLabel = data?.source.label;
@@ -2313,9 +2336,12 @@ class _PlanPageState extends State<PlanPage>
               ),
             ],
           );
-        },
-      ),
-    );
+          },
+        ),
+      );
+    } finally {
+      _roomDraftsDialogRefresh = null;
+    }
 
     if (!mounted ||
         result == null ||
@@ -2339,11 +2365,14 @@ class _PlanPageState extends State<PlanPage>
         (widget.roomFragmentPicker != null ||
             roomFragmentImportAvailable ||
             (_accountSession != null && _hostedRoomDraftClient != null));
+    final count = _hostedRoomDraftCount;
     return ChoiceChip(
       key: const ValueKey('tool-import-room'),
       avatar: const Icon(Icons.add_home_work_outlined, size: 18),
-      label: const Text('Room'),
-      tooltip: 'Import Room… (.domo-room.json)',
+      label: Text(count > 0 ? 'Room ($count)' : 'Room'),
+      tooltip: count > 0
+          ? 'Import Room ($count hosted ${count == 1 ? 'draft' : 'drafts'} ready)'
+          : 'Import Room… (.domo-room.json)',
       selected: _placing == 'room',
       showCheckmark: false,
       onSelected: enabled ? (_) => _onRoomToolPressed() : null,
@@ -4070,6 +4099,8 @@ class _PlanPageState extends State<PlanPage>
       _accountClientGeneration++;
       _accountClient = _createAccountClient();
       _accountSession = null;
+      _hostedRoomDraftCount = 0;
+      _roomDraftCountGen++;
       _setStatus(
         _accountClient == null
             ? 'online plans are off; plans are kept on this device'
@@ -4077,6 +4108,7 @@ class _PlanPageState extends State<PlanPage>
         isError: false,
       );
     });
+    _syncRoomDraftChangeSubscription();
     if (oldClient == null || oldSession == null) return;
     try {
       await oldClient.signOut(oldSession).timeout(const Duration(seconds: 5));
@@ -4093,12 +4125,65 @@ class _PlanPageState extends State<PlanPage>
     }
   }
 
+  void _syncRoomDraftChangeSubscription() {
+    _unsubscribeRoomDraftChanges?.call();
+    _unsubscribeRoomDraftChanges = null;
+    final client = _accountClient;
+    if (client is RoomDraftChangeSource) {
+      final source = client as RoomDraftChangeSource;
+      _unsubscribeRoomDraftChanges = source.subscribeRoomDraftChanges(() {
+        if (!mounted) return;
+        _roomDraftsDialogRefresh?.call();
+        unawaited(_refreshHostedRoomDraftCount(announceNew: true));
+      });
+    }
+  }
+
+  Future<void> _refreshHostedRoomDraftCount({bool announceNew = false}) async {
+    final session = _accountSession;
+    final client = _hostedRoomDraftClient;
+    final gen = ++_roomDraftCountGen;
+    if (session == null || client == null) {
+      if (mounted && _hostedRoomDraftCount != 0) {
+        setState(() => _hostedRoomDraftCount = 0);
+      }
+      return;
+    }
+    try {
+      final list = await client.listRoomDrafts(session);
+      if (!mounted ||
+          gen != _roomDraftCountGen ||
+          _accountSession?.token != session.token ||
+          _accountSession?.tokenId != session.tokenId) {
+        return;
+      }
+      setState(() {
+        _hostedRoomDraftCount = list.drafts.length;
+        if (announceNew && list.drafts.isNotEmpty) {
+          _setStatus(
+            'Room draft ready — click Room (${list.drafts.length}) to place',
+            isError: false,
+          );
+        }
+      });
+    } catch (_) {
+      // Background badge refresh is best-effort.
+    }
+  }
+
   void _accountSessionChanged(AccountSession? session) {
     if (!mounted) return;
     _accountSessionChanges.value++;
-    setState(() => _accountSession = session);
+    _roomDraftCountGen++;
+    setState(() {
+      _accountSession = session;
+      if (session == null) {
+        _hostedRoomDraftCount = 0;
+      }
+    });
     if (session != null) {
       unawaited(_maybeAutoOpenPropertyPlan());
+      unawaited(_refreshHostedRoomDraftCount());
     }
   }
 
@@ -4278,6 +4363,8 @@ class _PlanPageState extends State<PlanPage>
           _accountSessionChanges.value++;
           setState(() {
             _accountSession = null;
+            _hostedRoomDraftCount = 0;
+            _roomDraftCountGen++;
             _activePlanPropertyId = null;
             _activePlanPropertyLookupFailed = false;
             _pendingPropertyDiscovery = false;

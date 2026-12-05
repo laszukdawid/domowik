@@ -666,6 +666,35 @@ void main() {
         );
         await tester.pumpAndSettle();
 
+        // On session restore, Room chip shows the live hosted draft count.
+        expect(find.text('Room (1)'), findsOneWidget);
+
+        // Another same-origin tab publishing a draft updates the badge live.
+        client.drafts['d-2'] = (
+          const HostedRoomDraftSummary(
+            id: 'd-2',
+            name: 'Hosted Hallway',
+            vertexCount: 4,
+            openingCount: 1,
+            clearAreaM2: 6.0,
+            createdAt: '2026-12-05T00:00:00Z',
+            expiresAt: '2026-12-12T00:00:00Z',
+          ),
+          _rectFragment(
+            name: 'Hosted Hallway',
+            widthMm: 3000,
+            heightMm: 2000,
+            thicknessMm: 120,
+          ),
+        );
+        client.notifyChange();
+        await tester.pumpAndSettle();
+        expect(find.text('Room (2)'), findsOneWidget);
+        expect(
+          find.textContaining('Room draft ready — click Room (2) to place'),
+          findsOneWidget,
+        );
+
         // Click Room chip while signed in -> opens Hosted Room Drafts dialog.
         await tester.tap(find.byKey(const ValueKey('tool-import-room')));
         await tester.pumpAndSettle();
@@ -674,6 +703,7 @@ void main() {
           findsOneWidget,
         );
         expect(find.text('Hosted Kitchen'), findsOneWidget);
+        expect(find.text('Hosted Hallway'), findsOneWidget);
 
         // Open same-origin room source button works and receives validated relative path.
         await tester.tap(find.byKey(const ValueKey('room-draft-open-source')));
@@ -703,16 +733,31 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('room-draft-delete-d-1')));
         await tester.pumpAndSettle();
         expect(find.text('Hosted Kitchen'), findsNothing);
+        expect(find.text('Room (1)'), findsOneWidget);
       },
     );
   });
 }
 
-class _FakeRoomDraftClient implements AccountClient, HostedRoomDraftClient {
+class _FakeRoomDraftClient
+    implements AccountClient, HostedRoomDraftClient, RoomDraftChangeSource {
   _FakeRoomDraftClient(this.drafts);
 
   final Map<String, (HostedRoomDraftSummary, Map<String, Object?>)> drafts;
   final List<String> openedSources = [];
+  final List<void Function()> _listeners = [];
+
+  void notifyChange() {
+    for (final listener in List<void Function()>.of(_listeners)) {
+      listener();
+    }
+  }
+
+  @override
+  void Function() subscribeRoomDraftChanges(void Function() onChange) {
+    _listeners.add(onChange);
+    return () => _listeners.remove(onChange);
+  }
 
   @override
   ServerEndpoint get server => ServerEndpoint('https://planner.example');

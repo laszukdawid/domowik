@@ -288,6 +288,13 @@ abstract interface class HostedRoomDraftClient {
   Future<bool> openSameOriginRoomSource(String relativePath);
 }
 
+/// Optional lifecycle hook for hosted room draft clients that can notify the
+/// editor when another same-origin tab publishes or updates a room draft.
+abstract interface class RoomDraftChangeSource {
+  /// Subscribes [onChange] and returns an unsubscribe callback.
+  void Function() subscribeRoomDraftChanges(void Function() onChange);
+}
+
 /// Optional lifecycle hook for hosted plan clients whose host tears down
 /// synchronously on close without running async close handlers (a browser tab
 /// or window closing). Implementations issue a best-effort keepalive lease
