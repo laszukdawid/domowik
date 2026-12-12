@@ -2163,191 +2163,197 @@ class _PlanPageState extends State<PlanPage>
               Future.microtask(refresh);
             }
 
-          final sourcePath = data?.source.safeLaunchPath;
-          final sourceLabel = data?.source.label;
-          final drafts = data?.drafts ?? const <HostedRoomDraftSummary>[];
+            final sourcePath = data?.source.safeLaunchPath;
+            final sourceLabel = data?.source.label;
+            final drafts = data?.drafts ?? const <HostedRoomDraftSummary>[];
 
-          return AlertDialog(
-            key: const ValueKey('room-drafts-dialog'),
-            title: Row(
-              children: [
-                const Expanded(child: Text('Import Room')),
-                IconButton(
-                  key: const ValueKey('room-drafts-refresh'),
-                  tooltip: 'Refresh hosted room drafts',
-                  onPressed: (loading || busyDraftId != null) ? null : refresh,
-                  icon: const Icon(Icons.refresh, size: 20),
-                ),
-              ],
-            ),
-            content: SizedBox(
-              width: 440,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
+            return AlertDialog(
+              key: const ValueKey('room-drafts-dialog'),
+              title: Row(
                 children: [
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
-                      if (sourcePath != null)
-                        FilledButton.icon(
-                          key: const ValueKey('room-draft-open-source'),
-                          onPressed: () {
-                            client.openSameOriginRoomSource(sourcePath);
-                          },
-                          icon: const Icon(Icons.open_in_new, size: 18),
-                          label: Text(
-                            (sourceLabel != null &&
-                                    sourceLabel.trim().isNotEmpty)
-                                ? sourceLabel.trim()
-                                : 'Open room source',
-                          ),
-                        ),
-                      if (localImportAvailable)
-                        OutlinedButton.icon(
-                          key: const ValueKey('room-import-local-file'),
-                          onPressed: () =>
-                              Navigator.of(dialogContext).pop('local'),
-                          icon: const Icon(Icons.upload_file, size: 18),
-                          label: const Text('Import .domo-room.json…'),
-                        ),
-                    ],
+                  const Expanded(child: Text('Import Room')),
+                  IconButton(
+                    key: const ValueKey('room-drafts-refresh'),
+                    tooltip: 'Refresh hosted room drafts',
+                    onPressed: (loading || busyDraftId != null)
+                        ? null
+                        : refresh,
+                    icon: const Icon(Icons.refresh, size: 20),
                   ),
-                  const SizedBox(height: 12),
-                  const Divider(height: 1),
-                  const SizedBox(height: 10),
-                  if (loading)
-                    const Padding(
-                      padding: EdgeInsets.symmetric(vertical: 16),
-                      child: Center(child: CircularProgressIndicator()),
-                    )
-                  else if (error != null)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 8),
-                      child: Text(
-                        error!,
-                        style: TextStyle(
-                          color: Theme.of(context).colorScheme.error,
-                        ),
-                      ),
-                    )
-                  else if (drafts.isEmpty)
-                    const Padding(
-                      padding: EdgeInsets.symmetric(vertical: 12),
-                      child: Text(
-                        'No hosted room drafts yet. Import a local .domo-room.json file or refresh after publishing a room draft.',
-                      ),
-                    )
-                  else
-                    ConstrainedBox(
-                      constraints: const BoxConstraints(maxHeight: 280),
-                      child: ListView.separated(
-                        shrinkWrap: true,
-                        itemCount: drafts.length,
-                        separatorBuilder: (_, _) => const Divider(height: 1),
-                        itemBuilder: (_, index) {
-                          final d = drafts[index];
-                          final anyBusy = loading || busyDraftId != null;
-                          return ListTile(
-                            dense: true,
-                            contentPadding: EdgeInsets.zero,
-                            title: Text(d.name),
-                            subtitle: Text(
-                              '${d.clearAreaM2.toStringAsFixed(2)} m² · '
-                              '${d.openingCount} ${d.openingCount == 1 ? 'opening' : 'openings'}',
-                            ),
-                            trailing: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                FilledButton(
-                                  key: ValueKey('room-draft-place-${d.id}'),
-                                  onPressed: anyBusy
-                                      ? null
-                                      : () async {
-                                          setDialogState(
-                                            () => busyDraftId = d.id,
-                                          );
-                                          try {
-                                            final detail = await client
-                                                .getRoomDraft(session, d.id);
-                                            if (!dialogContext.mounted) return;
-                                            final bytes = Uint8List.fromList(
-                                              utf8.encode(
-                                                jsonEncode(detail.fragment),
-                                              ),
-                                            );
-                                            final fragment =
-                                                RoomFragmentSource.parseBytes(
-                                                  '${detail.summary.name}.domo-room.json',
-                                                  bytes,
-                                                );
-                                            if (ModalRoute.of(dialogContext)
-                                                    ?.isCurrent ==
-                                                true) {
-                                              Navigator.of(dialogContext)
-                                                  .pop(fragment);
-                                            }
-                                          } catch (e) {
-                                            if (!dialogContext.mounted) return;
-                                            setDialogState(() {
-                                              busyDraftId = null;
-                                              error = e is AccountException
-                                                  ? e.message
-                                                  : '$e';
-                                            });
-                                          }
-                                        },
-                                  child: const Text('Place'),
-                                ),
-                                IconButton(
-                                  key: ValueKey('room-draft-delete-${d.id}'),
-                                  tooltip: 'Delete draft',
-                                  onPressed: anyBusy
-                                      ? null
-                                      : () async {
-                                          setDialogState(
-                                            () => busyDraftId = d.id,
-                                          );
-                                          try {
-                                            await client.deleteRoomDraft(
-                                              session,
-                                              d.id,
-                                            );
-                                            if (!dialogContext.mounted) return;
-                                            busyDraftId = null;
-                                            await refresh();
-                                          } catch (e) {
-                                            if (!dialogContext.mounted) return;
-                                            setDialogState(() {
-                                              busyDraftId = null;
-                                              error = e is AccountException
-                                                  ? e.message
-                                                  : '$e';
-                                            });
-                                          }
-                                        },
-                                  icon: const Icon(
-                                    Icons.delete_outline,
-                                    size: 18,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          );
-                        },
-                      ),
-                    ),
                 ],
               ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.of(dialogContext).pop(),
-                child: const Text('Close'),
+              content: SizedBox(
+                width: 440,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        if (sourcePath != null)
+                          FilledButton.icon(
+                            key: const ValueKey('room-draft-open-source'),
+                            onPressed: () {
+                              client.openSameOriginRoomSource(sourcePath);
+                            },
+                            icon: const Icon(Icons.open_in_new, size: 18),
+                            label: Text(
+                              (sourceLabel != null &&
+                                      sourceLabel.trim().isNotEmpty)
+                                  ? sourceLabel.trim()
+                                  : 'Open room source',
+                            ),
+                          ),
+                        if (localImportAvailable)
+                          OutlinedButton.icon(
+                            key: const ValueKey('room-import-local-file'),
+                            onPressed: () =>
+                                Navigator.of(dialogContext).pop('local'),
+                            icon: const Icon(Icons.upload_file, size: 18),
+                            label: const Text('Import .domo-room.json…'),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    const Divider(height: 1),
+                    const SizedBox(height: 10),
+                    if (loading)
+                      const Padding(
+                        padding: EdgeInsets.symmetric(vertical: 16),
+                        child: Center(child: CircularProgressIndicator()),
+                      )
+                    else if (error != null)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 8),
+                        child: Text(
+                          error!,
+                          style: TextStyle(
+                            color: Theme.of(context).colorScheme.error,
+                          ),
+                        ),
+                      )
+                    else if (drafts.isEmpty)
+                      const Padding(
+                        padding: EdgeInsets.symmetric(vertical: 12),
+                        child: Text(
+                          'No hosted room drafts yet. Import a local .domo-room.json file or refresh after publishing a room draft.',
+                        ),
+                      )
+                    else
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxHeight: 280),
+                        child: ListView.separated(
+                          shrinkWrap: true,
+                          itemCount: drafts.length,
+                          separatorBuilder: (_, _) => const Divider(height: 1),
+                          itemBuilder: (_, index) {
+                            final d = drafts[index];
+                            final anyBusy = loading || busyDraftId != null;
+                            return ListTile(
+                              dense: true,
+                              contentPadding: EdgeInsets.zero,
+                              title: Text(d.name),
+                              subtitle: Text(
+                                '${d.clearAreaM2.toStringAsFixed(2)} m² · '
+                                '${d.openingCount} ${d.openingCount == 1 ? 'opening' : 'openings'}',
+                              ),
+                              trailing: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  FilledButton(
+                                    key: ValueKey('room-draft-place-${d.id}'),
+                                    onPressed: anyBusy
+                                        ? null
+                                        : () async {
+                                            setDialogState(
+                                              () => busyDraftId = d.id,
+                                            );
+                                            try {
+                                              final detail = await client
+                                                  .getRoomDraft(session, d.id);
+                                              if (!dialogContext.mounted)
+                                                return;
+                                              final bytes = Uint8List.fromList(
+                                                utf8.encode(
+                                                  jsonEncode(detail.fragment),
+                                                ),
+                                              );
+                                              final fragment =
+                                                  RoomFragmentSource.parseBytes(
+                                                    '${detail.summary.name}.domo-room.json',
+                                                    bytes,
+                                                  );
+                                              if (ModalRoute.of(dialogContext)
+                                                      ?.isCurrent ==
+                                                  true) {
+                                                Navigator.of(dialogContext)
+                                                    .pop(fragment);
+                                              }
+                                            } catch (e) {
+                                              if (!dialogContext.mounted)
+                                                return;
+                                              setDialogState(() {
+                                                busyDraftId = null;
+                                                error = e is AccountException
+                                                    ? e.message
+                                                    : '$e';
+                                              });
+                                            }
+                                          },
+                                    child: const Text('Place'),
+                                  ),
+                                  IconButton(
+                                    key: ValueKey('room-draft-delete-${d.id}'),
+                                    tooltip: 'Delete draft',
+                                    onPressed: anyBusy
+                                        ? null
+                                        : () async {
+                                            setDialogState(
+                                              () => busyDraftId = d.id,
+                                            );
+                                            try {
+                                              await client.deleteRoomDraft(
+                                                session,
+                                                d.id,
+                                              );
+                                              if (!dialogContext.mounted)
+                                                return;
+                                              busyDraftId = null;
+                                              await refresh();
+                                            } catch (e) {
+                                              if (!dialogContext.mounted)
+                                                return;
+                                              setDialogState(() {
+                                                busyDraftId = null;
+                                                error = e is AccountException
+                                                    ? e.message
+                                                    : '$e';
+                                              });
+                                            }
+                                          },
+                                    icon: const Icon(
+                                      Icons.delete_outline,
+                                      size: 18,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                  ],
+                ),
               ),
-            ],
-          );
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.of(dialogContext).pop(),
+                  child: const Text('Close'),
+                ),
+              ],
+            );
           },
         ),
       );
@@ -2381,8 +2387,7 @@ class _PlanPageState extends State<PlanPage>
     final count = _hostedRoomDraftCount;
     final sourcePath = _hostedRoomSource?.safeLaunchPath;
     final sourceLabel = _hostedRoomSource?.label?.trim();
-    final effectiveSourceLabel =
-        (sourceLabel != null && sourceLabel.isNotEmpty)
+    final effectiveSourceLabel = (sourceLabel != null && sourceLabel.isNotEmpty)
         ? sourceLabel
         : 'Open room source';
     final labelText = count > 0 ? 'Room ($count)' : 'Room';
@@ -2446,7 +2451,9 @@ class _PlanPageState extends State<PlanPage>
             PopupMenuItem(
               value: 'drafts',
               child: Text(
-                count > 0 ? 'Hosted room drafts ($count)…' : 'Hosted room drafts…',
+                count > 0
+                    ? 'Hosted room drafts ($count)…'
+                    : 'Hosted room drafts…',
               ),
             ),
             if (localAvailable)
@@ -4248,10 +4255,39 @@ class _PlanPageState extends State<PlanPage>
           );
           return;
         }
-        _roomDraftsDialogRefresh?.call();
-        unawaited(_refreshHostedRoomDraftCount(announceNew: true));
+        unawaited(_reconcileBroadcastRoomDraftChange());
       });
     }
+  }
+
+  Future<void> _reconcileBroadcastRoomDraftChange() async {
+    final client = _accountClient;
+    final current = _accountSession;
+    if (client != null && current != null) {
+      final gen = _accountClientGeneration;
+      try {
+        final restored = await client.restore();
+        if (!mounted ||
+            !identical(_accountClient, client) ||
+            gen != _accountClientGeneration) {
+          return;
+        }
+        if (restored == null ||
+            restored.token != current.token ||
+            restored.tokenId != current.tokenId) {
+          setState(() => _accountClientGeneration++);
+          _accountSessionChanged(restored);
+          if (restored != null) {
+            _roomDraftsDialogRefresh?.call();
+          }
+          return;
+        }
+      } catch (_) {
+        // Fall through to best-effort draft refresh.
+      }
+    }
+    _roomDraftsDialogRefresh?.call();
+    await _refreshHostedRoomDraftCount(announceNew: true);
   }
 
   Future<void> _refreshHostedRoomDraftCount({bool announceNew = false}) async {
@@ -4286,6 +4322,31 @@ class _PlanPageState extends State<PlanPage>
           );
         }
       });
+    } on AccountException catch (error) {
+      if ((error.statusCode == 401 || error.statusCode == 403) &&
+          mounted &&
+          gen == _roomDraftCountGen &&
+          _accountSession?.token == session.token &&
+          _accountSession?.tokenId == session.tokenId) {
+        final accountClient = _accountClient;
+        if (accountClient != null) {
+          try {
+            final restored = await accountClient.restore();
+            if (mounted &&
+                identical(_accountClient, accountClient) &&
+                _accountSession?.token == session.token &&
+                _accountSession?.tokenId == session.tokenId &&
+                (restored == null ||
+                    restored.token != session.token ||
+                    restored.tokenId != session.tokenId)) {
+              setState(() => _accountClientGeneration++);
+              _accountSessionChanged(restored);
+            }
+          } catch (_) {
+            // Background session reconcile is best-effort.
+          }
+        }
+      }
     } catch (_) {
       // Background badge refresh is best-effort.
     }
