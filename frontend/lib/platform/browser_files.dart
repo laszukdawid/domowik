@@ -96,8 +96,9 @@ class BrowserDirectorySelection {
 }
 
 /// Asks the user for one file matching [accept] (for example `.domo`).
-/// Completes with null if they cancel.
-Future<PickedFile?> pickFile(String accept) {
+/// Completes with null if they cancel. When [maxBytes] is given, checks
+/// `File.size` before reading the file into memory.
+Future<PickedFile?> pickFile(String accept, {int? maxBytes}) {
   final input = _document.createElement('input')
     ..type = 'file'
     ..accept = accept
@@ -114,6 +115,17 @@ Future<PickedFile?> pickFile(String accept) {
     ((JSObject _) {
       final file = input.files?.item(0);
       if (file == null) return finish(null);
+      if (maxBytes != null && file.size > maxBytes) {
+        if (!picked.isCompleted) {
+          picked.completeError(
+            FormatException(
+              'File exceeds the ${maxBytes ~/ 1024} KiB size limit',
+            ),
+          );
+        }
+        input.remove();
+        return;
+      }
       file.arrayBuffer().toDart.then(
         (buffer) => finish(PickedFile(file.name, buffer.toDart.asUint8List())),
         onError: (Object error, StackTrace stack) {

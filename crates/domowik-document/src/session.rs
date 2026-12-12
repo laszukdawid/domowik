@@ -19,8 +19,8 @@ use crate::log::{Delivery, LogError, OperationLog};
 use crate::operation::{Batch, Operation, OperationKind};
 use crate::replay::{
     append_batch_journaled, merge_fields, prior_values, project_from_with_tombstones,
-    project_from_with_tombstones_guarding, rollback, AdmissionFailure, LevelDeletionBlock,
-    Projection,
+    project_from_with_tombstones_guarding, rollback, AdmissionFailure, BatchJournal,
+    LevelDeletionBlock, Projection,
 };
 use crate::wall_contact::{wall_contact_refusals, WallContactBlock};
 use domowik_format::{Document, Entity, ValidationError};
@@ -428,6 +428,122 @@ impl Session {
             self.redo.clear();
         }
         Ok(batch)
+    }
+
+    /// Validates whether `operations` would be admitted by [`Self::commit`]
+    /// without mutating the document, operation log, undo/redo stacks, or dirty
+    /// state.
+    ///
+    /// On the common hot path (no held out-of-order external batches), runs the
+    /// exact same collision, resurrection, inversion, framing, journaled replay,
+    /// and document validation checks as `commit` and unconditionally rolls back
+    /// `self.projection`, costing O(batch size) rather than cloning the log or
+    /// history stacks.
+    pub fn validate_commit(&mut self, operations: &[Operation]) -> Result<(), CommandError> {
+        let mut created: HashSet<Uuid> = HashSet::new();
+        let mut collisions = Vec::new();
+        let mut rest = Vec::with_capacity(operations.len());
+        for op in operations {
+            if let OperationKind::CreateEntity { entity } = &op.kind {
+                if !created.insert(op.entity_id)
+                    || self.projection.document.entity(op.entity_id).is_some()
+                {
+                    collisions.push((domowik_format::OpeningCode::EntityIdCollision, op.entity_id));
+                    if let domowik_format::Entity::Opening(o) = entity {
+                        let values = [
+                            o.u,
+                            o.width_mm,
+                            o.height_mm,
+                            o.sill_mm,
+                            o.depth_mm,
+                            o.swing_deg,
+                        ];
+                        if values.iter().any(|v| !v.is_finite()) {
+                            collisions
+                                .push((domowik_format::OpeningCode::NonfiniteValue, op.entity_id));
+                        }
+                    }
+                    continue;
+                }
+            }
+            rest.push(op.clone());
+        }
+        if !collisions.is_empty() {
+            let mut scratch = self.clone();
+            let (mut diagnostics, validation) = match scratch.apply_local(rest) {
+                Err(CommandError::OpeningRefused {
+                    diagnostics,
+                    validation,
+                }) => (diagnostics, validation),
+                Err(CommandError::Invalid(errors)) => (
+                    Vec::new(),
+                    errors
+                        .iter()
+                        .map(|e| (e.opening_code(), e.to_string()))
+                        .collect(),
+                ),
+                _ => (Vec::new(), Vec::new()),
+            };
+            diagnostics.extend(collisions);
+            return Err(CommandError::OpeningRefused {
+                diagnostics,
+                validation,
+            });
+        }
+        if let Some(id) = self.refuses_resurrection(operations) {
+            return Err(CommandError::Resurrection(id));
+        }
+        let _inverse = invert_against(&self.projection.document, operations)?;
+        if !self.log.held().is_empty() {
+            let mut scratch = self.clone();
+            scratch.apply_local(operations.to_vec())?;
+            return Ok(());
+        }
+
+        let batch = Batch::new(
+            self.actor,
+            self.log.next_counter(self.actor),
+            self.log.frontier(),
+            operations.to_vec(),
+        );
+        self.log.would_accept(&batch)?;
+        struct RollbackGuard<'a> {
+            projection: &'a mut Projection,
+            journal: Option<BatchJournal>,
+        }
+        impl Drop for RollbackGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(journal) = self.journal.take() {
+                    rollback(self.projection, journal);
+                }
+            }
+        }
+
+        let had_levels = !self.projection.document.levels.is_empty();
+        let journal =
+            append_batch_journaled(&mut self.projection, &batch).map_err(CommandError::from)?;
+        let guard = RollbackGuard {
+            projection: &mut self.projection,
+            journal: Some(journal),
+        };
+        if had_levels && guard.projection.document.levels.is_empty() {
+            Err(CommandError::Invalid(vec![ValidationError::NoLevels]))
+        } else if guard
+            .journal
+            .as_ref()
+            .is_some_and(BatchJournal::was_discarded)
+        {
+            Err(CommandError::NotApplied(
+                "the command's batch would be discarded at its canonical position",
+            ))
+        } else {
+            let errors = guard.projection.document.validate();
+            if errors.is_empty() {
+                Ok(())
+            } else {
+                Err(CommandError::Invalid(errors))
+            }
+        }
     }
 
     /// Undoes the most recent command, appending a compensating batch.

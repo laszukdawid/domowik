@@ -200,6 +200,11 @@ domowik set-opening PLAN OPENING [--offset MM | --at FRACTION] [--width MM] [--h
 domowik remove-opening PLAN OPENING
 domowik room add PLAN X Y --name NAME [--level NAME]
 domowik room set PLAN ROOM [--name NAME] [--seed X,Y]
+domowik place-room PLAN FRAGMENT.domo-room.json [--level NAME] \
+        [--x MM --y MM [--rotate DEG] [--anchor bbox-center|origin] | \
+         --attach-wall WALL [--fragment-wall IDX] [--align start|center|end] [--slide MM] [--host-side left|right] | \
+         --attach-opening OPENING [--fragment-opening IDX] [--host-side left|right]] \
+        [--dry-run] [--json]
 domowik add-level PLAN NAME --elevation MM      # one level per storey
 domowik set-level PLAN NAME --wall-height MM --ceiling-height MM
 domowik info PLAN [--json]
@@ -210,6 +215,38 @@ domowik export-png PLAN OUT.png [--review] [--scale PX_PER_MM] [--level NAME]
 `WALL` and `OPENING` take a point, a short ID, a UUID or a number. When
 `add-opening` gets a point, the opening is centred there unless `--offset`
 (millimetres from the wall's start) or `--at` says otherwise.
+
+### Placing room fragments (`place-room`)
+
+`place-room` imports one portable v1 room fragment (`.domo-room.json`: clear
+interior CCW `verticesMm`, per-edge `walls`, optional `ceilingHeightMm`, and
+`openings` measured from each edge's start vertex) into an existing plan as one
+atomic undoable batch.
+
+- **v1 payload limits:** max 256 KiB JSON (enforced before full file read),
+  3–256 vertices, up to 256 openings, minimum clear edge length 50 mm, minimum
+  clear area 10,000 mm², coordinates within ±10,000,000 mm, positive dimensions
+  up to 1,000,000 mm, simple CCW ring, openings strictly inside their edges with
+  no positive-length 2D overlaps.
+- **Pose modes & anchors:**
+  - Free pose (`--x`, `--y`, optional `--rotate` CCW in degrees): `--anchor`
+    selects `bbox-center` (default) or `origin` (`[0, 0]` in fragment space).
+  - Wall attachment (`--attach-wall WALL`): snaps `--fragment-wall IDX` flush to
+    the host's free physical face (`--host-side` overrides when both sides are
+    open) with `--align start|center|end` and `--slide MM`. Must positively
+    overlap the selected host wall.
+  - Opening attachment (`--attach-opening OPENING`): snaps the opening's edge
+    flush to the host wall and aligns opening centres. The target host opening
+    is retained untouched or placement is refused.
+- **Level scoping & refusal behavior:** Multi-level plans require `--level`;
+  coordinate references `(x, y)` in `place-room` resolve on the chosen level.
+  `--dry-run` runs the full authoritative `Session::commit` validation on a
+  scratch copy and returns the final derived face and final wall segments in
+  `--json`. Placement refuses atomically (leaving the destination plan and undo
+  stack untouched) on incompatible wall contacts (with start/end residuals),
+  new solid-band overlaps, opening conflicts, ambiguous opening splits, already
+  enclosed target spaces, altered pre-existing rooms, or derived footprint
+  mismatches.
 
 ## Worked example
 

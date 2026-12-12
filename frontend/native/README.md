@@ -20,7 +20,7 @@ See [Getting started](../../docs/GETTING-STARTED.md),
 ## ABI summary (internal, not a stable product contract)
 
 ```c
-int32_t domowik_abi_version(void); /* 25 */
+int32_t domowik_abi_version(void); /* 26 */
 int32_t domowik_plan_create(uint64_t* out_handle);
 int32_t domowik_plan_create_default(uint64_t* out_handle);
 int32_t domowik_plan_execute(uint64_t, const uint8_t*, uint64_t, domowik_buf*);
@@ -33,6 +33,7 @@ int32_t domowik_plan_hit_test(uint64_t, const uint8_t*, uint64_t, domowik_buf*);
 int32_t domowik_plan_marquee(uint64_t, const uint8_t*, uint64_t, domowik_buf*);
 int32_t domowik_plan_snap(uint64_t, const uint8_t*, uint64_t, domowik_buf*);
 int32_t domowik_plan_stair_preview(uint64_t, const uint8_t*, uint64_t, domowik_buf*);
+int32_t domowik_plan_room_preview(uint64_t, const uint8_t*, uint64_t, domowik_buf*);
 int32_t domowik_plan_edit(uint64_t, const uint8_t*, uint64_t, domowik_buf*);
 int32_t domowik_plan_derived(uint64_t, const char*, domowik_buf*);
 int32_t domowik_plan_open(const char*, uint64_t* out_handle);
@@ -61,7 +62,7 @@ int64_t domowik_debug_snap_index_builds(uint64_t);
 int64_t domowik_debug_warnings_computations(uint64_t);
 ```
 
-All 38 declared exports are checked against the implementation and header by
+All 39 declared exports are checked against the implementation and header by
 `tests/abi_documentation.rs`. The two `domowik_web_*` exports exist only in the
 browser module. Read the header for complete parameter and failure contracts;
 this summary does not replace its pointer-validity preconditions.
@@ -122,6 +123,22 @@ and angle around the opposite endpoint. Optional `snapAngle` (default false)
 constrains its direction to absolute 15° increments using projected length.
 Side handles remain width-only. Preview and commit use the same Rust calculation;
 no persistence fields, symbols or ownership/threading rules change.
+
+ABI 26 adds read-only `domowik_plan_room_preview` and atomic `placeRoom` in
+`domowik_plan_edit`. Preview evaluates a portable `RoomFragment` v1 (explicit
+placement or interactive `cursorMm`/`rotationDeg`/`snap`, `snapRadiusMm`
+clamped to `[50, 2000]` defaulting to `450`, request body capped at
+`MAX_FRAGMENT_JSON_BYTES + 65536` bytes) through the same editability gate
+(including read-only degraded plan refusal) and journaled commit validation as
+`placeRoom` so preview and commit agree on geometry, openings, and admission
+for an unchanged document revision (each run mints fresh entity UUIDs) without
+mutating the document, revision, dirty state, or undo/redo history. Valid poses
+and placement refusals both return `OK` (`valid: true` or `valid: false` with
+`error`); malformed JSON, oversized requests, invalid fragments, unknown levels,
+or non-finite poses return transport errors (`MALFORMED_REQUEST` / `REJECTED`)
+and leave `out` untouched. Native panics surface via guarded status transport
+while WASI traps per [ADR 0012](../../docs/decisions/0012-browser-editor.md).
+Ownership, errors, threading and hosts are unchanged.
 
 The plan-local model library embeds placed content by digest. Model decoding,
 texturing and preview limits are described in [Compatibility](../../docs/COMPATIBILITY.md).

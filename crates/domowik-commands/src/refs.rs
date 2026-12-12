@@ -233,6 +233,26 @@ pub fn resolve_wall<'a>(
     text: &str,
     plan: &str,
 ) -> Result<&'a Wall, CommandError> {
+    resolve_wall_inner(doc, None, text, plan)
+}
+
+/// Like [`resolve_wall`], but scopes coordinate `(x, y)` lookups to `level_id`
+/// while preserving document-wide numeric indices, UUIDs, and short IDs.
+pub fn resolve_wall_on_level<'a>(
+    doc: &'a Document,
+    level_id: Uuid,
+    text: &str,
+    plan: &str,
+) -> Result<&'a Wall, CommandError> {
+    resolve_wall_inner(doc, Some(level_id), text, plan)
+}
+
+fn resolve_wall_inner<'a>(
+    doc: &'a Document,
+    level_filter: Option<Uuid>,
+    text: &str,
+    plan: &str,
+) -> Result<&'a Wall, CommandError> {
     let text = text.trim();
     if let Ok(id) = Uuid::parse_str(text) {
         return doc
@@ -240,13 +260,17 @@ pub fn resolve_wall<'a>(
             .ok_or_else(|| CommandError::not_found(format!("no wall {id} in {plan}")));
     }
     if let Some(p) = parse_point(text) {
-        let hits = walls_at(doc, p);
+        let hits: Vec<&Wall> = walls_at(doc, p)
+            .into_iter()
+            .filter(|w| level_filter.is_none_or(|lid| w.level_id == lid))
+            .collect();
         return match hits.as_slice() {
             [wall] => Ok(wall),
             [] => {
                 let nearest = doc
                     .walls
                     .iter()
+                    .filter(|w| level_filter.is_none_or(|lid| w.level_id == lid))
                     .min_by(|a, b| project(a, p).1.total_cmp(&project(b, p).1));
                 Err(CommandError::not_found(match nearest {
                     Some(w) => format!(
@@ -342,6 +366,26 @@ pub fn resolve_opening<'a>(
     text: &str,
     plan: &str,
 ) -> Result<&'a Opening, CommandError> {
+    resolve_opening_inner(doc, None, text, plan)
+}
+
+/// Like [`resolve_opening`], but scopes coordinate `(x, y)` lookups to
+/// `level_id` while preserving document-wide numeric indices, UUIDs, and short IDs.
+pub fn resolve_opening_on_level<'a>(
+    doc: &'a Document,
+    level_id: Uuid,
+    text: &str,
+    plan: &str,
+) -> Result<&'a Opening, CommandError> {
+    resolve_opening_inner(doc, Some(level_id), text, plan)
+}
+
+fn resolve_opening_inner<'a>(
+    doc: &'a Document,
+    level_filter: Option<Uuid>,
+    text: &str,
+    plan: &str,
+) -> Result<&'a Opening, CommandError> {
     let text = text.trim();
     if let Ok(id) = Uuid::parse_str(text) {
         return doc
@@ -351,7 +395,13 @@ pub fn resolve_opening<'a>(
             .ok_or_else(|| CommandError::not_found(format!("no opening {id} in {plan}")));
     }
     if let Some(p) = parse_point(text) {
-        let hits = openings_at(doc, p);
+        let hits: Vec<&Opening> = openings_at(doc, p)
+            .into_iter()
+            .filter(|o| {
+                level_filter
+                    .is_none_or(|lid| doc.wall(o.host_wall_id).is_some_and(|w| w.level_id == lid))
+            })
+            .collect();
         return match hits.as_slice() {
             [opening] => Ok(opening),
             [] => Err(CommandError::not_found(format!(

@@ -481,3 +481,88 @@ fn differing_faces_split_walls_and_corners_while_equal_faces_stay_whole() {
         1
     );
 }
+
+#[test]
+fn stacked_door_and_transom_cut_both_vertical_apertures_from_wall_slabs() {
+    let mut doc = Document::with_ground_floor();
+    let level = doc.levels[0].id;
+    let wall = Wall::new(
+        level,
+        Point::new(0., 0.),
+        Point::new(4000., 0.),
+        200.,
+        2800.,
+    );
+    let wall_id = wall.id;
+    doc.walls.push(wall);
+
+    // Door [0, 2100] and transom [2100, 2500] share the same horizontal span on a 2800 mm wall:
+    // only the lintel [2500, 2800] should remain solid above them (height = 0.3 m, y_bottom = 2.5 m).
+    let door = domowik_format::Opening::door(wall_id, 0.5, 1000., 2100., 200.);
+    let transom = domowik_format::Opening::window(wall_id, 0.5, 1000., 400., 2100., 200.);
+    doc.openings.push(door);
+    doc.openings.push(transom);
+
+    let scene = domowik_scene::build(&doc, &[level], &BTreeSet::new(), &BTreeMap::new()).unwrap();
+    let mid_slabs: Vec<_> = scene
+        .nodes
+        .iter()
+        .filter(|n| n.id.starts_with(&format!("wall:{wall_id}:1:")))
+        .collect();
+    assert_eq!(
+        mid_slabs.len(),
+        1,
+        "only the top lintel [2500, 2800] should remain solid above the stacked door + transom; got {:?}",
+        mid_slabs.iter().map(|n| &n.id).collect::<Vec<_>>()
+    );
+    // Column-major 4x4 matrix: `builtin:cube` sits with Y=0 at its base, so column 1 is Y scale
+    // (height in m) and column 3 row 1 (`matrix[13]`) is the slab's bottom elevation in metres.
+    let slab = mid_slabs[0];
+    let height_m =
+        (slab.matrix[4].powi(2) + slab.matrix[5].powi(2) + slab.matrix[6].powi(2)).sqrt();
+    let bottom_y_m = slab.matrix[13];
+    assert!(
+        (height_m - 0.3).abs() < 1e-4,
+        "expected 0.3 m lintel height, got {height_m}"
+    );
+    assert!(
+        (bottom_y_m - 2.5).abs() < 1e-4,
+        "expected lintel bottom at 2.5 m, got {bottom_y_m}"
+    );
+
+    // Also test a gap between two stacked windows: [300, 1000] and [1400, 2200] on 2800 mm wall
+    // should leave 3 solid slabs: [0, 300], [1000, 1400], [2200, 2800].
+    doc.openings.clear();
+    doc.openings.push(domowik_format::Opening::window(
+        wall_id, 0.5, 1000., 700., 300., 200.,
+    ));
+    doc.openings.push(domowik_format::Opening::window(
+        wall_id, 0.5, 1000., 800., 1400., 200.,
+    ));
+    let scene2 = domowik_scene::build(&doc, &[level], &BTreeSet::new(), &BTreeMap::new()).unwrap();
+    let mid_slabs2: Vec<_> = scene2
+        .nodes
+        .iter()
+        .filter(|n| n.id.starts_with(&format!("wall:{wall_id}:1:")))
+        .collect();
+    assert_eq!(
+        mid_slabs2.len(),
+        3,
+        "expected 3 solid vertical slabs around two separated stacked windows"
+    );
+    let spans: Vec<(f32, f32)> = mid_slabs2
+        .iter()
+        .map(|s| {
+            let h = (s.matrix[4].powi(2) + s.matrix[5].powi(2) + s.matrix[6].powi(2)).sqrt();
+            (s.matrix[13], s.matrix[13] + h)
+        })
+        .collect();
+    for ((got_lo, got_hi), (exp_lo, exp_hi)) in
+        spans.iter().zip([(0.0_f32, 0.3), (1.0, 1.4), (2.2, 2.8)])
+    {
+        assert!(
+            (got_lo - exp_lo).abs() < 1e-4 && (got_hi - exp_hi).abs() < 1e-4,
+            "expected slab [{exp_lo}, {exp_hi}], got [{got_lo}, {got_hi}]"
+        );
+    }
+}

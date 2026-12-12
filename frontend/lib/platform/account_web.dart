@@ -35,7 +35,11 @@ AccountClient? createAccountClient({String? savedServerUrl}) {
 /// Sign-in in the hosted editor: the server runs the sign-in and sets an
 /// HttpOnly session cookie; the editor only learns the session's CSRF token.
 class BrowserAccountClient extends HostedPlanProtocol
-    implements AccountClient, PropertyPlannerClient, UnloadLeaseReleaser {
+    implements
+        AccountClient,
+        PropertyPlannerClient,
+        UnloadLeaseReleaser,
+        RoomDraftChangeSource {
   BrowserAccountClient(
     this.server, {
     void Function(String url)? navigate,
@@ -111,6 +115,26 @@ class BrowserAccountClient extends HostedPlanProtocol
       } catch (_) {
         // Best-effort during page teardown; lease expiry remains the fallback.
       }
+    }
+  }
+
+  @override
+  void Function() subscribeRoomDraftChanges(void Function() onChange) {
+    try {
+      final channel = _BroadcastChannel('domowik-room-drafts');
+      final listener = ((JSAny? _) => onChange()).toJS;
+      channel.addEventListener('message', listener);
+      var closed = false;
+      return () {
+        if (closed) return;
+        closed = true;
+        try {
+          channel.removeEventListener('message', listener);
+          channel.close();
+        } catch (_) {}
+      };
+    } catch (_) {
+      return () {};
     }
   }
 
@@ -268,6 +292,14 @@ class BrowserAccountClient extends HostedPlanProtocol
     return true;
   }
 
+  @override
+  Future<bool> openSameOriginRoomSource(String relativePath) async {
+    final safe = validatedSameOriginRelativePath(relativePath);
+    if (safe == null) return false;
+    _openWindow(safe, '_blank', 'noopener,noreferrer');
+    return true;
+  }
+
   static String _roomPath(String planId, String roomId) =>
       '${HostedPlanProtocol.planPath(planId)}/rooms/${Uri.encodeComponent(roomId)}';
 
@@ -362,4 +394,12 @@ extension type _Window(JSObject _) implements JSObject {
 
 extension type _Location(JSObject _) implements JSObject {
   external void assign(String url);
+}
+
+@JS('BroadcastChannel')
+extension type _BroadcastChannel._(JSObject _) implements JSObject {
+  external factory _BroadcastChannel(String name);
+  external void addEventListener(String type, JSFunction listener);
+  external void removeEventListener(String type, JSFunction listener);
+  external void close();
 }

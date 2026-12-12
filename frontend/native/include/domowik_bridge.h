@@ -70,7 +70,7 @@ typedef struct {
   uint64_t token;
 } domowik_buf;
 
-/* The ABI revision, currently 25. A caller reading a different number must
+/* The ABI revision, currently 26. A caller reading a different number must
  * not proceed.
  *
  * 10 is NOT backward-compatible, unlike every export- or field-only bump
@@ -118,6 +118,31 @@ int32_t domowik_abi_version(void);
  * it never edits the plan. Ownership, errors, threading and hosts are unchanged. */
 int32_t domowik_plan_stair_preview(uint64_t handle,const uint8_t *req,
                                  uint64_t req_len,domowik_buf *out);
+
+/* ABI 26: read-only interactive room-fragment preview. Request JSON (capped at
+ * MAX_FRAGMENT_JSON_BYTES + 65536 bytes):
+ * {levelId,fragment,placement?,cursorMm?,rotationDeg?,anchor?,snap?,snapRadiusMm?}.
+ * `snap` defaults to true; `snapRadiusMm` defaults to 450 and clamps to
+ * [50, 2000]. Resolves optional Rust-authoritative opening/wall snapping and
+ * validates candidate batches through the same editability gate (including
+ * read-only degraded plan refusal) and journaled commit validation as
+ * domowik_plan_edit {kind:"placeRoom"} without mutating the document, revision,
+ * dirty flag, or undo/redo history.
+ *
+ * Returns DOMOWIK_OK with JSON {valid,snappedTo,resolvedPlacement,clearRingMm,
+ * ghostOpenings,report?,error?,snapWarning?} for both valid placements and
+ * placement refusals (valid:false with error and cursor ghost geometry). Transport errors
+ * (DOMOWIK_INVALID_ARGUMENT, DOMOWIK_UNKNOWN_HANDLE, DOMOWIK_MALFORMED_REQUEST,
+ * or DOMOWIK_REJECTED for invalid fragment/unknown level/non-finite pose) leave
+ * out untouched and record domowik_last_error. Passing
+ * {levelId,fragment,placement:resolvedPlacement} to domowik_plan_edit
+ * {kind:"placeRoom",request:{...}} against an unchanged document revision
+ * commits the previewed geometry and openings (with fresh entity UUIDs) in one
+ * atomic undoable batch. Synchronous, serialized per plan, native and browser
+ * WASI; no callbacks or retained pointers; standard buffer ownership, guarded
+ * panic status on native hosts, WASI trap on browser hosts. */
+int32_t domowik_plan_room_preview(uint64_t handle,const uint8_t *req,
+                                uint64_t req_len,domowik_buf *out);
 
 /* ABI 18 adds architectural editing through domowik_plan_edit:
  * addStaircase {request:{name,from,to,widthMm,risers,guardHeightMm,cutUpperFloor}},

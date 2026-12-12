@@ -203,6 +203,98 @@ abstract interface class HostedPlanClient {
   );
 }
 
+/// Validates that an optional hosted room-source launch path is strictly a
+/// same-origin relative path (starts with a single `/`, no scheme, host,
+/// backslash, whitespace, control character, or `..` traversal).
+String? validatedSameOriginRelativePath(String? raw) {
+  if (raw == null) return null;
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty ||
+      !trimmed.startsWith('/') ||
+      trimmed.startsWith('//') ||
+      trimmed.contains('://') ||
+      trimmed.contains('\\') ||
+      trimmed.contains('..') ||
+      trimmed.codeUnits.any((c) => c <= 0x20 || c >= 0x7f)) {
+    return null;
+  }
+  return trimmed;
+}
+
+/// Metadata for one immutable hosted room-fragment draft.
+class HostedRoomDraftSummary {
+  const HostedRoomDraftSummary({
+    required this.id,
+    required this.name,
+    required this.vertexCount,
+    required this.openingCount,
+    required this.clearAreaM2,
+    required this.createdAt,
+    required this.expiresAt,
+  });
+
+  final String id;
+  final String name;
+  final int vertexCount;
+  final int openingCount;
+  final double clearAreaM2;
+  final String createdAt;
+  final String expiresAt;
+}
+
+/// Optional server-advertised external room-source launch capability.
+class HostedRoomDraftSource {
+  const HostedRoomDraftSource({
+    required this.enabled,
+    this.launchPath,
+    this.label,
+  });
+
+  final bool enabled;
+  final String? launchPath;
+  final String? label;
+
+  String? get safeLaunchPath =>
+      enabled ? validatedSameOriginRelativePath(launchPath) : null;
+}
+
+class HostedRoomDraftList {
+  const HostedRoomDraftList({required this.drafts, required this.source});
+
+  final List<HostedRoomDraftSummary> drafts;
+  final HostedRoomDraftSource source;
+}
+
+class HostedRoomDraftDetail {
+  const HostedRoomDraftDetail({required this.summary, required this.fragment});
+
+  final HostedRoomDraftSummary summary;
+  final Map<String, Object?> fragment;
+}
+
+/// Optional hosted room-fragment drafts capability. Kept separate from
+/// [AccountClient] and [HostedPlanClient] so existing integrations remain
+/// compatible.
+abstract interface class HostedRoomDraftClient {
+  Future<HostedRoomDraftList> listRoomDrafts(AccountSession session);
+  Future<HostedRoomDraftDetail> getRoomDraft(
+    AccountSession session,
+    String draftId,
+  );
+  Future<void> deleteRoomDraft(AccountSession session, String draftId);
+
+  /// Opens a validated same-origin relative path in a separate browser tab or
+  /// window when supported by the host.
+  Future<bool> openSameOriginRoomSource(String relativePath);
+}
+
+/// Optional lifecycle hook for hosted room draft clients that can notify the
+/// editor when another same-origin tab publishes or updates a room draft.
+abstract interface class RoomDraftChangeSource {
+  /// Subscribes [onChange] and returns an unsubscribe callback.
+  void Function() subscribeRoomDraftChanges(void Function() onChange);
+}
+
 /// Optional lifecycle hook for hosted plan clients whose host tears down
 /// synchronously on close without running async close handlers (a browser tab
 /// or window closing). Implementations issue a best-effort keepalive lease

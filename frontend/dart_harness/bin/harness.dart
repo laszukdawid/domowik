@@ -75,7 +75,7 @@ void main(List<String> args) {
   final out = alloc<DomowikBuf>(sizeOf<DomowikBuf>());
   final handleOut = alloc<Uint64>(sizeOf<Uint64>());
 
-  checkEq(b.abiVersion(), 25, 'abi version');
+  checkEq(b.abiVersion(), 26, 'abi version');
 
   // ---- a stateful round trip ----
   checkEq(b.planCreateDefault(handleOut), ok, 'clean editor baseline');
@@ -368,6 +368,65 @@ void main(List<String> args) {
   checkEq(b.busy(h2, 0), ok, 'an operation runs after a cancel');
   checkEq(
       b.debugCancelEpoch(h2), epoch, 'no operation erased the cancellation');
+
+  // ---- ABI 26 room preview and placeRoom ----
+  {
+    final rhOut = alloc<Uint64>(sizeOf<Uint64>());
+    checkEq(b.planCreateDefault(rhOut), ok, 'room default plan');
+    final rh = rhOut.value;
+    checkEq(b.planSnapshot(rh, out), ok, 'room snapshot');
+    final rDoc = jsonDecode(b.takeString(out)) as Map<String, Object?>;
+    final rLevel = ((rDoc['levels'] as List<Object?>).first
+        as Map<String, Object?>)['id'] as String;
+    final fragment = <String, Object?>{
+      'schemaVersion': 1,
+      'name': 'HarnessRoom',
+      'verticesMm': [
+        [0.0, 0.0],
+        [4000.0, 0.0],
+        [4000.0, 3000.0],
+        [0.0, 3000.0],
+      ],
+      'walls': [
+        {'thicknessMm': 200.0},
+        {'thicknessMm': 200.0},
+        {'thicknessMm': 200.0},
+        {'thicknessMm': 200.0},
+      ],
+      'openings': <Object?>[],
+    };
+    final prevJson = jsonEncode({
+      'levelId': rLevel,
+      'fragment': fragment,
+      'cursorMm': [2000.0, 1500.0],
+      'rotationDeg': 0.0,
+      'snap': true,
+    });
+    final prevPtr = toNative(prevJson);
+    checkEq(b.planRoomPreview(rh, prevPtr, utf8.encode(prevJson).length, out),
+        ok, 'room preview');
+    release(prevPtr);
+    final prevBody = jsonDecode(b.takeString(out)) as Map<String, Object?>;
+    checkEq(prevBody['valid'], true, 'room preview valid');
+    final placeJson = jsonEncode({
+      'kind': 'placeRoom',
+      'request': {
+        'levelId': rLevel,
+        'fragment': fragment,
+        'placement': prevBody['resolvedPlacement'],
+      },
+    });
+    final placePtr = toNative(placeJson);
+    checkEq(b.planEdit(rh, placePtr, utf8.encode(placeJson).length, out), ok,
+        'placeRoom edit');
+    release(placePtr);
+    final placeBody = jsonDecode(b.takeString(out)) as Map<String, Object?>;
+    checkEq(placeBody['undo_depth'], 1, 'placeRoom is one atomic batch');
+    checkEq(b.planUndo(rh, out), ok, 'undo placeRoom');
+    b.takeString(out);
+    checkEq(b.planClose(rh), ok, 'close room plan');
+    release(rhOut);
+  }
 
   // ---- measurements ----
   _measure(b);

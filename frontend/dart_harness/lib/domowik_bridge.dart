@@ -229,6 +229,8 @@ class Bridge {
       _lib.lookupFunction<_ExecuteC, _Execute>('domowik_plan_snap');
   late final planStairPreview =
       _lib.lookupFunction<_ExecuteC, _Execute>('domowik_plan_stair_preview');
+  late final planRoomPreview =
+      _lib.lookupFunction<_ExecuteC, _Execute>('domowik_plan_room_preview');
   late final lastError =
       _lib.lookupFunction<_HandleBufC, _HandleBuf>('domowik_last_error');
   late final bufferFree =

@@ -2637,6 +2637,110 @@ pub fn cmd_room_add(
     Ok(msg)
 }
 
+/// Arguments for [`cmd_place_room`].
+#[derive(Debug, Clone)]
+pub struct PlaceRoomArgs {
+    pub level: Option<String>,
+    pub target: edit::RoomPlacementTarget,
+    pub dry_run: bool,
+    pub json: bool,
+}
+
+/// Places a `.domo-room.json` [`domowik_edit::room_placement::RoomFragment`]
+/// into an existing `.domo` plan as one atomic undoable batch (or prints a
+/// dry-run diagnostic report without modifying the file).
+pub fn cmd_place_room(path: &Path, fragment_path: &Path, args: &PlaceRoomArgs) -> Result<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(fragment_path).map_err(|e| {
+        CliError::Failure(format!(
+            "cannot read room fragment {}: {e}",
+            fragment_path.display()
+        ))
+    })?;
+    let max_read = (domowik_edit::room_placement::MAX_FRAGMENT_JSON_BYTES as u64) + 1;
+    let mut bytes = Vec::new();
+    file.take(max_read).read_to_end(&mut bytes).map_err(|e| {
+        CliError::Failure(format!(
+            "cannot read room fragment {}: {e}",
+            fragment_path.display()
+        ))
+    })?;
+    let fragment = domowik_edit::room_placement::parse_room_fragment_json(&bytes).map_err(|e| {
+        let cmd_err: domowik_commands::CommandError = e.into();
+        CliError::from(cmd_err)
+    })?;
+    let mut plan = Plan::open(path)?;
+    let placed = edit::place_room(
+        &mut plan,
+        fragment,
+        args.level.as_deref(),
+        args.target.clone(),
+        args.dry_run,
+        &label(path),
+    )?;
+    if !args.dry_run {
+        plan.save()?;
+    }
+
+    if args.json {
+        return serde_json::to_string_pretty(&placed)
+            .map_err(|e| CliError::Failure(format!("failed to serialise placement report: {e}")));
+    }
+
+    let r = &placed.report;
+    let action = if placed.dry_run {
+        "Dry-run valid"
+    } else {
+        "Placed room"
+    };
+    let created_ops = r
+        .openings
+        .iter()
+        .filter(|o| {
+            matches!(
+                o,
+                domowik_edit::room_placement::OpeningResolution::Created { .. }
+            )
+        })
+        .count();
+    let matched_ops = r.openings.len() - created_ops;
+    let mut msg = format!(
+        "{action} ({:.2} m², {} new wall(s), {} reused host(s), {} split(s), {} join(s), \
+         {} new opening(s), {} matched existing opening(s), record {}).",
+        r.enclosed_area_m2,
+        r.planned_walls.len(),
+        r.reused_host_wall_ids.len(),
+        r.splits,
+        r.joins,
+        created_ops,
+        matched_ops,
+        r.room_record_id,
+    );
+    for o in &r.openings {
+        if let domowik_edit::room_placement::OpeningResolution::MatchedExisting {
+            fragment_opening_index,
+            existing_opening_id,
+            start_jamb_residual_mm,
+            end_jamb_residual_mm,
+            width_diff_mm,
+            ..
+        } = o
+        {
+            msg.push_str(&format!(
+                "\n  matched opening #{fragment_opening_index} -> {existing_opening_id} \
+                 (jamb residuals: start {start_jamb_residual_mm:+.1} mm, end {end_jamb_residual_mm:+.1} mm, width diff {width_diff_mm:+.1} mm)"
+            ));
+        }
+    }
+    for w in &r.warnings {
+        msg.push_str(&format!("\nwarning: {w}"));
+    }
+    if !placed.dry_run {
+        append_warnings(&mut msg, plan.document());
+    }
+    Ok(msg)
+}
+
 /// An explicit warning line for a record that labels no room. The record is
 /// still created or updated — an unassociated record is a legal state
 /// (R5.2) — but an agent reading the output must not miss that the name is

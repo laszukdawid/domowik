@@ -325,6 +325,10 @@ class WebCore implements DomowikCore {
       _request('domowik_plan_stair_preview', handle, request);
 
   @override
+  CoreReply roomPreview(int handle, String request) =>
+      _request('domowik_plan_room_preview', handle, request);
+
+  @override
   CoreReply sceneFrame(int handle, String request) =>
       _request('domowik_plan_scene_frame', handle, request, binary: true);
 

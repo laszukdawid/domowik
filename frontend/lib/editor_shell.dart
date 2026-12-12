@@ -21,6 +21,7 @@ class EditorShell extends StatelessWidget {
     required this.onSaveAs,
     this.onExportUsdz,
     this.onAssets,
+    this.roomAction,
     this.onPreferences,
     this.account,
     this.propertyPlans,
@@ -86,6 +87,7 @@ class EditorShell extends StatelessWidget {
   /// cannot choose an export location.
   final VoidCallback? onExportUsdz;
   final VoidCallback? onAssets;
+  final Widget? roomAction;
   final VoidCallback? onPreferences;
   final ValueChanged<String>? onViewModeChanged;
   final String viewMode;
@@ -363,6 +365,10 @@ class EditorShell extends StatelessWidget {
                                   icon: Icons.chair_outlined,
                                   label: 'Furniture',
                                 ),
+                              ],
+                              if (roomAction != null) ...[
+                                const SizedBox(width: 4),
+                                roomAction!,
                               ],
                               if (onViewModeChanged != null)
                                 PopupMenuButton<String>(

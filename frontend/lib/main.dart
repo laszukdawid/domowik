@@ -30,6 +30,7 @@ import 'platform/entry.dart';
 import 'platform/file_dialogs.dart';
 import 'platform/host.dart';
 import 'platform/model_import.dart';
+import 'platform/room_import.dart';
 import 'platform/catalog_host.dart';
 import 'platform/account_host.dart';
 import 'account.dart';
@@ -54,6 +55,7 @@ import 'wall_properties_form.dart';
 import 'solid_colors_dialog.dart';
 import 'asset_library.dart';
 import 'asset_rotation.dart';
+import 'room_placement.dart';
 import 'user_config.dart';
 import 'preferences_dialog.dart';
 import 'three_d_view.dart';
@@ -95,7 +97,7 @@ bool get _firstFrameProbeRequested =>
 /// A mismatch is fatal on purpose. The header says a caller reading a
 /// different number must not proceed, and an app that proceeded anyway would
 /// be interpreting one struct layout as another.
-const int expectedAbi = 25;
+const int expectedAbi = 26;
 
 void main(List<String> arguments) {
   // Native builds may be launched as a headless probe; see platform/entry.dart.
@@ -178,6 +180,7 @@ class PlanPage extends StatefulWidget {
     this.modelPicker,
     this.modelDirectoryPicker,
     this.modelUploads,
+    this.roomFragmentPicker,
     this.catalogClient,
     this.accountClient,
     this.graphicsPolicy,
@@ -199,6 +202,9 @@ class PlanPage extends StatefulWidget {
 
   /// Picks a model file to upload; the browser's file chooser by default.
   final Future<(String, Uint8List)?> Function()? modelPicker;
+
+  /// Picks a `.domo-room.json` fragment file; the platform's file chooser by default.
+  final Future<(String, Uint8List)?> Function()? roomFragmentPicker;
 
   /// Picks a directory of model files; platforms may provide their native or
   /// browser directory chooser.
@@ -256,6 +262,11 @@ class _PlanPageState extends State<PlanPage>
   late AccountClient? _accountClient = widget.accountClient;
   int _accountClientGeneration = 0;
   AccountSession? _accountSession;
+  int _hostedRoomDraftCount = 0;
+  HostedRoomDraftSource? _hostedRoomSource;
+  int _roomDraftCountGen = 0;
+  void Function()? _unsubscribeRoomDraftChanges;
+  VoidCallback? _roomDraftsDialogRefresh;
   bool _initialPropertyHintHandled = false;
   late String? _pendingPropertyId = _propertyHint;
   bool _pendingPropertyDiscovery = false;
@@ -330,6 +341,25 @@ class _PlanPageState extends State<PlanPage>
   Offset? _stairHoverScreen;
   bool _stairPreviewReevalScheduled = false;
   String? _expandedStaircaseId;
+
+  // Interactive RoomFragment v1 placement state (ABI 26).
+  RoomFragmentSource? _roomFragment;
+  RoomPreviewState? _roomPreview;
+  RoomPreviewState? _paintedRoomPreview;
+  int _roomPreviewRevision = -1;
+  double _roomRotationDeg = 0.0;
+  bool _roomSnap = true;
+  Offset? _roomCursorMm;
+  Offset? _roomHoverScreen;
+  Offset? _roomPendingHoverMm;
+  bool _roomPreviewScheduled = false;
+  int _roomPlacementGen = 0;
+
+  double get _roomSnapRadiusMm {
+    final zoom = _view.zoom;
+    if (!zoom.isFinite || zoom <= 0) return 450.0;
+    return (32.0 / zoom).clamp(150.0, 900.0);
+  }
 
   List<Wall> _walls = const [];
   List<AssetFootprint> _assetInstances = const [];
@@ -495,15 +525,17 @@ class _PlanPageState extends State<PlanPage>
     super.initState();
     _inspectorTabs = TabController(length: 2, vsync: this)
       ..addListener(_inspectorTabChanged);
+    _syncRoomDraftChangeSubscription();
     _configReady = _userConfig
         .load()
         .then((_) {
           if (mounted) {
             setState(() => _accountClient ??= _createAccountClient());
+            _syncRoomDraftChangeSubscription();
           }
         })
         .catchError((Object error) {
-          if (mounted)
+          if (mounted) {
             setState(() {
               // An unreadable preference turns accounts off unless
               // DOMOWIK_SERVER_URL names a server.
@@ -513,6 +545,8 @@ class _PlanPageState extends State<PlanPage>
                 isError: true,
               );
             });
+            _syncRoomDraftChangeSubscription();
+          }
         });
     WidgetsBinding.instance.addObserver(this);
     _modifierMask = _readModifierMask();
@@ -1099,6 +1133,9 @@ class _PlanPageState extends State<PlanPage>
   @override
   void dispose() {
     _catalogClient?.close();
+    _unsubscribeRoomDraftChanges?.call();
+    _unsubscribeRoomDraftChanges = null;
+    _roomDraftsDialogRefresh = null;
     _hostedWorkflow?.dispose().ignore();
     _livePropertyEdits.cancel();
     _inspectorTabs.dispose();
@@ -1153,6 +1190,14 @@ class _PlanPageState extends State<PlanPage>
           _pointerPosition != null) {
         _updateAssetRotation(_view.toPlan(_pointerPosition!));
       }
+      if (shiftChanged && _placing == 'room' && _roomFragment != null) {
+        final at = _roomHoverScreen != null
+            ? _view.toPlan(_roomHoverScreen!)
+            : (_hoverPlanMm ?? _roomCursorMm);
+        if (at != null && _finite(at)) {
+          _updateRoomPreview(at);
+        }
+      }
       if (controlChanged && _placing == 'staircase') {
         final pointer = _mode == _DragMode.staircase && _dragClassified
             ? _pointerPosition
@@ -1180,6 +1225,10 @@ class _PlanPageState extends State<PlanPage>
       final typing =
           focus?.widget is EditableText ||
           focus?.findAncestorWidgetOfExactType<EditableText>() != null;
+      if (!typing && _placing == 'room' && _roomFragment != null) {
+        _rotateRoomPreview(keyboard.isShiftPressed ? -90 : 90);
+        return true;
+      }
       final asset = _activeAssets.where((a) => a.id == _selected).firstOrNull;
       if (!typing && asset != null) {
         _rotateAsset(asset, show3d: false);
@@ -1589,6 +1638,7 @@ class _PlanPageState extends State<PlanPage>
       if (!imported || !mounted || _handle != handle) return;
     }
     setState(() {
+      _clearRoomPlacement();
       _assetChoice = selected;
       _placing = 'asset';
       _wallChainTool = false;
@@ -1692,6 +1742,880 @@ class _PlanPageState extends State<PlanPage>
     if (choice == null || _levelId == null) return true;
     _placeChosenAsset(choice, at);
     return true;
+  }
+
+  void _clearRoomPlacement() {
+    _roomPlacementGen++;
+    _roomFragment = null;
+    _roomPreview = null;
+    _paintedRoomPreview = null;
+    _roomPreviewRevision = -1;
+    _roomRotationDeg = 0.0;
+    _roomCursorMm = null;
+    _roomHoverScreen = null;
+    _roomPendingHoverMm = null;
+    _roomPreviewScheduled = false;
+    if (_placing == 'room') _placing = null;
+  }
+
+  /// Installs [next] as the active room preview and marks it as visibly painted
+  /// only after the current frame finishes painting, so pointer confirmation
+  /// never commits an unpainted ghost.
+  void _installRoomPreview(RoomPreviewState? next) {
+    _roomPreview = next;
+    _roomPreviewRevision = next == null ? -1 : _documentRevision;
+    if (next == null) {
+      _paintedRoomPreview = null;
+      return;
+    }
+    final gen = _roomPlacementGen;
+    final handle = _handle;
+    final levelId = _levelId;
+    final rev = _documentRevision;
+    SchedulerBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          !identical(_roomPreview, next) ||
+          gen != _roomPlacementGen ||
+          _handle != handle ||
+          _levelId != levelId ||
+          _documentRevision != rev) {
+        return;
+      }
+      _paintedRoomPreview = next;
+    });
+    SchedulerBinding.instance.scheduleFrame();
+  }
+
+  Future<void> _importRoomFragment() async {
+    if (!_acceptAssetPose()) return;
+    final core = _bridge;
+    final handle = _handle;
+    final levelId = _levelId;
+    if (core == null || levelId == null) return;
+    final gen = ++_roomPlacementGen;
+    final picker = widget.roomFragmentPicker ?? pickRoomFragmentFile;
+    try {
+      final picked = await picker();
+      if (!mounted ||
+          picked == null ||
+          gen != _roomPlacementGen ||
+          _handle != handle ||
+          _levelId != levelId) {
+        return;
+      }
+      final (fileName, bytes) = picked;
+      final fragment = RoomFragmentSource.parseBytes(fileName, bytes);
+      _beginRoomPlacement(fragment);
+    } on FormatException catch (e) {
+      if (mounted &&
+          gen == _roomPlacementGen &&
+          _handle == handle &&
+          _levelId == levelId) {
+        setState(
+          () =>
+              _setStatus('Invalid room fragment: ${e.message}', isError: true),
+        );
+      }
+    } catch (e) {
+      if (mounted &&
+          gen == _roomPlacementGen &&
+          _handle == handle &&
+          _levelId == levelId) {
+        setState(
+          () => _setStatus('Could not import room fragment: $e', isError: true),
+        );
+      }
+    }
+  }
+
+  void _beginRoomPlacement(RoomFragmentSource fragment) {
+    final core = _bridge;
+    final levelId = _levelId;
+    if (core == null || levelId == null) return;
+    _cancelDrag();
+    final initialCursor =
+        _hoverPlanMm ??
+        (_contentBounds != null ? _contentBounds!.center : Offset.zero);
+    final effectiveSnap =
+        _roomSnap && !HardwareKeyboard.instance.isShiftPressed;
+    final preview = _evaluateRoomPreview(
+      fragment,
+      initialCursor,
+      rotationDeg: 0.0,
+      snap: effectiveSnap,
+    );
+    if (preview == null) return;
+    setState(() {
+      _roomPlacementGen++;
+      if (_viewMode == '3d') {
+        _viewMode = '2d';
+      }
+      _wallChainTool = false;
+      _chain.clear();
+      _placing = 'room';
+      _roomFragment = fragment;
+      _roomRotationDeg = 0.0;
+      _roomCursorMm = initialCursor;
+      _roomPendingHoverMm = null;
+      _paintedRoomPreview = null;
+      _installRoomPreview(preview);
+      _hoverCursor = SystemMouseCursors.basic;
+      _setStatus(
+        'Move to position ${fragment.name}, press R or right-click to rotate, click to place',
+        isError: false,
+      );
+    });
+    _canvasFocus.requestFocus();
+  }
+
+  RoomPreviewState? _evaluateRoomPreview(
+    RoomFragmentSource fragment,
+    Offset cursorMm, {
+    required double rotationDeg,
+    required bool snap,
+  }) {
+    final core = _bridge;
+    final levelId = _levelId;
+    if (core == null || levelId == null) return null;
+    final reply = core.roomPreview(
+      _handle,
+      jsonEncode({
+        'levelId': levelId,
+        'fragment': fragment.json,
+        'cursorMm': [cursorMm.dx, cursorMm.dy],
+        'rotationDeg': rotationDeg,
+        'anchor': 'bboxCenter',
+        'snap': snap,
+        'snapRadiusMm': _roomSnapRadiusMm,
+      }),
+    );
+    if (!reply.succeeded || reply.text == null) {
+      final err = core.lastError(_handle) ?? 'Invalid room fragment';
+      setState(() => _setStatus('Room fragment rejected: $err', isError: true));
+      return null;
+    }
+    final decoded = jsonDecode(reply.text!) as Map<String, Object?>;
+    return RoomPreviewState.fromJson(decoded, roomName: fragment.name);
+  }
+
+  void _scheduleRoomPreview(Offset at, {Offset? screen}) {
+    if (screen != null) _roomHoverScreen = screen;
+    _roomPendingHoverMm = at;
+    if (_roomPreviewScheduled) return;
+    _roomPreviewScheduled = true;
+    final gen = _roomPlacementGen;
+    final handle = _handle;
+    final levelId = _levelId;
+    SchedulerBinding.instance.addPostFrameCallback((_) {
+      _roomPreviewScheduled = false;
+      if (!mounted ||
+          _placing != 'room' ||
+          gen != _roomPlacementGen ||
+          _handle != handle ||
+          _levelId != levelId) {
+        return;
+      }
+      final target = _roomPendingHoverMm;
+      if (target != null) _updateRoomPreview(target);
+    });
+    SchedulerBinding.instance.scheduleFrame();
+  }
+
+  void _updateRoomPreview(Offset at) {
+    final fragment = _roomFragment;
+    if (fragment == null || _placing != 'room') return;
+    final effectiveSnap =
+        _roomSnap && !HardwareKeyboard.instance.isShiftPressed;
+    final next = _evaluateRoomPreview(
+      fragment,
+      at,
+      rotationDeg: _roomRotationDeg,
+      snap: effectiveSnap,
+    );
+    if (next == null) {
+      if (mounted && (_roomPreview != null || _paintedRoomPreview != null)) {
+        setState(() => _installRoomPreview(null));
+      }
+      return;
+    }
+    if (!mounted) return;
+    setState(() {
+      _roomCursorMm = at;
+      _installRoomPreview(next);
+    });
+  }
+
+  void _rotateRoomPreview(double deltaDeg) {
+    if (_placing != 'room' || _roomFragment == null) return;
+    _roomRotationDeg = normalizeRoomRotationDeg(_roomRotationDeg + deltaDeg);
+    final at = _roomHoverScreen != null
+        ? _view.toPlan(_roomHoverScreen!)
+        : (_hoverPlanMm ?? _roomCursorMm ?? Offset.zero);
+    _updateRoomPreview(at);
+  }
+
+  void _commitRoomPreview(
+    RoomFragmentSource fragment,
+    RoomPreviewState preview,
+  ) {
+    final core = _bridge;
+    final levelId = _levelId;
+    if (core == null || levelId == null || !preview.valid) return;
+    final existingRoomIds = _derived.roomRecords.map((r) => r.id).toSet();
+    final reply = core.edit(
+      _handle,
+      jsonEncode({
+        'kind': 'placeRoom',
+        'request': {
+          'levelId': levelId,
+          'fragment': fragment.json,
+          'placement': preview.resolvedPlacement,
+        },
+      }),
+    );
+    if (!reply.succeeded) {
+      final err = core.lastError(_handle) ?? 'Placement refused';
+      setState(() {
+        _installRoomPreview(preview);
+        _setStatus('Room placement refused: $err', isError: true);
+      });
+      return;
+    }
+    _clearRoomPlacement();
+    _refresh();
+    final newRecordId = _derived.roomRecords
+        .where((r) => !existingRoomIds.contains(r.id))
+        .firstOrNull
+        ?.id;
+    setState(() {
+      if (newRecordId != null) {
+        _selection.selectForDrag(newRecordId);
+      }
+      _setStatus(preview.commitStatusSummary, isError: false);
+    });
+  }
+
+  bool _placeRoomAt(
+    Offset at, {
+    PointerDeviceKind kind = PointerDeviceKind.mouse,
+  }) {
+    if (_placing != 'room') return false;
+    final fragment = _roomFragment;
+    final core = _bridge;
+    final levelId = _levelId;
+    if (fragment == null || core == null || levelId == null) return true;
+    _roomPendingHoverMm = null;
+    final effectiveSnap =
+        _roomSnap && !HardwareKeyboard.instance.isShiftPressed;
+    final preview = _evaluateRoomPreview(
+      fragment,
+      at,
+      rotationDeg: _roomRotationDeg,
+      snap: effectiveSnap,
+    );
+    // Fail closed if preview evaluation fails; clear stale ghosts so neither
+    // canvas click nor HUD Place can submit an older pose.
+    if (preview == null) {
+      if (mounted && (_roomPreview != null || _paintedRoomPreview != null)) {
+        setState(() => _installRoomPreview(null));
+      }
+      return true;
+    }
+    if (!preview.valid) {
+      setState(() {
+        _roomCursorMm = at;
+        _installRoomPreview(preview);
+        _setStatus(
+          'Cannot place ${fragment.name}: ${preview.shortError}',
+          isError: true,
+        );
+      });
+      return true;
+    }
+    // Click-vs-ghost parity & touch preview-before-confirm: compare against the
+    // ghost that has actually painted on screen (`_paintedRoomPreview`), never
+    // an unpainted in-memory preview.
+    final painted = _paintedRoomPreview;
+    if (painted == null ||
+        _roomPreviewRevision != _documentRevision ||
+        !preview.sameResolvedPlacement(painted)) {
+      setState(() {
+        _roomCursorMm = at;
+        _installRoomPreview(preview);
+        _setStatus(
+          kind == PointerDeviceKind.touch
+              ? 'Previewing ${fragment.name} — tap again or press Place to confirm'
+              : 'Preview updated — click again or press Place to confirm',
+          isError: false,
+        );
+      });
+      return true;
+    }
+
+    _commitRoomPreview(fragment, painted);
+    return true;
+  }
+
+  void _confirmRoomPlacement() {
+    final fragment = _roomFragment;
+    final painted = _paintedRoomPreview;
+    final at = _roomCursorMm;
+    if (_placing != 'room' ||
+        fragment == null ||
+        painted == null ||
+        !painted.valid ||
+        at == null ||
+        !identical(painted, _roomPreview) ||
+        _roomPreviewRevision != _documentRevision) {
+      return;
+    }
+    _placeRoomAt(at, kind: PointerDeviceKind.mouse);
+  }
+
+  Future<void> _onRoomToolPressed() async {
+    if (!_acceptAssetPose()) return;
+    final client = _hostedRoomDraftClient;
+    var session = _accountSession;
+    if (session == null && client != null) {
+      session = await _tryRestoreAccountSession();
+      if (!mounted) return;
+    }
+    if (session != null && client != null && _hostedRoomDraftClient == client) {
+      await _openRoomDraftsDialog(client, session);
+      return;
+    }
+    await _importRoomFragment();
+  }
+
+  Future<void> _openRoomDraftsDialog(
+    HostedRoomDraftClient client,
+    AccountSession session,
+  ) async {
+    final handle = _handle;
+    final levelId = _levelId;
+    if (levelId == null) return;
+    final gen = ++_roomPlacementGen;
+    final localImportAvailable =
+        widget.roomFragmentPicker != null || roomFragmentImportAvailable;
+
+    HostedRoomDraftList? data;
+    String? error;
+    bool loading = true;
+    String? busyDraftId;
+    bool startedLoad = false;
+
+    Object? result;
+    try {
+      result = await showDialog<Object?>(
+        context: context,
+        builder: (dialogContext) => StatefulBuilder(
+          builder: (context, setDialogState) {
+            Future<void> refresh() async {
+              setDialogState(() {
+                loading = true;
+                error = null;
+              });
+              try {
+                final next = await client.listRoomDrafts(session);
+                if (!dialogContext.mounted) return;
+                if (_handle != handle ||
+                    _levelId != levelId ||
+                    _accountSession?.token != session.token ||
+                    _accountSession?.tokenId != session.tokenId ||
+                    gen != _roomPlacementGen) {
+                  if (ModalRoute.of(dialogContext)?.isCurrent == true) {
+                    Navigator.of(dialogContext).pop();
+                  }
+                  return;
+                }
+                if (mounted &&
+                    (_hostedRoomDraftCount != next.drafts.length ||
+                        _hostedRoomSource?.launchPath !=
+                            next.source.launchPath ||
+                        _hostedRoomSource?.label != next.source.label)) {
+                  setState(() {
+                    _hostedRoomDraftCount = next.drafts.length;
+                    _hostedRoomSource = next.source;
+                  });
+                }
+                setDialogState(() {
+                  data = next;
+                  loading = false;
+                });
+              } catch (e) {
+                if (!dialogContext.mounted) return;
+                setDialogState(() {
+                  error = e is AccountException ? e.message : '$e';
+                  loading = false;
+                });
+              }
+            }
+
+            _roomDraftsDialogRefresh = () {
+              if (!dialogContext.mounted || loading || busyDraftId != null) {
+                return;
+              }
+              unawaited(refresh());
+            };
+
+            if (!startedLoad) {
+              startedLoad = true;
+              Future.microtask(refresh);
+            }
+
+            final sourcePath = data?.source.safeLaunchPath;
+            final sourceLabel = data?.source.label;
+            final drafts = data?.drafts ?? const <HostedRoomDraftSummary>[];
+
+            return AlertDialog(
+              key: const ValueKey('room-drafts-dialog'),
+              title: Row(
+                children: [
+                  const Expanded(child: Text('Import Room')),
+                  IconButton(
+                    key: const ValueKey('room-drafts-refresh'),
+                    tooltip: 'Refresh hosted room drafts',
+                    onPressed: (loading || busyDraftId != null)
+                        ? null
+                        : refresh,
+                    icon: const Icon(Icons.refresh, size: 20),
+                  ),
+                ],
+              ),
+              content: SizedBox(
+                width: 440,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        if (sourcePath != null)
+                          FilledButton.icon(
+                            key: const ValueKey('room-draft-open-source'),
+                            onPressed: () {
+                              client.openSameOriginRoomSource(sourcePath);
+                            },
+                            icon: const Icon(Icons.open_in_new, size: 18),
+                            label: Text(
+                              (sourceLabel != null &&
+                                      sourceLabel.trim().isNotEmpty)
+                                  ? sourceLabel.trim()
+                                  : 'Open room source',
+                            ),
+                          ),
+                        if (localImportAvailable)
+                          OutlinedButton.icon(
+                            key: const ValueKey('room-import-local-file'),
+                            onPressed: () =>
+                                Navigator.of(dialogContext).pop('local'),
+                            icon: const Icon(Icons.upload_file, size: 18),
+                            label: const Text('Import .domo-room.json…'),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    const Divider(height: 1),
+                    const SizedBox(height: 10),
+                    if (loading)
+                      const Padding(
+                        padding: EdgeInsets.symmetric(vertical: 16),
+                        child: Center(child: CircularProgressIndicator()),
+                      )
+                    else if (error != null)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 8),
+                        child: Text(
+                          error!,
+                          style: TextStyle(
+                            color: Theme.of(context).colorScheme.error,
+                          ),
+                        ),
+                      )
+                    else if (drafts.isEmpty)
+                      const Padding(
+                        padding: EdgeInsets.symmetric(vertical: 12),
+                        child: Text(
+                          'No hosted room drafts yet. Import a local .domo-room.json file or refresh after publishing a room draft.',
+                        ),
+                      )
+                    else
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxHeight: 280),
+                        child: ListView.separated(
+                          shrinkWrap: true,
+                          itemCount: drafts.length,
+                          separatorBuilder: (_, _) => const Divider(height: 1),
+                          itemBuilder: (_, index) {
+                            final d = drafts[index];
+                            final anyBusy = loading || busyDraftId != null;
+                            return ListTile(
+                              dense: true,
+                              contentPadding: EdgeInsets.zero,
+                              title: Text(d.name),
+                              subtitle: Text(
+                                '${d.clearAreaM2.toStringAsFixed(2)} m² · '
+                                '${d.openingCount} ${d.openingCount == 1 ? 'opening' : 'openings'}',
+                              ),
+                              trailing: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  FilledButton(
+                                    key: ValueKey('room-draft-place-${d.id}'),
+                                    onPressed: anyBusy
+                                        ? null
+                                        : () async {
+                                            setDialogState(
+                                              () => busyDraftId = d.id,
+                                            );
+                                            try {
+                                              final detail = await client
+                                                  .getRoomDraft(session, d.id);
+                                              if (!dialogContext.mounted)
+                                                return;
+                                              final bytes = Uint8List.fromList(
+                                                utf8.encode(
+                                                  jsonEncode(detail.fragment),
+                                                ),
+                                              );
+                                              final fragment =
+                                                  RoomFragmentSource.parseBytes(
+                                                    '${detail.summary.name}.domo-room.json',
+                                                    bytes,
+                                                  );
+                                              if (ModalRoute.of(dialogContext)
+                                                      ?.isCurrent ==
+                                                  true) {
+                                                Navigator.of(dialogContext)
+                                                    .pop(fragment);
+                                              }
+                                            } catch (e) {
+                                              if (!dialogContext.mounted)
+                                                return;
+                                              setDialogState(() {
+                                                busyDraftId = null;
+                                                error = e is AccountException
+                                                    ? e.message
+                                                    : '$e';
+                                              });
+                                            }
+                                          },
+                                    child: const Text('Place'),
+                                  ),
+                                  IconButton(
+                                    key: ValueKey('room-draft-delete-${d.id}'),
+                                    tooltip: 'Delete draft',
+                                    onPressed: anyBusy
+                                        ? null
+                                        : () async {
+                                            setDialogState(
+                                              () => busyDraftId = d.id,
+                                            );
+                                            try {
+                                              await client.deleteRoomDraft(
+                                                session,
+                                                d.id,
+                                              );
+                                              if (!dialogContext.mounted)
+                                                return;
+                                              busyDraftId = null;
+                                              await refresh();
+                                            } catch (e) {
+                                              if (!dialogContext.mounted)
+                                                return;
+                                              setDialogState(() {
+                                                busyDraftId = null;
+                                                error = e is AccountException
+                                                    ? e.message
+                                                    : '$e';
+                                              });
+                                            }
+                                          },
+                                    icon: const Icon(
+                                      Icons.delete_outline,
+                                      size: 18,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.of(dialogContext).pop(),
+                  child: const Text('Close'),
+                ),
+              ],
+            );
+          },
+        ),
+      );
+    } finally {
+      _roomDraftsDialogRefresh = null;
+    }
+
+    if (!mounted ||
+        result == null ||
+        _handle != handle ||
+        _levelId != levelId ||
+        _accountSession?.token != session.token ||
+        _accountSession?.tokenId != session.tokenId ||
+        gen != _roomPlacementGen) {
+      return;
+    }
+    if (result == 'local') {
+      await _importRoomFragment();
+    } else if (result is RoomFragmentSource) {
+      _beginRoomPlacement(result);
+    }
+  }
+
+  Widget _roomImportAction() {
+    final client = _hostedRoomDraftClient;
+    final enabled =
+        _levelId != null &&
+        (widget.roomFragmentPicker != null ||
+            roomFragmentImportAvailable ||
+            (_accountSession != null && client != null));
+    final count = _hostedRoomDraftCount;
+    final sourcePath = _hostedRoomSource?.safeLaunchPath;
+    final sourceLabel = _hostedRoomSource?.label?.trim();
+    final effectiveSourceLabel = (sourceLabel != null && sourceLabel.isNotEmpty)
+        ? sourceLabel
+        : 'Open room source';
+    final labelText = count > 0 ? 'Room ($count)' : 'Room';
+    final tooltipText = count > 0
+        ? 'Import Room ($count hosted ${count == 1 ? 'draft' : 'drafts'} ready)'
+        : sourcePath != null
+        ? 'Import or create a room'
+        : 'Import Room… (.domo-room.json)';
+    final primary = Tooltip(
+      message: tooltipText,
+      child: _placing == 'room'
+          ? FilledButton.tonalIcon(
+              key: const ValueKey('tool-import-room'),
+              onPressed: enabled ? _onRoomToolPressed : null,
+              icon: const Icon(Icons.add_home_work_outlined, size: 20),
+              label: Text(labelText),
+            )
+          : TextButton.icon(
+              key: const ValueKey('tool-import-room'),
+              onPressed: enabled ? _onRoomToolPressed : null,
+              icon: const Icon(Icons.add_home_work_outlined, size: 20),
+              label: Text(labelText),
+            ),
+    );
+    if (!enabled || client == null || sourcePath == null) {
+      return primary;
+    }
+    final localAvailable =
+        widget.roomFragmentPicker != null || roomFragmentImportAvailable;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        primary,
+        PopupMenuButton<String>(
+          key: const ValueKey('tool-import-room-menu'),
+          tooltip: 'More room options',
+          padding: EdgeInsets.zero,
+          constraints: const BoxConstraints(minWidth: 28, minHeight: 36),
+          icon: const Icon(Icons.arrow_drop_down, size: 18),
+          onSelected: (choice) {
+            if (choice == 'source') {
+              client.openSameOriginRoomSource(sourcePath);
+            } else if (choice == 'drafts') {
+              _onRoomToolPressed();
+            } else if (choice == 'local') {
+              _importRoomFragment();
+            }
+          },
+          itemBuilder: (_) => [
+            PopupMenuItem(
+              value: 'source',
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(Icons.open_in_new, size: 18),
+                  const SizedBox(width: 8),
+                  Text(effectiveSourceLabel),
+                ],
+              ),
+            ),
+            PopupMenuItem(
+              value: 'drafts',
+              child: Text(
+                count > 0
+                    ? 'Hosted room drafts ($count)…'
+                    : 'Hosted room drafts…',
+              ),
+            ),
+            if (localAvailable)
+              const PopupMenuItem(
+                value: 'local',
+                child: Text('Import .domo-room.json…'),
+              ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _roomPlacementHud(BuildContext context) {
+    final preview = _roomPreview;
+    final fragment = _roomFragment;
+    if (_placing != 'room' || fragment == null) return const SizedBox.shrink();
+    final valid = preview?.valid ?? false;
+    final Color badgeColor = !valid
+        ? const Color(0xFFDC2626)
+        : preview!.snappedTo != RoomSnapTarget.none
+        ? const Color(0xFF059669)
+        : const Color(0xFF0F766E);
+    final String badgeText = preview == null
+        ? fragment.name
+        : valid
+        ? '${fragment.name}${preview.enclosedAreaM2 != null ? ' · ${preview.enclosedAreaM2!.toStringAsFixed(2)} m²' : ''} · ${preview.snapLabel}'
+        : '${fragment.name} · ${preview.shortError}';
+    final detailParts = <String>[
+      if (valid && preview?.apertureResidualsSummary != null)
+        preview!.apertureResidualsSummary!,
+      if (valid && preview?.primaryWarning != null) preview!.primaryWarning!,
+    ];
+    return Positioned(
+      top: 12,
+      left: 16,
+      right: 16,
+      child: Align(
+        alignment: Alignment.topCenter,
+        child: Material(
+          key: const ValueKey('room-placement-hud'),
+          elevation: 3,
+          borderRadius: BorderRadius.circular(10),
+          color: Theme.of(context).colorScheme.surface.withValues(alpha: 0.96),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Container(
+                      width: 10,
+                      height: 10,
+                      decoration: BoxDecoration(
+                        color: badgeColor,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 340),
+                      child: Text(
+                        badgeText,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.labelMedium
+                            ?.copyWith(
+                              color: badgeColor,
+                              fontWeight: FontWeight.w600,
+                            ),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    TextButton.icon(
+                      key: const ValueKey('room-rotate-ccw'),
+                      onPressed: () => _rotateRoomPreview(90),
+                      style: TextButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                      ),
+                      icon: const Icon(Icons.rotate_left, size: 16),
+                      label: const Text('90°'),
+                    ),
+                    TextButton.icon(
+                      key: const ValueKey('room-rotate-cw'),
+                      onPressed: () => _rotateRoomPreview(-90),
+                      style: TextButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                      ),
+                      icon: const Icon(Icons.rotate_right, size: 16),
+                      label: const Text('90°'),
+                    ),
+                    TextButton(
+                      key: const ValueKey('room-rotate-fine'),
+                      onPressed: () => _rotateRoomPreview(15),
+                      style: TextButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                      ),
+                      child: const Text('+15°'),
+                    ),
+                    FilterChip(
+                      key: const ValueKey('room-snap-toggle'),
+                      label: Text(_roomSnap ? 'Snap: ON' : 'Snap: OFF'),
+                      selected: _roomSnap,
+                      visualDensity: VisualDensity.compact,
+                      onSelected: (v) {
+                        setState(() => _roomSnap = v);
+                        final at = _roomHoverScreen != null
+                            ? _view.toPlan(_roomHoverScreen!)
+                            : (_hoverPlanMm ?? _roomCursorMm);
+                        if (at != null && _finite(at)) _updateRoomPreview(at);
+                      },
+                    ),
+                    FilledButton(
+                      key: const ValueKey('room-placement-confirm'),
+                      onPressed: valid && preview != null
+                          ? _confirmRoomPlacement
+                          : null,
+                      style: FilledButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                      ),
+                      child: const Text('Place'),
+                    ),
+                    TextButton(
+                      key: const ValueKey('room-placement-cancel'),
+                      onPressed: () => setState(() {
+                        _clearRoomPlacement();
+                        _setStatus('Cancelled room placement', isError: false);
+                      }),
+                      style: TextButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                      ),
+                      child: const Text('Cancel'),
+                    ),
+                  ],
+                ),
+                if (detailParts.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 3),
+                    child: Text(
+                      detailParts.join(' · '),
+                      key: const ValueKey('room-placement-details'),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   Future<void> _placeChosenAsset(AssetChoice choice, Offset at) async {
@@ -2845,6 +3769,27 @@ class _PlanPageState extends State<PlanPage>
       _hoverCursor = SystemMouseCursors.basic;
     }
     _hoverOnOpeningHost = _openingHostUnder(_hoverPlanMm);
+    if (_placing == 'room' && _roomFragment != null && _levelId != null) {
+      final at = _roomHoverScreen != null
+          ? _view.toPlan(_roomHoverScreen!)
+          : (_hoverPlanMm ?? _roomCursorMm);
+      if (at != null && _finite(at)) {
+        final effectiveSnap =
+            _roomSnap && !HardwareKeyboard.instance.isShiftPressed;
+        final updated = _evaluateRoomPreview(
+          _roomFragment!,
+          at,
+          rotationDeg: _roomRotationDeg,
+          snap: effectiveSnap,
+        );
+        if (mounted) {
+          setState(() {
+            _roomCursorMm = at;
+            _installRoomPreview(updated);
+          });
+        }
+      }
+    }
     _loadModelPreviews();
     _outstandingBuffers = bridge.outstandingBuffers();
   }
@@ -2873,6 +3818,9 @@ class _PlanPageState extends State<PlanPage>
       _selection.observeContext(_selectionContext);
       _rebuildVisibleScene();
     });
+    if (_placing == 'room' && _roomFragment != null) {
+      _updateRoomPreview(_hoverPlanMm ?? _roomCursorMm ?? Offset.zero);
+    }
     // Issue 0117: this activation is the next reopen's default, keyed by the
     // document identity the snapshot carried. Deliberately fire-and-forget:
     // the hint is device-local view state, so a config write that failed —
@@ -3172,6 +4120,12 @@ class _PlanPageState extends State<PlanPage>
     return null;
   }
 
+  HostedRoomDraftClient? get _hostedRoomDraftClient {
+    final client = _accountClient;
+    if (client is HostedRoomDraftClient) return client as HostedRoomDraftClient;
+    return null;
+  }
+
   PropertyPlannerClient? get _propertyPlannerClient {
     final client = _accountClient;
     if (client is PropertyPlannerClient) return client as PropertyPlannerClient;
@@ -3233,6 +4187,9 @@ class _PlanPageState extends State<PlanPage>
       _accountClientGeneration++;
       _accountClient = _createAccountClient();
       _accountSession = null;
+      _hostedRoomDraftCount = 0;
+      _hostedRoomSource = null;
+      _roomDraftCountGen++;
       _setStatus(
         _accountClient == null
             ? 'online plans are off; plans are kept on this device'
@@ -3240,6 +4197,7 @@ class _PlanPageState extends State<PlanPage>
         isError: false,
       );
     });
+    _syncRoomDraftChangeSubscription();
     if (oldClient == null || oldSession == null) return;
     try {
       await oldClient.signOut(oldSession).timeout(const Duration(seconds: 5));
@@ -3256,12 +4214,158 @@ class _PlanPageState extends State<PlanPage>
     }
   }
 
+  Future<AccountSession?> _tryRestoreAccountSession() async {
+    final existing = _accountSession;
+    if (existing != null) return existing;
+    final client = _accountClient;
+    if (client == null) return null;
+    final gen = _accountClientGeneration;
+    try {
+      final restored = await client.restore();
+      if (!mounted ||
+          restored == null ||
+          !identical(_accountClient, client) ||
+          gen != _accountClientGeneration) {
+        return null;
+      }
+      if (_accountSession != null) return _accountSession;
+      setState(() => _accountClientGeneration++);
+      _accountSessionChanged(restored);
+      return restored;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _syncRoomDraftChangeSubscription() {
+    _unsubscribeRoomDraftChanges?.call();
+    _unsubscribeRoomDraftChanges = null;
+    final client = _accountClient;
+    if (client is RoomDraftChangeSource) {
+      final source = client as RoomDraftChangeSource;
+      _unsubscribeRoomDraftChanges = source.subscribeRoomDraftChanges(() {
+        if (!mounted) return;
+        if (_accountSession == null) {
+          unawaited(
+            _tryRestoreAccountSession().then((restored) {
+              if (restored != null && mounted) {
+                unawaited(_refreshHostedRoomDraftCount(announceNew: true));
+              }
+            }),
+          );
+          return;
+        }
+        unawaited(_reconcileBroadcastRoomDraftChange());
+      });
+    }
+  }
+
+  Future<void> _reconcileBroadcastRoomDraftChange() async {
+    final client = _accountClient;
+    final current = _accountSession;
+    if (client != null && current != null) {
+      final gen = _accountClientGeneration;
+      try {
+        final restored = await client.restore();
+        if (!mounted ||
+            !identical(_accountClient, client) ||
+            gen != _accountClientGeneration) {
+          return;
+        }
+        if (restored == null ||
+            restored.token != current.token ||
+            restored.tokenId != current.tokenId) {
+          setState(() => _accountClientGeneration++);
+          _accountSessionChanged(restored);
+          if (restored != null) {
+            _roomDraftsDialogRefresh?.call();
+          }
+          return;
+        }
+      } catch (_) {
+        // Fall through to best-effort draft refresh.
+      }
+    }
+    _roomDraftsDialogRefresh?.call();
+    await _refreshHostedRoomDraftCount(announceNew: true);
+  }
+
+  Future<void> _refreshHostedRoomDraftCount({bool announceNew = false}) async {
+    final session = _accountSession;
+    final client = _hostedRoomDraftClient;
+    final gen = ++_roomDraftCountGen;
+    if (session == null || client == null) {
+      if (mounted &&
+          (_hostedRoomDraftCount != 0 || _hostedRoomSource != null)) {
+        setState(() {
+          _hostedRoomDraftCount = 0;
+          _hostedRoomSource = null;
+        });
+      }
+      return;
+    }
+    try {
+      final list = await client.listRoomDrafts(session);
+      if (!mounted ||
+          gen != _roomDraftCountGen ||
+          _accountSession?.token != session.token ||
+          _accountSession?.tokenId != session.tokenId) {
+        return;
+      }
+      setState(() {
+        _hostedRoomDraftCount = list.drafts.length;
+        _hostedRoomSource = list.source;
+        if (announceNew && list.drafts.isNotEmpty) {
+          _setStatus(
+            'Room draft ready — click Room (${list.drafts.length}) to place',
+            isError: false,
+          );
+        }
+      });
+    } on AccountException catch (error) {
+      if ((error.statusCode == 401 || error.statusCode == 403) &&
+          mounted &&
+          gen == _roomDraftCountGen &&
+          _accountSession?.token == session.token &&
+          _accountSession?.tokenId == session.tokenId) {
+        final accountClient = _accountClient;
+        if (accountClient != null) {
+          try {
+            final restored = await accountClient.restore();
+            if (mounted &&
+                identical(_accountClient, accountClient) &&
+                _accountSession?.token == session.token &&
+                _accountSession?.tokenId == session.tokenId &&
+                (restored == null ||
+                    restored.token != session.token ||
+                    restored.tokenId != session.tokenId)) {
+              setState(() => _accountClientGeneration++);
+              _accountSessionChanged(restored);
+            }
+          } catch (_) {
+            // Background session reconcile is best-effort.
+          }
+        }
+      }
+    } catch (_) {
+      // Background badge refresh is best-effort.
+    }
+  }
+
   void _accountSessionChanged(AccountSession? session) {
     if (!mounted) return;
     _accountSessionChanges.value++;
-    setState(() => _accountSession = session);
+    _roomDraftCountGen++;
+    setState(() {
+      _accountSession = session;
+      if (session == null) {
+        _hostedRoomDraftCount = 0;
+        _hostedRoomSource = null;
+      }
+    });
     if (session != null) {
       unawaited(_maybeAutoOpenPropertyPlan());
+      unawaited(_refreshHostedRoomDraftCount());
     }
   }
 
@@ -3441,6 +4545,9 @@ class _PlanPageState extends State<PlanPage>
           _accountSessionChanges.value++;
           setState(() {
             _accountSession = null;
+            _hostedRoomDraftCount = 0;
+            _hostedRoomSource = null;
+            _roomDraftCountGen++;
             _activePlanPropertyId = null;
             _activePlanPropertyLookupFailed = false;
             _pendingPropertyDiscovery = false;
@@ -4424,6 +5531,7 @@ class _PlanPageState extends State<PlanPage>
     _customPlanTitle = null;
     _activePlanPropertyLookupFailed = false;
     _selection.clear();
+    _clearRoomPlacement();
     _placing = null;
     _wallChainTool = false;
     _dirty = false;
@@ -4640,6 +5748,7 @@ class _PlanPageState extends State<PlanPage>
         onSaveAsOnline: _onlineAvailable ? _requestSaveAsOnlinePlan : null,
         onExportUsdz: _fileDialogs is ExportDialogs ? _requestExportUsdz : null,
         onAssets: _openAssetLibrary,
+        roomAction: _roomImportAction(),
         onPreferences: _openPreferences,
         account: accountClient == null
             ? null
@@ -4676,6 +5785,7 @@ class _PlanPageState extends State<PlanPage>
                 if (!_acceptAssetPose()) return;
                 _cancelDrag();
                 setState(() {
+                  _clearRoomPlacement();
                   _wallChainTool = false;
                   _doorMechanism = type;
                   _placing = 'door';
@@ -4701,6 +5811,7 @@ class _PlanPageState extends State<PlanPage>
                 if (!_acceptAssetPose()) return;
                 _cancelDrag();
                 setState(() {
+                  _clearRoomPlacement();
                   _wallChainTool = false;
                   _windowMechanism = type;
                   _placing = 'window';
@@ -4802,6 +5913,8 @@ class _PlanPageState extends State<PlanPage>
                               ? 'Drag empty space to select · Shift-click to add · Drag selection to move'
                               : _placing == 'asset'
                               ? 'Click to place ${_assetChoice?.model.name ?? 'model'} · Esc to cancel'
+                              : _placing == 'room'
+                              ? 'Move to snap ${_roomFragment?.name ?? 'room'} · Click to place · R rotate 90° · [/] rotate 15° · Shift free · Esc cancel'
                               : _placing == 'staircase'
                               ? 'Click or drag from this floor’s upper end toward the lower end · Esc to cancel'
                               : 'Click a wall to place a $_placing',
@@ -4832,11 +5945,13 @@ class _PlanPageState extends State<PlanPage>
                     ),
                   ),
                 ),
+              if (_placing == 'room') _roomPlacementHud(context),
               if (_walls.isEmpty &&
                   _activeAssets.isEmpty &&
                   _derived.construction.isEmpty &&
                   _stairPreview.isEmpty &&
-                  _placing != 'staircase')
+                  _placing != 'staircase' &&
+                  _placing != 'room')
                 const Center(
                   child: IgnorePointer(
                     child: Column(
@@ -5029,6 +6144,7 @@ class _PlanPageState extends State<PlanPage>
         if (!_acceptAssetPose()) return;
         _cancelDrag();
         setState(() {
+          _clearRoomPlacement();
           _wallChainTool = false;
           _chain.clear();
           _placing = placing;
@@ -5057,6 +6173,7 @@ class _PlanPageState extends State<PlanPage>
         if (!_acceptAssetPose()) return;
         _cancelDrag();
         setState(() {
+          _clearRoomPlacement();
           _placing = null;
           _wallChainTool = true;
           _hoverCursor = SystemMouseCursors.basic;
@@ -5087,6 +6204,7 @@ class _PlanPageState extends State<PlanPage>
             if (!_acceptAssetPose()) return;
             _cancelDrag();
             setState(() {
+              _clearRoomPlacement();
               _wallChainTool = false;
               _chain.clear();
               _placing = 'staircase';
@@ -5166,6 +6284,10 @@ class _PlanPageState extends State<PlanPage>
             ? SystemMouseCursors.copy
             : SystemMouseCursors.forbidden,
       'asset' => SystemMouseCursors.copy,
+      'room' =>
+        (_roomPreview?.valid ?? false)
+            ? SystemMouseCursors.copy
+            : SystemMouseCursors.forbidden,
       _ => _hoverCursor,
     };
   }
@@ -5307,6 +6429,14 @@ class _PlanPageState extends State<PlanPage>
           setState(() => _hoverOnOpeningHost = onHost);
         }
       });
+    }
+    if (_placing == 'room' && _roomFragment != null && _activePointer == null) {
+      final screen = _roomHoverScreen;
+      final at = screen != null ? view.toPlan(screen) : _roomCursorMm;
+      if (at != null && _finite(at)) {
+        _hoverPlanMm = at;
+        _scheduleRoomPreview(at, screen: screen);
+      }
     }
   }
 
@@ -5525,6 +6655,13 @@ class _PlanPageState extends State<PlanPage>
               _finishChain();
             } else if (key == LogicalKeyboardKey.escape) {
               _cancelAssetPose();
+              if (_placing == 'room') {
+                setState(() {
+                  _clearRoomPlacement();
+                  _setStatus('Cancelled room placement', isError: false);
+                });
+                return KeyEventResult.handled;
+              }
               if (_placing == 'asset') {
                 setState(() {
                   _placing = null;
@@ -5542,6 +6679,12 @@ class _PlanPageState extends State<PlanPage>
                     _navigationStart == null &&
                     !chainActive,
               );
+            } else if (_placing == 'room' &&
+                key == LogicalKeyboardKey.bracketLeft) {
+              _rotateRoomPreview(15);
+            } else if (_placing == 'room' &&
+                key == LogicalKeyboardKey.bracketRight) {
+              _rotateRoomPreview(-15);
             } else if (key == LogicalKeyboardKey.delete ||
                 key == LogicalKeyboardKey.backspace) {
               _cancelDrag();
@@ -5633,6 +6776,11 @@ class _PlanPageState extends State<PlanPage>
                 // and its owning pointer released, so its eventual up is
                 // stale (R6.5.4).
                 _finishChain();
+                return;
+              }
+              if (_placing == 'room' &&
+                  event.buttons == kSecondaryMouseButton) {
+                _rotateRoomPreview(90);
                 return;
               }
               if (event.buttons == kSecondaryMouseButton) {
@@ -5760,6 +6908,10 @@ class _PlanPageState extends State<PlanPage>
                 final at = _view.toPlan(event.localPosition);
                 if (!_finite(at)) return;
                 _hoverPlanMm = at;
+                if (_placing == 'room') {
+                  _scheduleRoomPreview(at, screen: event.localPosition);
+                  return;
+                }
                 if (_placing == 'door' || _placing == 'window') {
                   _openingHoverScreen = event.localPosition;
                   final onHost = _openingHostUnder(at);
@@ -5853,6 +7005,7 @@ class _PlanPageState extends State<PlanPage>
                         : null,
                     modelPreviews: _modelPreviews,
                     constructionPreview: _stairPreview,
+                    roomPreview: _roomPreview,
                     resizingStairId: _resizingStairId,
                     showStairResizeHandles:
                         !_wallChainTool &&
@@ -6796,7 +7949,10 @@ class _PlanPageState extends State<PlanPage>
     if (mode != _DragMode.pan && mode != _DragMode.none && !classified) {
       final at = to ?? from;
       if (before != null) _selection.restoreSelection(before);
-      if (at != null && !_placeAssetAt(at) && !_placeOpeningAt(at))
+      if (at != null &&
+          !_placeRoomAt(at, kind: _pointerKind) &&
+          !_placeAssetAt(at) &&
+          !_placeOpeningAt(at))
         _selectAt(at, logicalPosition);
       return;
     }
@@ -6812,6 +7968,14 @@ class _PlanPageState extends State<PlanPage>
         }
         return;
       case _DragMode.pan:
+        if (_placing == 'room' && _roomFragment != null) {
+          final at = _view.toPlan(logicalPosition);
+          if (_finite(at)) {
+            _hoverPlanMm = at;
+            _scheduleRoomPreview(at, screen: logicalPosition);
+          }
+        }
+        return;
       case _DragMode.assetRotate:
       case _DragMode.poseAccept:
       case _DragMode.none:

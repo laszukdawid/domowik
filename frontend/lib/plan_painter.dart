@@ -23,6 +23,7 @@ import 'stair_resize.dart';
 import 'measurement_units.dart';
 import 'asset_library.dart';
 import 'asset_rotation.dart';
+import 'room_placement.dart';
 import 'solid_colors_dialog.dart' show solidColor;
 
 class Wall {
@@ -426,6 +427,7 @@ class PlanPainter extends CustomPainter {
     this.groupPreview,
     this.modelPreviews = const {},
     this.constructionPreview = const [],
+    this.roomPreview,
     this.resizingStairId,
     this.showStairResizeHandles = true,
   });
@@ -445,6 +447,7 @@ class PlanPainter extends CustomPainter {
   final (Set<String>, Offset)? groupPreview;
   final Map<String, ui.Image> modelPreviews;
   final List<PlanConstruction> constructionPreview;
+  final RoomPreviewState? roomPreview;
   final String? resizingStairId;
   final bool showStairResizeHandles;
 
@@ -653,6 +656,9 @@ class PlanPainter extends CustomPainter {
         opacity: 0.65,
         countWalls: false,
       );
+    }
+    if (roomPreview != null) {
+      _paintRoomPreview(canvas, roomPreview!);
     }
 
     _paintSelectionAndDraft(canvas);
@@ -1299,9 +1305,119 @@ class PlanPainter extends CustomPainter {
     tp.dispose();
   }
 
+  void _paintRoomPreview(Canvas canvas, RoomPreviewState preview) {
+    final ring = preview.displayRingMm;
+    if (ring.length < 3) return;
+
+    final Color accent;
+    final Color fill;
+    if (!preview.valid) {
+      accent = const Color(0xFFDC2626);
+      fill = const Color(0x28DC2626);
+    } else if (preview.snappedTo != RoomSnapTarget.none) {
+      accent = const Color(0xFF059669);
+      fill = const Color(0x2E10B981);
+    } else {
+      accent = const Color(0xFF0F766E);
+      fill = const Color(0x240D9488);
+    }
+
+    // 1. Clear room interior polygon fill & outline.
+    final path = Path()
+      ..addPolygon(ring.map(toScreen).toList(growable: false), true);
+    canvas.drawPath(path, Paint()..color = fill);
+
+    // 2. Final wall segments (when valid): highlight reused shared hosts in
+    //    bright emerald and newly constructed walls in translucent accent.
+    for (final w in preview.finalWalls) {
+      final a = toScreen(w.startMm);
+      final b = toScreen(w.endMm);
+      final strokePx = math.max(3.0, w.thicknessMm * view.zoom);
+      final paint = Paint()
+        ..color = w.isNew
+            ? accent.withValues(alpha: 0.42)
+            : const Color(0xFF10B981).withValues(alpha: 0.68)
+        ..strokeWidth = strokePx
+        ..strokeCap = StrokeCap.square
+        ..style = PaintingStyle.stroke;
+      canvas.drawLine(a, b, paint);
+    }
+
+    canvas.drawPath(
+      path,
+      Paint()
+        ..color = accent
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = preview.snappedTo != RoomSnapTarget.none ? 2.5 : 2.0,
+    );
+
+    // 3. Opening indicators along ghost edges (amber for matched existing doors/windows).
+    for (final op in preview.ghostOpenings) {
+      final a = toScreen(op.startMm);
+      final b = toScreen(op.endMm);
+      final opColor = !preview.valid
+          ? const Color(0xFFB91C1C)
+          : op.matchedExisting
+          ? const Color(0xFFF59E0B)
+          : (op.kind == 'door'
+                ? const Color(0xFF047857)
+                : const Color(0xFF0284C7));
+      canvas.drawLine(
+        a,
+        b,
+        Paint()
+          ..color = opColor
+          ..strokeWidth = op.matchedExisting ? 6.0 : 4.5
+          ..strokeCap = StrokeCap.round,
+      );
+    }
+
+    // 4. Centered ghost room label + area.
+    final anchor = preview.labelAnchorMm;
+    if (anchor != null) {
+      final screenAt = toScreen(anchor);
+      final areaLine = preview.enclosedAreaM2 != null
+          ? '\n${preview.enclosedAreaM2!.toStringAsFixed(2)} m²'
+          : '';
+      final tp = TextPainter(
+        text: TextSpan(
+          text: '${preview.roomName}$areaLine',
+          style: TextStyle(
+            fontFamily: editorFontFamily,
+            fontFamilyFallback: editorFontFallback,
+            color: accent,
+            fontSize: 12.5,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        textAlign: TextAlign.center,
+        textDirection: TextDirection.ltr,
+      )..layout();
+      final bg = RRect.fromRectAndRadius(
+        Rect.fromCenter(
+          center: screenAt,
+          width: tp.width + 12,
+          height: tp.height + 6,
+        ),
+        const Radius.circular(6),
+      );
+      canvas.drawRRect(bg, Paint()..color = const Color(0xE8FFFFFF));
+      canvas.drawRRect(
+        bg,
+        Paint()
+          ..color = accent.withValues(alpha: 0.5)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.0,
+      );
+      tp.paint(canvas, screenAt - Offset(tp.width / 2, tp.height / 2));
+      tp.dispose();
+    }
+  }
+
   @override
   bool shouldRepaint(PlanPainter old) =>
       old.constructionPreview != constructionPreview ||
+      old.roomPreview != roomPreview ||
       old.resizingStairId != resizingStairId ||
       old.showStairResizeHandles != showStairResizeHandles ||
       old.units != units ||
