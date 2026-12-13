@@ -30,8 +30,9 @@ use crate::{
 use domowik_document::operation::{Operation, OperationKind};
 use domowik_document::warnings::{wall_area_overlap_warnings, WallAreaOverlapBlock};
 use domowik_format::{
-    param_along, topology_cell, Document, Entity, Hinge, Opening, OpeningKind, OpeningMechanism,
-    Point, RoomRecord, Side, Wall, COORD_BOUND_MM, DIMENSION_CAP_MM,
+    param_along, topology_cell, Document, Entity, Hinge, JoinMember, Opening, OpeningKind,
+    OpeningMechanism, Point, Role, RoomRecord, Side, Wall, WallJoin, COORD_BOUND_MM,
+    DIMENSION_CAP_MM,
 };
 use domowik_geometry::arrangement::{classify_point, Containment};
 use domowik_geometry::polygon::{signed_double_area, Polygon};
@@ -1799,7 +1800,7 @@ fn place_room_operations_precomputed(
     }
 
     let new_face = &after_rooms.faces[new_face_idx];
-    verify_derived_face_matches_fragment(&clear_ring, &effective_thickness, new_face)?;
+    verify_derived_face_matches_fragment(&center_verts, &effective_thickness, probe, new_face)?;
 
     let seed = rooms::interior_point(new_face).ok_or(RoomPlacementError::NoEnclosedRoom)?;
     let mut record = RoomRecord::new(Uuid::now_v7(), level_id, seed);
@@ -2521,11 +2522,78 @@ fn polygons_match_canonical(
     true
 }
 
-/// Verify that the derived room face matches the transformed incoming fragment footprint
-/// bidirectionally, forbidding holes and allowing only localized reflex-join corner bevels.
-fn verify_derived_face_matches_fragment(
-    clear_ring: &[Point],
+/// Derive the exact R3.2.3 room face produced by the fragment's own `n` walls in isolation.
+fn derive_expected_fragment_face(
+    center_verts: &[Point],
     effective_thickness: &[f64],
+    probe: Point,
+) -> PlacementResult<Polygon> {
+    let n = center_verts.len();
+    let mut standalone_doc = Document::with_ground_floor();
+    let level_id = standalone_doc.levels[0].id;
+    let mut wall_ids = Vec::with_capacity(n);
+    for i in 0..n {
+        let a = center_verts[i];
+        let b = center_verts[(i + 1) % n];
+        let wall = Wall::new(level_id, a, b, effective_thickness[i], 2500.0);
+        wall_ids.push(wall.id);
+        standalone_doc.walls.push(wall);
+    }
+    for i in 0..n {
+        let prev = (i + n - 1) % n;
+        standalone_doc.joins.push(WallJoin::new(vec![
+            JoinMember::new(wall_ids[prev], Role::End),
+            JoinMember::new(wall_ids[i], Role::Start),
+        ]));
+    }
+
+    let standalone_rooms = rooms::project_level(&standalone_doc, level_id);
+    if standalone_rooms.faces.len() != 1 {
+        return Err(RoomPlacementError::FootprintMismatch(format!(
+            "fragment walls enclose {} room face(s) in isolation; expected 1",
+            standalone_rooms.faces.len()
+        )));
+    }
+    let expected = standalone_rooms.faces.into_iter().next().unwrap();
+    if !expected.holes.is_empty()
+        || find_containing_face(std::slice::from_ref(&expected), probe).is_none()
+    {
+        return Err(RoomPlacementError::NoEnclosedRoom);
+    }
+    Ok(expected)
+}
+
+/// Sample every vertex and dense interior edge points (`<= 100 mm` spacing) along `ring`
+/// and return the worst point-to-ring distance against `other`, along with the offending point.
+fn max_ring_deviation(ring: &[Point], other: &[Point]) -> (f64, Point) {
+    let n = ring.len();
+    let mut worst_d = 0.0;
+    let mut worst_pt = ring[0];
+    for i in 0..n {
+        let p0 = ring[i];
+        let p1 = ring[(i + 1) % n];
+        let edge_len = p0.distance_to(p1);
+        let steps = ((edge_len / 100.0).ceil() as usize).clamp(2, 512);
+        for s in 0..steps {
+            let t = (s as f64) / (steps as f64);
+            let pt = Point::new(p0.x + t * (p1.x - p0.x), p0.y + t * (p1.y - p0.y));
+            let d = point_to_ring_distance(pt, other);
+            if d > worst_d {
+                worst_d = d;
+                worst_pt = pt;
+            }
+        }
+    }
+    (worst_d, worst_pt)
+}
+
+/// Verify that the derived room face matches the exact R3.2.3 room face of the transformed
+/// incoming fragment bidirectionally (with dense boundary sampling and no holes), rejecting
+/// protruding existing walls while accurately accepting equal- and unequal-thickness R3.2.3 joins.
+fn verify_derived_face_matches_fragment(
+    center_verts: &[Point],
+    effective_thickness: &[f64],
+    probe: Point,
     derived: &Polygon,
 ) -> PlacementResult<()> {
     if !derived.holes.is_empty() {
@@ -2534,67 +2602,28 @@ fn verify_derived_face_matches_fragment(
             derived.holes.len()
         )));
     }
-    let n = clear_ring.len();
-    // Collect reflex corners (interior angle > 180 deg) with a measured local join allowance.
-    let mut reflex_zones: Vec<(Point, f64, f64)> = Vec::new();
-    let mut reflex_area_allow = 0.0;
-    for i in 0..n {
-        let prev = (i + n - 1) % n;
-        let next = (i + 1) % n;
-        if orient_2d(clear_ring[prev], clear_ring[i], clear_ring[next]) < -1e-6 {
-            let max_th = effective_thickness[prev].max(effective_thickness[i]);
-            let radius = 1.5 * max_th;
-            let bevel_allow = 0.85 * max_th;
-            reflex_zones.push((clear_ring[i], radius, bevel_allow));
-            reflex_area_allow += 0.5 * effective_thickness[prev] * effective_thickness[i];
-        }
-    }
-
+    let expected = derive_expected_fragment_face(center_verts, effective_thickness, probe)?;
     let base_tol: f64 = 2.5;
-    let allowed_dist = |pt: Point| -> f64 {
-        let mut tol: f64 = base_tol;
-        for &(rp, radius, bevel_allow) in &reflex_zones {
-            if pt.distance_to(rp) <= radius {
-                tol = tol.max(bevel_allow);
-            }
-        }
-        tol
-    };
 
-    // Bidirectional boundary check (vertices + edge midpoints of both rings).
-    for i in 0..n {
-        let p0 = clear_ring[i];
-        let p1 = clear_ring[(i + 1) % n];
-        let mid = Point::new(0.5 * (p0.x + p1.x), 0.5 * (p0.y + p1.y));
-        for pt in [p0, mid] {
-            let d = point_to_ring_distance(pt, &derived.outer);
-            if d > allowed_dist(pt) {
-                return Err(RoomPlacementError::FootprintMismatch(format!(
-                    "derived room face omits fragment boundary near ({:.0}, {:.0}) by {d:.1} mm",
-                    pt.x, pt.y
-                )));
-            }
-        }
-    }
-    let m = derived.outer.len();
-    for i in 0..m {
-        let p0 = derived.outer[i];
-        let p1 = derived.outer[(i + 1) % m];
-        let mid = Point::new(0.5 * (p0.x + p1.x), 0.5 * (p0.y + p1.y));
-        for pt in [p0, mid] {
-            let d = point_to_ring_distance(pt, clear_ring);
-            if d > allowed_dist(pt) {
-                return Err(RoomPlacementError::FootprintMismatch(format!(
-                    "derived room face diverges from fragment boundary near ({:.0}, {:.0}) by {d:.1} mm",
-                    pt.x, pt.y
-                )));
-            }
-        }
+    let (omit_d, omit_pt) = max_ring_deviation(&expected.outer, &derived.outer);
+    if omit_d > base_tol {
+        return Err(RoomPlacementError::FootprintMismatch(format!(
+            "derived room face omits fragment boundary near ({:.0}, {:.0}) by {omit_d:.1} mm",
+            omit_pt.x, omit_pt.y
+        )));
     }
 
-    let expected_area = signed_double_area(clear_ring).abs() * 0.5;
+    let (diverge_d, diverge_pt) = max_ring_deviation(&derived.outer, &expected.outer);
+    if diverge_d > base_tol {
+        return Err(RoomPlacementError::FootprintMismatch(format!(
+            "derived room face diverges from fragment boundary near ({:.0}, {:.0}) by {diverge_d:.1} mm",
+            diverge_pt.x, diverge_pt.y
+        )));
+    }
+
+    let expected_area = expected.area_mm2();
     let actual_area = derived.area_mm2();
-    let max_area_delta = ring_perimeter(clear_ring) * base_tol + reflex_area_allow;
+    let max_area_delta = ring_perimeter(&expected.outer) * base_tol;
     if (actual_area - expected_area).abs() > max_area_delta {
         return Err(RoomPlacementError::FootprintMismatch(format!(
             "derived room area ({:.2} m²) disagrees with fragment footprint ({:.2} m²)",

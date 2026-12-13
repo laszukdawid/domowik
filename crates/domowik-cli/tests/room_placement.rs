@@ -1975,3 +1975,210 @@ fn cli_binary_three_rooms_same_storey_refusal_immutability_and_replay() {
     edit::redo(&mut reopened).unwrap();
     assert_eq!(reopened.document(), &after_r4);
 }
+
+/// Regression: a valid simple polygon with a sharp reflex corner (e.g., ~318 deg interior /
+/// ~42 deg exterior alcove spur) has a larger R3.2.3 convex-hull join-patch bevel than a 90 deg
+/// reflex corner and must place cleanly rather than failing with a false FootprintMismatch.
+#[test]
+fn sharp_reflex_corner_places_cleanly_with_exact_bevel_bound() {
+    let tmp = tempdir().unwrap();
+    let (_path, mut plan) = new_temp_plan(tmp.path(), "sharp_reflex.domo");
+
+    // Simple CCW room with an angled inward spur at index 2 (interior angle ~317.6 deg).
+    let frag = RoomFragment {
+        schema_version: ROOM_FRAGMENT_VERSION,
+        name: Some("Angled Alcove".into()),
+        ceiling_height_mm: Some(2500.0),
+        vertices_mm: vec![
+            [0.0, 5000.0],
+            [200.0, 2600.0],
+            [950.0, 2780.0],
+            [50.0, 1450.0],
+            [1100.0, 0.0],
+            [3800.0, 200.0],
+            [3800.0, 5000.0],
+        ],
+        walls: vec![
+            FragmentWall {
+                thickness_mm: 120.0,
+                height_mm: None,
+                exterior: None,
+            };
+            7
+        ],
+        openings: vec![],
+    };
+
+    let placed = edit::place_room(
+        &mut plan,
+        frag,
+        None,
+        RoomPlacementTarget::Free {
+            x_mm: 0.0,
+            y_mm: 0.0,
+            rotation_deg: 0.0,
+            anchor: PlacementAnchor::BboxCenter,
+        },
+        false,
+        "sharp_reflex.domo",
+    )
+    .expect("sharp reflex corner within MAX_MITER_RATIO must place cleanly");
+    assert_eq!(placed.report.final_walls.len(), 7);
+    let level_id = ground_level_id(plan.document());
+    let projected = rooms::project_level(plan.document(), level_id);
+    assert_eq!(projected.faces.len(), 1);
+    // R3.2.3 convex-hull bevel replaces the single reflex corner at index 2 with a bevel edge,
+    // so the derived face has 8 vertices and slightly smaller area than the raw clear polygon.
+    assert_eq!(projected.faces[0].outer.len(), 8);
+    assert!(projected.faces[0].holes.is_empty());
+}
+
+/// Regression: exact R3.2.3 comparison handles unequal wall thicknesses at both sharp reflex
+/// (~337 deg) and convex obtuse (135 deg) corners without failing on asymmetric join-patch hulls.
+#[test]
+fn unequal_thickness_sharp_reflex_and_obtuse_corners_place_cleanly() {
+    let tmp = tempdir().unwrap();
+
+    // Case 1: sharp reflex (~337 deg) with unequal wall thicknesses [120, 20, 120, 120, 120, 120].
+    let (_p1, mut plan1) = new_temp_plan(tmp.path(), "unequal_reflex.domo");
+    let frag_reflex = RoomFragment {
+        schema_version: ROOM_FRAGMENT_VERSION,
+        name: Some("Asymmetric Reflex".into()),
+        ceiling_height_mm: Some(2500.0),
+        vertices_mm: vec![
+            [-12000.0, 0.0],
+            [0.0, 0.0],
+            [-6000.0, -2500.0],
+            [6500.0, -32500.0],
+            [16500.0, 18000.0],
+            [-12000.0, 18000.0],
+        ],
+        walls: [120.0, 20.0, 120.0, 120.0, 120.0, 120.0]
+            .into_iter()
+            .map(|thickness_mm| FragmentWall {
+                thickness_mm,
+                height_mm: None,
+                exterior: None,
+            })
+            .collect(),
+        openings: vec![],
+    };
+    let placed1 = edit::place_room(
+        &mut plan1,
+        frag_reflex,
+        None,
+        RoomPlacementTarget::Free {
+            x_mm: 0.0,
+            y_mm: 0.0,
+            rotation_deg: 0.0,
+            anchor: PlacementAnchor::Origin,
+        },
+        false,
+        "unequal_reflex.domo",
+    )
+    .expect("unequal-thickness sharp reflex room must place cleanly");
+    assert_eq!(placed1.report.final_walls.len(), 6);
+
+    // Case 2: convex obtuse (135 deg) corner with unequal wall thicknesses [300, 20, 120, 120, 120].
+    let (_p2, mut plan2) = new_temp_plan(tmp.path(), "unequal_obtuse.domo");
+    let frag_obtuse = RoomFragment {
+        schema_version: ROOM_FRAGMENT_VERSION,
+        name: Some("Asymmetric Obtuse".into()),
+        ceiling_height_mm: Some(2500.0),
+        vertices_mm: vec![
+            [0.0, 0.0],
+            [3000.0, 0.0],
+            [4000.0, 1000.0],
+            [4000.0, 3000.0],
+            [0.0, 3000.0],
+        ],
+        walls: [300.0, 20.0, 120.0, 120.0, 120.0]
+            .into_iter()
+            .map(|thickness_mm| FragmentWall {
+                thickness_mm,
+                height_mm: None,
+                exterior: None,
+            })
+            .collect(),
+        openings: vec![],
+    };
+    let placed2 = edit::place_room(
+        &mut plan2,
+        frag_obtuse,
+        None,
+        RoomPlacementTarget::Free {
+            x_mm: 0.0,
+            y_mm: 0.0,
+            rotation_deg: 0.0,
+            anchor: PlacementAnchor::Origin,
+        },
+        false,
+        "unequal_obtuse.domo",
+    )
+    .expect("unequal-thickness convex obtuse room must place cleanly");
+    assert_eq!(placed2.report.final_walls.len(), 5);
+}
+
+/// Regression: an existing wall stub protruding into a sharp reflex corner must be rejected
+/// rather than hidden inside a loose circular bevel tolerance.
+#[test]
+fn protruding_wall_stub_near_sharp_reflex_is_rejected() {
+    let tmp = tempdir().unwrap();
+    let (_path, mut plan) = new_temp_plan(tmp.path(), "reflex_stub.domo");
+
+    // Pre-existing 40 mm vertical wall stub protruding 10 mm past the reflex vertex at (3000, 2200).
+    edit::add_wall(
+        &mut plan,
+        Point::new(3000.0, 2432.8626204439),
+        Point::new(3000.0, 2190.0),
+        40.0,
+        Some(2500.0),
+        None,
+        "reflex_stub.domo",
+    )
+    .unwrap();
+
+    let frag = RoomFragment {
+        schema_version: ROOM_FRAGMENT_VERSION,
+        name: Some("Notched Hall".into()),
+        ceiling_height_mm: Some(2500.0),
+        vertices_mm: vec![
+            [0.0, 0.0],
+            [6000.0, 0.0],
+            [6000.0, 4000.0],
+            [3480.0, 4000.0],
+            [3000.0, 2200.0],
+            [2520.0, 4000.0],
+            [0.0, 4000.0],
+        ],
+        walls: vec![
+            FragmentWall {
+                thickness_mm: 120.0,
+                height_mm: None,
+                exterior: None,
+            };
+            7
+        ],
+        openings: vec![],
+    };
+
+    let err = edit::place_room(
+        &mut plan,
+        frag,
+        None,
+        RoomPlacementTarget::Free {
+            x_mm: 0.0,
+            y_mm: 0.0,
+            rotation_deg: 0.0,
+            anchor: PlacementAnchor::Origin,
+        },
+        false,
+        "reflex_stub.domo",
+    )
+    .expect_err("protruding existing wall stub near reflex corner must be rejected");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("diverges") || msg.contains("omits") || msg.contains("penetrates"),
+        "unexpected error: {msg}"
+    );
+}
