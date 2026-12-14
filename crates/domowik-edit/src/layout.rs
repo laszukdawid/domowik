@@ -145,21 +145,26 @@ pub fn set_asset_attachment(
     };
     fields.insert("attachment".into(), val);
 
-    // Keep fallback transform coherent when attaching to a wall.
-    if matches!(attachment, Some(AssetAttachment::Wall { .. })) {
-        let mut preview = asset.clone();
-        preview.attachment = attachment;
-        let depth = preview
+    // Keep fallback transform coherent when attaching to a wall OR detaching
+    // from a wall/ceiling mount so detaching never snaps back to an obsolete pose.
+    let asset_dims = |a: &domowik_format::AssetInstance| -> (f64, f64) {
+        let depth = a
             .unknown
             .get("editorFootprintMm")
             .and_then(|v| serde_json::from_value::<[f64; 2]>(v.clone()).ok())
             .map(|d| d[1])
             .unwrap_or(0.0);
-        let height = preview
+        let height = a
             .unknown
             .get("editorHeightMm")
             .and_then(Value::as_f64)
             .unwrap_or(0.0);
+        (depth, height)
+    };
+    if matches!(attachment, Some(AssetAttachment::Wall { .. })) {
+        let mut preview = asset.clone();
+        preview.attachment = attachment;
+        let (depth, height) = asset_dims(&preview);
         let pose = resolve_asset_pose(doc, &preview, depth, height);
         let mut t = asset.transform.clone();
         t.translation_mm = pose.translation_mm;
@@ -168,6 +173,22 @@ pub fn set_asset_attachment(
             "transform".into(),
             serde_json::to_value(&t).map_err(|e| e.to_string())?,
         );
+    } else if matches!(
+        asset.attachment,
+        Some(AssetAttachment::Wall { .. } | AssetAttachment::Ceiling { .. })
+    ) {
+        let (depth, height) = asset_dims(asset);
+        let pose = resolve_asset_pose(doc, asset, depth, height);
+        let mut t = asset.transform.clone();
+        t.translation_mm = pose.translation_mm;
+        t.rotation_deg = pose.rotation_deg;
+        fields.insert(
+            "transform".into(),
+            serde_json::to_value(&t).map_err(|e| e.to_string())?,
+        );
+        if matches!(attachment, None | Some(AssetAttachment::Floor)) {
+            fields.insert("editorElevationMm".into(), json!(pose.elevation_mm));
+        }
     }
 
     Ok(vec![Operation::set_fields(asset_id, fields)])
@@ -237,9 +258,7 @@ pub fn snap_point_to_wall_attachment(
         } else {
             Side::Right
         };
-        let face_dist = (signed_perp.abs() - wall.thickness_mm / 2.0).abs();
-        let axis_dist = signed_perp.abs();
-        let dist = face_dist.min(axis_dist);
+        let dist = (signed_perp.abs() - wall.thickness_mm / 2.0).abs();
         if dist > max_distance_mm {
             continue;
         }

@@ -49,27 +49,34 @@ fn placement_resolved(
         .and_then(|v| serde_json::from_value::<[f64; 2]>(v.clone()).ok())
         .filter(|p| p.iter().all(|v| v.is_finite() && *v > 0.))
         .unwrap_or([1000.; 2]);
+    let floor_surface_thickness = match a.attachment {
+        Some(AssetAttachment::FloorSurface { thickness_mm })
+            if thickness_mm.is_finite() && thickness_mm > 0. =>
+        {
+            Some(thickness_mm)
+        }
+        _ => None,
+    };
     let explicit_height = a
         .unknown
         .get("editorHeightMm")
         .and_then(serde_json::Value::as_f64)
         .filter(|h| h.is_finite() && *h > 0. && *h <= 1_000_000.);
-    let effective_height_mm = explicit_height.unwrap_or_else(|| match a.attachment {
-        Some(AssetAttachment::FloorSurface { thickness_mm })
-            if thickness_mm.is_finite() && thickness_mm > 0. =>
-        {
-            thickness_mm
-        }
-        _ => dims[0] * height_ratio,
-    });
-    let vertical = if explicit_height.is_some()
-        || matches!(a.attachment, Some(AssetAttachment::FloorSurface { .. }))
-    {
+    // Authoritative FloorSurface thickness overrides editorHeightMm so rug thickness edits apply.
+    let effective_height_mm = floor_surface_thickness
+        .or(explicit_height)
+        .unwrap_or(dims[0] * height_ratio);
+    let vertical = if floor_surface_thickness.is_some() || explicit_height.is_some() {
         effective_height_mm / height_ratio
     } else {
         dims[0]
     };
-    let [legacy_elevation, rx, ry] = extra_pose(a);
+    let [legacy_elevation, raw_rx, raw_ry] = extra_pose(a);
+    // Wall and ceiling mounts stay plumb/flush against their host planes (no tilt drift/clipping).
+    let (rx, ry) = match a.attachment {
+        Some(AssetAttachment::Wall { .. } | AssetAttachment::Ceiling { .. }) => (0.0, 0.0),
+        _ => (raw_rx, raw_ry),
+    };
     let (translation_mm, yaw_deg, elevation_mm) = match doc {
         Some(d) if a.attachment.is_some() => {
             let p = resolve_asset_pose(d, a, dims[1], effective_height_mm);

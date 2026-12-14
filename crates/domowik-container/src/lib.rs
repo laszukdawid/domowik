@@ -304,25 +304,47 @@ fn architecture_used(snapshot: &Document, batches: &[Batch]) -> bool {
 }
 
 fn layout_used(snapshot: &Document, batches: &[Batch]) -> bool {
-    snapshot.has_layout_extensions()
-        || batches.iter().any(|batch| {
-            batch.operations.iter().any(|op| match &op.kind {
+    if snapshot.has_layout_extensions() {
+        return true;
+    }
+    let mut openings: std::collections::HashSet<Uuid> =
+        snapshot.openings.iter().map(|o| o.id).collect();
+    let mut assets: std::collections::HashSet<Uuid> =
+        snapshot.asset_instances.iter().map(|a| a.id).collect();
+    for batch in batches {
+        for op in &batch.operations {
+            match &op.kind {
                 domowik_document::operation::OperationKind::CreateEntity { entity } => match entity
                 {
-                    domowik_format::Entity::Opening(o) => o.window_sill.is_some(),
-                    domowik_format::Entity::AssetInstance(a) => {
-                        a.attachment.is_some() || a.role.is_some()
+                    domowik_format::Entity::Opening(o) => {
+                        openings.insert(o.id);
+                        if o.window_sill.is_some() {
+                            return true;
+                        }
                     }
-                    _ => false,
+                    domowik_format::Entity::AssetInstance(a) => {
+                        assets.insert(a.id);
+                        if a.attachment.is_some() || a.role.is_some() {
+                            return true;
+                        }
+                    }
+                    _ => {}
                 },
                 domowik_document::operation::OperationKind::SetFields { fields } => {
-                    fields.contains_key("windowSill")
-                        || fields.contains_key("attachment")
-                        || fields.contains_key("role")
+                    if openings.contains(&op.entity_id) && fields.contains_key("windowSill") {
+                        return true;
+                    }
+                    if assets.contains(&op.entity_id)
+                        && (fields.contains_key("attachment") || fields.contains_key("role"))
+                    {
+                        return true;
+                    }
                 }
-                _ => false,
-            })
-        })
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// FORMAT-SPEC §7.9: whether a package carries its own asset bytes.

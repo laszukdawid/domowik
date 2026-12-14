@@ -83,7 +83,12 @@ impl WindowSill {
 /// Wall attachments participate in wall moves, splits, reversals, and deletions
 /// atomically in `domowik-edit`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
 pub enum AssetAttachment {
     /// Standard floor-standing item (same semantics as absent attachment).
     Floor,
@@ -655,5 +660,34 @@ mod tests {
             RgbColor([0x11, 0x22, 0x33])
         );
         assert!(FloorFinish::resolve("custom:opaque-vendor-style").is_none());
+    }
+
+    #[test]
+    fn asset_attachment_serializes_fields_as_camel_case() {
+        let wall_id = Uuid::now_v7();
+        let wall = AssetAttachment::Wall {
+            host_wall_id: wall_id,
+            side: Side::Left,
+            u: 0.4,
+            elevation_mm: 1100.0,
+            inset_mm: 5.0,
+        };
+        let v = serde_json::to_value(&wall).unwrap();
+        assert_eq!(v["kind"], "wall");
+        assert_eq!(v["hostWallId"], wall_id.to_string());
+        assert_eq!(v["elevationMm"], 1100.0);
+        assert_eq!(v["insetMm"], 5.0);
+        assert_eq!(serde_json::from_value::<AssetAttachment>(v).unwrap(), wall);
+
+        let ceil: AssetAttachment =
+            serde_json::from_value(serde_json::json!({"kind": "ceiling", "dropMm": 120.0}))
+                .unwrap();
+        assert_eq!(ceil, AssetAttachment::Ceiling { drop_mm: 120.0 });
+
+        let rug: AssetAttachment = serde_json::from_value(
+            serde_json::json!({"kind": "floorSurface", "thicknessMm": 10.0}),
+        )
+        .unwrap();
+        assert_eq!(rug, AssetAttachment::FloorSurface { thickness_mm: 10.0 });
     }
 }

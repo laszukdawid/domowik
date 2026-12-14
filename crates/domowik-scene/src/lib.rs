@@ -782,22 +782,27 @@ pub fn build_with_floors_and_options(
                         [0.5, 0.75, 0.9, 0.25 * alpha],
                     );
                     if let Some(ref sill) = o.window_sill {
-                        let [sr, sg, sb] = sill.color.map(|c| c.rgb()).unwrap_or(DEFAULT_SILL_RGB);
-                        let sill_color = [sr, sg, sb, alpha];
-                        let sill_bottom =
-                            level.elevation_mm + (o.sill_mm - sill.thickness_mm).max(0.0);
-                        b.wall_slab(
-                            format!("sill:{}", o.id),
-                            at(x - sill.overhang_mm),
-                            at(y + sill.overhang_mm),
-                            sill_bottom,
-                            sill.thickness_mm,
-                            (
-                                -half - sill.right_projection_mm,
-                                half + sill.left_projection_mm,
-                            ),
-                            [sill_color, sill_color],
-                        );
+                        let sill_h = sill.thickness_mm.min(o.sill_mm);
+                        if sill_h > 0.0 {
+                            let [sr, sg, sb] =
+                                sill.color.map(|c| c.rgb()).unwrap_or(DEFAULT_SILL_RGB);
+                            let sill_color = [sr, sg, sb, alpha];
+                            let sill_bottom = level.elevation_mm + o.sill_mm - sill_h;
+                            let sill_x0 = (x - sill.overhang_mm).clamp(0.0, length);
+                            let sill_x1 = (y + sill.overhang_mm).clamp(0.0, length);
+                            b.wall_slab(
+                                format!("sill:{}", o.id),
+                                at(sill_x0),
+                                at(sill_x1),
+                                sill_bottom,
+                                sill_h,
+                                (
+                                    -half - sill.right_projection_mm,
+                                    half + sill.left_projection_mm,
+                                ),
+                                [sill_color, sill_color],
+                            );
+                        }
                     }
                 }
                 b.box_segment(

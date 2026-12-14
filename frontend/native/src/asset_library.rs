@@ -478,6 +478,8 @@ enum Request {
         level_id: Uuid,
         point_mm: [f64; 2],
         radius_mm: f64,
+        #[serde(default)]
+        visible_layers: Option<Vec<domowik_format::AssetLayer>>,
     },
     #[serde(rename_all = "camelCase")]
     Copy {
@@ -975,6 +977,7 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
             level_id,
             point_mm: [x, y],
             radius_mm,
+            visible_layers,
         } => {
             if !x.is_finite()
                 || !y.is_finite()
@@ -987,11 +990,34 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
             let index = plan.asset_hits.as_ref().expect("just ensured");
             let mut hits: Vec<_> = index.spatial.near(domowik_format::Point::new(x, y), radius_mm).into_iter().filter_map(|i| {
                 let (a, pose) = &index.instances[i];
+                let role = a.role.unwrap_or(domowik_format::AssetRole::Furniture);
+                if let Some(ref layers) = visible_layers {
+                    if !layers.contains(&role.layer()) {
+                        return None;
+                    }
+                }
+                let symbolic = matches!(
+                    role,
+                    domowik_format::AssetRole::Switch
+                        | domowik_format::AssetRole::Receptacle
+                        | domowik_format::AssetRole::LampCeiling
+                        | domowik_format::AssetRole::LampWall
+                        | domowik_format::AssetRole::Thermostat
+                );
+                let dx = x - pose.translation_mm[0];
+                let dy = y - pose.translation_mm[1];
+                if symbolic {
+                    let dist = dx.hypot(dy);
+                    return (dist <= radius_mm).then(|| (
+                        false,
+                        a.id,
+                        json!({"class":"asset-footprint", "entityId": a.id,
+                            "closestMm": [pose.translation_mm[0], pose.translation_mm[1]]}),
+                    ));
+                }
                 let [w, d] = interaction_dimensions(a);
                 let scale = a.transform.scale_uniform;
                 let (sin, cos) = pose.rotation_deg.rem_euclid(360.0).to_radians().sin_cos();
-                let dx = x - pose.translation_mm[0];
-                let dy = y - pose.translation_mm[1];
                 let local_x = cos * dx + sin * dy;
                 let local_y = -sin * dx + cos * dy;
                 let cx = local_x.clamp(-w * scale / 2.0, w * scale / 2.0);
@@ -1135,8 +1161,10 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
                 return Err("Model height exceeds the supported dimension range".into());
             }
             let id = Uuid::now_v7();
-            let resolved_attachment = attachment.or_else(|| {
-                snap_to_wall_elevation_mm.and_then(|elev| {
+            let resolved_attachment = if let Some(att) = attachment {
+                Some(att)
+            } else if let Some(elev) = snap_to_wall_elevation_mm {
+                Some(
                     domowik_edit::layout::snap_point_to_wall_attachment(
                         plan.session().document(),
                         level_id,
@@ -1145,8 +1173,13 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
                         elev,
                         0.0,
                     )
-                })
-            });
+                    .ok_or_else(|| {
+                        "Place wall-mounted items within 500 mm of a wall face".to_owned()
+                    })?,
+                )
+            } else {
+                None
+            };
             let mut instance = AssetInstance {
                 id,
                 level_id,
@@ -1231,6 +1264,25 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
                 ("transform".into(), json!(transform)),
                 (FOOTPRINT.into(), json!(dimensions_mm)),
             ]);
+            if let Some(domowik_format::AssetAttachment::Wall {
+                elevation_mm,
+                inset_mm,
+                ..
+            }) = a.attachment
+            {
+                let snapped = domowik_edit::layout::snap_point_to_wall_attachment(
+                    plan.session().document(),
+                    a.level_id,
+                    domowik_format::Point::from(position_mm),
+                    500.0,
+                    elevation_mm,
+                    inset_mm,
+                )
+                .ok_or_else(|| {
+                    "Wall-mounted item must remain within 500 mm of a wall face".to_owned()
+                })?;
+                fields.insert("attachment".into(), json!(snapped));
+            }
             if let Some(height) = height_mm {
                 fields.insert("editorHeightMm".into(), json!(height));
             }

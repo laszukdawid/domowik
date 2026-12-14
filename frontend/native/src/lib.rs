@@ -2944,11 +2944,21 @@ pub unsafe extern "C" fn domowik_plan_derived(
                 Some((id, record.display_name().to_owned(), record.seed_mm))
             })
             .collect();
-        let floor_surfaces = domowik_geometry::architecture::cut_surfaces(
-            document,
-            domowik_format::OpeningHost::LevelFloor(level),
-            &projection.faces,
-        );
+        let floor_surface_records: Vec<(Polygon, Option<Uuid>)> = projection
+            .faces
+            .iter()
+            .enumerate()
+            .flat_map(|(i, face)| {
+                let rec_id = projection.effective_record(i);
+                domowik_geometry::architecture::cut_surfaces(
+                    document,
+                    domowik_format::OpeningHost::LevelFloor(level),
+                    std::slice::from_ref(face),
+                )
+                .into_iter()
+                .map(move |poly| (poly, rec_id))
+            })
+            .collect();
         let (construction, construction_diagnostics) =
             domowik_geometry::architecture::plan_reporting(document, level);
         let wall_paints = domowik_geometry::cuts::wall_paints(document, level);
@@ -2996,7 +3006,11 @@ pub unsafe extern "C" fn domowik_plan_derived(
 
         let payload = serde_json::json!({
             "levelId": level.to_string(),
-            "floorSurfaces":floor_surfaces.iter().map(to_json).collect::<Vec<_>>(),
+            "floorSurfaces": floor_surface_records.iter().map(|(p, rec_id)| {
+                let mut v = to_json(p);
+                v["recordId"] = serde_json::json!(rec_id.map(|id| id.to_string()));
+                v
+            }).collect::<Vec<_>>(),
             "construction":construction,
             "constructionDiagnostics":construction_diagnostics,
             "wallSides": wall_sides,
@@ -3230,6 +3244,26 @@ fn aperture_json(
                 (offset(middle, 30.0), offset(middle, 90.0)),
             ],
         };
+    let sill_outline: Option<Vec<[f64; 2]>> = opening.window_sill.as_ref().map(|sill| {
+        let dir = (axis.0 / length, axis.1 / length);
+        let half = wall.thickness_mm / 2.0;
+        let a_ext = domowik_format::Point::new(
+            a.x - dir.0 * sill.overhang_mm,
+            a.y - dir.1 * sill.overhang_mm,
+        );
+        let b_ext = domowik_format::Point::new(
+            b.x + dir.0 * sill.overhang_mm,
+            b.y + dir.1 * sill.overhang_mm,
+        );
+        let lp = half + sill.left_projection_mm;
+        let rp = half + sill.right_projection_mm;
+        vec![
+            [a_ext.x - normal.0 * rp, a_ext.y - normal.1 * rp],
+            [b_ext.x - normal.0 * rp, b_ext.y - normal.1 * rp],
+            [b_ext.x + normal.0 * lp, b_ext.y + normal.1 * lp],
+            [a_ext.x + normal.0 * lp, a_ext.y + normal.1 * lp],
+        ]
+    });
     Some(serde_json::json!({
         "id": opening.id.to_string(),
         "hostWallId": wall.id.to_string(),
@@ -3251,6 +3285,7 @@ fn aperture_json(
         "leafColor": domowik_format::appearance::door_plan_color(opening).ok().flatten(),
         "originalColor": domowik_format::appearance::door_style(opening).ok().map(|s| s.color()),
         "windowSill": opening.window_sill,
+        "sillOutlineMm": sill_outline,
         "cut": rect.iter().map(|p| [p.x, p.y]).collect::<Vec<_>>(),
         "leaf": [[hinge.x, hinge.y], [tip.x, tip.y]],
         "glyphSegments": glyph.iter().map(|(x,y)| [[x.x,x.y],[y.x,y.y]]).collect::<Vec<_>>(),

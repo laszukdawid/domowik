@@ -7337,6 +7337,7 @@ class _PlanPageState extends State<PlanPage>
         'radiusMm':
             (_pointerKind == PointerDeviceKind.touch ? 24.0 : 12.0) /
             _view.zoom,
+        'visibleLayers': _visibleLayers.toList(),
       }) as List<Object?>?;
       if (assetHits == null) return null;
       return [...(jsonDecode(reply.text!) as List<Object?>), ...assetHits].map((
