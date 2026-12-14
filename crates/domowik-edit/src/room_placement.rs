@@ -30,9 +30,15 @@ use crate::{
 use domowik_document::operation::{Operation, OperationKind};
 use domowik_document::warnings::{wall_area_overlap_warnings, WallAreaOverlapBlock};
 use domowik_format::{
-    param_along, topology_cell, Document, Entity, Hinge, JoinMember, Opening, OpeningKind,
-    OpeningMechanism, Point, Role, RoomRecord, Side, Wall, WallJoin, COORD_BOUND_MM,
-    DIMENSION_CAP_MM,
+    appearance::{validate_material_colors, MaterialColors, RgbColor},
+    is_well_formed_digest,
+    layout::{
+        resolve_asset_pose, AssetAttachment, AssetRole, WindowSill,
+        DEFAULT_FLOOR_SURFACE_THICKNESS_MM, PLACEHOLDER_ASSET_DIGEST,
+    },
+    param_along, topology_cell, AssetInstance, Document, Entity, Hinge, InstanceTransform,
+    JoinMember, Opening, OpeningKind, OpeningMechanism, Point, Role, RoomRecord, Side, Wall,
+    WallJoin, COORD_BOUND_MM, DIMENSION_CAP_MM, DISPLAY_STRING_CAP_BYTES,
 };
 use domowik_geometry::arrangement::{classify_point, Containment};
 use domowik_geometry::polygon::{signed_double_area, Polygon};
@@ -42,14 +48,25 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use uuid::Uuid;
 
-/// Current version of the [`RoomFragment`] wire format.
+/// Baseline version of the [`RoomFragment`] wire format (shell + openings).
 pub const ROOM_FRAGMENT_VERSION: u32 = 1;
+/// Extended version of [`RoomFragment`] adding finishes, window sills, and placed items.
+pub const ROOM_FRAGMENT_V2_VERSION: u32 = 2;
 /// Upper bound on vertices in one imported room fragment.
 pub const MAX_FRAGMENT_VERTICES: usize = 256;
 /// Upper bound on openings in one imported room fragment.
 pub const MAX_FRAGMENT_OPENINGS: usize = 256;
-/// Upper bound on serialized fragment JSON size (256 KiB).
-pub const MAX_FRAGMENT_JSON_BYTES: usize = 256 * 1024;
+/// Upper bound on items in one imported v2 room fragment.
+pub const MAX_FRAGMENT_ITEMS: usize = 256;
+/// Upper bound on serialized fragment JSON size (512 KiB to accommodate v2 items).
+pub const MAX_FRAGMENT_JSON_BYTES: usize = 512 * 1024;
+/// Deterministic well-formed placeholder digest used when a v2 fragment item
+/// references a catalog item or parametric box without embedded model bytes.
+pub const FRAGMENT_PLACEHOLDER_DIGEST: &str = PLACEHOLDER_ASSET_DIGEST;
+
+fn default_fragment_rug_thickness_mm() -> f64 {
+    DEFAULT_FLOOR_SURFACE_THICKNESS_MM
+}
 
 /// Maximum perpendicular distance (mm) from an existing host wall's physical
 /// face (measured at both ends of the shared interval and edge endpoints) for
@@ -82,6 +99,10 @@ const MIN_OPENING_HORIZ_IOU: f64 = 0.65;
 const MIN_OPENING_VERT_IOU: f64 = 0.65;
 
 /// A portable, versioned single-room description in clear interior coordinates.
+///
+/// Version 1 carries the room shell, walls, and openings. Version 2 adds
+/// optional floor finish, interior wall colors, window sills, and room items
+/// (furniture, rugs, ceiling lights, and wall-hosted electrical/HVAC fixtures).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoomFragment {
@@ -100,6 +121,12 @@ pub struct RoomFragment {
     /// Openings along the clear interior edges.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub openings: Vec<FragmentOpening>,
+    /// Optional room floor finish token (`wood-oak`, `#RRGGBB`, etc.; v2 only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor_finish: Option<String>,
+    /// Optional furniture, rugs, lighting, and wall-mounted fixtures (v2 only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<FragmentItem>,
 }
 
 /// Per-edge wall metadata in a [`RoomFragment`].
@@ -112,6 +139,10 @@ pub struct FragmentWall {
     /// Optional input hint only; Domowik `Wall` has no exterior flag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exterior: Option<bool>,
+    /// Optional interior face solid color (`#RRGGBB`, v2 only). Applied only to
+    /// newly created walls so reused partition finishes stay untouched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interior_color: Option<RgbColor>,
 }
 
 /// One door or window in a [`RoomFragment`], anchored on clear edge `wall_index`.
@@ -135,6 +166,67 @@ pub struct FragmentOpening {
     pub swing_deg: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mechanism: Option<OpeningMechanism>,
+    /// Optional physical window sill board (valid on windows in v2 only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_sill: Option<WindowSill>,
+}
+
+/// One furniture piece, rug, lamp, or wall/ceiling fixture inside a v2 [`RoomFragment`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FragmentItem {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<AssetRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    /// Measured physical `[widthMm, depthMm, heightMm]`, preserved independently
+    /// of any matched catalog item's default dimensions.
+    pub dimensions_mm: [f64; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_colors: Option<MaterialColors>,
+    pub placement: FragmentItemPlacement,
+}
+
+/// Room-local placement of a [`FragmentItem`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum FragmentItemPlacement {
+    Floor {
+        position_mm: [f64; 2],
+        #[serde(default)]
+        rotation_deg: f64,
+        #[serde(default)]
+        elevation_mm: f64,
+    },
+    FloorSurface {
+        position_mm: [f64; 2],
+        #[serde(default)]
+        rotation_deg: f64,
+        #[serde(default = "default_fragment_rug_thickness_mm")]
+        thickness_mm: f64,
+    },
+    Ceiling {
+        position_mm: [f64; 2],
+        #[serde(default)]
+        rotation_deg: f64,
+        #[serde(default)]
+        drop_mm: f64,
+    },
+    Wall {
+        wall_index: usize,
+        along_wall_mm: f64,
+        elevation_mm: f64,
+        #[serde(default)]
+        inset_mm: f64,
+    },
 }
 
 /// Which local fragment point a free placement's `(x, y)` positions and
@@ -305,6 +397,8 @@ pub struct RoomPlacementReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ceiling_height_applied_to_new_walls_mm: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub placed_item_ids: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
 
@@ -384,19 +478,74 @@ pub fn parse_room_fragment_json(bytes: &[u8]) -> PlacementResult<RoomFragment> {
             limit: MAX_FRAGMENT_JSON_BYTES,
         });
     }
-    let fragment: RoomFragment = serde_json::from_slice(bytes)
+    let raw: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|e| RoomPlacementError::MalformedJson(e.to_string()))?;
+    if let Some(obj) = raw.as_object() {
+        if obj.get("schemaVersion").and_then(|v| v.as_u64()) == Some(ROOM_FRAGMENT_VERSION as u64) {
+            let has_v2_key = obj.contains_key("floorFinish")
+                || obj.contains_key("items")
+                || obj
+                    .get("walls")
+                    .and_then(|w| w.as_array())
+                    .is_some_and(|ws| {
+                        ws.iter().any(|w| {
+                            w.as_object()
+                                .is_some_and(|m| m.contains_key("interiorColor"))
+                        })
+                    })
+                || obj
+                    .get("openings")
+                    .and_then(|o| o.as_array())
+                    .is_some_and(|os| {
+                        os.iter()
+                            .any(|o| o.as_object().is_some_and(|m| m.contains_key("windowSill")))
+                    });
+            if has_v2_key {
+                return Err(RoomPlacementError::InvalidFragment(
+                    "schemaVersion 1 fragments cannot carry v2 fields (floorFinish, interiorColor, windowSill, items); set schemaVersion to 2".into(),
+                ));
+            }
+        }
+    }
+    let fragment: RoomFragment = serde_json::from_value(raw)
         .map_err(|e| RoomPlacementError::MalformedJson(e.to_string()))?;
     validate_room_fragment(&fragment)?;
     Ok(fragment)
 }
 
-/// Validate a [`RoomFragment`]'s version, ring topology, wall specs, and openings.
+/// Validate a [`RoomFragment`]'s version, ring topology, wall specs, openings, and v2 items.
 pub fn validate_room_fragment(fragment: &RoomFragment) -> PlacementResult<()> {
-    if fragment.schema_version != ROOM_FRAGMENT_VERSION {
+    if fragment.schema_version != ROOM_FRAGMENT_VERSION
+        && fragment.schema_version != ROOM_FRAGMENT_V2_VERSION
+    {
         return Err(RoomPlacementError::UnsupportedVersion {
-            expected: ROOM_FRAGMENT_VERSION,
+            expected: ROOM_FRAGMENT_V2_VERSION,
             got: fragment.schema_version,
         });
+    }
+    if fragment.schema_version == ROOM_FRAGMENT_VERSION {
+        let uses_v2 = fragment.floor_finish.is_some()
+            || !fragment.items.is_empty()
+            || fragment.walls.iter().any(|w| w.interior_color.is_some())
+            || fragment.openings.iter().any(|o| o.window_sill.is_some());
+        if uses_v2 {
+            return Err(RoomPlacementError::InvalidFragment(
+                "schemaVersion 1 fragments cannot carry v2 fields (floorFinish, interiorColor, windowSill, items); set schemaVersion to 2".into(),
+            ));
+        }
+    }
+    if let Some(ref finish) = fragment.floor_finish {
+        if finish.is_empty() || finish.len() > DISPLAY_STRING_CAP_BYTES {
+            return Err(RoomPlacementError::InvalidFragment(
+                "floorFinish must be a non-empty string within display string cap".into(),
+            ));
+        }
+    }
+    if fragment.items.len() > MAX_FRAGMENT_ITEMS {
+        return Err(RoomPlacementError::InvalidFragment(format!(
+            "fragment has {} items, exceeding cap of {MAX_FRAGMENT_ITEMS}",
+            fragment.items.len()
+        )));
     }
     let n = fragment.vertices_mm.len();
     if n < 3 {
@@ -580,6 +729,18 @@ pub fn validate_room_fragment(fragment: &RoomFragment) -> PlacementResult<()> {
                 )));
             }
         }
+        if let Some(ref sill) = op.window_sill {
+            if op.kind != OpeningKind::Window {
+                return Err(RoomPlacementError::InvalidFragment(format!(
+                    "opening {idx}: windowSill is only valid on window openings"
+                )));
+            }
+            if !sill.is_valid() {
+                return Err(RoomPlacementError::InvalidFragment(format!(
+                    "opening {idx}: windowSill dimensions are out of bounds"
+                )));
+            }
+        }
 
         let lo = op.near_jamb_mm;
         let hi = op.near_jamb_mm + op.width_mm;
@@ -605,6 +766,147 @@ pub fn validate_room_fragment(fragment: &RoomFragment) -> PlacementResult<()> {
             v_lo,
             v_hi,
         });
+    }
+
+    // Validate v2 items (dimensions, optional digest/colors, and room-local placements).
+    for (idx, item) in fragment.items.iter().enumerate() {
+        if item.name.trim().is_empty() || item.name.len() > DISPLAY_STRING_CAP_BYTES {
+            return Err(RoomPlacementError::InvalidFragment(format!(
+                "item {idx} name must be non-empty and at most {DISPLAY_STRING_CAP_BYTES} bytes"
+            )));
+        }
+        if let Some(ref cat) = item.catalog_id {
+            if cat.is_empty() || cat.len() > 120 {
+                return Err(RoomPlacementError::InvalidFragment(format!(
+                    "item {idx} catalogId must be 1..=120 bytes"
+                )));
+            }
+        }
+        if let Some(ref digest) = item.digest {
+            if !is_well_formed_digest(digest) {
+                return Err(RoomPlacementError::InvalidFragment(format!(
+                    "item {idx} digest {digest:?} is malformed"
+                )));
+            }
+        }
+        if item
+            .dimensions_mm
+            .iter()
+            .any(|v| !v.is_finite() || *v <= 0.0 || *v > DIMENSION_CAP_MM)
+        {
+            return Err(RoomPlacementError::InvalidFragment(format!(
+                "item {idx} dimensionsMm must be positive finite values <= {DIMENSION_CAP_MM}"
+            )));
+        }
+        if let Some(ref colors) = item.material_colors {
+            validate_material_colors(colors).map_err(|e| {
+                RoomPlacementError::InvalidFragment(format!("item {idx} materialColors: {e}"))
+            })?;
+        }
+        let ceiling_cap = fragment.ceiling_height_mm.unwrap_or(DIMENSION_CAP_MM);
+        match item.placement {
+            FragmentItemPlacement::Floor {
+                position_mm,
+                rotation_deg,
+                elevation_mm,
+            } => {
+                let pt = Point::from(position_mm);
+                if !pt.is_within_bounds()
+                    || !rotation_deg.is_finite()
+                    || !elevation_mm.is_finite()
+                    || elevation_mm < 0.0
+                    || elevation_mm > ceiling_cap
+                {
+                    return Err(RoomPlacementError::InvalidFragment(format!(
+                        "item {idx} floor placement has out-of-bounds or non-finite values"
+                    )));
+                }
+                if !point_in_or_near_ring(pt, &pts, 10.0) {
+                    return Err(RoomPlacementError::InvalidFragment(format!(
+                        "item {idx} floor position ({:.1}, {:.1}) lies outside the room clear ring",
+                        pt.x, pt.y
+                    )));
+                }
+            }
+            FragmentItemPlacement::FloorSurface {
+                position_mm,
+                rotation_deg,
+                thickness_mm,
+            } => {
+                let pt = Point::from(position_mm);
+                if !pt.is_within_bounds()
+                    || !rotation_deg.is_finite()
+                    || !thickness_mm.is_finite()
+                    || thickness_mm <= 0.0
+                    || thickness_mm > DIMENSION_CAP_MM
+                {
+                    return Err(RoomPlacementError::InvalidFragment(format!(
+                        "item {idx} floorSurface placement has invalid coordinates or thicknessMm"
+                    )));
+                }
+                if !point_in_or_near_ring(pt, &pts, 10.0) {
+                    return Err(RoomPlacementError::InvalidFragment(format!(
+                        "item {idx} floorSurface position ({:.1}, {:.1}) lies outside the room clear ring",
+                        pt.x, pt.y
+                    )));
+                }
+            }
+            FragmentItemPlacement::Ceiling {
+                position_mm,
+                rotation_deg,
+                drop_mm,
+            } => {
+                let pt = Point::from(position_mm);
+                if !pt.is_within_bounds()
+                    || !rotation_deg.is_finite()
+                    || !drop_mm.is_finite()
+                    || drop_mm < 0.0
+                    || drop_mm > ceiling_cap
+                {
+                    return Err(RoomPlacementError::InvalidFragment(format!(
+                        "item {idx} ceiling placement has invalid coordinates or dropMm"
+                    )));
+                }
+                if !point_in_or_near_ring(pt, &pts, 10.0) {
+                    return Err(RoomPlacementError::InvalidFragment(format!(
+                        "item {idx} ceiling position ({:.1}, {:.1}) lies outside the room clear ring",
+                        pt.x, pt.y
+                    )));
+                }
+            }
+            FragmentItemPlacement::Wall {
+                wall_index,
+                along_wall_mm,
+                elevation_mm,
+                inset_mm,
+            } => {
+                if wall_index >= n {
+                    return Err(RoomPlacementError::InvalidFragment(format!(
+                        "item {idx} references out-of-range wallIndex {wall_index} (walls={n})"
+                    )));
+                }
+                let elen = edge_lengths[wall_index];
+                let wall_h_cap = fragment.walls[wall_index]
+                    .height_mm
+                    .or(fragment.ceiling_height_mm)
+                    .unwrap_or(DIMENSION_CAP_MM);
+                if !along_wall_mm.is_finite() || along_wall_mm < 0.0 || along_wall_mm > elen {
+                    return Err(RoomPlacementError::InvalidFragment(format!(
+                        "item {idx} alongWallMm ({along_wall_mm}) must lie in [0, {elen:.1}]"
+                    )));
+                }
+                if !elevation_mm.is_finite()
+                    || elevation_mm < 0.0
+                    || elevation_mm > wall_h_cap
+                    || !inset_mm.is_finite()
+                    || !(-200.0..=500.0).contains(&inset_mm)
+                {
+                    return Err(RoomPlacementError::InvalidFragment(format!(
+                        "item {idx} wall placement elevationMm ({elevation_mm}) or insetMm ({inset_mm}) out of valid range"
+                    )));
+                }
+            }
+        }
     }
 
     Ok(())
@@ -1342,6 +1644,11 @@ fn place_room_operations_precomputed(
             pw.height_mm,
         );
         wall.id = pw.id;
+        // Newly created fragment walls run CCW, so `Side::Left` is the interior face.
+        if let Some(color) = fragment.walls[pw.fragment_wall_index].interior_color {
+            wall.unknown
+                .insert("colorLeft".into(), serde_json::json!(color.hex()));
+        }
         new_wall_id_set.insert(wall.id);
         ancestry.insert(wall.id, WallAncestry::Incoming(pw.fragment_wall_index));
         affected_wall_ids.push(wall.id);
@@ -1580,13 +1887,26 @@ fn place_room_operations_precomputed(
                         target.id
                     )));
                 }
+                let target_id = target.id;
+                let target_width = target.width_mm;
+                let existing_sill = target.window_sill.clone();
+                reconcile_matched_window_sill(
+                    op_idx,
+                    target_id,
+                    existing_sill.as_ref(),
+                    fop.window_sill.as_ref(),
+                    same_dir,
+                    &mut projected,
+                    &mut edit,
+                    &mut warnings,
+                )?;
                 opening_resolutions.push(OpeningResolution::MatchedExisting {
                     fragment_opening_index: op_idx,
-                    existing_opening_id: target.id,
+                    existing_opening_id: target_id,
                     host_wall_id,
                     start_jamb_residual_mm: start_res,
                     end_jamb_residual_mm: end_res,
-                    width_diff_mm: fop.width_mm - target.width_mm,
+                    width_diff_mm: fop.width_mm - target_width,
                 });
                 continue;
             }
@@ -1626,13 +1946,26 @@ fn place_room_operations_precomputed(
                     existing.id
                 )));
             }
+            let existing_id = existing.id;
+            let existing_width = existing.width_mm;
+            let existing_sill = existing.window_sill.clone();
+            reconcile_matched_window_sill(
+                op_idx,
+                existing_id,
+                existing_sill.as_ref(),
+                fop.window_sill.as_ref(),
+                same_dir,
+                &mut projected,
+                &mut edit,
+                &mut warnings,
+            )?;
             opening_resolutions.push(OpeningResolution::MatchedExisting {
                 fragment_opening_index: op_idx,
-                existing_opening_id: existing.id,
+                existing_opening_id: existing_id,
                 host_wall_id,
                 start_jamb_residual_mm: start_res,
                 end_jamb_residual_mm: end_res,
-                width_diff_mm: fop.width_mm - existing.width_mm,
+                width_diff_mm: fop.width_mm - existing_width,
             });
             continue;
         }
@@ -1676,7 +2009,13 @@ fn place_room_operations_precomputed(
             opens_toward,
             swing_deg,
             style_refs: Vec::new(),
-            window_sill: None,
+            window_sill: fop.window_sill.as_ref().map(|s| {
+                if same_dir {
+                    s.clone()
+                } else {
+                    s.reversed()
+                }
+            }),
             unknown: Default::default(),
         };
         let Some((span_s, span_e)) = opening.span(h_len) else {
@@ -1813,6 +2152,9 @@ fn place_room_operations_precomputed(
     {
         record.name = Some(name.to_owned());
     }
+    if let Some(ref finish) = fragment.floor_finish {
+        record.floor_style_ref = Some(finish.clone());
+    }
     let room_record_id = record.id;
     let room_ops = create_room_operations(&projected, record)?;
     for op in &room_ops {
@@ -1883,6 +2225,169 @@ fn place_room_operations_precomputed(
         .collect();
     final_walls.sort_by_key(|w| w.id);
 
+    // 8. Place optional v2 items (furniture, rugs, lighting, and wall-hosted fixtures)
+    //    inside the same atomic operation batch.
+    let mut placed_item_ids: Vec<Uuid> = Vec::with_capacity(fragment.items.len());
+    if !fragment.items.is_empty() {
+        let local_a0 = Point::from(fragment.vertices_mm[0]);
+        let local_a1 = Point::from(fragment.vertices_mm[1]);
+        let (lu_x, lu_y, _) = unit_vec(local_a0, local_a1).ok_or_else(|| {
+            RoomPlacementError::GeometryConstruction("degenerate local edge 0".into())
+        })?;
+        let world_b0 = clear_ring[0];
+        let world_b1 = clear_ring[1];
+        let (wu_x, wu_y, _) = unit_vec(world_b0, world_b1).ok_or_else(|| {
+            RoomPlacementError::GeometryConstruction("degenerate world edge 0".into())
+        })?;
+        let cos_r = lu_x * wu_x + lu_y * wu_y;
+        let sin_r = lu_x * wu_y - lu_y * wu_x;
+        let rot_deg_delta = sin_r.atan2(cos_r).to_degrees();
+        let map_local = |p: [f64; 2]| -> PlacementResult<[f64; 2]> {
+            let rx = p[0] - local_a0.x;
+            let ry = p[1] - local_a0.y;
+            let wx = world_b0.x + cos_r * rx - sin_r * ry;
+            let wy = world_b0.y + sin_r * rx + cos_r * ry;
+            if !Point::new(wx, wy).is_within_bounds() {
+                return Err(RoomPlacementError::InvalidPose(format!(
+                    "transformed item coordinate ({wx:.1}, {wy:.1}) exceeds document bounds"
+                )));
+            }
+            Ok([wx, wy])
+        };
+
+        for (item_idx, item) in fragment.items.iter().enumerate() {
+            let [w_mm, d_mm, h_mm] = item.dimensions_mm;
+            let mut unknown = serde_json::Map::from_iter([
+                ("editorFootprintMm".into(), serde_json::json!([w_mm, d_mm])),
+                ("editorHeightMm".into(), serde_json::json!(h_mm)),
+            ]);
+            if let Some(ref cat) = item.catalog_id {
+                unknown.insert("catalogId".into(), serde_json::json!(cat));
+            }
+            if let Some(ref colors) = item.material_colors {
+                if !colors.is_empty() {
+                    unknown.insert("materialColors".into(), serde_json::json!(colors));
+                }
+            }
+            let digest = item
+                .digest
+                .clone()
+                .unwrap_or_else(|| FRAGMENT_PLACEHOLDER_DIGEST.to_owned());
+
+            let (translation_mm, rotation_deg, attachment) = match item.placement {
+                FragmentItemPlacement::Floor {
+                    position_mm,
+                    rotation_deg,
+                    elevation_mm,
+                } => {
+                    if elevation_mm != 0.0 {
+                        unknown.insert("editorElevationMm".into(), serde_json::json!(elevation_mm));
+                    }
+                    (
+                        map_local(position_mm)?,
+                        (rotation_deg + rot_deg_delta).rem_euclid(360.0),
+                        Some(AssetAttachment::Floor),
+                    )
+                }
+                FragmentItemPlacement::FloorSurface {
+                    position_mm,
+                    rotation_deg,
+                    thickness_mm,
+                } => (
+                    map_local(position_mm)?,
+                    (rotation_deg + rot_deg_delta).rem_euclid(360.0),
+                    Some(AssetAttachment::FloorSurface { thickness_mm }),
+                ),
+                FragmentItemPlacement::Ceiling {
+                    position_mm,
+                    rotation_deg,
+                    drop_mm,
+                } => (
+                    map_local(position_mm)?,
+                    (rotation_deg + rot_deg_delta).rem_euclid(360.0),
+                    Some(AssetAttachment::Ceiling {
+                        drop_mm,
+                        ceiling_height_mm: fragment.ceiling_height_mm,
+                    }),
+                ),
+                FragmentItemPlacement::Wall {
+                    wall_index,
+                    along_wall_mm,
+                    elevation_mm,
+                    inset_mm,
+                } => {
+                    let p0 = clear_ring[wall_index];
+                    let p1 = clear_ring[(wall_index + 1) % n];
+                    let (tx, ty, _) = unit_vec(p0, p1).ok_or_else(|| {
+                        RoomPlacementError::GeometryConstruction(format!(
+                            "degenerate wall edge {wall_index}"
+                        ))
+                    })?;
+                    let p_clear = Point::new(p0.x + tx * along_wall_mm, p0.y + ty * along_wall_mm);
+                    let (host_wall, u) = resolve_wall_item_host_by_identity(
+                        &projected,
+                        level_id,
+                        wall_index,
+                        &edge_resolutions[wall_index].reused_host_wall_ids,
+                        &ancestry,
+                        p0,
+                        p1,
+                        along_wall_mm,
+                        p_clear,
+                    )
+                    .ok_or_else(|| {
+                        RoomPlacementError::GeometryConstruction(format!(
+                            "item {item_idx} on wallIndex {wall_index} at {along_wall_mm:.1} mm could not map to an owned wall segment"
+                        ))
+                    })?;
+                    if elevation_mm > host_wall.height_mm {
+                        return Err(RoomPlacementError::InvalidFragment(format!(
+                            "item {item_idx} elevationMm ({elevation_mm:.1}) exceeds host wall {} height ({:.1} mm)",
+                            host_wall.id, host_wall.height_mm
+                        )));
+                    }
+                    let (h_ux, h_uy, _) = unit_vec(host_wall.start(), host_wall.end()).unwrap();
+                    let same_dir = (tx * h_ux + ty * h_uy) >= 0.0;
+                    let side = if same_dir { Side::Left } else { Side::Right };
+                    let att = AssetAttachment::Wall {
+                        host_wall_id: host_wall.id,
+                        side,
+                        u,
+                        elevation_mm,
+                        inset_mm,
+                    };
+                    ([p_clear.x, p_clear.y], 0.0, Some(att))
+                }
+            };
+
+            let item_id = Uuid::now_v7();
+            let mut asset = AssetInstance {
+                id: item_id,
+                level_id,
+                digest,
+                transform: InstanceTransform {
+                    translation_mm,
+                    scale_uniform: 1.0,
+                    rotation_deg,
+                    unknown: Default::default(),
+                },
+                display_name: Some(item.name.clone()),
+                attachment,
+                role: item.role,
+                unknown,
+            };
+            if matches!(asset.attachment, Some(AssetAttachment::Wall { .. })) {
+                let pose = resolve_asset_pose(&projected, &asset, d_mm, h_mm);
+                asset.transform.translation_mm = pose.translation_mm;
+                asset.transform.rotation_deg = pose.rotation_deg;
+            }
+            let op = Operation::create(Entity::AssetInstance(asset));
+            apply_preview(&mut projected, &op);
+            edit.operations.push(op);
+            placed_item_ids.push(item_id);
+        }
+    }
+
     let report = RoomPlacementReport {
         level_id,
         clear_ring_mm: clear_ring.into_iter().map(Into::into).collect(),
@@ -1901,6 +2406,7 @@ fn place_room_operations_precomputed(
         ceiling_height_applied_to_new_walls_mm: ceiling_applied
             .then_some(fragment.ceiling_height_mm)
             .flatten(),
+        placed_item_ids,
         warnings,
     };
 
@@ -2203,6 +2709,135 @@ fn find_final_host_wall_for_opening<'a>(
         .collect();
     candidates.sort_by_key(|w| w.id);
     candidates.into_iter().next()
+}
+
+fn point_in_or_near_ring(pt: Point, ring: &[Point], tol_mm: f64) -> bool {
+    if classify_point(pt, ring) != Containment::Outside {
+        return true;
+    }
+    point_to_ring_distance(pt, ring) <= tol_mm
+}
+
+fn sills_equivalent(a: &WindowSill, b: &WindowSill) -> bool {
+    (a.left_projection_mm - b.left_projection_mm).abs() <= 0.5
+        && (a.right_projection_mm - b.right_projection_mm).abs() <= 0.5
+        && (a.overhang_mm - b.overhang_mm).abs() <= 0.5
+        && (a.thickness_mm - b.thickness_mm).abs() <= 0.5
+        && a.color == b.color
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconcile_matched_window_sill(
+    op_idx: usize,
+    existing_opening_id: Uuid,
+    existing_sill: Option<&WindowSill>,
+    incoming_sill: Option<&WindowSill>,
+    same_dir: bool,
+    projected: &mut Document,
+    edit: &mut WallEdit,
+    warnings: &mut Vec<String>,
+) -> PlacementResult<()> {
+    let Some(raw_sill) = incoming_sill else {
+        return Ok(());
+    };
+    let normalized = if same_dir {
+        raw_sill.clone()
+    } else {
+        raw_sill.reversed()
+    };
+    match existing_sill {
+        None => {
+            let val = serde_json::to_value(&normalized)
+                .map_err(|e| RoomPlacementError::GeometryConstruction(e.to_string()))?;
+            let op = Operation::set_fields(
+                existing_opening_id,
+                serde_json::Map::from_iter([("windowSill".into(), val)]),
+            );
+            apply_preview(projected, &op);
+            edit.operations.push(op);
+        }
+        Some(existing) if !sills_equivalent(existing, &normalized) => {
+            warnings.push(format!(
+                "opening {op_idx} matched existing window {existing_opening_id} which already has a different window sill; kept existing host sill"
+            ));
+        }
+        Some(_) => {}
+    }
+    Ok(())
+}
+
+/// Resolves the final wall segment hosting a v2 wall item strictly by wall
+/// ancestry (never by level-wide geometric proximity). Only walls created for
+/// `wall_index` or descended from `reused_host_wall_ids` of `wall_index` are
+/// eligible. Segments are ordered along the fragment edge `(p0 -> p1)` by
+/// `(t_lo, t_hi, id)`; an item landing on an exact split boundary deterministically
+/// attaches to the earlier segment along the fragment edge.
+#[allow(clippy::too_many_arguments)]
+fn resolve_wall_item_host_by_identity<'a>(
+    projected: &'a Document,
+    level_id: Uuid,
+    wall_index: usize,
+    reused_host_wall_ids: &[Uuid],
+    ancestry: &HashMap<Uuid, WallAncestry>,
+    p0: Point,
+    p1: Point,
+    along_wall_mm: f64,
+    p_clear: Point,
+) -> Option<(&'a Wall, f64)> {
+    let (_, _, edge_len) = unit_vec(p0, p1)?;
+    let mut owned: Vec<(f64, f64, &'a Wall)> = projected
+        .walls_on_level(level_id)
+        .filter_map(|w| {
+            let belongs = match ancestry.get(&w.id) {
+                Some(WallAncestry::Incoming(e)) => *e == wall_index,
+                Some(WallAncestry::Original(orig_id)) => reused_host_wall_ids.contains(orig_id),
+                None => false,
+            };
+            if !belongs {
+                return None;
+            }
+            let ts = param_along(p0, p1, w.start()) * edge_len;
+            let te = param_along(p0, p1, w.end()) * edge_len;
+            let (t_lo, t_hi) = if ts <= te { (ts, te) } else { (te, ts) };
+            // Only keep segments that actually cover a portion of this clear edge.
+            if t_hi < -ENDPOINT_SNAP_TOL_MM || t_lo > edge_len + ENDPOINT_SNAP_TOL_MM {
+                return None;
+            }
+            Some((t_lo, t_hi, w))
+        })
+        .collect();
+
+    owned.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| a.1.total_cmp(&b.1))
+            .then_with(|| a.2.id.cmp(&b.2.id))
+    });
+
+    // Exact interval match first (with tiny floating tolerance), then snap tolerance
+    // for items sitting directly at a mitered room corner endpoint.
+    for tol in [1e-4_f64, ENDPOINT_SNAP_TOL_MM] {
+        for &(t_lo, t_hi, w) in &owned {
+            if along_wall_mm >= t_lo - tol && along_wall_mm <= t_hi + tol {
+                let (h_ux, h_uy, _) = unit_vec(w.start(), w.end())?;
+                let proj_pt = project_onto_line(
+                    p_clear,
+                    &SupportLine {
+                        origin: w.start(),
+                        dx: h_ux,
+                        dy: h_uy,
+                    },
+                );
+                let u_raw = param_along(w.start(), w.end(), proj_pt);
+                if u_raw < -tol / w.length_mm().max(1.0) - 1e-4
+                    || u_raw > 1.0 + tol / w.length_mm().max(1.0) + 1e-4
+                {
+                    continue;
+                }
+                return Some((w, u_raw.clamp(0.0, 1.0)));
+            }
+        }
+    }
+    None
 }
 
 /// Detect newly introduced solid-band overlaps across final post-split segments:

@@ -15,6 +15,14 @@ use uuid::Uuid;
 /// Default vertical thickness of a floor-covering rug/mat in millimetres.
 pub const DEFAULT_FLOOR_SURFACE_THICKNESS_MM: f64 = 8.0;
 
+/// Reserved content-digest sentinel for parametric/unhydrated catalog assets
+/// (e.g. items imported via `RoomFragment` v2 before model blobs are fetched).
+/// Scene builders and asset resolvers MUST NOT look this digest up in a
+/// content-addressed blob cache and MUST instead render a parametric
+/// placeholder sized from `editorFootprintMm`/`editorHeightMm`.
+pub const PLACEHOLDER_ASSET_DIGEST: &str =
+    "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+
 fn default_floor_surface_thickness_mm() -> f64 {
     DEFAULT_FLOOR_SURFACE_THICKNESS_MM
 }
@@ -114,13 +122,18 @@ pub enum AssetAttachment {
         #[serde(default)]
         inset_mm: f64,
     },
-    /// Mounted on or suspended from the level's ceiling datum
-    /// (`level.elevation_mm + level.default_ceiling_height_mm`).
+    /// Mounted on or suspended from a ceiling datum. When `ceiling_height_mm`
+    /// is omitted, resolves against `level.elevation_mm + level.default_ceiling_height_mm`;
+    /// when supplied (e.g. by a surveyed room fragment whose walls differ from
+    /// the level default), resolves against `level.elevation_mm + ceiling_height_mm`.
     /// Anchored to `level_id` rather than derived room topology (R5.1.8).
     Ceiling {
         /// Distance downward from the ceiling surface to the fixture top, in mm (`>= 0`).
         #[serde(default)]
         drop_mm: f64,
+        /// Optional room-specific ceiling height above `level.elevation_mm` in mm (`> 0`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ceiling_height_mm: Option<f64>,
     },
 }
 
@@ -428,12 +441,23 @@ impl Document {
                         );
                     }
                 }
-                AssetAttachment::Ceiling { drop_mm } => {
+                AssetAttachment::Ceiling {
+                    drop_mm,
+                    ceiling_height_mm,
+                } => {
                     if !non_negative(*drop_mm) {
                         fail(
                             asset.id,
                             "ceiling attachment dropMm must be finite, non-negative and within dimension bounds",
                         );
+                    }
+                    if let Some(h) = ceiling_height_mm {
+                        if !positive(*h) {
+                            fail(
+                                asset.id,
+                                "ceiling attachment ceilingHeightMm must be finite, positive and within dimension bounds",
+                            );
+                        }
                     }
                 }
             }
@@ -544,11 +568,17 @@ pub fn resolve_asset_pose(
                 elevation_mm: *elevation_mm,
             }
         }
-        Some(AssetAttachment::Ceiling { drop_mm }) => {
-            let ceiling = doc
-                .level(asset.level_id)
-                .map(|l| l.default_ceiling_height_mm)
-                .unwrap_or(2500.0);
+        Some(AssetAttachment::Ceiling {
+            drop_mm,
+            ceiling_height_mm,
+        }) => {
+            let ceiling = ceiling_height_mm
+                .filter(|h| h.is_finite() && *h > 0.0)
+                .unwrap_or_else(|| {
+                    doc.level(asset.level_id)
+                        .map(|l| l.default_ceiling_height_mm)
+                        .unwrap_or(2500.0)
+                });
             ResolvedAssetPose {
                 translation_mm: asset.transform.translation_mm,
                 rotation_deg: asset.transform.rotation_deg,
@@ -682,7 +712,13 @@ mod tests {
         let ceil: AssetAttachment =
             serde_json::from_value(serde_json::json!({"kind": "ceiling", "dropMm": 120.0}))
                 .unwrap();
-        assert_eq!(ceil, AssetAttachment::Ceiling { drop_mm: 120.0 });
+        assert_eq!(
+            ceil,
+            AssetAttachment::Ceiling {
+                drop_mm: 120.0,
+                ceiling_height_mm: None,
+            }
+        );
 
         let rug: AssetAttachment = serde_json::from_value(
             serde_json::json!({"kind": "floorSurface", "thicknessMm": 10.0}),

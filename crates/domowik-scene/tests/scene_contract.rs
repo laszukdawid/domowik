@@ -635,7 +635,10 @@ fn window_sill_floor_finish_ceilings_and_attachments_derive_in_3d_scene() {
             ..Default::default()
         },
         display_name: Some("Ceiling lamp".into()),
-        attachment: Some(domowik_format::AssetAttachment::Ceiling { drop_mm: 100. }),
+        attachment: Some(domowik_format::AssetAttachment::Ceiling {
+            drop_mm: 100.,
+            ceiling_height_mm: None,
+        }),
         role: Some(domowik_format::AssetRole::LampCeiling),
         unknown: serde_json::Map::from_iter([
             ("editorFootprintMm".into(), serde_json::json!([400., 400.])),

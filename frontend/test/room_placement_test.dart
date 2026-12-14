@@ -79,6 +79,38 @@ void main() {
         ),
         throwsFormatException,
       );
+
+      expect(
+        () => RoomFragmentSource.parseBytes(
+          'float_ver.domo-room.json',
+          _encodeFragment({'schemaVersion': 2.0}),
+        ),
+        throwsFormatException,
+      );
+
+      final v2 = {
+        ..._rectFragment(name: 'Studio', widthMm: 4000, heightMm: 3500),
+        'schemaVersion': 2,
+        'floorFinish': 'wood-oak',
+        'items': [
+          {
+            'name': 'Rug',
+            'role': 'rug',
+            'dimensionsMm': [2400.0, 1700.0, 12.0],
+            'placement': {
+              'kind': 'floorSurface',
+              'positionMm': [2000.0, 1750.0],
+              'thicknessMm': 12.0,
+            },
+          },
+        ],
+      };
+      final srcV2 = RoomFragmentSource.parseBytes(
+        'studio.domo-room.json',
+        _encodeFragment(v2),
+      );
+      expect(srcV2.name, 'Studio');
+      expect(srcV2.itemCount, 1);
     });
 
     test('normalizes rotation angles into [0, 360)', () {

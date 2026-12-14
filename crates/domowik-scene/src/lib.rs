@@ -897,18 +897,48 @@ pub fn build_with_floors_and_options(
             }
         }
         for a in doc.asset_instances_on_level(level.id) {
-            let model = models.get(&a.digest);
-            let (key, height_ratio) = if let Some(m) = model {
+            let is_placeholder = a.digest == domowik_format::PLACEHOLDER_ASSET_DIGEST;
+            let model = if is_placeholder {
+                None
+            } else {
+                models.get(&a.digest)
+            };
+            let (key, height_ratio, color) = if let Some(m) = model {
                 required.insert(a.digest.clone());
                 // Positive model proportions must remain exact even for thin
                 // objects. A zero-height surface needs only a bounds divisor.
-                (a.digest.clone(), if *m > 0. { *m } else { 0.001 })
+                (
+                    a.digest.clone(),
+                    if *m > 0. { *m } else { 0.001 },
+                    [1., 1., 1., alpha],
+                )
             } else {
-                b.scene.diagnostics.push(format!(
-                    "{}: model unavailable for 3D",
-                    a.display_name.as_deref().unwrap_or("Model")
-                ));
-                ("builtin:cube".into(), 1.)
+                if !is_placeholder {
+                    b.scene.diagnostics.push(format!(
+                        "{}: model unavailable for 3D",
+                        a.display_name.as_deref().unwrap_or("Model")
+                    ));
+                }
+                let tint = a
+                    .unknown
+                    .get("materialColors")
+                    .and_then(|v| {
+                        v.as_object()
+                            .and_then(|m| m.get("default").or_else(|| m.values().next()))
+                            .or_else(|| v.as_array().and_then(|arr| arr.first()))
+                    })
+                    .and_then(|v| v.as_str())
+                    .and_then(|hex| domowik_format::appearance::RgbColor::parse(hex).ok())
+                    .map(|rgb| {
+                        [
+                            rgb.0[0] as f32 / 255.0,
+                            rgb.0[1] as f32 / 255.0,
+                            rgb.0[2] as f32 / 255.0,
+                            alpha,
+                        ]
+                    })
+                    .unwrap_or([1., 1., 1., alpha]);
+                ("builtin:cube".into(), 1., tint)
             };
             let pose = asset_pose::placement_in_doc(
                 doc,
@@ -927,7 +957,7 @@ pub fn build_with_floors_and_options(
                 // opacity (USD glass, say) is kept in vertex alpha but drawn in
                 // the opaque pass, so it shows solid. Splitting models into
                 // opaque and blended parts is not worth it for current plans.
-                [1., 1., 1., alpha],
+                color,
                 height_ratio,
             );
         }

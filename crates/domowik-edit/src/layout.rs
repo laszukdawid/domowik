@@ -123,7 +123,10 @@ pub fn set_asset_attachment(
                     return Err("wall attachment insetMm out of bounds".into());
                 }
             }
-            AssetAttachment::Ceiling { drop_mm } => {
+            AssetAttachment::Ceiling {
+                drop_mm,
+                ceiling_height_mm,
+            } => {
                 if !drop_mm.is_finite()
                     || *drop_mm < 0.0
                     || *drop_mm > domowik_format::DIMENSION_CAP_MM
@@ -131,6 +134,14 @@ pub fn set_asset_attachment(
                     return Err(
                         "ceiling attachment dropMm must be non-negative and within bounds".into(),
                     );
+                }
+                if let Some(h) = ceiling_height_mm {
+                    if !h.is_finite() || *h <= 0.0 || *h > domowik_format::DIMENSION_CAP_MM {
+                        return Err(
+                            "ceiling attachment ceilingHeightMm must be positive and within bounds"
+                                .into(),
+                        );
+                    }
                 }
             }
         }
