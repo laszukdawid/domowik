@@ -36,6 +36,7 @@ use uuid::Uuid;
 
 pub mod appearance;
 pub mod architecture;
+pub mod layout;
 pub mod room_placement;
 
 /// Why an edit could not be built.
@@ -817,6 +818,58 @@ pub fn split_operations(doc: &Document, wall_id: Uuid, points: &[Point]) -> Resu
         // The shared formula admission verifies a host change against.
         let u = domowik_format::remap_u(opening.u, length, s, e);
         ops.push(set_field(opening.id, "u", serde_json::json!(u)));
+    }
+
+    // Remap wall-attached assets onto the child segment containing their anchor.
+    for asset in doc.wall_attached_assets(wall_id) {
+        let Some(domowik_format::AssetAttachment::Wall {
+            side,
+            u,
+            elevation_mm,
+            inset_mm,
+            ..
+        }) = asset.attachment
+        else {
+            continue;
+        };
+        let pos = u * length;
+        let target = children
+            .iter()
+            .find(|(_, s, e)| pos >= *s && pos <= *e)
+            .or_else(|| {
+                children.iter().min_by(|(_, sa, ea), (_, sb, eb)| {
+                    let da = if pos < *sa {
+                        *sa - pos
+                    } else if pos > *ea {
+                        pos - *ea
+                    } else {
+                        0.0
+                    };
+                    let db = if pos < *sb {
+                        *sb - pos
+                    } else if pos > *eb {
+                        pos - *eb
+                    } else {
+                        0.0
+                    };
+                    da.total_cmp(&db)
+                })
+            });
+        if let Some(&(child_id, s, e)) = target {
+            let new_u = domowik_format::remap_u(u, length, s, e).clamp(0.0, 1.0);
+            let updated = domowik_format::AssetAttachment::Wall {
+                host_wall_id: child_id,
+                side,
+                u: new_u,
+                elevation_mm,
+                inset_mm,
+            };
+            ops.push(set_field(
+                asset.id,
+                "attachment",
+                serde_json::to_value(&updated).expect("attachment serialises"),
+            ));
+        }
     }
 
     Ok(ops)
@@ -1853,9 +1906,41 @@ pub fn reverse_wall_operations(doc: &Document, wall_id: Uuid) -> WallEdit {
             })
             .expect("hinge serialises"),
         );
+        if let Some(ref sill) = opening.window_sill {
+            if sill.left_projection_mm != sill.right_projection_mm {
+                fields.insert(
+                    "windowSill".to_owned(),
+                    serde_json::to_value(sill.reversed()).expect("windowSill serialises"),
+                );
+            }
+        }
         edit.operations
             .push(Operation::set_fields(opening.id, fields));
         edit.moved_with += 1;
+    }
+    for asset in doc.wall_attached_assets(wall_id) {
+        if let Some(domowik_format::AssetAttachment::Wall {
+            host_wall_id,
+            side,
+            u,
+            elevation_mm,
+            inset_mm,
+        }) = asset.attachment
+        {
+            let flipped = domowik_format::AssetAttachment::Wall {
+                host_wall_id,
+                side: flip_side(side),
+                u: 1.0 - u,
+                elevation_mm,
+                inset_mm,
+            };
+            edit.operations.push(set_field(
+                asset.id,
+                "attachment",
+                serde_json::to_value(&flipped).expect("attachment serialises"),
+            ));
+            edit.moved_with += 1;
+        }
     }
     edit
 }
@@ -1884,6 +1969,12 @@ pub fn remove_wall_operations(doc: &Document, wall_id: Uuid) -> WallEdit {
         .collect();
     edit.cascaded_openings = hosted.len();
     for id in &hosted {
+        edit.operations.push(Operation::delete(*id));
+    }
+    // Wall-attached assets also depend on the host wall; delete them before
+    // the wall so undo restores the wall before its hosted assets.
+    let hosted_assets: Vec<Uuid> = doc.wall_attached_assets(wall_id).map(|a| a.id).collect();
+    for id in &hosted_assets {
         edit.operations.push(Operation::delete(*id));
     }
     edit.operations.push(Operation::delete(wall_id));

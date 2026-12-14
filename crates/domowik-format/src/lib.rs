@@ -19,6 +19,8 @@ use uuid::Uuid;
 mod architecture;
 pub use architecture::*;
 pub mod appearance;
+pub mod layout;
+pub use layout::*;
 
 /// Ceiling on any coordinate magnitude, in millimetres.
 ///
@@ -370,6 +372,9 @@ pub struct Opening {
     /// nothing is inherited.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub style_refs: Vec<String>,
+    /// Optional parametric physical window sill board (valid on windows only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_sill: Option<WindowSill>,
     /// Optional fields this version does not interpret, kept verbatim.
     ///
     /// FORMAT-SPEC §8 U2: a writer that cannot interpret optional
@@ -418,6 +423,7 @@ impl Opening {
             opens_toward: Side::Left,
             swing_deg: 90.0,
             style_refs: Vec::new(),
+            window_sill: None,
         }
     }
 
@@ -450,6 +456,7 @@ impl Opening {
             opens_toward: Side::Left,
             swing_deg: 0.0,
             style_refs: Vec::new(),
+            window_sill: None,
         }
     }
 
@@ -942,6 +949,13 @@ pub struct AssetInstance {
     /// A human name for the instance. Bounded by L19 only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    /// Optional authoritative mounting relationship (floor, rug/floor surface,
+    /// wall-hosted, or ceiling-hosted). Absent behaves as standard floor placement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<AssetAttachment>,
+    /// Optional semantic role driving 2D technical drafting symbols and visibility layers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<AssetRole>,
     /// Optional fields this version does not interpret, kept verbatim (§8 U2).
     #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub unknown: serde_json::Map<String, serde_json::Value>,
@@ -1207,6 +1221,8 @@ pub enum ValidationError {
     InvalidAppearance { id: Uuid, message: String },
     #[error("architecture {id}: {reason}")]
     Architecture { id: Uuid, reason: String },
+    #[error("layout {id}: {reason}")]
+    Layout { id: Uuid, reason: String },
     /// A materialized user plan, unlike an internal builder, needs a level.
     #[error("a plan must contain at least one level; create a level before saving")]
     NoLevels,
@@ -2265,6 +2281,7 @@ impl Document {
         }
 
         self.validate_architecture(&mut errors);
+        self.validate_layout(&mut errors);
         errors
     }
 

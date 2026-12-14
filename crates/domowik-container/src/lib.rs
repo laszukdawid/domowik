@@ -286,7 +286,8 @@ pub const EMITTED_SCHEMA: &str = "0.1";
 /// the three is the defect issue 0031 fixed in the frozen Go tree under
 /// ED-0051; the Rust reader keeps them apart from the start.
 pub const ARCHITECTURE_SCHEMA: &str = "0.2";
-pub const SUPPORTED_SCHEMAS: &[&str] = &[EMITTED_SCHEMA, ARCHITECTURE_SCHEMA];
+pub const LAYOUT_SCHEMA: &str = "0.3";
+pub const SUPPORTED_SCHEMAS: &[&str] = &[EMITTED_SCHEMA, ARCHITECTURE_SCHEMA, LAYOUT_SCHEMA];
 
 fn architecture_used(snapshot: &Document, batches: &[Batch]) -> bool {
     snapshot.has_architecture()
@@ -300,6 +301,50 @@ fn architecture_used(snapshot: &Document, batches: &[Batch]) -> bool {
                 | domowik_format::Entity::Staircase(_)))
             })
         })
+}
+
+fn layout_used(snapshot: &Document, batches: &[Batch]) -> bool {
+    if snapshot.has_layout_extensions() {
+        return true;
+    }
+    let mut openings: std::collections::HashSet<Uuid> =
+        snapshot.openings.iter().map(|o| o.id).collect();
+    let mut assets: std::collections::HashSet<Uuid> =
+        snapshot.asset_instances.iter().map(|a| a.id).collect();
+    for batch in batches {
+        for op in &batch.operations {
+            match &op.kind {
+                domowik_document::operation::OperationKind::CreateEntity { entity } => match entity
+                {
+                    domowik_format::Entity::Opening(o) => {
+                        openings.insert(o.id);
+                        if o.window_sill.is_some() {
+                            return true;
+                        }
+                    }
+                    domowik_format::Entity::AssetInstance(a) => {
+                        assets.insert(a.id);
+                        if a.attachment.is_some() || a.role.is_some() {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                },
+                domowik_document::operation::OperationKind::SetFields { fields } => {
+                    if openings.contains(&op.entity_id) && fields.contains_key("windowSill") {
+                        return true;
+                    }
+                    if assets.contains(&op.entity_id)
+                        && (fields.contains_key("attachment") || fields.contains_key("role"))
+                    {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// FORMAT-SPEC §7.9: whether a package carries its own asset bytes.
@@ -2077,9 +2122,13 @@ fn write_archive<W: Write + Seek>(
     // bytes are unchanged; when the bytes changed, their meaning for the new
     // bytes is unknown, so the write is refused rather than dropping them.
     let mut manifest = package.manifest.clone();
-    // Essential construction semantics must not be saved under the old schema,
-    // even when the entities survive only in undo/replay history.
-    if manifest.format_version == EMITTED_SCHEMA
+    // Essential construction/layout semantics must not be saved under an older
+    // schema, even when the entities survive only in undo/replay history.
+    if (manifest.format_version == EMITTED_SCHEMA || manifest.format_version == ARCHITECTURE_SCHEMA)
+        && layout_used(&package.snapshot, &package.batches)
+    {
+        manifest.format_version = LAYOUT_SCHEMA.into();
+    } else if manifest.format_version == EMITTED_SCHEMA
         && architecture_used(&package.snapshot, &package.batches)
     {
         manifest.format_version = ARCHITECTURE_SCHEMA.into();
@@ -2520,13 +2569,21 @@ fn read_package_from<R: Read + Seek>(
 
     let (batches, assets) = read_ops_and_blobs(&mut archive, &display, limits)?;
 
-    if manifest.format_version != ARCHITECTURE_SCHEMA
+    if manifest.format_version == EMITTED_SCHEMA
         && architecture_used(&snapshot_section.document, &batches)
     {
         return Err(ContainerError::UnsupportedVersion {
             path: display,
             found: format!("{} with architectural entities", manifest.format_version),
-            supported: ARCHITECTURE_SCHEMA.into(),
+            supported: format!("{ARCHITECTURE_SCHEMA}, {LAYOUT_SCHEMA}"),
+        });
+    }
+    if manifest.format_version != LAYOUT_SCHEMA && layout_used(&snapshot_section.document, &batches)
+    {
+        return Err(ContainerError::UnsupportedVersion {
+            path: display,
+            found: format!("{} with layout extensions", manifest.format_version),
+            supported: LAYOUT_SCHEMA.into(),
         });
     }
     Ok(Package {
@@ -3398,7 +3455,7 @@ mod tests {
             Err(ContainerError::UnsupportedVersion { .. })
         ));
         let mut future = pkg.clone();
-        future.manifest.format_version = "0.3".into();
+        future.manifest.format_version = "0.4".into();
         let original = std::fs::read(&path).unwrap();
         assert!(write_package(&path, &future).is_err());
         assert_eq!(
@@ -3406,6 +3463,30 @@ mod tests {
             original,
             "architecture must not downgrade an unsupported schema"
         );
+    }
+
+    #[test]
+    fn layout_extensions_upgrade_to_0_3_and_reject_mislabeled_packages() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layout.domo");
+        let mut pkg = sample();
+        let wall_id = pkg.snapshot.walls[0].id;
+        let mut win = domowik_format::Opening::window(wall_id, 0.5, 1200.0, 1200.0, 900.0, 120.0);
+        win.window_sill = Some(domowik_format::WindowSill::standard());
+        pkg.snapshot.openings.push(win);
+        write_package(&path, &pkg).unwrap();
+        let reopened = read_package(&path).unwrap();
+        assert_eq!(reopened.manifest.format_version, LAYOUT_SCHEMA);
+        assert_eq!(reopened.snapshot, pkg.snapshot);
+
+        let mislabeled = dir.path().join("mislabeled_0_2.domo");
+        let mut bad = pkg.clone();
+        bad.manifest.format_version = ARCHITECTURE_SCHEMA.into();
+        write_raw_package(&mislabeled, &bad);
+        assert!(matches!(
+            read_package(&mislabeled),
+            Err(ContainerError::UnsupportedVersion { .. })
+        ));
     }
 
     fn sample() -> Package {
@@ -3573,7 +3654,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("future.domo");
         let mut pkg = sample();
-        pkg.manifest.format_version = "0.3".to_owned();
+        pkg.manifest.format_version = "0.4".to_owned();
 
         // Written by hand: `write_package` now REFUSES to produce a package
         // its own reader cannot read (§9.7 S2), so the artifact this test
@@ -3587,7 +3668,7 @@ mod tests {
                 // §8.2 V3 requires the diagnostic to name BOTH versions, so
                 // both are asserted; a message naming only one leaves its
                 // reader unable to tell which end is wrong.
-                assert_eq!(found, "0.3");
+                assert_eq!(found, "0.4");
                 assert_eq!(supported, SUPPORTED_SCHEMAS.join(", "));
             }
             other => panic!("expected UnsupportedVersion, got {other:?}"),
@@ -3912,7 +3993,7 @@ mod tests {
         write_package(&path, &Package::new(Document::with_ground_floor())).expect("write");
 
         let mut future = Package::new(Document::default());
-        future.manifest.format_version = "0.3".to_owned();
+        future.manifest.format_version = "0.4".to_owned();
         let err = write_package(&path, &future).expect_err("must refuse");
         assert!(
             matches!(err, ContainerError::CandidateInvalid { .. }),

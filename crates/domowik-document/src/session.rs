@@ -1910,6 +1910,7 @@ mod tests {
             opens_toward: Side::Left,
             swing_deg: 90.0,
             style_refs: Vec::new(),
+            window_sill: None,
             unknown: Default::default(),
         };
         let join = WallJoin::new(vec![

@@ -284,6 +284,33 @@ enum Command {
         mechanism: Option<String>,
     },
 
+    /// Add, update or clear a physical window sill board on a window opening.
+    SetWindowSill {
+        /// Plan file.
+        path: PathBuf,
+        /// Window opening: its `info` number, UUID, short ID or point (x,y in mm).
+        #[arg(allow_hyphen_values = true)]
+        opening: String,
+        /// Protrusion past the Left (+n) wall face in millimetres (default 50).
+        #[arg(long, default_value_t = 50.0)]
+        left_projection: f64,
+        /// Protrusion past the Right (-n) wall face in millimetres (default 50).
+        #[arg(long, default_value_t = 50.0)]
+        right_projection: f64,
+        /// Extension past each jamb along the wall in millimetres (default 30).
+        #[arg(long, default_value_t = 30.0)]
+        overhang: f64,
+        /// Vertical sill board thickness in millimetres (default 30).
+        #[arg(long, default_value_t = 30.0)]
+        thickness: f64,
+        /// Optional #RRGGBB finish colour.
+        #[arg(long)]
+        color: Option<String>,
+        /// Remove the physical window sill board.
+        #[arg(long)]
+        clear: bool,
+    },
+
     /// Add a level.
     // Plan coordinates and elevations are SIGNED. Without this, clap reads
     // `-2000` as an unknown flag and refuses it; the setting does not
@@ -1171,6 +1198,40 @@ fn main() -> ExitCode {
             *sill,
             orientation(hinge, opens_toward, *swing, mechanism),
         ),
+        Command::SetWindowSill {
+            path,
+            opening,
+            left_projection,
+            right_projection,
+            overhang,
+            thickness,
+            color,
+            clear,
+        } => {
+            if *clear {
+                domowik_cli::cmd_set_window_sill(path, opening, None)
+            } else {
+                match color
+                    .as_deref()
+                    .map(domowik_format::appearance::RgbColor::parse)
+                    .transpose()
+                    .map_err(domowik_cli::CliError::Usage)
+                {
+                    Ok(parsed_color) => domowik_cli::cmd_set_window_sill(
+                        path,
+                        opening,
+                        Some(domowik_format::WindowSill {
+                            left_projection_mm: *left_projection,
+                            right_projection_mm: *right_projection,
+                            overhang_mm: *overhang,
+                            thickness_mm: *thickness,
+                            color: parsed_color,
+                        }),
+                    ),
+                    Err(e) => Err(e),
+                }
+            }
+        }
         Command::AddLevel {
             path,
             name,

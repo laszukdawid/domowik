@@ -70,10 +70,15 @@ class CatalogModel {
     required this.dimensionsMm,
     required this.model,
     required this.thumbnail,
+    this.defaultAttachment,
+    this.role,
+    this.defaultElevationMm,
   });
   final String id, name, category;
   final List<int> dimensionsMm;
   final CatalogFile model, thumbnail;
+  final String? defaultAttachment, role;
+  final int? defaultElevationMm;
   String get digest => 'sha256:${model.sha256}';
   String get description =>
       'Domowik catalog / $category / ${dimensionsMm.join(' x ')} mm / Apache-2.0';
@@ -173,6 +178,10 @@ class CatalogClient {
             dimensions.any((v) => v is! int || v <= 0 || v > 1000000)) {
           throw const FormatException('Invalid catalog dimensions');
         }
+        final defaultAttachment = entry['defaultAttachment'] as String?;
+        final role = entry['role'] as String?;
+        final defaultElevationMm = (entry['defaultElevationMm'] as num?)
+            ?.toInt();
         return CatalogModel(
           id: id,
           name: text(entry['name'], 120),
@@ -186,6 +195,9 @@ class CatalogClient {
             'png',
             maxThumbnailBytes,
           ),
+          defaultAttachment: defaultAttachment,
+          role: role,
+          defaultElevationMm: defaultElevationMm,
         );
       }),
     );

@@ -2,9 +2,9 @@ import 'dart:convert';
 import 'dart:typed_data';
 import 'dart:ui';
 
-/// Maximum byte size accepted for a RoomFragment v1 JSON payload (256 KiB).
+/// Maximum byte size accepted for a RoomFragment JSON payload (512 KiB).
 /// Mirrors `MAX_FRAGMENT_JSON_BYTES` in `domowik-edit`.
-const int maxRoomFragmentBytes = 256 * 1024;
+const int maxRoomFragmentBytes = 512 * 1024;
 
 /// A loaded `.domo-room.json` fragment ready for Rust preview and placement.
 ///
@@ -17,6 +17,7 @@ class RoomFragmentSource {
     required this.name,
     required this.vertexCount,
     required this.openingCount,
+    this.itemCount = 0,
   });
 
   final String fileName;
@@ -24,6 +25,7 @@ class RoomFragmentSource {
   final String name;
   final int vertexCount;
   final int openingCount;
+  final int itemCount;
 
   static RoomFragmentSource parseBytes(String fileName, Uint8List bytes) {
     if (bytes.isEmpty) {
@@ -31,7 +33,7 @@ class RoomFragmentSource {
     }
     if (bytes.length > maxRoomFragmentBytes) {
       throw const FormatException(
-        'Room fragment exceeds the 256 KiB v1 size limit',
+        'Room fragment exceeds the 512 KiB size limit',
       );
     }
     final decoded = jsonDecode(utf8.decode(bytes));
@@ -39,9 +41,9 @@ class RoomFragmentSource {
       throw const FormatException('Room fragment must be a JSON object');
     }
     final version = decoded['schemaVersion'];
-    if (version != 1) {
+    if (version is! int || (version != 1 && version != 2)) {
       throw FormatException(
-        'Unsupported room fragment schemaVersion: $version (expected 1)',
+        'Unsupported room fragment schemaVersion: $version (expected integer 1 or 2)',
       );
     }
     final rawName = decoded['name'];
@@ -50,12 +52,14 @@ class RoomFragmentSource {
         : _stem(fileName);
     final verts = decoded['verticesMm'];
     final openings = decoded['openings'];
+    final items = decoded['items'];
     return RoomFragmentSource(
       fileName: fileName,
       json: decoded,
       name: name,
       vertexCount: verts is List ? verts.length : 0,
       openingCount: openings is List ? openings.length : 0,
+      itemCount: items is List ? items.length : 0,
     );
   }
 
@@ -127,6 +131,7 @@ class RoomPreviewState {
     this.enclosedAreaM2,
     this.matchedOpeningsCount = 0,
     this.createdOpeningsCount = 0,
+    this.placedItemsCount = 0,
     this.error,
     this.snapWarning,
     this.warnings = const [],
@@ -146,6 +151,7 @@ class RoomPreviewState {
   final double? enclosedAreaM2;
   final int matchedOpeningsCount;
   final int createdOpeningsCount;
+  final int placedItemsCount;
   final String? error;
   final String? snapWarning;
   final List<String> warnings;
@@ -252,6 +258,8 @@ class RoomPreviewState {
         '${reusedHostWallIds.length} shared ${reusedHostWallIds.length == 1 ? 'wall' : 'walls'}',
       if (matchedOpeningsCount > 0)
         '$matchedOpeningsCount matched ${matchedOpeningsCount == 1 ? 'opening' : 'openings'}',
+      if (placedItemsCount > 0)
+        '$placedItemsCount ${placedItemsCount == 1 ? 'item' : 'items'}',
     ];
     return parts.isEmpty
         ? 'Placed $roomName'
@@ -338,6 +346,9 @@ class RoomPreviewState {
         }
       }
     }
+    final placedItems = report != null && report['placedItemIds'] is List
+        ? (report['placedItemIds'] as List).length
+        : 0;
     final warnings = <String>[];
     if (report != null && report['warnings'] is List) {
       for (final w in report['warnings'] as List) {
@@ -360,6 +371,7 @@ class RoomPreviewState {
       enclosedAreaM2: (report?['enclosedAreaM2'] as num?)?.toDouble(),
       matchedOpeningsCount: matchedOps,
       createdOpeningsCount: createdOps,
+      placedItemsCount: placedItems,
       error: raw['error'] as String?,
       snapWarning: raw['snapWarning'] as String?,
       warnings: warnings,

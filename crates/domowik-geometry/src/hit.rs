@@ -1770,6 +1770,8 @@ mod tests {
                 ..Default::default()
             },
             display_name: None,
+            attachment: None,
+            role: None,
             unknown: Default::default(),
         };
         let bounds = placeholder_box(&instance).expect("finite origin");
@@ -1947,6 +1949,8 @@ mod tests {
                 ..Default::default()
             },
             display_name: None,
+            attachment: None,
+            role: None,
             unknown: Default::default(),
         };
         let scaled_and_rotated = placeholder_box(&transformed).expect("finite origin");

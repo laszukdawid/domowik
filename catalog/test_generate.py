@@ -35,12 +35,12 @@ class CatalogGenerationTests(unittest.TestCase):
             generator.generate(cls.second, cls.bridge)
         cls.index = json.loads((cls.first / "index.json").read_text())
 
-    def test_exactly_100_distinct_inventory_entries_and_small_files(self):
+    def test_exactly_128_distinct_inventory_entries_and_small_files(self):
         entries = self.index["models"]
-        self.assertEqual(len(entries), 100)
-        self.assertEqual(len({m["id"] for m in entries}), 100)
-        self.assertEqual(len({m["model"]["sha256"] for m in entries}), 100)
-        self.assertLess((self.first / "index.json").stat().st_size, 64 * 1024)
+        self.assertEqual(len(entries), 128)
+        self.assertEqual(len({m["id"] for m in entries}), 128)
+        self.assertEqual(len({m["model"]["sha256"] for m in entries}), 128)
+        self.assertLess((self.first / "index.json").stat().st_size, 96 * 1024)
         for entry in entries:
             self.assertEqual(entry["license"], "Apache-2.0")
             for field, limit in [("model", 256 * 1024), ("thumbnail", 64 * 1024)]:

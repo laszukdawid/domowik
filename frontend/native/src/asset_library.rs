@@ -48,7 +48,13 @@ fn update_pose_node(
         .map(|m| m.height_ratio)
         .map(|h| if h > 0. { h } else { 0.001 })
         .unwrap_or(1.);
-    let p = domowik_scene::asset_pose::placement(asset, origin, level.elevation_mm, ratio);
+    let p = domowik_scene::asset_pose::placement_in_doc(
+        plan.session().document(),
+        asset,
+        origin,
+        level.elevation_mm,
+        ratio,
+    );
     (node.matrix, node.normal_matrix) =
         domowik_scene::asset_pose::matrices(p.position_m, p.scale_m, p.angles_deg, ratio);
 }
@@ -246,7 +252,7 @@ pub(crate) struct AssetClipboard {
 pub(super) struct FootprintIndex {
     level: Uuid,
     revision: ContentRevision,
-    instances: Vec<AssetInstance>,
+    instances: Vec<(AssetInstance, domowik_format::ResolvedAssetPose)>,
     spatial: SpatialIndex<usize>,
     /// The conservative bounds each indexed instance contributed to the tree,
     /// in index order — the axis-aligned envelope of the displayed corners.
@@ -265,35 +271,39 @@ impl FootprintIndex {
         let instances: Vec<_> = doc
             .asset_instances_on_level(level)
             .filter(|a| !degraded.contains(&a.id))
-            .cloned()
+            .map(|a| {
+                let pose = resolved_pose_for(doc, a);
+                (a.clone(), pose)
+            })
             .collect();
         let mut footprint_bounds = Vec::new();
-        let spatial = SpatialIndex::build(instances.iter().enumerate().filter_map(|(i, a)| {
-            let points = corners(a);
-            if points
-                .iter()
-                .flatten()
-                .any(|v| !v.is_finite() || v.abs() > DERIVED_COORD_BOUND_MM)
-            {
-                return None;
-            }
-            let min_x = points.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
-            let min_y = points.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
-            let max_x = points
-                .iter()
-                .map(|p| p[0])
-                .fold(f64::NEG_INFINITY, f64::max);
-            let max_y = points
-                .iter()
-                .map(|p| p[1])
-                .fold(f64::NEG_INFINITY, f64::max);
-            let bounds = Aabb::from_corners(
-                domowik_format::Point::new(min_x, min_y),
-                domowik_format::Point::new(max_x, max_y),
-            );
-            footprint_bounds.push((bounds, a.id));
-            Some((bounds, i))
-        }));
+        let spatial =
+            SpatialIndex::build(instances.iter().enumerate().filter_map(|(i, (a, pose))| {
+                let points = corners_at(a, *pose);
+                if points
+                    .iter()
+                    .flatten()
+                    .any(|v| !v.is_finite() || v.abs() > DERIVED_COORD_BOUND_MM)
+                {
+                    return None;
+                }
+                let min_x = points.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+                let min_y = points.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+                let max_x = points
+                    .iter()
+                    .map(|p| p[0])
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let max_y = points
+                    .iter()
+                    .map(|p| p[1])
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let bounds = Aabb::from_corners(
+                    domowik_format::Point::new(min_x, min_y),
+                    domowik_format::Point::new(max_x, max_y),
+                );
+                footprint_bounds.push((bounds, a.id));
+                Some((bounds, i))
+            }));
         Self {
             level,
             revision,
@@ -394,6 +404,26 @@ enum Request {
         level_id: Uuid,
         position_mm: [f64; 2],
         dimensions_mm: Option<[f64; 2]>,
+        #[serde(default)]
+        attachment: Option<domowik_format::AssetAttachment>,
+        #[serde(default)]
+        role: Option<domowik_format::AssetRole>,
+        /// When set (in mm), snaps a newly placed wall-mounted item onto the
+        /// nearest wall face within 500 mm at this elevation above the floor.
+        #[serde(default)]
+        snap_to_wall_elevation_mm: Option<f64>,
+    },
+    #[serde(rename_all = "camelCase")]
+    SetLayout {
+        instance_id: Uuid,
+        #[serde(default)]
+        attachment: Option<domowik_format::AssetAttachment>,
+        #[serde(default)]
+        clear_attachment: bool,
+        #[serde(default)]
+        role: Option<domowik_format::AssetRole>,
+        #[serde(default)]
+        clear_role: bool,
     },
     #[serde(rename_all = "camelCase")]
     Set {
@@ -448,6 +478,8 @@ enum Request {
         level_id: Uuid,
         point_mm: [f64; 2],
         radius_mm: f64,
+        #[serde(default)]
+        visible_layers: Option<Vec<domowik_format::AssetLayer>>,
     },
     #[serde(rename_all = "camelCase")]
     Copy {
@@ -506,13 +538,36 @@ fn validate(position: [f64; 2], size: [f64; 2], rotation: f64) -> Result<(), Str
     Ok(())
 }
 
-/// Centered, rotated corners in mm. Trigonometry only transforms a user-sized
-/// rectangle; no model bounds are inferred. Stable corner order: local lower
-/// left, lower right, upper right, upper left.
-fn corners(instance: &AssetInstance) -> [[f64; 2]; 4] {
+fn resolved_pose_for(
+    doc: &Document,
+    instance: &AssetInstance,
+) -> domowik_format::ResolvedAssetPose {
+    let [_, d] = dimensions(instance);
+    let h = instance
+        .unknown
+        .get("editorHeightMm")
+        .and_then(Value::as_f64)
+        .filter(|h| h.is_finite() && *h > 0. && *h <= MAX_DIMENSION_MM)
+        .unwrap_or(0.0);
+    domowik_format::layout::resolve_asset_pose(doc, instance, d, h)
+}
+
+fn is_floor_surface(instance: &AssetInstance) -> bool {
+    instance
+        .attachment
+        .as_ref()
+        .is_some_and(domowik_format::AssetAttachment::is_floor_surface)
+        || instance
+            .role
+            .is_some_and(domowik_format::AssetRole::is_floor_surface)
+}
+
+/// Centered, rotated corners in mm using a resolved pose. Stable corner order:
+/// local lower left, lower right, upper right, upper left.
+fn corners_at(instance: &AssetInstance, pose: domowik_format::ResolvedAssetPose) -> [[f64; 2]; 4] {
     let [w, d] = interaction_dimensions(instance);
-    let t = &instance.transform;
-    let (sin, cos) = t.rotation_deg.rem_euclid(360.0).to_radians().sin_cos();
+    let scale = instance.transform.scale_uniform;
+    let (sin, cos) = pose.rotation_deg.rem_euclid(360.0).to_radians().sin_cos();
     [
         [-w / 2.0, -d / 2.0],
         [w / 2.0, -d / 2.0],
@@ -521,8 +576,8 @@ fn corners(instance: &AssetInstance) -> [[f64; 2]; 4] {
     ]
     .map(|[x, y]| {
         [
-            t.translation_mm[0] + t.scale_uniform * (cos * x - sin * y),
-            t.translation_mm[1] + t.scale_uniform * (sin * x + cos * y),
+            pose.translation_mm[0] + scale * (cos * x - sin * y),
+            pose.translation_mm[1] + scale * (sin * x + cos * y),
         ]
     })
 }
@@ -566,18 +621,29 @@ fn list(plan: &mut Plan) -> Result<Value, String> {
             "source": d["provenance"]["sourceDescription"]})
         })
         .collect();
-    let mut instances: Vec<Value> = plan.session().document().asset_instances.iter().map(|a| plan.display_asset(a)).map(|a| json!({
+    let doc = plan.session().document();
+    let mut instances: Vec<Value> = doc.asset_instances.iter().map(|a| plan.display_asset(a)).map(|a| {
+        let pose = resolved_pose_for(doc, a);
+        let role = a.role.unwrap_or(domowik_format::AssetRole::Furniture);
+        let mut pose3d = domowik_scene::asset_pose::extra_pose(a);
+        pose3d[0] = pose.elevation_mm;
+        json!({
         "id": a.id, "levelId": a.level_id, "digest": a.digest,
         "name": a.display_name.as_deref().unwrap_or("Model"),
-        "positionMm": a.transform.translation_mm, "rotationDeg": a.transform.rotation_deg,
-        "pose3d": domowik_scene::asset_pose::extra_pose(a),
+        "positionMm": pose.translation_mm, "rotationDeg": pose.rotation_deg,
+        "pose3d": pose3d,
+        "attachment": a.attachment,
+        "role": a.role,
+        "layer": role.layer(),
+        "isFloorSurface": is_floor_surface(a),
         "materialColors": domowik_format::appearance::material_colors(a).unwrap_or_default(),
         "interactionDimensionsMm": interaction_dimensions(a),
         "scaleUniform": a.transform.scale_uniform, "dimensionsMm": dimensions(a), "cornersMm":
-            placeholders.get(&a.id).map(|b| [[b.min_x,b.min_y],[b.max_x,b.min_y],[b.max_x,b.max_y],[b.min_x,b.max_y]]).unwrap_or_else(|| corners(a)).into_iter().filter(|p| p.iter().all(|v| v.is_finite() && v.abs() <= DERIVED_COORD_BOUND_MM)).collect::<Vec<_>>(),
+            placeholders.get(&a.id).map(|b| [[b.min_x,b.min_y],[b.max_x,b.min_y],[b.max_x,b.max_y],[b.min_x,b.max_y]]).unwrap_or_else(|| corners_at(a, pose)).into_iter().filter(|p| p.iter().all(|v| v.is_finite() && v.abs() <= DERIVED_COORD_BOUND_MM)).collect::<Vec<_>>(),
         "heightMm": a.unknown.get("editorHeightMm").and_then(Value::as_f64)
             .filter(|h| h.is_finite() && *h > 0. && *h <= MAX_DIMENSION_MM)
-    })).collect();
+    })
+    }).collect();
     instances.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
     Ok(
         json!({"directories": directories(plan), "models": models, "instances": instances,
@@ -911,6 +977,7 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
             level_id,
             point_mm: [x, y],
             radius_mm,
+            visible_layers,
         } => {
             if !x.is_finite()
                 || !y.is_finite()
@@ -922,21 +989,53 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
             ensure_footprint_index(plan, level_id);
             let index = plan.asset_hits.as_ref().expect("just ensured");
             let mut hits: Vec<_> = index.spatial.near(domowik_format::Point::new(x, y), radius_mm).into_iter().filter_map(|i| {
-                let a = &index.instances[i];
+                let (a, pose) = &index.instances[i];
+                let role = a.role.unwrap_or(domowik_format::AssetRole::Furniture);
+                if let Some(ref layers) = visible_layers {
+                    if !layers.contains(&role.layer()) {
+                        return None;
+                    }
+                }
+                let symbolic = matches!(
+                    role,
+                    domowik_format::AssetRole::Switch
+                        | domowik_format::AssetRole::Receptacle
+                        | domowik_format::AssetRole::LampCeiling
+                        | domowik_format::AssetRole::LampWall
+                        | domowik_format::AssetRole::Thermostat
+                );
+                let dx = x - pose.translation_mm[0];
+                let dy = y - pose.translation_mm[1];
+                if symbolic {
+                    let dist = dx.hypot(dy);
+                    return (dist <= radius_mm).then(|| (
+                        false,
+                        a.id,
+                        json!({"class":"asset-footprint", "entityId": a.id,
+                            "closestMm": [pose.translation_mm[0], pose.translation_mm[1]]}),
+                    ));
+                }
                 let [w, d] = interaction_dimensions(a);
-                let t = &a.transform;
-                let (sin, cos) = t.rotation_deg.rem_euclid(360.0).to_radians().sin_cos();
-                let dx = x - t.translation_mm[0];
-                let dy = y - t.translation_mm[1];
+                let scale = a.transform.scale_uniform;
+                let (sin, cos) = pose.rotation_deg.rem_euclid(360.0).to_radians().sin_cos();
                 let local_x = cos * dx + sin * dy;
                 let local_y = -sin * dx + cos * dy;
-                let cx = local_x.clamp(-w * t.scale_uniform / 2.0, w * t.scale_uniform / 2.0);
-                let cy = local_y.clamp(-d * t.scale_uniform / 2.0, d * t.scale_uniform / 2.0);
+                let cx = local_x.clamp(-w * scale / 2.0, w * scale / 2.0);
+                let cy = local_y.clamp(-d * scale / 2.0, d * scale / 2.0);
                 let distance = (local_x - cx).hypot(local_y - cy);
-                (distance <= radius_mm).then(|| json!({"class":"asset-footprint", "entityId": a.id,
-                    "closestMm": [t.translation_mm[0] + cos * cx - sin * cy, t.translation_mm[1] + sin * cx + cos * cy]}))
+                (distance <= radius_mm).then(|| (
+                    is_floor_surface(a),
+                    a.id,
+                    json!({"class":"asset-footprint", "entityId": a.id,
+                        "closestMm": [pose.translation_mm[0] + cos * cx - sin * cy, pose.translation_mm[1] + sin * cx + cos * cy]}),
+                ))
             }).collect();
-            hits.sort_by(|a, b| a["entityId"].as_str().cmp(&b["entityId"].as_str()));
+            // Standing furniture & wall/ceiling fixtures rank ahead of rugs/floor surfaces.
+            hits.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.to_string().cmp(&b.1.to_string()))
+            });
+            let hits: Vec<Value> = hits.into_iter().map(|(_, _, v)| v).collect();
             return Ok(json!(hits));
         }
         Request::Attach { directory } => {
@@ -955,6 +1054,9 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
             level_id,
             position_mm,
             dimensions_mm,
+            attachment,
+            role,
+            snap_to_wall_elevation_mm,
         } => {
             if let Some(size) = dimensions_mm {
                 validate(position_mm, size, 0.0)?;
@@ -1059,7 +1161,26 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
                 return Err("Model height exceeds the supported dimension range".into());
             }
             let id = Uuid::now_v7();
-            let instance = AssetInstance {
+            let resolved_attachment = if let Some(att) = attachment {
+                Some(att)
+            } else if let Some(elev) = snap_to_wall_elevation_mm {
+                Some(
+                    domowik_edit::layout::snap_point_to_wall_attachment(
+                        plan.session().document(),
+                        level_id,
+                        domowik_format::Point::from(position_mm),
+                        500.0,
+                        elev,
+                        0.0,
+                    )
+                    .ok_or_else(|| {
+                        "Place wall-mounted items within 500 mm of a wall face".to_owned()
+                    })?,
+                )
+            } else {
+                None
+            };
+            let mut instance = AssetInstance {
                 id,
                 level_id,
                 digest: digest.clone(),
@@ -1068,11 +1189,26 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
                     ..Default::default()
                 },
                 display_name: Some(name),
+                attachment: resolved_attachment,
+                role,
                 unknown: serde_json::Map::from_iter([
                     (FOOTPRINT.into(), json!(footprint)),
                     ("editorHeightMm".into(), json!(height)),
                 ]),
             };
+            if matches!(
+                instance.attachment,
+                Some(domowik_format::AssetAttachment::Wall { .. })
+            ) {
+                let pose = domowik_format::layout::resolve_asset_pose(
+                    plan.session().document(),
+                    &instance,
+                    footprint[1],
+                    height,
+                );
+                instance.transform.translation_mm = pose.translation_mm;
+                instance.transform.rotation_deg = pose.rotation_deg;
+            }
             // Commit first: failure leaves package metadata and content untouched.
             plan.session_mut()
                 .map_err(|e| e.to_string())?
@@ -1128,6 +1264,25 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
                 ("transform".into(), json!(transform)),
                 (FOOTPRINT.into(), json!(dimensions_mm)),
             ]);
+            if let Some(domowik_format::AssetAttachment::Wall {
+                elevation_mm,
+                inset_mm,
+                ..
+            }) = a.attachment
+            {
+                let snapped = domowik_edit::layout::snap_point_to_wall_attachment(
+                    plan.session().document(),
+                    a.level_id,
+                    domowik_format::Point::from(position_mm),
+                    500.0,
+                    elevation_mm,
+                    inset_mm,
+                )
+                .ok_or_else(|| {
+                    "Wall-mounted item must remain within 500 mm of a wall face".to_owned()
+                })?;
+                fields.insert("attachment".into(), json!(snapped));
+            }
             if let Some(height) = height_mm {
                 fields.insert("editorHeightMm".into(), json!(height));
             }
@@ -1196,6 +1351,47 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
                 instances,
                 reference: reference_id,
             });
+        }
+        Request::SetLayout {
+            instance_id,
+            attachment,
+            clear_attachment,
+            role,
+            clear_role,
+        } => {
+            let mut ops = Vec::new();
+            if clear_attachment {
+                ops.extend(domowik_edit::layout::set_asset_attachment(
+                    plan.session().document(),
+                    instance_id,
+                    None,
+                )?);
+            } else if let Some(att) = attachment {
+                ops.extend(domowik_edit::layout::set_asset_attachment(
+                    plan.session().document(),
+                    instance_id,
+                    Some(att),
+                )?);
+            }
+            if clear_role {
+                ops.extend(domowik_edit::layout::set_asset_role(
+                    plan.session().document(),
+                    instance_id,
+                    None,
+                )?);
+            } else if let Some(r) = role {
+                ops.extend(domowik_edit::layout::set_asset_role(
+                    plan.session().document(),
+                    instance_id,
+                    Some(r),
+                )?);
+            }
+            if !ops.is_empty() {
+                plan.session_mut()
+                    .map_err(|e| e.to_string())?
+                    .commit(ops)
+                    .map_err(|e| e.to_string())?;
+            }
         }
         Request::Paste {
             level_id,

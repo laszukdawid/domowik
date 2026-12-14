@@ -40,10 +40,13 @@ fn rect_fragment(
                 thickness_mm,
                 height_mm: None,
                 exterior: Some(false),
+                interior_color: None,
             };
             4
         ],
         openings,
+        floor_finish: None,
+        items: Vec::new(),
     }
 }
 
@@ -168,6 +171,7 @@ fn anchor_200mm_painted_host_with_off_center_door_and_120mm_partial_incoming_roo
                 opens_toward: Some(Side::Left),
                 swing_deg: Some(90.0),
                 mechanism: None,
+                window_sill: None,
             },
             FragmentOpening {
                 kind: OpeningKind::Window,
@@ -180,6 +184,7 @@ fn anchor_200mm_painted_host_with_off_center_door_and_120mm_partial_incoming_roo
                 opens_toward: None,
                 swing_deg: None,
                 mechanism: None,
+                window_sill: None,
             },
         ],
     );
@@ -363,6 +368,7 @@ fn reversed_host_wall_new_door_remaps_hinge_and_swing_side() {
             opens_toward: Some(Side::Left),
             swing_deg: Some(90.0),
             mechanism: None,
+            window_sill: None,
         }],
     );
 
@@ -495,10 +501,13 @@ fn l_shaped_concave_room_places_with_strict_interior_seed() {
                 thickness_mm: 120.0,
                 height_mm: None,
                 exterior: Some(true),
+                interior_color: None,
             };
             6
         ],
         openings: vec![],
+        floor_finish: None,
+        items: Vec::new(),
     };
 
     let placed = edit::place_room(
@@ -756,6 +765,7 @@ fn cli_three_room_assembly_dry_run_and_second_storey_isolation() {
             opens_toward: Some(Side::Left),
             swing_deg: Some(90.0),
             mechanism: None,
+            window_sill: None,
         }],
     );
     let f1_path = tmp.path().join("living.domo-room.json");
@@ -821,6 +831,7 @@ fn cli_three_room_assembly_dry_run_and_second_storey_isolation() {
             opens_toward: Some(Side::Left),
             swing_deg: Some(90.0),
             mechanism: None,
+            window_sill: None,
         }],
     );
     let f2_path = tmp.path().join("kitchen.domo-room.json");
@@ -931,6 +942,7 @@ fn oblique_30_degree_host_wall_attachment_and_door_merge() {
             opens_toward: Some(Side::Left),
             swing_deg: Some(90.0),
             mechanism: None,
+            window_sill: None,
         }],
     );
     edit::place_room(
@@ -965,6 +977,7 @@ fn oblique_30_degree_host_wall_attachment_and_door_merge() {
             opens_toward: Some(Side::Left),
             swing_deg: Some(90.0),
             mechanism: None,
+            window_sill: None,
         }],
     );
     let placed_b = edit::place_room(
@@ -998,7 +1011,7 @@ fn fragment_validation_refuses_malformed_inputs() {
     assert!(matches!(
         parse_room_fragment_json(&serde_json::to_vec(&bad_ver).unwrap()),
         Err(RoomPlacementError::UnsupportedVersion {
-            expected: 1,
+            expected: domowik_edit::room_placement::ROOM_FRAGMENT_V2_VERSION,
             got: 99
         })
     ));
@@ -1020,10 +1033,13 @@ fn fragment_validation_refuses_malformed_inputs() {
                 thickness_mm: 120.0,
                 height_mm: None,
                 exterior: None,
+                interior_color: None,
             };
             4
         ],
         openings: vec![],
+        floor_finish: None,
+        items: Vec::new(),
     };
     assert!(matches!(
         parse_room_fragment_json(&serde_json::to_vec(&bowtie).unwrap()),
@@ -1046,6 +1062,7 @@ fn fragment_validation_refuses_malformed_inputs() {
             opens_toward: None,
             swing_deg: None,
             mechanism: None,
+            window_sill: None,
         }],
     );
     assert!(matches!(
@@ -1214,6 +1231,7 @@ fn opening_matching_refuses_explicit_vertical_mismatch_tiny_nested_and_opposite_
             opens_toward: None,
             swing_deg: None,
             mechanism: None,
+            window_sill: None,
         }],
     );
     edit::place_room(
@@ -1250,6 +1268,7 @@ fn opening_matching_refuses_explicit_vertical_mismatch_tiny_nested_and_opposite_
             opens_toward: None,
             swing_deg: None,
             mechanism: None,
+            window_sill: None,
         }],
     );
     let err_explicit = edit::place_room(
@@ -1289,6 +1308,7 @@ fn opening_matching_refuses_explicit_vertical_mismatch_tiny_nested_and_opposite_
             opens_toward: None,
             swing_deg: None,
             mechanism: None,
+            window_sill: None,
         }],
     );
     let err_tiny = edit::place_room(
@@ -1332,6 +1352,7 @@ fn opening_matching_refuses_explicit_vertical_mismatch_tiny_nested_and_opposite_
             opens_toward: None,
             swing_deg: None,
             mechanism: None,
+            window_sill: None,
         }],
     );
     let err_niche = domowik_edit::room_placement::place_room_operations(
@@ -1379,6 +1400,7 @@ fn redundant_collinear_vertex_over_existing_window_does_not_split_host() {
             opens_toward: None,
             swing_deg: None,
             mechanism: None,
+            window_sill: None,
         }],
     );
     edit::place_room(
@@ -1416,10 +1438,13 @@ fn redundant_collinear_vertex_over_existing_window_does_not_split_host() {
                 thickness_mm: 120.0,
                 height_mm: None,
                 exterior: None,
+                interior_color: None,
             };
             5
         ],
         openings: vec![],
+        floor_finish: None,
+        items: Vec::new(),
     };
     // Attach edge 3 ((0, 3000) -> (0, 1500)) aligned to the top half of host_wall_id.
     let placed = edit::place_room(
@@ -1530,6 +1555,7 @@ fn dry_run_enforces_exact_document_admission_and_reports_final_geometry() {
             opens_toward: None,
             swing_deg: None,
             mechanism: None,
+            window_sill: None,
         }],
     );
     // Leave ceilingHeightMm unset so walls take the destination level's default 2500 mm height.
@@ -1734,6 +1760,7 @@ fn cli_binary_three_rooms_same_storey_refusal_immutability_and_replay() {
                 opens_toward: Some(Side::Left),
                 swing_deg: Some(90.0),
                 mechanism: None,
+                window_sill: None,
             }],
         ))
         .unwrap(),
@@ -1761,6 +1788,7 @@ fn cli_binary_three_rooms_same_storey_refusal_immutability_and_replay() {
                     opens_toward: Some(Side::Left),
                     swing_deg: Some(90.0),
                     mechanism: None,
+                    window_sill: None,
                 },
                 FragmentOpening {
                     kind: OpeningKind::Door,
@@ -1773,6 +1801,7 @@ fn cli_binary_three_rooms_same_storey_refusal_immutability_and_replay() {
                     opens_toward: Some(Side::Left),
                     swing_deg: Some(90.0),
                     mechanism: None,
+                    window_sill: None,
                 },
             ],
         ))
@@ -1800,6 +1829,7 @@ fn cli_binary_three_rooms_same_storey_refusal_immutability_and_replay() {
                 opens_toward: Some(Side::Left),
                 swing_deg: Some(90.0),
                 mechanism: None,
+                window_sill: None,
             }],
         ))
         .unwrap(),
@@ -2003,10 +2033,13 @@ fn sharp_reflex_corner_places_cleanly_with_exact_bevel_bound() {
                 thickness_mm: 120.0,
                 height_mm: None,
                 exterior: None,
+                interior_color: None,
             };
             7
         ],
         openings: vec![],
+        floor_finish: None,
+        items: Vec::new(),
     };
 
     let placed = edit::place_room(
@@ -2059,9 +2092,12 @@ fn unequal_thickness_sharp_reflex_and_obtuse_corners_place_cleanly() {
                 thickness_mm,
                 height_mm: None,
                 exterior: None,
+                interior_color: None,
             })
             .collect(),
         openings: vec![],
+        floor_finish: None,
+        items: Vec::new(),
     };
     let placed1 = edit::place_room(
         &mut plan1,
@@ -2098,9 +2134,12 @@ fn unequal_thickness_sharp_reflex_and_obtuse_corners_place_cleanly() {
                 thickness_mm,
                 height_mm: None,
                 exterior: None,
+                interior_color: None,
             })
             .collect(),
         openings: vec![],
+        floor_finish: None,
+        items: Vec::new(),
     };
     let placed2 = edit::place_room(
         &mut plan2,
@@ -2156,10 +2195,13 @@ fn protruding_wall_stub_near_sharp_reflex_is_rejected() {
                 thickness_mm: 120.0,
                 height_mm: None,
                 exterior: None,
+                interior_color: None,
             };
             7
         ],
         openings: vec![],
+        floor_finish: None,
+        items: Vec::new(),
     };
 
     let err = edit::place_room(
@@ -2181,4 +2223,562 @@ fn protruding_wall_stub_near_sharp_reflex_is_rejected() {
         msg.contains("diverges") || msg.contains("omits") || msg.contains("penetrates"),
         "unexpected error: {msg}"
     );
+}
+
+#[test]
+fn room_fragment_v2_places_finishes_sills_and_attached_items_atomically() {
+    use domowik_edit::room_placement::{
+        parse_room_fragment_json, FragmentItem, FragmentItemPlacement, ROOM_FRAGMENT_V2_VERSION,
+    };
+    use domowik_format::{
+        appearance::RgbColor, AssetAttachment, AssetRole, OpeningKind, Side, WindowSill,
+    };
+
+    let frag_v2 = RoomFragment {
+        schema_version: ROOM_FRAGMENT_V2_VERSION,
+        name: Some("Living Room".into()),
+        ceiling_height_mm: Some(2600.0),
+        vertices_mm: vec![[0.0, 0.0], [5000.0, 0.0], [5000.0, 4000.0], [0.0, 4000.0]],
+        walls: vec![
+            FragmentWall {
+                thickness_mm: 150.0,
+                height_mm: None,
+                exterior: Some(true),
+                interior_color: Some(RgbColor([235, 228, 214])),
+            };
+            4
+        ],
+        openings: vec![
+            FragmentOpening {
+                kind: OpeningKind::Door,
+                wall_index: 0,
+                near_jamb_mm: 500.0,
+                width_mm: 900.0,
+                height_mm: 2100.0,
+                sill_mm: 0.0,
+                hinge: None,
+                opens_toward: None,
+                swing_deg: None,
+                mechanism: None,
+                window_sill: None,
+            },
+            FragmentOpening {
+                kind: OpeningKind::Window,
+                wall_index: 2,
+                near_jamb_mm: 1800.0,
+                width_mm: 1400.0,
+                height_mm: 1300.0,
+                sill_mm: 900.0,
+                hinge: None,
+                opens_toward: None,
+                swing_deg: None,
+                mechanism: None,
+                window_sill: Some(WindowSill {
+                    left_projection_mm: 90.0,
+                    right_projection_mm: 15.0,
+                    overhang_mm: 35.0,
+                    thickness_mm: 30.0,
+                    color: Some(RgbColor([245, 242, 236])),
+                }),
+            },
+        ],
+        floor_finish: Some("wood-oak".into()),
+        items: vec![
+            FragmentItem {
+                name: "Three-seat sofa".into(),
+                role: Some(AssetRole::Furniture),
+                catalog_id: Some("three-seat-sofa".into()),
+                digest: None,
+                dimensions_mm: [2200.0, 900.0, 850.0],
+                material_colors: None,
+                placement: FragmentItemPlacement::Floor {
+                    position_mm: [2500.0, 3200.0],
+                    rotation_deg: 180.0,
+                    elevation_mm: 0.0,
+                },
+            },
+            FragmentItem {
+                name: "Area rug".into(),
+                role: Some(AssetRole::Rug),
+                catalog_id: Some("rectangular-area-rug".into()),
+                digest: None,
+                dimensions_mm: [2400.0, 1600.0, 10.0],
+                material_colors: None,
+                placement: FragmentItemPlacement::FloorSurface {
+                    position_mm: [2500.0, 2100.0],
+                    rotation_deg: 0.0,
+                    thickness_mm: 10.0,
+                },
+            },
+            FragmentItem {
+                name: "Pendant ceiling lamp".into(),
+                role: Some(AssetRole::LampCeiling),
+                catalog_id: Some("pendant-ceiling-lamp".into()),
+                digest: None,
+                dimensions_mm: [360.0, 360.0, 620.0],
+                material_colors: None,
+                placement: FragmentItemPlacement::Ceiling {
+                    position_mm: [2500.0, 2000.0],
+                    rotation_deg: 0.0,
+                    drop_mm: 0.0,
+                },
+            },
+            FragmentItem {
+                name: "Decora light switch (NA)".into(),
+                role: Some(AssetRole::Switch),
+                catalog_id: Some("decora-light-switch".into()),
+                digest: None,
+                dimensions_mm: [70.0, 20.0, 115.0],
+                material_colors: None,
+                placement: FragmentItemPlacement::Wall {
+                    wall_index: 0,
+                    along_wall_mm: 1650.0,
+                    elevation_mm: 1150.0,
+                    inset_mm: 0.0,
+                },
+            },
+        ],
+    };
+
+    // Round-trip through JSON parser to prove camelCase wire schema.
+    let raw = serde_json::to_vec(&frag_v2).unwrap();
+    let parsed = parse_room_fragment_json(&raw).unwrap();
+    assert_eq!(parsed, frag_v2);
+
+    // Schema v1 must refuse v2 fields (both populated structs and raw JSON keys like `items: []` or `floorFinish: null`).
+    let mut bad_v1 = frag_v2.clone();
+    bad_v1.schema_version = 1;
+    assert!(domowik_edit::room_placement::validate_room_fragment(&bad_v1).is_err());
+    let bad_v1_empty_items = serde_json::json!({
+        "schemaVersion": 1,
+        "verticesMm": [[0.0, 0.0], [3000.0, 0.0], [3000.0, 3000.0], [0.0, 3000.0]],
+        "walls": [{"thicknessMm": 150.0}, {"thicknessMm": 150.0}, {"thicknessMm": 150.0}, {"thicknessMm": 150.0}],
+        "items": []
+    });
+    assert!(parse_room_fragment_json(&serde_json::to_vec(&bad_v1_empty_items).unwrap()).is_err());
+    let bad_v1_null_finish = serde_json::json!({
+        "schemaVersion": 1,
+        "verticesMm": [[0.0, 0.0], [3000.0, 0.0], [3000.0, 3000.0], [0.0, 3000.0]],
+        "walls": [{"thicknessMm": 150.0}, {"thicknessMm": 150.0}, {"thicknessMm": 150.0}, {"thicknessMm": 150.0}],
+        "floorFinish": null
+    });
+    assert!(parse_room_fragment_json(&serde_json::to_vec(&bad_v1_null_finish).unwrap()).is_err());
+
+    // Out-of-room item coordinates and out-of-range wall elevation must be rejected.
+    let mut bad_outside = frag_v2.clone();
+    bad_outside.items.push(FragmentItem {
+        name: "Stray chair".into(),
+        role: Some(AssetRole::Furniture),
+        catalog_id: None,
+        digest: None,
+        dimensions_mm: [600.0, 600.0, 800.0],
+        material_colors: None,
+        placement: FragmentItemPlacement::Floor {
+            position_mm: [9000.0, 9000.0],
+            rotation_deg: 0.0,
+            elevation_mm: 0.0,
+        },
+    });
+    assert!(domowik_edit::room_placement::validate_room_fragment(&bad_outside).is_err());
+
+    let dir = tempfile::tempdir().unwrap();
+    let (plan_path, mut plan) = new_temp_plan(dir.path(), "v2_room.domo");
+
+    // Dry run must leave document and history completely untouched.
+    let dry_res = edit::place_room(
+        &mut plan,
+        parsed.clone(),
+        None,
+        RoomPlacementTarget::Free {
+            x_mm: 0.0,
+            y_mm: 0.0,
+            rotation_deg: 0.0,
+            anchor: PlacementAnchor::Origin,
+        },
+        true,
+        "v2_room.domo",
+    )
+    .expect("dry run succeeds");
+    assert!(dry_res.dry_run);
+    assert!(plan.document().walls.is_empty());
+    assert!(plan.document().asset_instances.is_empty());
+    assert_eq!(plan.session().unwrap().undo_depth(), 0);
+
+    let placed = edit::place_room(
+        &mut plan,
+        parsed,
+        None,
+        RoomPlacementTarget::Free {
+            x_mm: 0.0,
+            y_mm: 0.0,
+            rotation_deg: 0.0,
+            anchor: PlacementAnchor::Origin,
+        },
+        false,
+        "v2_room.domo",
+    )
+    .expect("v2 free placement succeeds");
+
+    let doc = plan.document();
+    assert!(doc.validate().is_empty(), "errors: {:?}", doc.validate());
+    assert_eq!(placed.report.placed_item_ids.len(), 4);
+    assert_eq!(doc.asset_instances.len(), 4);
+    assert_eq!(
+        doc.room_records[0].floor_style_ref.as_deref(),
+        Some("wood-oak")
+    );
+    assert!(doc.openings.iter().any(|o| o.window_sill.is_some()));
+
+    // Verify wall-mounted switch sits on wall 0's interior (Left) face at elevation 1150 mm.
+    let sw = doc
+        .asset_instances
+        .iter()
+        .find(|a| a.role == Some(AssetRole::Switch))
+        .expect("switch created");
+    let sw_id = sw.id;
+    let sw_pose_before = domowik_format::layout::resolve_asset_pose(doc, sw, 18.0, 115.0);
+    assert!(matches!(
+        sw.attachment,
+        Some(AssetAttachment::Wall {
+            side: Side::Left,
+            elevation_mm,
+            ..
+        }) if (elevation_mm - 1150.0).abs() < 1e-6
+    ));
+
+    // Verify ceiling lamp carries room ceiling height (2700 mm) even though level default is 2500 mm.
+    let lamp = doc
+        .asset_instances
+        .iter()
+        .find(|a| a.role == Some(AssetRole::LampCeiling))
+        .expect("ceiling lamp created");
+    let lamp_pose = domowik_format::layout::resolve_asset_pose(doc, lamp, 360.0, 620.0);
+    assert!(
+        (lamp_pose.elevation_mm - (2700.0 - 100.0 - 620.0)).abs() < 1e-6,
+        "expected ceiling lamp elevation 1980 mm, got {}",
+        lamp_pose.elevation_mm
+    );
+
+    // Now attach a second v2 room door-to-door sharing the first room's south wall (reversed direction!)
+    // which splits the south wall because Entry Hall is 3000 mm wide vs Living Room's 4500 mm!
+    let door_id = doc
+        .openings
+        .iter()
+        .find(|o| o.kind == OpeningKind::Door)
+        .unwrap()
+        .id;
+    let hall_v2 = RoomFragment {
+        schema_version: ROOM_FRAGMENT_V2_VERSION,
+        name: Some("Entry Hall".into()),
+        ceiling_height_mm: Some(2600.0),
+        vertices_mm: vec![[0.0, 0.0], [3000.0, 0.0], [3000.0, 2000.0], [0.0, 2000.0]],
+        walls: vec![
+            FragmentWall {
+                thickness_mm: 150.0,
+                height_mm: None,
+                exterior: None,
+                interior_color: Some(RgbColor([220, 224, 228])),
+            };
+            4
+        ],
+        openings: vec![FragmentOpening {
+            kind: OpeningKind::Door,
+            wall_index: 2,
+            near_jamb_mm: 1000.0,
+            width_mm: 900.0,
+            height_mm: 2100.0,
+            sill_mm: 0.0,
+            hinge: None,
+            opens_toward: None,
+            swing_deg: None,
+            mechanism: None,
+            window_sill: None,
+        }],
+        floor_finish: Some("tile-light".into()),
+        items: vec![FragmentItem {
+            name: "Duplex receptacle (NA 15A)".into(),
+            role: Some(AssetRole::Receptacle),
+            catalog_id: Some("us-duplex-receptacle".into()),
+            digest: None,
+            dimensions_mm: [70.0, 18.0, 115.0],
+            material_colors: None,
+            placement: FragmentItemPlacement::Wall {
+                wall_index: 2,
+                along_wall_mm: 400.0,
+                elevation_mm: 350.0,
+                inset_mm: 0.0,
+            },
+        }],
+    };
+
+    let hall_placed = edit::place_room(
+        &mut plan,
+        hall_v2,
+        None,
+        RoomPlacementTarget::AttachOpening {
+            fragment_opening_index: 0,
+            host_opening: door_id.to_string(),
+            host_side: None,
+        },
+        false,
+        "v2_room.domo",
+    )
+    .expect("door-to-door v2 placement succeeds");
+
+    let doc2 = plan.document();
+    assert!(doc2.validate().is_empty(), "errors: {:?}", doc2.validate());
+    assert_eq!(hall_placed.report.placed_item_ids.len(), 1);
+
+    // Original switch must preserve its exact world pose across the host wall split!
+    let sw_after = doc2
+        .asset_instances
+        .iter()
+        .find(|a| a.id == sw_id)
+        .expect("original switch survived split");
+    let sw_pose_after = domowik_format::layout::resolve_asset_pose(doc2, sw_after, 18.0, 115.0);
+    assert!(
+        (sw_pose_after.translation_mm[0] - sw_pose_before.translation_mm[0]).abs() < 1.0
+            && (sw_pose_after.translation_mm[1] - sw_pose_before.translation_mm[1]).abs() < 1.0,
+        "original switch moved during host split: before={sw_pose_before:?} after={sw_pose_after:?}"
+    );
+
+    // Incoming outlet sits on the exact shared split host wall's Right (-Y) face with valid u in (0, 1).
+    let outlet = doc2
+        .asset_instances
+        .iter()
+        .find(|a| a.role == Some(AssetRole::Receptacle))
+        .expect("outlet placed on shared reversed partition");
+    let Some(AssetAttachment::Wall {
+        host_wall_id,
+        side,
+        u,
+        elevation_mm,
+        ..
+    }) = outlet.attachment
+    else {
+        panic!("expected Wall attachment on outlet");
+    };
+    assert_eq!(side, Side::Right);
+    assert!((elevation_mm - 350.0).abs() < 1e-6);
+    assert!(u > 0.0 && u < 1.0, "expected interior u, got {u}");
+    assert!(
+        doc2.wall(host_wall_id).is_some(),
+        "outlet host wall must exist"
+    );
+
+    // Save -> reopen -> scene build round-trip with placeholder assets must succeed cleanly!
+    plan.save().expect("save v2 plan");
+    let reopened = domowik_cli::Plan::open(&plan_path).expect("reopen v2 plan");
+    assert!(reopened.document().validate().is_empty());
+    let level_ids: Vec<uuid::Uuid> = reopened.document().levels.iter().map(|l| l.id).collect();
+    let scene = domowik_scene::build_with_options(
+        reopened.document(),
+        &level_ids,
+        &std::collections::BTreeSet::new(),
+        &std::collections::BTreeMap::new(),
+        domowik_scene::BuildOptions {
+            show_ceilings: false,
+        },
+    )
+    .expect("build scene with placeholder assets");
+    assert!(
+        scene.diagnostics.is_empty(),
+        "placeholder assets must not emit unavailable-model diagnostics: {:?}",
+        scene.diagnostics
+    );
+
+    // Single undo removes the entire Entry Hall placement atomically; redo restores it!
+    assert_eq!(plan.session().unwrap().undo_depth(), 2);
+    edit::undo(&mut plan).expect("undo Entry Hall");
+    assert_eq!(plan.document().asset_instances.len(), 4);
+    assert_eq!(plan.document().room_records.len(), 1);
+    edit::redo(&mut plan).expect("redo Entry Hall");
+    assert_eq!(plan.document().asset_instances.len(), 5);
+    assert_eq!(plan.document().room_records.len(), 2);
+}
+
+#[test]
+fn room_fragment_v2_oblique_transform_and_matched_window_sill_reconciliation() {
+    use domowik_edit::room_placement::{
+        FragmentItem, FragmentItemPlacement, ROOM_FRAGMENT_V2_VERSION,
+    };
+    use domowik_format::layout::{AssetRole, WindowSill};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_path, mut plan) = new_temp_plan(dir.path(), "v2_oblique.domo");
+
+    // 1. Place room A rotated 90° CCW at anchor (1000, 500) with a window (no sill yet) on edge 0
+    //    and a floor sofa + dropped ceiling pendant (room ceiling 2900 mm != level default 2500 mm).
+    let room_a = RoomFragment {
+        schema_version: ROOM_FRAGMENT_V2_VERSION,
+        name: Some("Room A".into()),
+        ceiling_height_mm: Some(2900.0),
+        vertices_mm: vec![[0.0, 0.0], [4000.0, 0.0], [4000.0, 3000.0], [0.0, 3000.0]],
+        walls: vec![
+            FragmentWall {
+                thickness_mm: 150.0,
+                height_mm: None,
+                exterior: None,
+                interior_color: None,
+            };
+            4
+        ],
+        openings: vec![FragmentOpening {
+            kind: OpeningKind::Window,
+            wall_index: 0,
+            near_jamb_mm: 1000.0,
+            width_mm: 1200.0,
+            height_mm: 1100.0,
+            sill_mm: 900.0,
+            hinge: None,
+            opens_toward: None,
+            swing_deg: None,
+            mechanism: None,
+            window_sill: None,
+        }],
+        floor_finish: Some("carpet-beige".into()),
+        items: vec![
+            FragmentItem {
+                name: "Sofa".into(),
+                role: Some(AssetRole::Furniture),
+                catalog_id: Some("three-seat-sofa".into()),
+                digest: None,
+                dimensions_mm: [2000.0, 900.0, 850.0],
+                material_colors: None,
+                placement: FragmentItemPlacement::Floor {
+                    position_mm: [2000.0, 1000.0],
+                    rotation_deg: 30.0,
+                    elevation_mm: 0.0,
+                },
+            },
+            FragmentItem {
+                name: "Pendant".into(),
+                role: Some(AssetRole::LampCeiling),
+                catalog_id: Some("pendant-ceiling-lamp".into()),
+                digest: None,
+                dimensions_mm: [360.0, 360.0, 500.0],
+                material_colors: None,
+                placement: FragmentItemPlacement::Ceiling {
+                    position_mm: [2000.0, 1500.0],
+                    rotation_deg: 0.0,
+                    drop_mm: 200.0,
+                },
+            },
+        ],
+    };
+
+    edit::place_room(
+        &mut plan,
+        room_a,
+        None,
+        RoomPlacementTarget::Free {
+            x_mm: 1000.0,
+            y_mm: 500.0,
+            rotation_deg: 90.0,
+            anchor: PlacementAnchor::Origin,
+        },
+        false,
+        "v2_oblique.domo",
+    )
+    .expect("oblique room A placement succeeds");
+
+    let doc = plan.document();
+    // Under 90° CCW rotation around (0,0) + translation (1000, 500):
+    // local (2000, 1000) -> (1000 - 1000, 500 + 2000) = (0, 2500), yaw 30 + 90 = 120°!
+    let sofa = doc
+        .asset_instances
+        .iter()
+        .find(|a| a.role == Some(AssetRole::Furniture))
+        .unwrap();
+    assert!((sofa.transform.translation_mm[0] - 0.0).abs() < 1e-3);
+    assert!((sofa.transform.translation_mm[1] - 2500.0).abs() < 1e-3);
+    assert!((sofa.transform.rotation_deg - 120.0).abs() < 1e-3);
+
+    // Ceiling pendant at 2900 mm ceiling with 200 mm drop and 500 mm height -> elevation 2200 mm.
+    let pendant = doc
+        .asset_instances
+        .iter()
+        .find(|a| a.role == Some(AssetRole::LampCeiling))
+        .unwrap();
+    let p_pose = domowik_format::layout::resolve_asset_pose(doc, pendant, 360.0, 500.0);
+    assert!((p_pose.elevation_mm - 2200.0).abs() < 1e-6);
+
+    // 2. Attach Room B onto Room A's window (reversed host wall!) carrying an ASYMMETRIC window sill
+    //    (left=90, right=20). Room A's window has no sill yet, so the matched window must adopt the
+    //    REVERSED sill (left=20, right=90) in the same atomic batch!
+    let win_id = doc.openings[0].id;
+    let room_b = RoomFragment {
+        schema_version: ROOM_FRAGMENT_V2_VERSION,
+        name: Some("Room B".into()),
+        ceiling_height_mm: Some(2900.0),
+        vertices_mm: vec![[0.0, 0.0], [4000.0, 0.0], [4000.0, 2500.0], [0.0, 2500.0]],
+        walls: vec![
+            FragmentWall {
+                thickness_mm: 150.0,
+                height_mm: None,
+                exterior: None,
+                interior_color: None,
+            };
+            4
+        ],
+        openings: vec![FragmentOpening {
+            kind: OpeningKind::Window,
+            wall_index: 2,
+            near_jamb_mm: 1800.0,
+            width_mm: 1200.0,
+            height_mm: 1100.0,
+            sill_mm: 900.0,
+            hinge: None,
+            opens_toward: None,
+            swing_deg: None,
+            mechanism: None,
+            window_sill: Some(WindowSill {
+                left_projection_mm: 90.0,
+                right_projection_mm: 20.0,
+                overhang_mm: 30.0,
+                thickness_mm: 30.0,
+                color: None,
+            }),
+        }],
+        floor_finish: None,
+        items: vec![],
+    };
+
+    edit::place_room(
+        &mut plan,
+        room_b,
+        None,
+        RoomPlacementTarget::AttachOpening {
+            fragment_opening_index: 0,
+            host_opening: win_id.to_string(),
+            host_side: None,
+        },
+        false,
+        "v2_oblique.domo",
+    )
+    .expect("matched window with sill succeeds");
+
+    let matched_win = plan
+        .document()
+        .openings
+        .iter()
+        .find(|o| o.id == win_id)
+        .unwrap();
+    let sill = matched_win
+        .window_sill
+        .as_ref()
+        .expect("matched window adopted incoming sill");
+    assert!((sill.left_projection_mm - 20.0).abs() < 1e-6);
+    assert!((sill.right_projection_mm - 90.0).abs() < 1e-6);
+
+    // Undoing Room B must also revert the adopted window sill atomically!
+    edit::undo(&mut plan).expect("undo Room B");
+    assert!(plan
+        .document()
+        .openings
+        .iter()
+        .find(|o| o.id == win_id)
+        .unwrap()
+        .window_sill
+        .is_none());
 }

@@ -12,6 +12,7 @@ import ctypes as C
 import hashlib
 import importlib.util
 import json
+import math
 import pathlib
 import shutil
 import struct
@@ -30,6 +31,181 @@ WOOD, FABRIC, LIGHT, DARK = (
     [0.90, 0.88, 0.81],
     [0.21, 0.24, 0.26],
 )
+WHITE = [0.95, 0.94, 0.92]
+WARM_GLOW = [0.98, 0.91, 0.68]
+BRASS = [0.76, 0.62, 0.34]
+TERRACOTTA = [0.70, 0.40, 0.28]
+LEAF = [0.27, 0.50, 0.31]
+RUG_WARM = [0.68, 0.58, 0.48]
+RUG_ACCENT = [0.46, 0.39, 0.34]
+GLASS_MIRROR = [0.76, 0.84, 0.88]
+
+
+def cyl(x, y, z, r_bottom, r_top, height, color, segments=16):
+    """Vertical frustum/cylinder/disc centered at (x, y, z) in glTF metres (+Y up)."""
+    return ("cyl", [x, y, z], [r_bottom, r_top, height, segments], color)
+
+
+def part_bounds(part):
+    if len(part) == 4 and part[0] == "cyl":
+        _, c, params, _ = part
+        r = max(params[0], params[1])
+        h = params[2]
+        return (
+            [c[0] - r, c[1] - h / 2, c[2] - r],
+            [c[0] + r, c[1] + h / 2, c[2] + r],
+        )
+    c, s, _ = part
+    return (
+        [c[0] - s[0] / 2, c[1] - s[1] / 2, c[2] - s[2] / 2],
+        [c[0] + s[0] / 2, c[1] + s[1] / 2, c[2] + s[2] / 2],
+    )
+
+
+def write_mixed_glb(name, parts, *, directory, generator):
+    """Write a deterministic GLB supporting both axis-aligned boxes and cylinders/frustums."""
+    if all(not (len(p) == 4 and p[0] == "cyl") for p in parts):
+        return original.model(name, parts, directory=directory, generator=generator)
+
+    blob = bytearray()
+    views, accessors, primitives, materials = [], [], [], []
+
+    for part in parts:
+        vertices, normals = [], []
+        if len(part) == 4 and part[0] == "cyl":
+            _, center, (rb, rt, h, segs), color = part
+            cx, cy, cz = center
+            y0, y1 = cy - h / 2, cy + h / 2
+            angles = [2.0 * math.pi * i / segs for i in range(segs)]
+            cos_a = [math.cos(a) for a in angles]
+            sin_a = [math.sin(a) for a in angles]
+            slope = (rb - rt) / max(h, 1e-6)
+            n_scale = 1.0 / math.hypot(1.0, slope)
+            for i in range(segs):
+                j = (i + 1) % segs
+                b0 = [cx + rb * cos_a[i], y0, cz + rb * sin_a[i]]
+                b1 = [cx + rb * cos_a[j], y0, cz + rb * sin_a[j]]
+                t0 = [cx + rt * cos_a[i], y1, cz + rt * sin_a[i]]
+                t1 = [cx + rt * cos_a[j], y1, cz + rt * sin_a[j]]
+                n0 = [cos_a[i] * n_scale, slope * n_scale, sin_a[i] * n_scale]
+                n1 = [cos_a[j] * n_scale, slope * n_scale, sin_a[j] * n_scale]
+                # Side quad (CCW from outside)
+                if rb > 1e-6:
+                    for v, n in [(b0, n0), (t0, n0), (b1, n1)]:
+                        vertices.extend(v)
+                        normals.extend(n)
+                if rt > 1e-6:
+                    for v, n in [(t0, n0), (t1, n1), (b1, n1)]:
+                        vertices.extend(v)
+                        normals.extend(n)
+                # Top cap (+Y)
+                if rt > 1e-6:
+                    for v in [[cx, y1, cz], t1, t0]:
+                        vertices.extend(v)
+                        normals.extend([0.0, 1.0, 0.0])
+                # Bottom cap (-Y)
+                if rb > 1e-6:
+                    for v in [[cx, y0, cz], b0, b1]:
+                        vertices.extend(v)
+                        normals.extend([0.0, -1.0, 0.0])
+        else:
+            center, size, color = part
+            for axis in range(3):
+                a, b = (axis + 1) % 3, (axis + 2) % 3
+                for sign in [-1, 1]:
+                    face = []
+                    for u, v in [(-1, -1), (1, -1), (1, 1), (-1, 1)]:
+                        p = list(center)
+                        p[axis] += sign * size[axis] / 2
+                        p[a] += u * size[a] / 2
+                        p[b] += v * size[b] / 2
+                        face.append(p)
+                    order = [0, 1, 2, 0, 2, 3] if sign > 0 else [0, 2, 1, 0, 3, 2]
+                    for idx in order:
+                        vertices.extend(face[idx])
+                        n = [0.0, 0.0, 0.0]
+                        n[axis] = float(sign)
+                        normals.extend(n)
+
+        attrs = {}
+        for semantic, data in [("POSITION", vertices), ("NORMAL", normals)]:
+            start = len(blob)
+            blob.extend(struct.pack("<" + "f" * len(data), *data))
+            views.append(
+                {"buffer": 0, "byteOffset": start, "byteLength": len(blob) - start}
+            )
+            acc = {
+                "bufferView": len(views) - 1,
+                "componentType": 5126,
+                "count": len(data) // 3,
+                "type": "VEC3",
+            }
+            if semantic == "POSITION":
+                acc["min"] = [min(data[i::3]) for i in range(3)]
+                acc["max"] = [max(data[i::3]) for i in range(3)]
+            accessors.append(acc)
+            attrs[semantic] = len(accessors) - 1
+        materials.append(
+            {
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": [*color, 1],
+                    "metallicFactor": 0,
+                    "roughnessFactor": 0.85,
+                }
+            }
+        )
+        primitives.append({"attributes": attrs, "material": len(materials) - 1})
+
+    doc = {
+        "asset": {"version": "2.0", "generator": generator},
+        "buffers": [{"byteLength": len(blob)}],
+        "bufferViews": views,
+        "accessors": accessors,
+        "materials": materials,
+        "meshes": [{"primitives": primitives}],
+        "nodes": [{"mesh": 0}],
+        "scenes": [{"nodes": [0]}],
+        "scene": 0,
+    }
+    text = json.dumps(doc, separators=(",", ":")).encode()
+    text += b" " * (-len(text) % 4)
+    blob.extend(b"\0" * (-len(blob) % 4))
+    out = b"glTF" + struct.pack("<II", 2, 28 + len(text) + len(blob))
+    out += (
+        struct.pack("<II", len(text), 0x4E4F534A)
+        + text
+        + struct.pack("<II", len(blob), 0x004E4942)
+        + blob
+    )
+    path = directory / f"{name}.glb"
+    path.write_bytes(out)
+    return path
+
+
+# Optional default placement metadata for non-default realistic fixtures/decor.
+LAYOUT_HINTS = {
+    "pendant-ceiling-lamp": {"defaultAttachment": "ceiling", "role": "lampCeiling"},
+    "flush-ceiling-lamp": {"defaultAttachment": "ceiling", "role": "lampCeiling"},
+    "wall-sconce": {"defaultAttachment": "wall", "role": "lampWall", "defaultElevationMm": 1800},
+    "floor-lamp": {"defaultAttachment": "floor", "role": "lampFloor"},
+    "table-lamp": {"defaultAttachment": "floor", "role": "lampTable"},
+    "decora-light-switch": {"defaultAttachment": "wall", "role": "switch", "defaultElevationMm": 1150},
+    "us-light-switch": {"defaultAttachment": "wall", "role": "switch", "defaultElevationMm": 1150},
+    "us-duplex-receptacle": {"defaultAttachment": "wall", "role": "receptacle", "defaultElevationMm": 350},
+    "gfci-receptacle": {"defaultAttachment": "wall", "role": "receptacle", "defaultElevationMm": 1100},
+    "eu-light-switch": {"defaultAttachment": "wall", "role": "switch", "defaultElevationMm": 1100},
+    "eu-wall-receptacle": {"defaultAttachment": "wall", "role": "receptacle", "defaultElevationMm": 300},
+    "wall-thermostat": {"defaultAttachment": "wall", "role": "thermostat", "defaultElevationMm": 1450},
+    "baseboard-heater": {"defaultAttachment": "wall", "role": "radiator", "defaultElevationMm": 0},
+    "panel-radiator": {"defaultAttachment": "wall", "role": "radiator", "defaultElevationMm": 120},
+    "rectangular-area-rug": {"defaultAttachment": "floorSurface", "role": "rug"},
+    "large-area-rug": {"defaultAttachment": "floorSurface", "role": "rug"},
+    "round-area-rug": {"defaultAttachment": "floorSurface", "role": "rug"},
+    "window-curtains": {"defaultAttachment": "wall", "role": "curtain", "defaultElevationMm": 100},
+    "wall-mirror": {"defaultAttachment": "wall", "role": "decor", "defaultElevationMm": 1200},
+    "framed-wall-art": {"defaultAttachment": "wall", "role": "decor", "defaultElevationMm": 1450},
+    "potted-houseplant": {"defaultAttachment": "floor", "role": "decor"},
+}
 
 # Independently invented generic designs and dimensions, not branded products.
 # kind, id, display name, category, width/depth/height mm, optional variation.
@@ -356,6 +532,35 @@ RECIPES = [
         550,
         600,
     ),
+    # Realistic home layout starter pack (M1): lighting, electrical/HVAC, textiles/decor & bath.
+    ("lamp", "pendant-ceiling-lamp", "Pendant ceiling lamp", "Lighting", 360, 360, 620, "pendant"),
+    ("lamp", "flush-ceiling-lamp", "Flush ceiling dome", "Lighting", 340, 340, 110, "flush"),
+    ("lamp", "wall-sconce", "Wall sconce", "Lighting", 140, 160, 260, "sconce"),
+    ("lamp", "floor-lamp", "Floor lamp", "Lighting", 360, 360, 1600, "floor"),
+    ("lamp", "table-lamp", "Table lamp", "Lighting", 240, 240, 420, "table"),
+    ("electrical", "decora-light-switch", "Decora light switch (NA)", "Electrical and HVAC", 70, 20, 115, "switch_decora"),
+    ("electrical", "us-light-switch", "Toggle light switch (NA)", "Electrical and HVAC", 70, 24, 115, "switch_us"),
+    ("electrical", "us-duplex-receptacle", "Duplex receptacle (NA 15A)", "Electrical and HVAC", 70, 18, 115, "outlet_us"),
+    ("electrical", "gfci-receptacle", "GFCI receptacle (NA)", "Electrical and HVAC", 70, 20, 115, "outlet_gfci"),
+    ("electrical", "eu-light-switch", "Light switch (EU)", "Electrical and HVAC", 86, 22, 86, "switch_eu"),
+    ("electrical", "eu-wall-receptacle", "Wall receptacle (EU)", "Electrical and HVAC", 86, 20, 86, "outlet_eu"),
+    ("electrical", "wall-thermostat", "Wall thermostat", "Electrical and HVAC", 120, 28, 85, "thermostat"),
+    ("radiator", "baseboard-heater", "Electric baseboard heater", "Electrical and HVAC", 1500, 90, 180, "baseboard"),
+    ("radiator", "panel-radiator", "Panel radiator", "Electrical and HVAC", 1000, 100, 600),
+    ("rug", "rectangular-area-rug", "Area rug (medium)", "Textiles and decor", 2000, 1400, 10, "rect"),
+    ("rug", "large-area-rug", "Area rug (large)", "Textiles and decor", 2800, 2000, 10, "rect_warm"),
+    ("rug", "round-area-rug", "Round area rug", "Textiles and decor", 1600, 1600, 10, "round"),
+    ("curtain", "window-curtains", "Window curtains", "Textiles and decor", 1600, 110, 2200),
+    ("wall_decor", "wall-mirror", "Wall mirror", "Textiles and decor", 600, 30, 900, "mirror"),
+    ("wall_decor", "framed-wall-art", "Framed wall art", "Textiles and decor", 700, 32, 520, "art"),
+    ("plant", "potted-houseplant", "Potted houseplant", "Textiles and decor", 380, 380, 920),
+    ("bath", "toilet", "Toilet", "Kitchen and bathroom", 380, 660, 780, "toilet"),
+    ("bath", "bathtub", "Bathtub", "Kitchen and bathroom", 1700, 750, 560, "tub"),
+    ("na_appliance", "electric-range", "Range / stove (30 in)", "Kitchen and bathroom", 760, 680, 1180, "range"),
+    ("na_appliance", "dishwasher", "Dishwasher (24 in)", "Kitchen and bathroom", 610, 610, 860, "dishwasher"),
+    ("na_appliance", "microwave-oven", "Countertop microwave", "Kitchen and bathroom", 540, 410, 310, "microwave"),
+    ("na_appliance", "clothes-dryer", "Clothes dryer (27 in)", "Kitchen and bathroom", 685, 760, 1060, "dryer"),
+    ("na_appliance", "french-door-fridge", "French-door fridge (36 in)", "Kitchen and bathroom", 910, 820, 1780, "fridge"),
 ]
 
 
@@ -462,7 +667,7 @@ def geometry(recipe):
             if style in ["bunk", "daybed"]:
                 add(-w / 2 + 0.025, h / 2, 0, 0.05, h, d)
                 add(w / 2 - 0.025, h / 2, 0, 0.05, h, d)
-    else:
+    elif kind in ["shelf", "cabinet", "sink", "appliance"]:
         # Open shelves, cabinets and appliance silhouettes. Front faces point -Z.
         t = min(0.035, w * 0.08, d * 0.08)
         add(0, h / 2, d / 2 - t / 2, w, h, t, LIGHT)
@@ -488,6 +693,129 @@ def geometry(recipe):
                 add(0, h - 0.055, 0, w * 0.5, 0.02, d * 0.42, LIGHT)
             if kind == "appliance" and style in ["oven", "washer"]:
                 add(0, h * 0.43, -d / 2 - 0.001, w * 0.72, h * 0.53, 0.012, DARK)
+    elif kind == "lamp":
+        if style == "pendant":
+            parts.append(cyl(0, h - 0.015, 0, 0.055, 0.055, 0.03, DARK))
+            parts.append(cyl(0, h * 0.62, 0, 0.008, 0.008, h * 0.72, DARK))
+            parts.append(cyl(0, 0.14, 0, w / 2, w * 0.18, 0.24, LIGHT))
+            parts.append(cyl(0, 0.04, 0, 0.042, 0.042, 0.08, WARM_GLOW))
+        elif style == "flush":
+            parts.append(cyl(0, h - 0.015, 0, w / 2, w / 2, 0.03, BRASS))
+            parts.append(cyl(0, (h - 0.03) / 2, 0, w * 0.42, w * 0.48, h - 0.03, WARM_GLOW))
+        elif style == "sconce":
+            # Backplate on +Z (against wall), arm & shade projecting toward -Z (into room)
+            add(0, h * 0.45, d / 2 - 0.012, w * 0.72, h * 0.52, 0.024, BRASS)
+            add(0, h * 0.45, 0.01, 0.024, 0.024, d * 0.55, BRASS)
+            parts.append(cyl(0, h * 0.65, -d / 2 + w * 0.42, w * 0.42, w * 0.34, h * 0.68, WARM_GLOW))
+        elif style == "floor":
+            parts.append(cyl(0, 0.015, 0, w * 0.42, w * 0.42, 0.03, DARK))
+            parts.append(cyl(0, h * 0.46, 0, 0.014, 0.014, h * 0.88, BRASS))
+            parts.append(cyl(0, h - 0.16, 0, w / 2, w * 0.36, 0.32, WARM_GLOW))
+        else:  # table lamp
+            parts.append(cyl(0, h * 0.24, 0, w * 0.28, w * 0.22, h * 0.48, TERRACOTTA))
+            parts.append(cyl(0, h * 0.72, 0, w / 2, w * 0.38, h * 0.54, WARM_GLOW))
+    elif kind == "electrical":
+        # Wallplate on +Z (flush to wall), face/rocker/sockets toward -Z (into room)
+        add(0, h / 2, d / 2 - 0.005, w, h, 0.01, WHITE)
+        if style == "switch_eu":
+            add(0, h / 2, -d / 2 + 0.006, w * 0.62, h * 0.62, 0.012, LIGHT)
+        elif style == "switch_decora":
+            add(0, h / 2, -d / 2 + 0.005, w * 0.48, h * 0.62, 0.010, LIGHT)
+        elif style == "switch_us":
+            add(0, h / 2, -d / 2 + 0.007, w * 0.18, h * 0.24, 0.014, LIGHT)
+        elif style == "outlet_eu":
+            add(0, h / 2, d / 2 - 0.012, w * 0.66, h * 0.66, 0.008, LIGHT)
+            add(-w * 0.14, h / 2, -d / 2 + 0.004, 0.008, 0.008, 0.008, DARK)
+            add(w * 0.14, h / 2, -d / 2 + 0.004, 0.008, 0.008, 0.008, DARK)
+        elif style == "outlet_us":
+            for dy in [-h * 0.2, h * 0.2]:
+                add(0, h / 2 + dy, -d / 2 + 0.004, w * 0.48, h * 0.26, 0.008, DARK)
+        elif style == "outlet_gfci":
+            for dy in [-h * 0.24, h * 0.24]:
+                add(0, h / 2 + dy, -d / 2 + 0.004, w * 0.46, h * 0.20, 0.008, DARK)
+            add(-w * 0.11, h / 2, -d / 2 + 0.005, w * 0.16, h * 0.08, 0.010, LIGHT)
+            add(w * 0.11, h / 2, -d / 2 + 0.005, w * 0.16, h * 0.08, 0.010, TERRACOTTA)
+        else:  # thermostat
+            add(0, h / 2, 0, w * 0.94, h * 0.92, d * 0.78, WHITE)
+            add(0, h * 0.56, -d / 2 + 0.003, w * 0.64, h * 0.44, 0.006, DARK)
+    elif kind == "radiator":
+        if style == "baseboard":
+            add(0, h / 2, 0, w, h, d, WHITE)
+            add(0, h * 0.72, -d / 2 + 0.005, w * 0.94, h * 0.22, 0.01, DARK)
+        else:
+            # Panel radiator: wall brackets on +Z, ribbed body and top grille toward -Z
+            add(0, h / 2, d * 0.15, w * 0.94, h * 0.94, d * 0.62, WHITE)
+            ribs = max(6, round(w / 0.07))
+            for i in range(ribs):
+                rx = -w * 0.46 + (w * 0.92) * i / max(ribs - 1, 1)
+                add(rx, h / 2, -d * 0.26, 0.022, h * 0.96, d * 0.46, LIGHT)
+            add(0, h - 0.015, 0, w, 0.03, d, WHITE)
+            add(w / 2 - 0.025, 0.08, -d * 0.1, 0.05, 0.05, 0.05, BRASS)
+    elif kind == "rug":
+        if style == "round":
+            parts.append(cyl(0, h / 2, 0, w / 2, w / 2, h, RUG_WARM))
+            parts.append(cyl(0, h * 0.7, 0, w * 0.36, w * 0.36, h * 0.6, RUG_ACCENT))
+        else:
+            col = RUG_WARM if style == "rect_warm" else FABRIC
+            add(0, h / 2, 0, w, h, d, col)
+            add(0, h * 0.75, 0, w * 0.86, h * 0.5, d * 0.84, LIGHT)
+    elif kind == "curtain":
+        # Rod across top, left & right gathered drapery panels
+        add(0, h - 0.02, 0, w, 0.03, 0.03, DARK)
+        for side in [-1, 1]:
+            px = side * (w * 0.38)
+            add(px, (h - 0.04) / 2, 0, w * 0.22, h - 0.04, d, FABRIC)
+            add(px - side * 0.05, (h - 0.04) / 2, -d * 0.18, w * 0.07, h - 0.04, d * 0.64, LIGHT)
+    elif kind == "wall_decor":
+        add(0, h / 2, d * 0.15, w, h, d * 0.7, WOOD if style == "art" else DARK)
+        inner = GLASS_MIRROR if style == "mirror" else FABRIC
+        add(0, h / 2, -d * 0.25, w - 0.08, h - 0.08, d * 0.48, inner)
+    elif kind == "plant":
+        parts.append(cyl(0, h * 0.17, 0, w * 0.26, w * 0.36, h * 0.34, TERRACOTTA))
+        parts.append(cyl(0, h * 0.42, 0, 0.025, 0.02, h * 0.26, WOOD))
+        parts.append(cyl(0, h * 0.70, 0, w * 0.48, w * 0.18, h * 0.56, LEAF))
+    elif kind == "bath":
+        if style == "toilet":
+            add(0, h * 0.56, d * 0.30, w * 0.92, h * 0.68, d * 0.34, WHITE)
+            parts.append(cyl(0, h * 0.22, -d * 0.12, w * 0.34, w * 0.48, h * 0.44, WHITE))
+            add(0, h * 0.46, -d * 0.12, w * 0.88, 0.04, d * 0.52, LIGHT)
+        else:  # bathtub
+            add(0, 0.06, 0, w, 0.12, d, WHITE)
+            add(0, h / 2, d / 2 - 0.04, w, h, 0.08, WHITE)
+            add(0, h / 2, -d / 2 + 0.04, w, h, 0.08, WHITE)
+            add(-w / 2 + 0.04, h / 2, 0, 0.08, h, d, WHITE)
+            add(w / 2 - 0.04, h / 2, 0, 0.08, h, d, WHITE)
+            add(w / 2 - 0.08, h + 0.05, 0, 0.08, 0.10, 0.06, BRASS)
+    elif kind == "na_appliance":
+        if style == "range":
+            cook_h = 0.91
+            add(0, cook_h / 2, 0, w, cook_h, d, LIGHT)
+            add(0, cook_h + (h - cook_h) / 2, d / 2 - 0.05, w, h - cook_h, 0.10, DARK)
+            add(0, cook_h * 0.50, -d / 2 + 0.01, w * 0.80, cook_h * 0.46, 0.02, DARK)
+            for bx in [-w * 0.24, w * 0.24]:
+                for bz in [-d * 0.20, d * 0.16]:
+                    parts.append(cyl(bx, cook_h + 0.008, bz, 0.09, 0.09, 0.016, DARK))
+        elif style == "dishwasher":
+            add(0, h / 2, 0, w, h, d, LIGHT)
+            add(0, h - 0.06, -d / 2 + 0.01, w * 0.92, 0.09, 0.02, DARK)
+            add(0, h - 0.16, -d / 2 + 0.015, w * 0.65, 0.025, 0.03, DARK)
+        elif style == "microwave":
+            add(0, h / 2, 0, w, h, d, LIGHT)
+            add(-w * 0.10, h / 2, -d / 2 + 0.008, w * 0.68, h * 0.78, 0.016, DARK)
+            add(w * 0.36, h / 2, -d / 2 + 0.008, w * 0.18, h * 0.78, 0.016, WHITE)
+        elif style == "dryer":
+            body_h = 0.92
+            add(0, body_h / 2, 0, w, body_h, d, WHITE)
+            add(0, body_h + (h - body_h) / 2, d / 2 - 0.06, w, h - body_h, 0.12, LIGHT)
+            add(0, body_h * 0.54, -d / 2 + 0.01, w * 0.62, body_h * 0.52, 0.02, DARK)
+        else:  # french-door fridge
+            add(0, h / 2, 0, w, h, d, LIGHT)
+            add(0, h * 0.18, -d / 2 + 0.012, w * 0.96, h * 0.30, 0.024, WHITE)
+            for sx in [-w * 0.245, w * 0.245]:
+                add(sx, h * 0.67, -d / 2 + 0.012, w * 0.47, h * 0.62, 0.024, WHITE)
+            for hx in [-0.035, 0.035]:
+                add(hx, h * 0.64, -d / 2 - 0.012, 0.02, h * 0.36, 0.024, DARK)
+            add(0, h * 0.28, -d / 2 - 0.012, w * 0.56, 0.022, 0.024, DARK)
     return parts
 
 
@@ -517,7 +845,7 @@ def generate(output, bridge):
         for recipe in RECIPES:
             _, slug, name, category, *_ = recipe
             parts = geometry(recipe)
-            path = original.model(
+            path = write_mixed_glb(
                 slug,
                 parts,
                 directory=models,
@@ -569,38 +897,40 @@ def generate(output, bridge):
             png_path.write_bytes(png)
             # Dimensions are measured from the actual recipe, not assumed from
             # its nominal size (handles/rails can extend the silhouette).
+            bounds = [part_bounds(p) for p in parts]
             dimensions = [
                 round(
                     1000
                     * (
-                        max(c[i] + s[i] / 2 for c, s, _ in parts)
-                        - min(c[i] - s[i] / 2 for c, s, _ in parts)
+                        max(hi[i] for _, hi in bounds)
+                        - min(lo[i] for lo, _ in bounds)
                     )
                 )
                 for i in [0, 2, 1]
             ]
-            entries.append(
-                {
-                    "id": slug,
-                    "name": name,
-                    "category": category,
-                    "dimensionsMm": dimensions,
-                    "license": "Apache-2.0",
-                    "model": {
-                        "path": str(final.relative_to(output)),
-                        "sha256": digest,
-                        "bytes": len(raw),
-                    },
-                    "thumbnail": {
-                        "path": str(png_path.relative_to(output)),
-                        "sha256": png_hash,
-                        "bytes": len(png),
-                    },
-                }
-            )
+            entry = {
+                "id": slug,
+                "name": name,
+                "category": category,
+                "dimensionsMm": dimensions,
+                "license": "Apache-2.0",
+                "model": {
+                    "path": str(final.relative_to(output)),
+                    "sha256": digest,
+                    "bytes": len(raw),
+                },
+                "thumbnail": {
+                    "path": str(png_path.relative_to(output)),
+                    "sha256": png_hash,
+                    "bytes": len(png),
+                },
+            }
+            if slug in LAYOUT_HINTS:
+                entry.update(LAYOUT_HINTS[slug])
+            entries.append(entry)
     finally:
         lib.domowik_plan_close(handle)
-    assert len(entries) == 100 and len({e["id"] for e in entries}) == 100
+    assert len(entries) == len(RECIPES) and len({e["id"] for e in entries}) == len(RECIPES)
     index = {
         "catalogVersion": 1,
         "id": "domowik-common-furniture-v1",

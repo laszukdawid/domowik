@@ -407,6 +407,8 @@ fn declared_placeholder(c: &mut Criterion) {
             ..Default::default()
         },
         display_name: None,
+        attachment: None,
+        role: None,
         unknown: Default::default(),
     };
     instance.transform.scale_uniform = 2.0;

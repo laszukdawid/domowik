@@ -37,6 +37,8 @@ fn bench(c: &mut Criterion) {
                 ..Default::default()
             },
             display_name: None,
+            attachment: None,
+            role: None,
             unknown: Default::default(),
         });
     }
@@ -136,6 +138,8 @@ fn export(c: &mut Criterion) {
                 ..Default::default()
             },
             display_name: None,
+            attachment: None,
+            role: None,
             unknown: Default::default(),
         });
     }

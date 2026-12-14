@@ -14,7 +14,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
-import 'package:flutter/foundation.dart' show listEquals;
+import 'package:flutter/foundation.dart' show listEquals, setEquals;
 import 'package:flutter/material.dart';
 
 import 'editor_fonts.dart';
@@ -159,6 +159,29 @@ class RoomRecordView {
   }
 }
 
+/// Built-in room floor finish presets matching `domowik-format::layout::FLOOR_FINISH_PRESETS`.
+const List<(String id, String label, Color color)> floorFinishPresets = [
+  ('wood-oak', 'Warm oak', Color(0xFFC6A072)),
+  ('wood-light', 'Pale birch', Color(0xFFDEC8A5)),
+  ('wood-walnut', 'Dark walnut', Color(0xFF7C583B)),
+  ('tile-light', 'Light ceramic tile', Color(0xFFDCD8CE)),
+  ('tile-slate', 'Slate tile', Color(0xFF60666E)),
+  ('carpet-beige', 'Beige carpet', Color(0xFFCFC2AC)),
+  ('carpet-grey', 'Grey carpet', Color(0xFF9A9D9E)),
+  ('concrete', 'Polished concrete', Color(0xFFA9AAA6)),
+];
+
+Color? resolveFloorFinishColor(String? styleRef) {
+  if (styleRef == null || styleRef.isEmpty) return null;
+  for (final (id, _, color) in floorFinishPresets) {
+    if (id == styleRef) return color;
+  }
+  if (RegExp(r'^#[0-9a-fA-F]{6}$').hasMatch(styleRef)) {
+    return solidColor(styleRef);
+  }
+  return null;
+}
+
 /// One opening's derived geometry: the aperture cut and the door leaf.
 class Aperture {
   const Aperture(
@@ -181,6 +204,8 @@ class Aperture {
     this.doorStyle = 'solid',
     this.leafColor,
     this.originalColor,
+    this.windowSill,
+    this.sillOutline = const [],
     this.glyphSegments = const [],
   });
 
@@ -203,6 +228,8 @@ class Aperture {
   final String doorStyle;
   final String? leafColor;
   final String? originalColor;
+  final Map<String, Object?>? windowSill;
+  final List<Offset> sillOutline;
   final List<(Offset, Offset)> glyphSegments;
 
   static Aperture fromJson(Map<String, Object?> j) {
@@ -232,6 +259,11 @@ class Aperture {
       doorStyle: j['doorStyle'] as String? ?? 'solid',
       leafColor: j['leafColor'] as String?,
       originalColor: j['originalColor'] as String?,
+      windowSill: (j['windowSill'] as Map?)?.cast<String, Object?>(),
+      sillOutline: [
+        for (final p in (j['sillOutlineMm'] as List<Object?>? ?? const []))
+          pt(p),
+      ],
       glyphSegments: [
         for (final segment
             in (j['glyphSegments'] as List<Object?>? ?? const []))
@@ -430,6 +462,7 @@ class PlanPainter extends CustomPainter {
     this.roomPreview,
     this.resizingStairId,
     this.showStairResizeHandles = true,
+    this.visibleLayers = const {'furniture', 'lighting', 'electrical'},
   });
 
   final List<Wall> walls;
@@ -450,6 +483,7 @@ class PlanPainter extends CustomPainter {
   final RoomPreviewState? roomPreview;
   final String? resizingStairId;
   final bool showStairResizeHandles;
+  final Set<String> visibleLayers;
 
   List<StairResizeHandle> get stairHandles {
     if (!showStairResizeHandles ||
@@ -704,7 +738,15 @@ class PlanPainter extends CustomPainter {
     required double opacity,
     required bool active,
   }) {
-    for (final asset in models) {
+    final visible = models
+        .where((a) => visibleLayers.contains(a.layer))
+        .toList();
+    // Draw floor-surface items (rugs) first so standing furniture paints on top.
+    visible.sort((a, b) {
+      if (a.isFloorSurface == b.isFloorSurface) return 0;
+      return a.isFloorSurface ? -1 : 1;
+    });
+    for (final asset in visible) {
       final delta = active && (groupPreview?.$1.contains(asset.id) ?? false)
           ? groupPreview!.$2
           : active && assetPreview?.$1 == asset.id
@@ -717,6 +759,10 @@ class PlanPainter extends CustomPainter {
       final path = Path()..addPolygon(points, true);
       final chosen =
           active && (selected == asset.id || selectedIds.contains(asset.id));
+      final screenCenter = toScreen(asset.position + delta);
+      if (_paintTechnicalSymbol(canvas, asset, screenCenter, opacity, chosen)) {
+        continue;
+      }
       // A tilted model's cached, untilted image is not its top projection.
       final image =
           asset.rotationXDeg % 360 != 0 || asset.rotationYDeg % 360 != 0
@@ -804,6 +850,109 @@ class PlanPainter extends CustomPainter {
     }
   }
 
+  /// Paints crisp 2D architectural symbols for small electrical/lighting
+  /// fixtures so they stay legible at whole-floor zoom levels.
+  bool _paintTechnicalSymbol(
+    Canvas canvas,
+    AssetFootprint asset,
+    Offset center,
+    double opacity,
+    bool chosen,
+  ) {
+    final role = asset.role;
+    if (role != 'switch' &&
+        role != 'receptacle' &&
+        role != 'lampCeiling' &&
+        role != 'lampWall' &&
+        role != 'thermostat') {
+      return false;
+    }
+    final ink = Paint()
+      ..color = _fade(
+        chosen ? const Color(0xFF28796C) : const Color(0xFF2B4C7E),
+        opacity,
+      )
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = chosen ? 2.2 : 1.5;
+    final fill = Paint()
+      ..color = _fade(
+        chosen ? const Color(0xFFD6EFE9) : const Color(0xFFFAF9F6),
+        opacity,
+      );
+    const r = 7.0;
+    if (role == 'lampCeiling' || role == 'lampWall') {
+      final lampInk = Paint()
+        ..color = _fade(
+          chosen ? const Color(0xFF28796C) : const Color(0xFFB57614),
+          opacity,
+        )
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = chosen ? 2.2 : 1.5;
+      canvas.drawCircle(center, r, fill);
+      canvas.drawCircle(center, r, lampInk);
+      const d = r * 0.7;
+      canvas.drawLine(
+        center + const Offset(-d, -d),
+        center + const Offset(d, d),
+        lampInk,
+      );
+      canvas.drawLine(
+        center + const Offset(d, -d),
+        center + const Offset(-d, d),
+        lampInk,
+      );
+      return true;
+    }
+    if (role == 'switch') {
+      canvas.drawCircle(center, 4.5, fill);
+      canvas.drawCircle(center, 4.5, ink);
+      canvas.drawLine(
+        center + const Offset(3, -3),
+        center + const Offset(10, -10),
+        ink,
+      );
+      canvas.drawLine(
+        center + const Offset(10, -10),
+        center + const Offset(13, -7),
+        ink,
+      );
+      return true;
+    }
+    if (role == 'receptacle') {
+      canvas.drawCircle(center, 5.5, fill);
+      canvas.drawCircle(center, 5.5, ink);
+      canvas.drawLine(
+        center + const Offset(-2.2, -5.5),
+        center + const Offset(-2.2, 5.5),
+        ink,
+      );
+      canvas.drawLine(
+        center + const Offset(2.2, -5.5),
+        center + const Offset(2.2, 5.5),
+        ink,
+      );
+      return true;
+    }
+    // Thermostat badge ("T")
+    canvas.drawCircle(center, r, fill);
+    canvas.drawCircle(center, r, ink);
+    final tp = TextPainter(
+      text: TextSpan(
+        text: 'T',
+        style: TextStyle(
+          fontFamily: editorFontFamily,
+          fontSize: 9,
+          fontWeight: FontWeight.w600,
+          color: ink.color,
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    tp.paint(canvas, center - Offset(tp.width / 2, tp.height / 2));
+    tp.dispose();
+    return true;
+  }
+
   /// One level's geometry, all of it from the core.
   ///
   /// Every tier renders the SAME things — rooms, their area labels, the
@@ -822,10 +971,63 @@ class PlanPainter extends CustomPainter {
     final scale = view.zoom;
 
     // Rooms first, beneath the walls, each labelled with the area the CORE
-    // measured.
-    final roomFill = Paint()..color = _fade(const Color(0xFFEFF3F7), opacity);
-    for (final room in levelDerived.floorSurfaces ?? levelDerived.rooms) {
-      canvas.drawPath(_pathOf(room), roomFill);
+    // measured. Resolved room floor finishes tint the floor subtly in 2D and
+    // draw lightweight plank/tile pattern lines where applicable.
+    final defaultRoomFill = Paint()
+      ..color = _fade(const Color(0xFFEFF3F7), opacity);
+    final recordStyles = <String, (String, Color)>{
+      for (final rec in levelDerived.roomRecords)
+        if (rec.floorStyleRef != null &&
+            resolveFloorFinishColor(rec.floorStyleRef) != null)
+          rec.id: (
+            rec.floorStyleRef!,
+            resolveFloorFinishColor(rec.floorStyleRef)!,
+          ),
+    };
+    final floorRings = levelDerived.floorSurfaces ?? levelDerived.rooms;
+    for (final room in floorRings) {
+      final recId = room.recordId;
+      final style = recId == null ? null : recordStyles[recId];
+      final path = _pathOf(room);
+      final paint = style == null
+          ? defaultRoomFill
+          : (Paint()
+              ..color = _fade(
+                Color.lerp(const Color(0xFFEFF3F7), style.$2, 0.35)!,
+                opacity,
+              ));
+      canvas.drawPath(path, paint);
+      if (style != null &&
+          (style.$1.startsWith('wood-') || style.$1.startsWith('tile-'))) {
+        final bounds = path.getBounds();
+        if (!bounds.isEmpty && bounds.width < 4000 && bounds.height < 4000) {
+          canvas.save();
+          canvas.clipPath(path);
+          final stepPx = (style.$1.startsWith('tile-') ? 400.0 : 180.0) * scale;
+          if (stepPx >= 6.0) {
+            final linePaint = Paint()
+              ..color = _fade(style.$2.withValues(alpha: 0.25), opacity)
+              ..strokeWidth = 0.8;
+            for (var y = bounds.top; y <= bounds.bottom; y += stepPx) {
+              canvas.drawLine(
+                Offset(bounds.left, y),
+                Offset(bounds.right, y),
+                linePaint,
+              );
+            }
+            if (style.$1.startsWith('tile-')) {
+              for (var x = bounds.left; x <= bounds.right; x += stepPx) {
+                canvas.drawLine(
+                  Offset(x, bounds.top),
+                  Offset(x, bounds.bottom),
+                  linePaint,
+                );
+              }
+            }
+          }
+          canvas.restore();
+        }
+      }
     }
     for (final room in levelDerived.rooms) {
       _labelRoom(canvas, room, opacity);
@@ -850,6 +1052,22 @@ class PlanPainter extends CustomPainter {
             opacity,
           ),
       );
+      if (!o.isDoor && o.sillOutline.length == 4) {
+        final sillPath = Path()
+          ..addPolygon(o.sillOutline.map(toScreen).toList(), true);
+        final sillHex = o.windowSill?['color'] as String?;
+        final sillColor = sillHex != null
+            ? solidColor(sillHex)
+            : const Color(0xFFECEAE4);
+        canvas.drawPath(sillPath, Paint()..color = _fade(sillColor, opacity));
+        canvas.drawPath(
+          sillPath,
+          Paint()
+            ..color = _fade(const Color(0xFF6B7785), opacity)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1.0,
+        );
+      }
     }
 
     // The drawn region: one filled path per component, holes included.
@@ -1438,5 +1656,6 @@ class PlanPainter extends CustomPainter {
       old.snapGuide != snapGuide ||
       old.view != view ||
       old.showGrid != showGrid ||
+      !setEquals(old.visibleLayers, visibleLayers) ||
       !listEquals(old.backgroundLevels, backgroundLevels);
 }

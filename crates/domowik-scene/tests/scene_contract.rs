@@ -141,6 +141,8 @@ fn explicit_height_resizes_y_without_changing_width_depth_or_legacy_instances() 
             ..Default::default()
         },
         display_name: None,
+        attachment: None,
+        role: None,
         unknown: serde_json::Map::from_iter([
             ("editorFootprintMm".into(), serde_json::json!([1200., 600.])),
             ("editorHeightMm".into(), serde_json::json!(900.)),
@@ -193,6 +195,8 @@ fn furniture_is_instanced_grounded_and_rebased_at_real_level_elevation() {
                 ..Default::default()
             },
             display_name: Some("Original model".into()),
+            attachment: None,
+            role: None,
             unknown: serde_json::Map::from_iter([(
                 "editorFootprintMm".into(),
                 serde_json::json!([1200, 600]),
@@ -565,4 +569,137 @@ fn stacked_door_and_transom_cut_both_vertical_apertures_from_wall_slabs() {
             "expected slab [{exp_lo}, {exp_hi}], got [{got_lo}, {got_hi}]"
         );
     }
+}
+
+#[test]
+fn window_sill_floor_finish_ceilings_and_attachments_derive_in_3d_scene() {
+    let mut doc = Document::with_ground_floor();
+    let level = doc.levels[0].id;
+    let pts = [
+        Point::new(0., 0.),
+        Point::new(5000., 0.),
+        Point::new(5000., 4000.),
+        Point::new(0., 4000.),
+    ];
+    for i in 0..4 {
+        doc.walls
+            .push(Wall::new(level, pts[i], pts[(i + 1) % 4], 200., 2600.));
+    }
+    let wall_id = doc.walls[0].id;
+    let mut win = domowik_format::Opening::window(wall_id, 0.5, 1200., 1200., 900., 200.);
+    win.window_sill = Some(domowik_format::WindowSill {
+        left_projection_mm: 100.,
+        right_projection_mm: 20.,
+        overhang_mm: 40.,
+        thickness_mm: 30.,
+        color: Some(domowik_format::appearance::RgbColor([240, 236, 228])),
+    });
+    let win_id = win.id;
+    doc.openings.push(win);
+
+    let mut room = domowik_format::RoomRecord::new(Uuid::now_v7(), level, Point::new(2500., 2000.));
+    room.floor_style_ref = Some("wood-oak".into());
+    doc.room_records.push(room);
+
+    let digest = format!("sha256:{}", "c".repeat(64));
+    let switch_id = Uuid::now_v7();
+    let mut sw = AssetInstance {
+        id: switch_id,
+        level_id: level,
+        digest: digest.clone(),
+        transform: InstanceTransform::default(),
+        display_name: Some("Switch".into()),
+        attachment: Some(domowik_format::AssetAttachment::Wall {
+            host_wall_id: wall_id,
+            side: domowik_format::Side::Left,
+            u: 0.2,
+            elevation_mm: 1100.,
+            inset_mm: 0.,
+        }),
+        role: Some(domowik_format::AssetRole::Switch),
+        unknown: serde_json::Map::from_iter([
+            ("editorFootprintMm".into(), serde_json::json!([80., 20.])),
+            ("editorHeightMm".into(), serde_json::json!(80.)),
+        ]),
+    };
+    sw.transform.translation_mm = [0., 0.];
+    doc.asset_instances.push(sw);
+
+    let lamp_id = Uuid::now_v7();
+    doc.asset_instances.push(AssetInstance {
+        id: lamp_id,
+        level_id: level,
+        digest: digest.clone(),
+        transform: InstanceTransform {
+            translation_mm: [2500., 2000.],
+            ..Default::default()
+        },
+        display_name: Some("Ceiling lamp".into()),
+        attachment: Some(domowik_format::AssetAttachment::Ceiling {
+            drop_mm: 100.,
+            ceiling_height_mm: None,
+        }),
+        role: Some(domowik_format::AssetRole::LampCeiling),
+        unknown: serde_json::Map::from_iter([
+            ("editorFootprintMm".into(), serde_json::json!([400., 400.])),
+            ("editorHeightMm".into(), serde_json::json!(300.)),
+        ]),
+    });
+
+    let models = BTreeMap::from([(digest, 1.0)]);
+    let scene = domowik_scene::build_with_options(
+        &doc,
+        &[level],
+        &BTreeSet::new(),
+        &models,
+        domowik_scene::BuildOptions {
+            show_ceilings: true,
+        },
+    )
+    .unwrap();
+
+    // Window sill node exists with overhang width 1.28 m and total depth 0.32 m.
+    let sill = scene
+        .nodes
+        .iter()
+        .find(|n| n.id == format!("sill:{win_id}"))
+        .expect("window sill node");
+    assert!((sill.matrix[0] - 1.28).abs() < 1e-4);
+    assert!((sill.matrix[5] - 0.03).abs() < 1e-4);
+    assert!((sill.matrix[10] - 0.32).abs() < 1e-4);
+    assert!((sill.matrix[13] - 0.87).abs() < 1e-4);
+
+    // Floor node resolves wood-oak color (#C6A072).
+    let floor = scene
+        .nodes
+        .iter()
+        .find(|n| n.id == format!("floor:{level}:0"))
+        .expect("floor node");
+    let oak = domowik_format::layout::FloorFinish::resolve("wood-oak")
+        .unwrap()
+        .color
+        .rgb();
+    assert!((floor.color[0] - oak[0]).abs() < 1e-4);
+
+    // Ceiling node exists when show_ceilings is true.
+    assert!(scene
+        .nodes
+        .iter()
+        .any(|n| n.id == format!("ceiling:{level}:0")));
+
+    // Wall-attached switch sits at elevation 1.10 m and flush on wall Left face (y=110mm).
+    let sw_node = scene
+        .nodes
+        .iter()
+        .find(|n| n.id == switch_id.to_string())
+        .expect("switch node");
+    assert!((sw_node.matrix[13] - 1.1).abs() < 1e-4);
+
+    // Ceiling-attached lamp sits at default_ceiling_height(2500) - drop(100) - height(300) = 2.10 m.
+    let lamp_node = scene
+        .nodes
+        .iter()
+        .find(|n| n.id == lamp_id.to_string())
+        .expect("ceiling lamp node");
+    assert!((lamp_node.matrix[13] - 2.1).abs() < 1e-4);
 }

@@ -29,6 +29,8 @@ fn instance(level: Uuid, digest: &str, x: f64, colors: Option<&str>) -> AssetIns
             ..Default::default()
         },
         display_name: Some("Cube".into()),
+        attachment: None,
+        role: None,
         unknown,
     }
 }
