@@ -1,7 +1,7 @@
 //! Original issue-0109 Euler pose convention. Units are mm/degrees; rotations
 //! are right-handed plan X, Y, Z, applied in that order about the cuboid center.
 //! This is a view transform, not an exact geometry predicate.
-use domowik_format::AssetInstance;
+use domowik_format::{layout::resolve_asset_pose, AssetAttachment, AssetInstance, Document};
 
 /// Renderer-neutral placement inputs shared by full scene builds and warm
 /// pose-only updates. Position/scales are metres; angles are plan X/Y/Z degrees.
@@ -20,33 +20,80 @@ pub fn placement(
     level_mm: f64,
     height_ratio: f64,
 ) -> Placement {
+    placement_resolved(a, None, origin_mm, level_mm, height_ratio)
+}
+
+/// Computes one instance's placement resolving any authoritative
+/// [`AssetAttachment`] (`Wall`, `Ceiling`, `FloorSurface`, `Floor`) against
+/// `doc`.
+pub fn placement_in_doc(
+    doc: &Document,
+    a: &AssetInstance,
+    origin_mm: [f64; 2],
+    level_mm: f64,
+    height_ratio: f64,
+) -> Placement {
+    placement_resolved(a, Some(doc), origin_mm, level_mm, height_ratio)
+}
+
+fn placement_resolved(
+    a: &AssetInstance,
+    doc: Option<&Document>,
+    origin_mm: [f64; 2],
+    level_mm: f64,
+    height_ratio: f64,
+) -> Placement {
     let dims = a
         .unknown
         .get("editorFootprintMm")
         .and_then(|v| serde_json::from_value::<[f64; 2]>(v.clone()).ok())
         .filter(|p| p.iter().all(|v| v.is_finite() && *v > 0.))
         .unwrap_or([1000.; 2]);
-    let vertical = a
+    let explicit_height = a
         .unknown
         .get("editorHeightMm")
         .and_then(serde_json::Value::as_f64)
-        .filter(|h| h.is_finite() && *h > 0. && *h <= 1_000_000.)
-        .map(|h| h / height_ratio)
-        .unwrap_or(dims[0]);
-    let [elevation, rx, ry] = extra_pose(a);
+        .filter(|h| h.is_finite() && *h > 0. && *h <= 1_000_000.);
+    let effective_height_mm = explicit_height.unwrap_or_else(|| match a.attachment {
+        Some(AssetAttachment::FloorSurface { thickness_mm })
+            if thickness_mm.is_finite() && thickness_mm > 0. =>
+        {
+            thickness_mm
+        }
+        _ => dims[0] * height_ratio,
+    });
+    let vertical = if explicit_height.is_some()
+        || matches!(a.attachment, Some(AssetAttachment::FloorSurface { .. }))
+    {
+        effective_height_mm / height_ratio
+    } else {
+        dims[0]
+    };
+    let [legacy_elevation, rx, ry] = extra_pose(a);
+    let (translation_mm, yaw_deg, elevation_mm) = match doc {
+        Some(d) if a.attachment.is_some() => {
+            let p = resolve_asset_pose(d, a, dims[1], effective_height_mm);
+            (p.translation_mm, p.rotation_deg, p.elevation_mm)
+        }
+        _ => (
+            a.transform.translation_mm,
+            a.transform.rotation_deg,
+            legacy_elevation,
+        ),
+    };
     let uniform = a.transform.scale_uniform;
     Placement {
         position_m: [
-            (a.transform.translation_mm[0] - origin_mm[0]) / 1000.,
-            (level_mm + elevation) / 1000.,
-            -(a.transform.translation_mm[1] - origin_mm[1]) / 1000.,
+            (translation_mm[0] - origin_mm[0]) / 1000.,
+            (level_mm + elevation_mm) / 1000.,
+            -(translation_mm[1] - origin_mm[1]) / 1000.,
         ],
         scale_m: [
             dims[0] * uniform / 1000.,
             vertical * uniform / 1000.,
             dims[1] * uniform / 1000.,
         ],
-        angles_deg: [rx, ry, a.transform.rotation_deg],
+        angles_deg: [rx, ry, yaw_deg],
     }
 }
 

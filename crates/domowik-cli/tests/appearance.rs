@@ -115,6 +115,8 @@ fn cli_palette_and_wall_colors_roundtrip_without_mutating_source_and_noops_do_no
         digest: digest.clone(),
         transform: InstanceTransform::default(),
         display_name: Some("Original cabinet".into()),
+        attachment: None,
+        role: None,
         unknown: Default::default(),
     });
     let mut package = Package::new(doc);

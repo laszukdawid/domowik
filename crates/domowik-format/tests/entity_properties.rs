@@ -153,6 +153,8 @@ fn valid_document(rng: &mut Rng) -> Document {
                 unknown: Default::default(),
             },
             display_name: rng.maybe_name(),
+            attachment: None,
+            role: None,
             unknown: Default::default(),
         });
     }

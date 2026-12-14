@@ -1737,6 +1737,7 @@ pub unsafe extern "C" fn domowik_plan_edit(
                 request,
                 EditRequest::SetLevel { .. }
                     | EditRequest::SetDoorAppearance { .. }
+                    | EditRequest::SetWindowSill { .. }
                     | EditRequest::SetWallColors { .. }
                     | EditRequest::SetWallFaces { .. }
                     | EditRequest::PaintRoom { .. }
@@ -1917,6 +1918,12 @@ enum EditRequest {
         // Required even when null: missing input must not reset appearance.
         color: serde_json::Value,
         door_style: domowik_format::appearance::DoorStyle,
+    },
+    /// Sets or clears (`null`) a parametric physical window sill on a window opening.
+    #[serde(rename_all = "camelCase")]
+    SetWindowSill {
+        opening_id: Uuid,
+        window_sill: serde_json::Value,
     },
     #[serde(rename_all = "camelCase")]
     SetWallColors {
@@ -2159,6 +2166,14 @@ fn build_edit(doc: &Document, request: &EditRequest) -> Result<Vec<Operation>, S
         } => {
             let color = serde_json::from_value(color.clone()).map_err(|e| e.to_string())?;
             domowik_edit::appearance::door(doc, *opening_id, color, *door_style)
+        }
+        EditRequest::SetWindowSill {
+            opening_id,
+            window_sill,
+        } => {
+            let sill: Option<domowik_format::WindowSill> =
+                serde_json::from_value(window_sill.clone()).map_err(|e| e.to_string())?;
+            domowik_edit::layout::set_window_sill(doc, *opening_id, sill)
         }
         EditRequest::SetWallColors { wall_ids, color } => {
             let color = serde_json::from_value(color.clone()).map_err(|e| e.to_string())?;
@@ -3235,6 +3250,7 @@ fn aperture_json(
         "doorStyle": domowik_format::appearance::door_style(opening).ok(),
         "leafColor": domowik_format::appearance::door_plan_color(opening).ok().flatten(),
         "originalColor": domowik_format::appearance::door_style(opening).ok().map(|s| s.color()),
+        "windowSill": opening.window_sill,
         "cut": rect.iter().map(|p| [p.x, p.y]).collect::<Vec<_>>(),
         "leaf": [[hinge.x, hinge.y], [tip.x, tip.y]],
         "glyphSegments": glyph.iter().map(|(x,y)| [[x.x,x.y],[y.x,y.y]]).collect::<Vec<_>>(),
@@ -8539,6 +8555,8 @@ mod tests {
                 ..Default::default()
             },
             display_name: None,
+            attachment: None,
+            role: None,
             unknown: Default::default(),
         };
         let id = instance.id;

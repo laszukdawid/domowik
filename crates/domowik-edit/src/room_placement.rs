@@ -1676,6 +1676,7 @@ fn place_room_operations_precomputed(
             opens_toward,
             swing_deg,
             style_refs: Vec::new(),
+            window_sill: None,
             unknown: Default::default(),
         };
         let Some((span_s, span_e)) = opening.span(h_len) else {

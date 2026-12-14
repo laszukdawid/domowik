@@ -363,6 +363,7 @@ class _PlanPageState extends State<PlanPage>
 
   List<Wall> _walls = const [];
   List<AssetFootprint> _assetInstances = const [];
+  final Set<String> _visibleLayers = {'furniture', 'lighting', 'electrical'};
 
   /// How many captured instances the plan-session clipboard holds (issue
   /// 0113), mirrored from the native `list` response. Never persisted, never
@@ -2621,6 +2622,7 @@ class _PlanPageState extends State<PlanPage>
   Future<void> _placeChosenAsset(AssetChoice choice, Offset at) async {
     final core = _bridge;
     if (core == null) return;
+    final catalog = choice.model.catalog;
     final request = <String, Object?>{
       'kind': 'place',
       'levelId': _levelId,
@@ -2630,6 +2632,14 @@ class _PlanPageState extends State<PlanPage>
       if (choice.model.sourceDirectory != null)
         'sourceDirectory': choice.model.sourceDirectory,
       if (choice.model.digest != null) 'digest': choice.model.digest,
+      if (catalog?.role != null) 'role': catalog!.role,
+      if (catalog?.defaultAttachment == 'wall')
+        'snapToWallElevationMm': (catalog!.defaultElevationMm ?? 1100)
+            .toDouble()
+      else if (catalog?.defaultAttachment == 'ceiling')
+        'attachment': const {'kind': 'ceiling', 'dropMm': 0.0}
+      else if (catalog?.defaultAttachment == 'floorSurface')
+        'attachment': const {'kind': 'floorSurface', 'thicknessMm': 10.0},
     };
     await _fileAction(() async {
       _setStatus('Importing ${choice.model.name}…', isError: false);
@@ -2835,6 +2845,77 @@ class _PlanPageState extends State<PlanPage>
         'roomId': roomId,
         'color': colors['walls'],
       }, 'Paint room walls');
+      return true;
+    });
+  }
+
+  /// Picks a built-in floor finish preset (or clears to default) for a named room.
+  Future<void> _setRoomFloorFinish(Ring room) async {
+    final roomId = room.recordId;
+    if (roomId == null) return;
+    final current = _derived.roomRecords
+        .where((r) => r.id == roomId)
+        .firstOrNull
+        ?.floorStyleRef;
+    await _fileAction(() async {
+      final handle = _handle;
+      final chosen = await showDialog<(bool, String?)>(
+        context: context,
+        builder: (dialogContext) => SimpleDialog(
+          title: Text('${room.label ?? 'Room'} · floor finish'),
+          children: [
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(dialogContext, (true, null)),
+              child: Row(
+                children: [
+                  const SizedBox(width: 18, height: 18),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      'Default floor',
+                      style: TextStyle(
+                        fontWeight: current == null ? FontWeight.w600 : null,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            for (final (id, label, color) in floorFinishPresets)
+              SimpleDialogOption(
+                onPressed: () => Navigator.pop(dialogContext, (true, id)),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 18,
+                      height: 18,
+                      decoration: BoxDecoration(
+                        color: color,
+                        borderRadius: BorderRadius.circular(4),
+                        border: Border.all(color: Colors.black26),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        label,
+                        style: TextStyle(
+                          fontWeight: current == id ? FontWeight.w600 : null,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+          ],
+        ),
+      );
+      if (!mounted || chosen == null || _handle != handle) return false;
+      _gesture({
+        'kind': 'setRoom',
+        'roomId': roomId,
+        'floorStyleRef': chosen.$2,
+      }, 'Set floor finish');
       return true;
     });
   }
@@ -7007,6 +7088,7 @@ class _PlanPageState extends State<PlanPage>
                     constructionPreview: _stairPreview,
                     roomPreview: _roomPreview,
                     resizingStairId: _resizingStairId,
+                    visibleLayers: Set<String>.of(_visibleLayers),
                     showStairResizeHandles:
                         !_wallChainTool &&
                         _placing == null &&
@@ -8573,6 +8655,16 @@ class _PlanPageState extends State<PlanPage>
                     ? null
                     : () => _paintRoom(_derived.rooms[i]),
               ),
+              IconButton(
+                key: ValueKey('floor-finish-room-$i'),
+                tooltip: _derived.rooms[i].recordId == null
+                    ? 'Name this room to choose floor finish'
+                    : 'Floor finish',
+                icon: const Icon(Icons.grid_view_outlined, size: 18),
+                onPressed: _derived.rooms[i].recordId == null
+                    ? null
+                    : () => _setRoomFloorFinish(_derived.rooms[i]),
+              ),
               if (_propertyPlannerClient != null &&
                   _hostedPlan != null &&
                   _derived.rooms[i].recordId != null &&
@@ -8607,6 +8699,34 @@ class _PlanPageState extends State<PlanPage>
             style: theme.textTheme.bodySmall,
           ),
         ),
+      const Divider(height: 20),
+      Text('2D Layers', style: theme.textTheme.titleSmall),
+      const SizedBox(height: 6),
+      Wrap(
+        spacing: 6,
+        runSpacing: 6,
+        children: [
+          for (final (layerKey, label) in const [
+            ('furniture', 'Furniture'),
+            ('lighting', 'Lighting'),
+            ('electrical', 'Electrical'),
+          ])
+            FilterChip(
+              key: ValueKey('layer-toggle-$layerKey'),
+              label: Text(label),
+              selected: _visibleLayers.contains(layerKey),
+              onSelected: (on) {
+                setState(() {
+                  if (on) {
+                    _visibleLayers.add(layerKey);
+                  } else {
+                    _visibleLayers.remove(layerKey);
+                  }
+                });
+              },
+            ),
+        ],
+      ),
     ];
   }
 
@@ -9095,6 +9215,36 @@ class _PlanPageState extends State<PlanPage>
               onPressed: () => _editDoorColor(selectedOpening),
               icon: const Icon(Icons.palette_outlined, size: 18),
               label: const Text('Edit color'),
+            ),
+          ] else ...[
+            OutlinedButton.icon(
+              key: const ValueKey('toggle-window-sill'),
+              onPressed: () {
+                final hasSill = selectedOpening.windowSill != null;
+                _gesture({
+                  'kind': 'setWindowSill',
+                  'openingId': selectedOpening.id,
+                  'windowSill': hasSill
+                      ? null
+                      : const {
+                          'leftProjectionMm': 50.0,
+                          'rightProjectionMm': 50.0,
+                          'overhangMm': 30.0,
+                          'thicknessMm': 30.0,
+                        },
+                }, hasSill ? 'Remove window sill' : 'Add window sill');
+              },
+              icon: Icon(
+                selectedOpening.windowSill != null
+                    ? Icons.horizontal_rule
+                    : Icons.add_box_outlined,
+                size: 18,
+              ),
+              label: Text(
+                selectedOpening.windowSill != null
+                    ? 'Remove window sill'
+                    : 'Add window sill',
+              ),
             ),
           ],
           DropdownButtonFormField<String>(

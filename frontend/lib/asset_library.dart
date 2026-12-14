@@ -34,10 +34,18 @@ class AssetFootprint {
       elevationMm = ((j['pose3d'] as List?)?[0] as num?)?.toDouble() ?? 0,
       rotationXDeg = ((j['pose3d'] as List?)?[1] as num?)?.toDouble() ?? 0,
       rotationYDeg = ((j['pose3d'] as List?)?[2] as num?)?.toDouble() ?? 0,
+      attachment = (j['attachment'] as Map?)?.cast<String, Object?>(),
+      role = j['role'] as String?,
+      layer = j['layer'] as String? ?? 'furniture',
+      isFloorSurface = j['isFloorSurface'] == true,
       corners = (j['cornersMm'] as List).map(_point).toList();
 
   final String id, levelId, name, digest;
   final Map<String, String> materialColors;
+  final Map<String, Object?>? attachment;
+  final String? role;
+  final String layer;
+  final bool isFloorSurface;
   late final String previewKey = _previewKey();
   String _previewKey() {
     if (materialColors.isEmpty) return digest;

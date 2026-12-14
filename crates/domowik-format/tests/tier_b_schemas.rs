@@ -137,6 +137,8 @@ fn each_tier_b_kind_serializes_exactly_its_specified_fields() {
                 digest: format!("sha256:{}", "a".repeat(64)),
                 transform: InstanceTransform::default(),
                 display_name: Some("Chair".to_owned()),
+                attachment: None,
+                role: None,
                 unknown: Default::default(),
             }),
             vec![
@@ -203,6 +205,8 @@ fn valid_instance(level: Uuid) -> AssetInstance {
         digest: format!("sha256:{}", "0".repeat(64)),
         transform: InstanceTransform::default(),
         display_name: None,
+        attachment: None,
+        role: None,
         unknown: Default::default(),
     }
 }

@@ -757,6 +757,30 @@ pub fn cmd_set_opening(
     Ok(msg)
 }
 
+/// Sets or clears a parametric physical window sill on a window opening.
+pub fn cmd_set_window_sill(
+    path: &Path,
+    opening: &str,
+    sill: Option<domowik_format::WindowSill>,
+) -> Result<String> {
+    let mut plan = Plan::open(path)?;
+    let opening_id = refs::resolve_opening(plan.document(), opening, path)?.id;
+    let ops = domowik_edit::layout::set_window_sill(plan.document(), opening_id, sill.clone())
+        .map_err(CliError::Usage)?;
+    if ops.is_empty() {
+        return Ok(format!(
+            "Window sill on {} is unchanged.",
+            refs::short_id(opening_id)
+        ));
+    }
+    plan.commit_and_save(ops)?;
+    Ok(if sill.is_some() {
+        format!("Updated window sill on {}.", refs::short_id(opening_id))
+    } else {
+        format!("Cleared window sill on {}.", refs::short_id(opening_id))
+    })
+}
+
 /// Adds a level.
 pub fn cmd_add_level(path: &Path, name: &str, elevation_mm: f64) -> Result<String> {
     let mut plan = Plan::open(path)?;

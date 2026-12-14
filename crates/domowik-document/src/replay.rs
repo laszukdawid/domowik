@@ -2415,6 +2415,8 @@ mod tests {
             digest: format!("sha256:{}", "9a".repeat(32)),
             transform: Default::default(),
             display_name: None,
+            attachment: None,
+            role: None,
             unknown: Default::default(),
         };
         let ids = [label.id, dimension.id, asset.id];
@@ -2488,6 +2490,8 @@ mod tests {
                     ..Default::default()
                 },
                 display_name: None,
+                attachment: None,
+                role: None,
                 unknown: Default::default(),
             })));
             // Delete the FIRST of each kind, so a restore that appends rather

@@ -125,6 +125,8 @@ pub struct OpeningReport {
     pub width_mm: f64,
     pub height_mm: f64,
     pub sill_mm: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_sill: Option<domowik_format::WindowSill>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -230,6 +232,7 @@ pub fn build(
                             width_mm: o.width_mm,
                             height_mm: o.height_mm,
                             sill_mm: o.sill_mm,
+                            window_sill: o.window_sill.clone(),
                         })
                         .collect(),
                 })

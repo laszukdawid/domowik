@@ -22,6 +22,42 @@ pub const VERTEX_FLOATS: usize = 10;
 /// Light warm beige (#E8DCC4); the technical 2D plan keeps its own ink default.
 const DEFAULT_WALL_COLOR: domowik_format::appearance::RgbColor =
     domowik_format::appearance::RgbColor([232, 220, 196]);
+/// Display-space floor finish when no resolved room floor style is stored.
+const DEFAULT_FLOOR_RGB: [f32; 3] = [0.72, 0.67, 0.57];
+/// Display-space window sill finish when no explicit sill colour is stored.
+const DEFAULT_SILL_RGB: [f32; 3] = [0.93, 0.92, 0.89];
+/// Display-space ceiling finish when ceilings are enabled.
+const DEFAULT_CEILING_RGB: [f32; 3] = [0.95, 0.95, 0.94];
+
+/// Optional view switches for [`build_with_options`] / [`build_with_floors_and_options`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BuildOptions {
+    /// Include room ceiling slabs at `level.elevation_mm + level.default_ceiling_height_mm`.
+    pub show_ceilings: bool,
+}
+
+fn room_floor_rgb(doc: &Document, level_id: Uuid, room: &Polygon) -> [f32; 3] {
+    use domowik_geometry::arrangement::{classify_point, Containment};
+    let mut records: Vec<_> = doc.room_records_on_level(level_id).collect();
+    records.sort_by_key(|r| r.id);
+    for record in records {
+        let seed = record.seed();
+        if classify_point(seed, &room.outer) == Containment::Inside
+            && room
+                .holes
+                .iter()
+                .all(|hole| classify_point(seed, hole) == Containment::Outside)
+        {
+            if let Some(style_ref) = record.floor_style_ref.as_deref() {
+                if let Some(finish) = domowik_format::layout::FloorFinish::resolve(style_ref) {
+                    return finish.color.rgb();
+                }
+            }
+            break;
+        }
+    }
+    DEFAULT_FLOOR_RGB
+}
 
 fn wall_faces_default(alpha: f32) -> [f32; 4] {
     let [r, g, b] = DEFAULT_WALL_COLOR.rgb();
@@ -455,6 +491,17 @@ pub fn build(
     ghosted: &BTreeSet<Uuid>,
     models: &BTreeMap<String, f64>,
 ) -> Result<Scene, String> {
+    build_with_options(doc, levels, ghosted, models, BuildOptions::default())
+}
+
+/// [`build`] with explicit view options (e.g., optional ceiling slabs).
+pub fn build_with_options(
+    doc: &Document,
+    levels: &[Uuid],
+    ghosted: &BTreeSet<Uuid>,
+    models: &BTreeMap<String, f64>,
+    options: BuildOptions,
+) -> Result<Scene, String> {
     let ids: BTreeSet<_> = levels.iter().copied().collect();
     let floors = doc
         .levels
@@ -465,7 +512,7 @@ pub fn build(
             (level.id, walls::plan(&solids.walls, &solids.joins).1)
         })
         .collect();
-    build_with_floors(doc, levels, ghosted, models, &floors)
+    build_with_floors_and_options(doc, levels, ghosted, models, &floors, options)
 }
 
 /// [`build`] with each requested level's rooms supplied by the caller.
@@ -481,6 +528,25 @@ pub fn build_with_floors(
     ghosted: &BTreeSet<Uuid>,
     models: &BTreeMap<String, f64>,
     floors: &BTreeMap<Uuid, Vec<Polygon>>,
+) -> Result<Scene, String> {
+    build_with_floors_and_options(
+        doc,
+        levels,
+        ghosted,
+        models,
+        floors,
+        BuildOptions::default(),
+    )
+}
+
+/// [`build_with_floors`] with explicit [`BuildOptions`].
+pub fn build_with_floors_and_options(
+    doc: &Document,
+    levels: &[Uuid],
+    ghosted: &BTreeSet<Uuid>,
+    models: &BTreeMap<String, f64>,
+    floors: &BTreeMap<Uuid, Vec<Polygon>>,
+    options: BuildOptions,
 ) -> Result<Scene, String> {
     let ids: BTreeSet<_> = levels.iter().copied().collect();
     let mut low = [f64::INFINITY; 2];
@@ -560,6 +626,7 @@ pub fn build_with_floors(
             .get(&level.id)
             .ok_or_else(|| format!("no floor geometry supplied for level {}", level.id))?;
         for (i, room) in rooms.iter().enumerate() {
+            let [fr, fg, fb] = room_floor_rgb(doc, level.id, room);
             for (part, p) in domowik_geometry::architecture::cut_surfaces(
                 doc,
                 domowik_format::OpeningHost::LevelFloor(level.id),
@@ -577,7 +644,17 @@ pub fn build_with_floors(
                     p,
                     level.elevation_mm - level.floor_thickness_mm,
                     level.floor_thickness_mm.max(1.),
-                    [0.72, 0.67, 0.57, alpha],
+                    [fr, fg, fb, alpha],
+                )?;
+            }
+            if options.show_ceilings && level.default_ceiling_height_mm > 0.0 {
+                let [cr, cg, cb] = DEFAULT_CEILING_RGB;
+                b.polygon(
+                    format!("ceiling:{}:{i}", level.id),
+                    room,
+                    level.elevation_mm + level.default_ceiling_height_mm,
+                    20.0,
+                    [cr, cg, cb, alpha],
                 )?;
             }
         }
@@ -704,6 +781,24 @@ pub fn build_with_floors(
                         8.,
                         [0.5, 0.75, 0.9, 0.25 * alpha],
                     );
+                    if let Some(ref sill) = o.window_sill {
+                        let [sr, sg, sb] = sill.color.map(|c| c.rgb()).unwrap_or(DEFAULT_SILL_RGB);
+                        let sill_color = [sr, sg, sb, alpha];
+                        let sill_bottom =
+                            level.elevation_mm + (o.sill_mm - sill.thickness_mm).max(0.0);
+                        b.wall_slab(
+                            format!("sill:{}", o.id),
+                            at(x - sill.overhang_mm),
+                            at(y + sill.overhang_mm),
+                            sill_bottom,
+                            sill.thickness_mm,
+                            (
+                                -half - sill.right_projection_mm,
+                                half + sill.left_projection_mm,
+                            ),
+                            [sill_color, sill_color],
+                        );
+                    }
                 }
                 b.box_segment(
                     format!("lintel:{}", o.id),
@@ -810,8 +905,13 @@ pub fn build_with_floors(
                 ));
                 ("builtin:cube".into(), 1.)
             };
-            let pose =
-                asset_pose::placement(a, b.scene.origin_mm, level.elevation_mm, height_ratio);
+            let pose = asset_pose::placement_in_doc(
+                doc,
+                a,
+                b.scene.origin_mm,
+                level.elevation_mm,
+                height_ratio,
+            );
             b.asset_node(
                 a.id.to_string(),
                 key,

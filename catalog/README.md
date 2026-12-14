@@ -1,7 +1,11 @@
 # Original hosted furniture
 
-100 original, low-poly generic household models: seating, sofas, tables, beds,
-storage, office, kitchen/bathroom and outdoor furniture. Designs and dimensions
+128 original, low-poly generic household models: seating, sofas, tables, beds,
+storage, office, kitchen/bathroom (including North American 24–36" appliances),
+outdoor furniture, lighting (ceiling, wall, floor and table lamps), electrical
+and HVAC (North American/Canadian and EU switches, receptacles, GFCI, thermostat,
+baseboard heater and radiator) and textiles/decor (rugs, curtains, mirror, wall
+art and plants). Designs and dimensions
 are invented, illustrative planning aids, not manufacturer products or measured
 ergonomic/safety specifications. No external models, catalogs, photographs,
 textures or brand designs were consulted or copied.
@@ -33,7 +37,7 @@ license and original-catalog provenance in `asset` metadata. Each GLB includes
 the full license text and its original-content notice so saved plans retain
 those notices offline. `LICENSE.txt` and
 `NOTICE.txt` travel with the catalog. Tests regenerate every byte twice, verify
-the inventory, import all 100 models through Rust, and compare decoded physical
+the inventory, import all 128 models through Rust, and compare decoded physical
 dimensions. Generator/decoder verification is part of `scripts/verify.sh`.
 
 The initial catalog has a 52,963-byte index, 2,135,796 bytes of models and 262,742
