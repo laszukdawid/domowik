@@ -32,6 +32,18 @@ AccountClient? createAccountClient({String? savedServerUrl}) {
   }
 }
 
+/// Removes [paramNames] from the current browser URL via `history.replaceState`
+/// without reloading the page.
+void removeBrowserQueryParams(Set<String> paramNames) {
+  final nextRelative = relativeUriWithoutQueryParams(_baseUri(), paramNames);
+  if (nextRelative == null) return;
+  final safe = validatedSameOriginRelativePath(nextRelative);
+  if (safe == null) return;
+  try {
+    _replaceState(safe);
+  } catch (_) {}
+}
+
 /// Sign-in in the hosted editor: the server runs the sign-in and sets an
 /// HttpOnly session cookie; the editor only learns the session's CSRF token.
 class BrowserAccountClient extends HostedPlanProtocol
@@ -39,18 +51,24 @@ class BrowserAccountClient extends HostedPlanProtocol
         AccountClient,
         PropertyPlannerClient,
         UnloadLeaseReleaser,
-        RoomDraftChangeSource {
+        RoomDraftChangeSource,
+        RoomDraftEventSource,
+        RoomDraftPlacementAcknowledger,
+        SameOriginNavigationClient {
   BrowserAccountClient(
     this.server, {
     void Function(String url)? navigate,
     Uri Function()? currentUri,
+    void Function(String url)? replaceHistoryState,
   }) : _navigate = navigate ?? _assign,
-       _currentUri = currentUri ?? _baseUri;
+       _currentUri = currentUri ?? _baseUri,
+       _replaceHistoryState = replaceHistoryState ?? _replaceState;
 
   @override
   final ServerEndpoint server;
   final void Function(String url) _navigate;
   final Uri Function() _currentUri;
+  final void Function(String url) _replaceHistoryState;
   final Map<(String, String), AccountSession> _unloadLeases = {};
   JSFunction? _pageHideListener;
   bool _initialRestoreChecked = false;
@@ -136,6 +154,56 @@ class BrowserAccountClient extends HostedPlanProtocol
     } catch (_) {
       return () {};
     }
+  }
+
+  @override
+  void Function() subscribeRoomDraftEvents(
+    void Function(RoomDraftPublishedEvent event) onEvent,
+  ) {
+    try {
+      final channel = _BroadcastChannel('domowik-room-drafts');
+      final listener = ((JSAny? rawEvent) {
+        final parsed = RoomDraftPublishedEvent.tryParse(
+          _messageEventData(rawEvent),
+        );
+        if (parsed != null) {
+          onEvent(parsed);
+        }
+      }).toJS;
+      channel.addEventListener('message', listener);
+      var closed = false;
+      return () {
+        if (closed) return;
+        closed = true;
+        try {
+          channel.removeEventListener('message', listener);
+          channel.close();
+        } catch (_) {}
+      };
+    } catch (_) {
+      return () {};
+    }
+  }
+
+  @override
+  void sendRoomDraftPlacementHandoff({
+    required String draftId,
+    required String launchToken,
+    required RoomDraftPlacementHandoffState state,
+  }) {
+    final type = switch (state) {
+      RoomDraftPlacementHandoffState.claiming =>
+        'room-draft-placement-claiming',
+      RoomDraftPlacementHandoffState.accepted => 'room-draft-placement-ack',
+      RoomDraftPlacementHandoffState.declined => 'room-draft-placement-nack',
+    };
+    try {
+      final channel = _BroadcastChannel('domowik-room-drafts');
+      channel.postMessage(
+        {'type': type, 'draftId': draftId, 'launchToken': launchToken}.jsify(),
+      );
+      channel.close();
+    } catch (_) {}
   }
 
   @override
@@ -293,11 +361,36 @@ class BrowserAccountClient extends HostedPlanProtocol
   }
 
   @override
+  bool get supportsSameOriginRoomLaunch => true;
+
+  @override
   Future<bool> openSameOriginRoomSource(String relativePath) async {
     final safe = validatedSameOriginRelativePath(relativePath);
     if (safe == null) return false;
     _openWindow(safe, '_blank', 'noopener,noreferrer');
     return true;
+  }
+
+  @override
+  Future<bool> navigateSameOrigin(String relativePath) async {
+    final safe = validatedSameOriginRelativePath(relativePath);
+    if (safe == null) return false;
+    _navigate(safe);
+    return true;
+  }
+
+  @override
+  void replaceBrowserQueryParamRemoval(Set<String> paramNames) {
+    final nextRelative = relativeUriWithoutQueryParams(
+      _currentUri(),
+      paramNames,
+    );
+    if (nextRelative == null) return;
+    final safe = validatedSameOriginRelativePath(nextRelative);
+    if (safe == null) return;
+    try {
+      _replaceHistoryState(safe);
+    } catch (_) {}
   }
 
   static String _roomPath(String planId, String roomId) =>
@@ -341,7 +434,15 @@ class BrowserAccountClient extends HostedPlanProtocol
 
 void _assign(String url) => _location.assign(url);
 
+void _replaceState(String url) => _history.replaceState(null, '', url);
+
 Uri _baseUri() => Uri.base;
+
+Object? _messageEventData(JSAny? rawEvent) {
+  if (rawEvent == null || !rawEvent.isA<JSObject>()) return null;
+  final data = _MessageEvent(rawEvent as JSObject).data;
+  return data?.dartify();
+}
 
 @JS('fetch')
 external JSPromise<_Response> _fetch(String url, _Init init);
@@ -381,6 +482,9 @@ extension type _Element(JSObject _) implements JSObject {
 @JS('location')
 external _Location get _location;
 
+@JS('history')
+external _History get _history;
+
 @JS('window')
 external _Window get _window;
 
@@ -396,10 +500,19 @@ extension type _Location(JSObject _) implements JSObject {
   external void assign(String url);
 }
 
+extension type _History(JSObject _) implements JSObject {
+  external void replaceState(JSAny? data, String unused, String? url);
+}
+
+extension type _MessageEvent(JSObject _) implements JSObject {
+  external JSAny? get data;
+}
+
 @JS('BroadcastChannel')
 extension type _BroadcastChannel._(JSObject _) implements JSObject {
   external factory _BroadcastChannel(String name);
   external void addEventListener(String type, JSFunction listener);
   external void removeEventListener(String type, JSFunction listener);
+  external void postMessage(JSAny? message);
   external void close();
 }

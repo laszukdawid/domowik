@@ -73,6 +73,10 @@ void main() {
       hasLength(1),
       reason: 'four joined walls enclose one face',
     );
+    if (find.byKey(const ValueKey('inspector-floor-tab')).evaluate().isEmpty) {
+      await tester.tap(find.byKey(const ValueKey('inspector-toggle')));
+      await tester.pumpAndSettle();
+    }
     await tester.tap(find.byKey(const ValueKey('inspector-floor-tab')));
     await tester.pumpAndSettle();
   }

@@ -17,6 +17,9 @@ String? serverUrlOverride() =>
         ? const String.fromEnvironment(serverUrlSetting)
         : null);
 
+/// No-op on native platforms where there is no browser URL bar.
+void removeBrowserQueryParams(Set<String> paramNames) {}
+
 /// Stored desktop API token metadata for one canonical server origin.
 class StoredDesktopSession {
   const StoredDesktopSession({

@@ -139,7 +139,14 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  Future<void> ensureInspectorOpen(WidgetTester tester) async {
+    if (find.byKey(const ValueKey('inspector-floor-tab')).evaluate().isEmpty) {
+      await tap(tester, find.byKey(const ValueKey('inspector-toggle')));
+    }
+  }
+
   Future<void> floorAction(WidgetTester tester, Finder finder) async {
+    await ensureInspectorOpen(tester);
     await tap(tester, find.byKey(const ValueKey('inspector-floor-tab')));
     await tap(tester, finder);
   }
@@ -345,6 +352,7 @@ void main() {
       wallIds[upperFirst ? 0 : 2],
     );
     expect(dirty(), isFalse);
+    await ensureInspectorOpen(tester);
     await tap(tester, find.byKey(const ValueKey('inspector-floor-tab')));
     return (levels: levels, walls: wallIds);
   }
@@ -984,6 +992,7 @@ void main() {
         (centre + const Offset(-100, 0), centre + const Offset(100, 0)),
         (centre + const Offset(-100, 4), centre + const Offset(100, 4)),
       ]);
+      await ensureInspectorOpen(tester);
       final controlsScroll = find.descendant(
         of: find.byType(ListView),
         matching: find.byType(Scrollable),
@@ -2009,6 +2018,7 @@ void main() {
     'inspector defaults to Selection and separates floor information',
     (tester) async {
       await start(tester);
+      await ensureInspectorOpen(tester);
       final tabs = find.byType(TabBar);
       expect(tester.widget<TabBar>(tabs).controller!.index, 0);
       expect(find.text('Level 1'), findsNothing);
@@ -2017,6 +2027,7 @@ void main() {
       final ids = await openWalls(tester, [
         (const Offset(-1000, 0), const Offset(1000, 0)),
       ]);
+      await ensureInspectorOpen(tester);
       await tap(tester, find.byKey(const ValueKey('inspector-floor-tab')));
       expect(find.text('Level 1'), findsOneWidget);
       expect(find.text('Floor area'), findsOneWidget);
@@ -2402,6 +2413,8 @@ void main() {
       dialog = (_) async => '${scratch.path}/deleted-level.domo';
       await tap(tester, find.text('Save'));
       await tap(tester, find.byTooltip('Open plan'));
+      await ensureInspectorOpen(tester);
+      await tap(tester, find.byKey(const ValueKey('inspector-floor-tab')));
       expect(find.text('Level 1'), findsOneWidget);
       expect(find.text('Level 2'), findsNothing);
       expect(dirty(), isFalse);
@@ -2581,6 +2594,7 @@ void main() {
     // elevation fallback the pre-0117 rule would have picked instead. The
     // inspector opens on the Selection tab; the floor rows live on the
     // Floor tab.
+    await ensureInspectorOpen(tester);
     await tap(tester, find.byKey(const ValueKey('inspector-floor-tab')));
     expect(
       find.descendant(
@@ -2662,6 +2676,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       await tap(tester, find.byTooltip('Open plan'));
+      await ensureInspectorOpen(tester);
       await tap(tester, find.byKey(const ValueKey('inspector-floor-tab')));
       expect(
         find.descendant(
@@ -2765,6 +2780,8 @@ void main() {
       await tap(tester, find.text('Save'));
       expect(dirty(), isFalse);
       await tap(tester, find.byTooltip('Open plan'));
+      await ensureInspectorOpen(tester);
+      await tap(tester, find.byKey(const ValueKey('inspector-floor-tab')));
       expect(find.text('Ground Floor'), findsOneWidget);
       // §2.6: the reset carries the device-remembered active level (the
       // in-memory hint this session recorded on activation, keyed by the
@@ -3296,6 +3313,7 @@ void main() {
     'middle drag cancellation restores the camera without drawing a wall',
     (tester) async {
       await start(tester);
+      await tap(tester, find.byKey(const ValueKey('start-card-dismiss')));
       final initial = camera(tester);
       final gesture = await tester.startGesture(
         tester.getCenter(getCanvas()),
@@ -3608,6 +3626,7 @@ void main() {
     'invalid trackpad steps are discarded and Escape restores the camera',
     (tester) async {
       await start(tester);
+      await tap(tester, find.byKey(const ValueKey('start-card-dismiss')));
       final before = camera(tester);
       final position = tester.getCenter(getCanvas());
       await tester.sendEventToBinding(
@@ -3696,6 +3715,7 @@ void main() {
     'pinch release keeps navigation and never turns remaining finger into an edit',
     (tester) async {
       await start(tester);
+      await tap(tester, find.byKey(const ValueKey('start-card-dismiss')));
       final before = camera(tester);
       final top = tester.getTopLeft(getCanvas());
       final first = await tester.startGesture(
@@ -4073,6 +4093,10 @@ with zipfile.ZipFile(path, "w") as z:
       reason: 'the rectangle must actually reach the canvas, not miss it',
     );
 
+    final dismissStatus = find.byTooltip('Dismiss message');
+    if (dismissStatus.evaluate().isNotEmpty) {
+      await tap(tester, dismissStatus);
+    }
     await modifierDragFrom(tester, from, to - from);
 
     expect(
@@ -4436,6 +4460,10 @@ with zipfile.ZipFile(path, "w") as z:
         painter(tester).backgroundLevels.every((level) => !level.ghosted),
         isTrue,
       );
+      final dismissStatus = find.byTooltip('Dismiss message');
+      if (dismissStatus.evaluate().isNotEmpty) {
+        await tap(tester, dismissStatus);
+      }
       await modifierDragFrom(tester, from, to - from);
       expect(painter(tester).selectedIds, activeWallIds);
 

@@ -61,7 +61,11 @@ class HostedResponse {
 /// supplies the transport, its credentials and its lease label; routes,
 /// payloads, revision headers and error codes live only here.
 abstract class HostedPlanProtocol
-    implements HostedPlanClient, HostedRoomDraftClient {
+    implements
+        HostedPlanClient,
+        HostedRoomDraftClient,
+        HostedCapabilitiesClient,
+        RoomSourceLaunchCapability {
   ServerEndpoint get server;
 
   /// The writer lease's label: `browser` for the page, `api` for the app.
@@ -280,6 +284,25 @@ abstract class HostedPlanProtocol
   }
 
   @override
+  Future<HostedCapabilities> getCapabilities() async {
+    try {
+      final response = await transport(
+        HostedRequest('GET', server.api('capabilities')),
+      );
+      if (!response.ok) return const HostedCapabilities();
+      final decoded = response.json;
+      if (decoded is! Map) return const HostedCapabilities();
+      final version = decoded['version'] is int ? decoded['version'] as int : 1;
+      return HostedCapabilities(
+        version: version,
+        roomDraftSource: _roomDraftSource(decoded['roomDraftSource']),
+      );
+    } on Object {
+      return const HostedCapabilities();
+    }
+  }
+
+  @override
   Future<HostedRoomDraftList> listRoomDrafts(AccountSession session) async {
     final decoded = await requestJson(session, 'GET', 'room-drafts');
     if (decoded is! Map || decoded['drafts'] is! List) {
@@ -287,21 +310,26 @@ abstract class HostedPlanProtocol
         'The server sent an unexpected room draft list',
       );
     }
-    final rawSource = decoded['source'];
-    final source = rawSource is Map
-        ? HostedRoomDraftSource(
-            enabled: rawSource['enabled'] == true,
-            launchPath: rawSource['launchPath'] is String
-                ? rawSource['launchPath'] as String
-                : null,
-            label: rawSource['label'] is String
-                ? rawSource['label'] as String
-                : null,
-          )
-        : const HostedRoomDraftSource(enabled: false);
     return HostedRoomDraftList(
       drafts: [for (final item in decoded['drafts'] as List) _roomDraft(item)],
-      source: source,
+      source: _roomDraftSource(decoded['source']),
+    );
+  }
+
+  static HostedRoomDraftSource _roomDraftSource(Object? rawSource) {
+    if (rawSource is! Map) {
+      return const HostedRoomDraftSource(enabled: false);
+    }
+    return HostedRoomDraftSource(
+      enabled: rawSource['enabled'] == true,
+      kind: rawSource['kind'] is String ? rawSource['kind'] as String : null,
+      launchPath: rawSource['launchPath'] is String
+          ? rawSource['launchPath'] as String
+          : null,
+      signInPath: rawSource['signInPath'] is String
+          ? rawSource['signInPath'] as String
+          : null,
+      label: rawSource['label'] is String ? rawSource['label'] as String : null,
     );
   }
 
@@ -331,6 +359,9 @@ abstract class HostedPlanProtocol
         'DELETE',
         'room-drafts/${Uri.encodeComponent(draftId)}',
       );
+
+  @override
+  bool get supportsSameOriginRoomLaunch => false;
 
   @override
   Future<bool> openSameOriginRoomSource(String relativePath) async => false;

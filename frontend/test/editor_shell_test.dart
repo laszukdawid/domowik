@@ -11,6 +11,12 @@ void main() {
     String status = 'Ready to draw',
     bool statusIsError = false,
     double textScale = 1.0,
+    bool inspectorOpen = true,
+    VoidCallback? onToggleInspector,
+    Widget? viewOptions,
+    bool showStatusBar = true,
+    Widget? canvasOverlay,
+    VoidCallback? onDismissStatus,
   }) => MediaQuery(
     data: MediaQueryData(textScaler: TextScaler.linear(textScale)),
     child: MaterialApp(
@@ -32,6 +38,12 @@ void main() {
         canvas: canvas ?? const ColoredBox(color: Colors.white),
         status: status,
         statusIsError: statusIsError,
+        inspectorOpen: inspectorOpen,
+        onToggleInspector: onToggleInspector,
+        viewOptions: viewOptions,
+        showStatusBar: showStatusBar,
+        canvasOverlay: canvasOverlay,
+        onDismissStatus: onDismissStatus,
       ),
     ),
   );
@@ -75,6 +87,34 @@ void main() {
     await tester.pump();
     await tester.sendKeyEvent(LogicalKeyboardKey.keyS);
     expect(calls, hasLength(4), reason: 'bare S does not save');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('open and new shortcuts trigger primary open and new callbacks', (
+    tester,
+  ) async {
+    final calls = <String>[];
+    final focus = FocusNode();
+    addTearDown(focus.dispose);
+    await tester.pumpWidget(
+      shell(
+        calls,
+        canvas: Focus(
+          focusNode: focus,
+          autofocus: true,
+          child: const SizedBox.expand(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    for (final key in [LogicalKeyboardKey.keyO, LogicalKeyboardKey.keyN]) {
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyDownEvent(key);
+      await tester.sendKeyUpEvent(key);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pump();
+    }
+    expect(calls, ['open', 'new']);
     expect(tester.takeException(), isNull);
   });
 
@@ -321,10 +361,6 @@ void main() {
   testWidgets(
     'mixed-Unicode content uses the same forced line height as plain ASCII',
     (tester) async {
-      // Emoji, Latin and Japanese in one message: without a forced strut,
-      // glyphs outside the primary font can fall back to a font with
-      // different metrics and change the line height this content alone
-      // needs, independent of message length.
       const unicodeStatus = '⚠️ wall drag refused: 壁が開口部と重なっています';
       await tester.binding.setSurfaceSize(const Size(390, 700));
       addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -403,9 +439,9 @@ void main() {
   });
 
   testWidgets(
-    'two-row header places identity + settings/avatar on top and in-app actions + right-aligned save below',
+    'unified two-row header places identity, actions, room scan, save and account on Row 1 and drawing tools + view options on Row 2',
     (tester) async {
-      await tester.binding.setSurfaceSize(const Size(1200, 800));
+      await tester.binding.setSurfaceSize(const Size(1280, 800));
       addTearDown(() => tester.binding.setSurfaceSize(null));
       final calls = <String>[];
       await tester.pumpWidget(
@@ -420,9 +456,17 @@ void main() {
             onOpenOnline: () => calls.add('open-online'),
             onSave: () => calls.add('save'),
             onSaveAs: () => calls.add('save-as'),
+            onSaveAsOnline: () => calls.add('save-as-online'),
+            onExportUsdz: () => calls.add('export-usdz'),
             onAssets: () => calls.add('furniture'),
+            roomAction: FilledButton.tonal(
+              key: const ValueKey('tool-scan-room'),
+              onPressed: () => calls.add('scan-room'),
+              child: const Text('Scan room'),
+            ),
             onPreferences: () => calls.add('preferences'),
             onViewModeChanged: calls.add,
+            onToggleInspector: () => calls.add('toggle-inspector'),
             account: TextButton(
               key: const ValueKey('account'),
               onPressed: () => calls.add('account'),
@@ -433,9 +477,23 @@ void main() {
               onPressed: () => calls.add('property-plans'),
               child: const Text('Property plans'),
             ),
-            onUndo: null,
-            onRedo: null,
-            tools: const SizedBox(),
+            onUndo: () => calls.add('undo'),
+            onRedo: () => calls.add('redo'),
+            tools: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextButton(
+                  key: const ValueKey('tool-walls'),
+                  onPressed: () => calls.add('walls'),
+                  child: const Text('Walls'),
+                ),
+              ],
+            ),
+            viewOptions: TextButton(
+              key: const ValueKey('view-snap-options'),
+              onPressed: () => calls.add('view-options'),
+              child: const Text('View & Snap'),
+            ),
             inspector: const SizedBox(),
             canvas: const SizedBox(),
             status: 'Ready',
@@ -447,51 +505,80 @@ void main() {
       final topRow = tester.getRect(
         find.byKey(const ValueKey('header-top-row')),
       );
-      final actionsRow = tester.getRect(
+      final drawingRow = tester.getRect(
         find.byKey(const ValueKey('header-actions-row')),
       );
-      expect(topRow.bottom, lessThanOrEqualTo(actionsRow.top + 1.0));
+      final canvasRect = tester.getRect(
+        find.byKey(const ValueKey('editor-canvas-slot')),
+      );
 
-      // Top row left: Domowik icon, name, Online badge, plan title.
+      // Exactly two chrome rows stacked directly above the canvas.
+      expect(topRow.bottom, lessThanOrEqualTo(drawingRow.top + 1.0));
+      expect(drawingRow.bottom, lessThanOrEqualTo(canvasRect.top + 1.0));
+
+      // Row 1: Brand icon, inline title, Online badge, Plan file menu,
+      // New/Open, Undo/Redo, Scan room, 2D/3D, Inspector toggle, Save,
+      // Settings, and Account.
       final brandIcon = tester.getRect(find.byIcon(Icons.cottage_outlined));
+      final title = tester.getRect(find.byKey(const ValueKey('plan-title')));
       final badge = tester.getRect(
         find.byKey(const ValueKey('plan-storage-badge')),
       );
-      final title = tester.getRect(find.byKey(const ValueKey('plan-title')));
-      expect(find.text('Online'), findsOneWidget);
-      expect(find.text('Main house'), findsOneWidget);
-      expect(brandIcon.center.dy, inInclusiveRange(topRow.top, topRow.bottom));
-      expect(badge.center.dy, inInclusiveRange(topRow.top, topRow.bottom));
-      expect(title.center.dy, inInclusiveRange(topRow.top, topRow.bottom));
-
-      // Top row right: Settings, then Account/Avatar in the top-right corner.
-      final prefs = tester.getRect(find.byKey(const ValueKey('preferences')));
-      final account = tester.getRect(find.byKey(const ValueKey('account')));
-      expect(prefs.center.dy, inInclusiveRange(topRow.top, topRow.bottom));
-      expect(account.center.dy, inInclusiveRange(topRow.top, topRow.bottom));
-      expect(account.left, greaterThanOrEqualTo(prefs.right));
-      expect(account.right, greaterThan(1000));
-
-      // Second row left: New, Open, Furniture, View, Property plans under the icon.
+      final fileMenu = tester.getRect(
+        find.byKey(const ValueKey('plan-file-menu')),
+      );
       final newBtn = tester.getRect(find.byKey(const ValueKey('new-action')));
       final openBtn = tester.getRect(find.byKey(const ValueKey('open-action')));
+      final scanBtn = tester.getRect(
+        find.byKey(const ValueKey('tool-scan-room')),
+      );
+      final viewBtn = tester.getRect(
+        find.byKey(const ValueKey('view-mode-menu')),
+      );
+      final inspectorBtn = tester.getRect(
+        find.byKey(const ValueKey('inspector-toggle')),
+      );
+      final saveBtn = tester.getRect(find.byKey(const ValueKey('save-action')));
+      final prefs = tester.getRect(find.byKey(const ValueKey('preferences')));
+      final account = tester.getRect(find.byKey(const ValueKey('account')));
+
+      expect(find.text('Online'), findsOneWidget);
+      expect(find.text('Main house'), findsOneWidget);
+      for (final rect in [
+        brandIcon,
+        title,
+        badge,
+        fileMenu,
+        newBtn,
+        openBtn,
+        scanBtn,
+        viewBtn,
+        inspectorBtn,
+        saveBtn,
+        prefs,
+        account,
+      ]) {
+        expect(rect.center.dy, inInclusiveRange(topRow.top, topRow.bottom));
+      }
+      expect(account.left, greaterThanOrEqualTo(prefs.right));
+      expect(prefs.left, greaterThanOrEqualTo(saveBtn.right));
+
+      // Row 2: Drawing tools + Furniture on the left, View & Snap on the right.
+      final wallsBtn = tester.getRect(find.byKey(const ValueKey('tool-walls')));
       final furnitureBtn = tester.getRect(
         find.byKey(const ValueKey('asset-library')),
       );
-      final saveBtn = tester.getRect(find.byKey(const ValueKey('save-action')));
-      expect(
-        newBtn.center.dy,
-        inInclusiveRange(actionsRow.top, actionsRow.bottom),
+      final viewOptionsBtn = tester.getRect(
+        find.byKey(const ValueKey('view-snap-options')),
       );
-      expect(newBtn.left, lessThan(200));
-      expect(openBtn.left, greaterThan(newBtn.right));
-      expect(furnitureBtn.left, greaterThan(openBtn.right));
-      // Save is right-aligned on the second row.
-      expect(
-        saveBtn.center.dy,
-        inInclusiveRange(actionsRow.top, actionsRow.bottom),
-      );
-      expect(saveBtn.right, greaterThan(1050));
+      for (final rect in [wallsBtn, furnitureBtn, viewOptionsBtn]) {
+        expect(
+          rect.center.dy,
+          inInclusiveRange(drawingRow.top, drawingRow.bottom),
+        );
+      }
+      expect(furnitureBtn.left, greaterThan(wallsBtn.right));
+      expect(viewOptionsBtn.right, greaterThan(1100));
 
       // Signed-in split New & Open default to online, with local options in dropdown.
       await tester.tap(find.byKey(const ValueKey('new-action')));
@@ -509,8 +596,222 @@ void main() {
     },
   );
 
+  testWidgets('plan-file-menu dispatches file and export actions cleanly', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1200, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final calls = <String>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: EditorShell(
+          fileName: 'Studio',
+          isOnline: true,
+          onNew: () => calls.add('new-local'),
+          onNewOnline: () => calls.add('new-online'),
+          onOpen: () => calls.add('open-local'),
+          onOpenOnline: () => calls.add('open-online'),
+          onSave: () => calls.add('save'),
+          onSaveAs: () => calls.add('save-as'),
+          saveAsLabel: 'Save a copy (.domo)…',
+          onSaveAsOnline: () => calls.add('save-as-online'),
+          onExportUsdz: () => calls.add('export-usdz'),
+          onUndo: null,
+          onRedo: null,
+          tools: const SizedBox(),
+          inspector: const SizedBox(),
+          canvas: const SizedBox(),
+          status: 'Ready',
+          statusIsError: false,
+        ),
+      ),
+    );
+
+    for (final itemKey in [
+      'plan-menu-new-online',
+      'plan-menu-new-local',
+      'plan-menu-open-online',
+      'plan-menu-open-local',
+      'plan-menu-save-as',
+      'plan-menu-save-as-online',
+      'plan-menu-export-usdz',
+    ]) {
+      await tester.tap(find.byKey(const ValueKey('plan-file-menu')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(ValueKey(itemKey)));
+      await tester.pumpAndSettle();
+    }
+
+    expect(calls, [
+      'new-online',
+      'new-local',
+      'open-online',
+      'open-local',
+      'save-as',
+      'save-as-online',
+      'export-usdz',
+    ]);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets(
-    'offline plan shows Offline badge and narrow header fits cleanly',
+    'inspectorOpen false hides the 280px desktop sidebar and onToggleInspector toggles it',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1200, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      var open = false;
+
+      await tester.pumpWidget(
+        StatefulBuilder(
+          builder: (context, setState) => shell(
+            [],
+            inspectorOpen: open,
+            onToggleInspector: () => setState(() => open = !open),
+          ),
+        ),
+      );
+
+      // Collapsed: canvas spans full 1200px width and inspector is hidden.
+      expect(find.text('Level details'), findsNothing);
+      expect(
+        find.byKey(const ValueKey('editor-inspector-panel')),
+        findsNothing,
+      );
+      expect(
+        tester.getSize(find.byKey(const ValueKey('editor-canvas-slot'))).width,
+        1200,
+      );
+      expect(find.byTooltip('Show details panel'), findsOneWidget);
+
+      // Toggle open via inspector-toggle button.
+      await tester.tap(find.byKey(const ValueKey('inspector-toggle')));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Level details'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('editor-inspector-panel')),
+        findsOneWidget,
+      );
+      expect(
+        tester
+            .getSize(find.byKey(const ValueKey('editor-inspector-panel')))
+            .width,
+        280,
+      );
+      expect(
+        tester.getSize(find.byKey(const ValueKey('editor-canvas-slot'))).width,
+        1200 - 280 - 1,
+      );
+      expect(find.byTooltip('Hide details panel'), findsOneWidget);
+
+      // Toggle closed again.
+      await tester.tap(find.byKey(const ValueKey('inspector-toggle')));
+      await tester.pumpAndSettle();
+      expect(find.text('Level details'), findsNothing);
+      expect(
+        tester.getSize(find.byKey(const ValueKey('editor-canvas-slot'))).width,
+        1200,
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'showStatusBar false hides the bottom bar and floats errors without resizing canvas',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1200, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      // Compare height with legacy status bar vs hidden status bar.
+      await tester.pumpWidget(shell([], status: 'Ready', showStatusBar: true));
+      final withBarCanvas = tester.getSize(find.byType(ClipRect).last);
+      expect(find.byKey(const ValueKey('editor-status-bar')), findsOneWidget);
+
+      await tester.pumpWidget(shell([], status: 'Ready', showStatusBar: false));
+      final withoutBarCanvas = tester.getSize(find.byType(ClipRect).last);
+      expect(find.byKey(const ValueKey('editor-status-bar')), findsNothing);
+      expect(find.byKey(const ValueKey('floating-status-pill')), findsNothing);
+      expect(withoutBarCanvas.height, greaterThan(withBarCanvas.height));
+
+      // Idle 'Ready to draw' and empty string also keep the canvas clear.
+      for (final idle in ['Ready to draw', '']) {
+        await tester.pumpWidget(shell([], status: idle, showStatusBar: false));
+        expect(
+          find.byKey(const ValueKey('floating-status-pill')),
+          findsNothing,
+        );
+        expect(tester.getSize(find.byType(ClipRect).last), withoutBarCanvas);
+      }
+
+      // Error status floats cleanly as a pill without resizing the canvas.
+      var dismissed = false;
+      await tester.pumpWidget(
+        shell(
+          [],
+          status: errorStatus,
+          statusIsError: true,
+          showStatusBar: false,
+          onDismissStatus: () => dismissed = true,
+        ),
+      );
+      expect(find.byKey(const ValueKey('editor-status-bar')), findsNothing);
+      expect(
+        find.byKey(const ValueKey('floating-status-pill')),
+        findsOneWidget,
+      );
+      expect(find.text('Delete wall refused: unknown handle'), findsOneWidget);
+      expect(tester.getSize(find.byType(ClipRect).last), withoutBarCanvas);
+
+      // Dismiss callback works when provided.
+      await tester.tap(find.byTooltip('Dismiss message'));
+      await tester.pump();
+      expect(dismissed, isTrue);
+
+      // Even a long multi-line error never resizes the canvas.
+      await tester.pumpWidget(
+        shell(
+          [],
+          status: longStatus,
+          statusIsError: true,
+          showStatusBar: false,
+        ),
+      );
+      expect(tester.getSize(find.byType(ClipRect).last), withoutBarCanvas);
+      expect(find.byTooltip(longStatus), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('canvasOverlay renders above canvas without resizing it', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1200, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    await tester.pumpWidget(shell([], showStatusBar: false));
+    final baseline = tester.getSize(find.byType(ClipRect).last);
+
+    await tester.pumpWidget(
+      shell(
+        [],
+        showStatusBar: false,
+        canvasOverlay: const Positioned(
+          right: 16,
+          bottom: 16,
+          child: Card(
+            key: ValueKey('custom-canvas-overlay'),
+            child: Padding(padding: EdgeInsets.all(8), child: Text('100%')),
+          ),
+        ),
+      ),
+    );
+    expect(find.byKey(const ValueKey('custom-canvas-overlay')), findsOneWidget);
+    expect(tester.getSize(find.byType(ClipRect).last), baseline);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'offline plan shows Offline badge and narrow compact header fits with zero overflow',
     (tester) async {
       await tester.binding.setSurfaceSize(const Size(390, 700));
       addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -526,6 +827,10 @@ void main() {
             onSave: () {},
             onSaveAs: () {},
             onAssets: () {},
+            roomAction: FilledButton.tonal(
+              onPressed: () {},
+              child: const Text('Scan'),
+            ),
             onPreferences: () {},
             account: TextButton.icon(
               key: const ValueKey('account'),
@@ -534,6 +839,10 @@ void main() {
               label: const Text('Sign in'),
             ),
             onViewModeChanged: (_) {},
+            viewOptions: TextButton(
+              onPressed: () {},
+              child: const Text('View'),
+            ),
             onUndo: null,
             onRedo: null,
             tools: const SizedBox(),
@@ -541,11 +850,68 @@ void main() {
             canvas: const SizedBox(),
             status: 'Ready',
             statusIsError: false,
+            showStatusBar: false,
           ),
         ),
       );
       expect(find.text('Offline'), findsOneWidget);
       expect(find.text('Untitled plan'), findsOneWidget);
+      expect(find.byKey(const ValueKey('inspector-toggle')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'desktop breakpoint (900w) fits all header slots with zero overflow',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(900, 700));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        MaterialApp(
+          home: EditorShell(
+            fileName: 'Very long architectural renovation floor plan • Unsaved',
+            isOnline: true,
+            onNew: () {},
+            onNewOnline: () {},
+            onOpen: () {},
+            onOpenOnline: () {},
+            onSave: () {},
+            onSaveAs: () {},
+            onAssets: () {},
+            roomAction: FilledButton.tonal(
+              onPressed: () {},
+              child: const Text('Scan room'),
+            ),
+            onPreferences: () {},
+            onToggleInspector: () {},
+            account: TextButton(
+              key: const ValueKey('account'),
+              onPressed: () {},
+              child: const Text('person@example.test'),
+            ),
+            propertyPlans: TextButton(
+              onPressed: () {},
+              child: const Text('Property plans'),
+            ),
+            onViewModeChanged: (_) {},
+            viewOptions: TextButton(
+              onPressed: () {},
+              child: const Text('View & Snap'),
+            ),
+            onUndo: () {},
+            onRedo: () {},
+            tools: const SizedBox(),
+            inspector: const SizedBox(),
+            canvas: const SizedBox(),
+            status: 'Ready',
+            statusIsError: false,
+            inspectorOpen: false,
+            showStatusBar: false,
+          ),
+        ),
+      );
+      expect(find.byKey(const ValueKey('header-top-row')), findsOneWidget);
+      expect(find.byKey(const ValueKey('header-actions-row')), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );

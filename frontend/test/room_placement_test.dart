@@ -360,8 +360,16 @@ void main() {
         await tester.pumpAndSettle();
 
         final canvas = find.byKey(const ValueKey('plan-input'));
+        final initialPainter =
+            tester
+                    .widgetList<CustomPaint>(find.byType(CustomPaint))
+                    .firstWhere((cp) => cp.painter is PlanPainter)
+                    .painter!
+                as PlanPainter;
+        final ghostPos =
+            tester.getTopLeft(canvas) + initialPainter.toScreen(Offset.zero);
         final center = tester.getCenter(canvas);
-        await tester.tapAt(center);
+        await tester.tapAt(ghostPos);
         await tester.pumpAndSettle();
 
         // HUD closes after commit and status reports placed area.
@@ -698,24 +706,27 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // On session restore, Room button sits on Row 1 next to Furniture with
-        // the live hosted draft count and quick-launch dropdown menu.
-        expect(find.text('Room (1)'), findsOneWidget);
+        // On session restore, Scan room + ready pill sit in Row 1 with the
+        // live hosted draft count.
+        expect(find.text('Scan room'), findsOneWidget);
+        expect(find.text('1 ready'), findsOneWidget);
         expect(
           find.descendant(
-            of: find.byKey(const ValueKey('header-actions-row')),
-            matching: find.byKey(const ValueKey('tool-import-room')),
+            of: find.byKey(const ValueKey('header-top-row')),
+            matching: find.byKey(const ValueKey('tool-scan-room')),
           ),
           findsOneWidget,
         );
-        await tester.tap(find.byKey(const ValueKey('tool-import-room-menu')));
+        await tester.tap(find.byKey(const ValueKey('tool-scan-room')));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('Launch Room Source'));
-        await tester.pumpAndSettle();
-        expect(client.openedSources, ['/external-source/']);
+        expect(client.openedSources, hasLength(1));
+        expect(
+          client.openedSources.single,
+          startsWith('/external-source/?launchToken='),
+        );
         client.openedSources.clear();
 
-        // Another same-origin tab publishing a draft updates the badge live.
+        // Another same-origin tab publishing a draft updates the ready pill live.
         client.drafts['d-2'] = (
           const HostedRoomDraftSummary(
             id: 'd-2',
@@ -735,14 +746,11 @@ void main() {
         );
         client.notifyChange();
         await tester.pumpAndSettle();
-        expect(find.text('Room (2)'), findsOneWidget);
-        expect(
-          find.textContaining('Room draft ready — click Room (2) to place'),
-          findsOneWidget,
-        );
+        expect(find.text('2 ready'), findsOneWidget);
+        expect(find.textContaining('2 scanned rooms ready'), findsWidgets);
 
-        // Click Room chip while signed in -> opens Hosted Room Drafts dialog.
-        await tester.tap(find.byKey(const ValueKey('tool-import-room')));
+        // Click ready pill while signed in -> opens Scanned rooms dialog.
+        await tester.tap(find.byKey(const ValueKey('tool-ready-rooms')));
         await tester.pumpAndSettle();
         expect(
           find.byKey(const ValueKey('room-drafts-dialog')),
@@ -751,10 +759,14 @@ void main() {
         expect(find.text('Hosted Kitchen'), findsOneWidget);
         expect(find.text('Hosted Hallway'), findsOneWidget);
 
-        // Open same-origin room source button works and receives validated relative path.
+        // Open same-origin room source button works and receives validated relative path with launchToken.
         await tester.tap(find.byKey(const ValueKey('room-draft-open-source')));
         await tester.pumpAndSettle();
-        expect(client.openedSources, ['/external-source/']);
+        expect(client.openedSources, hasLength(1));
+        expect(
+          client.openedSources.single,
+          startsWith('/external-source/?launchToken='),
+        );
 
         // Click Place -> closes dialog and enters room placement on the live plan.
         await tester.tap(find.byKey(const ValueKey('room-draft-place-d-1')));
@@ -773,13 +785,13 @@ void main() {
         expect(find.textContaining('Placed Hosted Kitchen'), findsOneWidget);
 
         // Reopen dialog -> draft is still retained until explicitly deleted.
-        await tester.tap(find.byKey(const ValueKey('tool-import-room')));
+        await tester.tap(find.byKey(const ValueKey('tool-ready-rooms')));
         await tester.pumpAndSettle();
         expect(find.text('Hosted Kitchen'), findsOneWidget);
         await tester.tap(find.byKey(const ValueKey('room-draft-delete-d-1')));
         await tester.pumpAndSettle();
         expect(find.text('Hosted Kitchen'), findsNothing);
-        expect(find.text('Room (1)'), findsOneWidget);
+        expect(find.text('1 ready'), findsOneWidget);
       },
     );
 
@@ -823,7 +835,7 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        expect(find.text('Room'), findsOneWidget);
+        expect(find.byKey(const ValueKey('tool-import-room')), findsOneWidget);
 
         // User signs in on another tab; clicking Room restores the session and
         // opens the Hosted Room Drafts dialog instead of the local file picker.

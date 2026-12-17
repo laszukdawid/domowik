@@ -135,7 +135,10 @@ void main() {
   }
 
   Future<void> chooseView(WidgetTester tester, String label) async {
-    await tap(tester, find.byKey(const ValueKey('view-mode-menu')));
+    final menu = find.byKey(const ValueKey('view-mode-menu'));
+    await tester.ensureVisible(menu);
+    await tester.pumpAndSettle();
+    await tap(tester, menu);
     await tap(tester, find.text(label).last);
   }
 
