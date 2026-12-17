@@ -203,11 +203,23 @@ abstract interface class HostedPlanClient {
   );
 }
 
+final _opaqueQueryParamPattern = RegExp(r'^[A-Za-z0-9_-]{1,128}$');
+
+/// Validates an opaque URL query parameter token or identifier (1-128 ASCII
+/// letters, digits, underscores, or hyphens).
+String? validatedOpaqueQueryParam(String? raw) {
+  if (raw == null || !_opaqueQueryParamPattern.hasMatch(raw)) return null;
+  return raw;
+}
+
 /// Validates that an optional hosted room-source launch path is strictly a
 /// same-origin relative path (starts with a single `/`, no scheme, host,
 /// backslash, whitespace, control character, or `..` traversal).
 String? validatedSameOriginRelativePath(String? raw) {
   if (raw == null) return null;
+  if (raw.codeUnits.any((c) => c < 0x20 || c >= 0x7f)) {
+    return null;
+  }
   final trimmed = raw.trim();
   if (trimmed.isEmpty ||
       !trimmed.startsWith('/') ||
@@ -219,6 +231,53 @@ String? validatedSameOriginRelativePath(String? raw) {
     return null;
   }
   return trimmed;
+}
+
+String? _appendValidatedSameOriginParams(
+  String? basePath,
+  Map<String, String?> params,
+) {
+  final safeBase = validatedSameOriginRelativePath(basePath);
+  if (safeBase == null) return null;
+  final extras = <String, String>{};
+  for (final entry in params.entries) {
+    final valid = validatedOpaqueQueryParam(entry.value);
+    if (valid != null) {
+      extras[entry.key] = valid;
+    }
+  }
+  if (extras.isEmpty) return safeBase;
+  final parsed = Uri.tryParse(safeBase);
+  if (parsed == null || parsed.hasScheme || parsed.hasAuthority) return null;
+  final merged = <String, List<String>>{
+    for (final entry in parsed.queryParametersAll.entries)
+      entry.key: List<String>.of(entry.value),
+  };
+  for (final entry in extras.entries) {
+    merged[entry.key] = [entry.value];
+  }
+  final updated = parsed.replace(queryParameters: merged);
+  return validatedSameOriginRelativePath(updated.toString());
+}
+
+/// Returns a same-origin relative URL (`path[?query][#fragment]`) with
+/// [paramNames] removed from [uri]'s query string, or null when none of
+/// [paramNames] were present.
+String? relativeUriWithoutQueryParams(Uri uri, Set<String> paramNames) {
+  if (paramNames.isEmpty || !uri.hasQuery) return null;
+  final all = uri.queryParametersAll;
+  if (!paramNames.any(all.containsKey)) return null;
+  final kept = <String, List<String>>{
+    for (final entry in all.entries)
+      if (!paramNames.contains(entry.key)) entry.key: entry.value,
+  };
+  final path = uri.path.isEmpty ? '/' : uri.path;
+  final fragment = uri.hasFragment ? '#${uri.fragment}' : '';
+  if (kept.isEmpty) {
+    return '$path$fragment';
+  }
+  final updated = uri.replace(queryParameters: kept);
+  return '$path?${updated.query}$fragment';
 }
 
 /// Metadata for one immutable hosted room-fragment draft.
@@ -246,16 +305,105 @@ class HostedRoomDraftSummary {
 class HostedRoomDraftSource {
   const HostedRoomDraftSource({
     required this.enabled,
+    this.kind,
     this.launchPath,
+    this.signInPath,
     this.label,
   });
 
   final bool enabled;
+  final String? kind;
   final String? launchPath;
+  final String? signInPath;
   final String? label;
+
+  bool get isPhotoCapture => enabled && kind == 'photoCapture';
 
   String? get safeLaunchPath =>
       enabled ? validatedSameOriginRelativePath(launchPath) : null;
+
+  String? get safeSignInPath =>
+      enabled ? validatedSameOriginRelativePath(signInPath) : null;
+
+  /// Returns [safeLaunchPath] with sanitized optional `launchToken` and
+  /// `property` query parameters appended, or null when unavailable or unsafe.
+  String? safeLaunchPathWithParams({String? launchToken, String? propertyId}) =>
+      _appendValidatedSameOriginParams(safeLaunchPath, {
+        'launchToken': launchToken,
+        'property': propertyId,
+      });
+
+  /// Returns [safeSignInPath] with a sanitized optional `property` query
+  /// parameter appended, or null when unavailable or unsafe.
+  String? safeSignInPathWithParams({String? propertyId}) =>
+      _appendValidatedSameOriginParams(safeSignInPath, {
+        'property': propertyId,
+      });
+}
+
+/// Server-advertised capabilities discovered before or after sign-in.
+class HostedCapabilities {
+  const HostedCapabilities({
+    this.version = 1,
+    this.roomDraftSource = const HostedRoomDraftSource(enabled: false),
+  });
+
+  final int version;
+  final HostedRoomDraftSource roomDraftSource;
+}
+
+/// Optional unauthenticated capability discovery for a Domowik server.
+abstract interface class HostedCapabilitiesClient {
+  Future<HostedCapabilities> getCapabilities();
+}
+
+/// Structured event emitted when another same-origin tab publishes a room draft.
+class RoomDraftPublishedEvent {
+  const RoomDraftPublishedEvent({
+    this.draftId,
+    this.name,
+    this.launchToken,
+    this.claimDeadlineMs,
+  });
+
+  final String? draftId;
+  final String? name;
+  final String? launchToken;
+
+  /// Optional epoch-millisecond deadline after which the publishing tab will
+  /// fall back to direct navigation, so a long-throttled tab will not also
+  /// enter placement.
+  final int? claimDeadlineMs;
+
+  /// Parses a message payload from the `domowik-room-drafts` broadcast channel.
+  /// Returns null when [data] is not a room-draft publish message.
+  static RoomDraftPublishedEvent? tryParse(Object? data) {
+    if (data is! Map) return null;
+    final rawType = data['type'];
+    if (rawType != null && rawType != 'room-draft-published') {
+      return null;
+    }
+    final draftId = _nonEmptyTrimmed(data['draftId']);
+    if (rawType == null && draftId == null) {
+      return null;
+    }
+    final rawDeadline = data['claimDeadlineMs'];
+    final claimDeadlineMs = rawDeadline is num && rawDeadline.isFinite
+        ? rawDeadline.toInt()
+        : null;
+    return RoomDraftPublishedEvent(
+      draftId: draftId,
+      name: _nonEmptyTrimmed(data['name']),
+      launchToken: _nonEmptyTrimmed(data['launchToken']),
+      claimDeadlineMs: claimDeadlineMs,
+    );
+  }
+
+  static String? _nonEmptyTrimmed(Object? value) {
+    if (value is! String) return null;
+    final trimmed = value.trim();
+    return trimmed.isEmpty ? null : trimmed;
+  }
 }
 
 class HostedRoomDraftList {
@@ -288,11 +436,55 @@ abstract interface class HostedRoomDraftClient {
   Future<bool> openSameOriginRoomSource(String relativePath);
 }
 
+/// Optional capability mixin indicating whether a hosted client can actually
+/// launch same-origin room-source pages (true in browser hosts; false in
+/// native desktop clients where `openSameOriginRoomSource` is a no-op).
+abstract interface class RoomSourceLaunchCapability {
+  bool get supportsSameOriginRoomLaunch;
+}
+
 /// Optional lifecycle hook for hosted room draft clients that can notify the
 /// editor when another same-origin tab publishes or updates a room draft.
 abstract interface class RoomDraftChangeSource {
   /// Subscribes [onChange] and returns an unsubscribe callback.
   void Function() subscribeRoomDraftChanges(void Function() onChange);
+}
+
+/// Optional lifecycle hook for hosted room draft clients that deliver
+/// structured publish events from another same-origin tab.
+abstract interface class RoomDraftEventSource {
+  /// Subscribes [onEvent] and returns an unsubscribe callback.
+  void Function() subscribeRoomDraftEvents(
+    void Function(RoomDraftPublishedEvent event) onEvent,
+  );
+}
+
+/// Two-phase handoff states sent by an originating browser editor tab when
+/// claiming and accepting a correlated room-draft broadcast.
+enum RoomDraftPlacementHandoffState { claiming, accepted, declined }
+
+/// Optional handshake hook allowing an originating browser editor tab to
+/// coordinate correlated room-draft handoff over BroadcastChannel so the
+/// companion capture tab never opens a duplicate editor or gets stuck on a
+/// failed fetch.
+abstract interface class RoomDraftPlacementAcknowledger {
+  void sendRoomDraftPlacementHandoff({
+    required String draftId,
+    required String launchToken,
+    required RoomDraftPlacementHandoffState state,
+  });
+}
+
+/// Optional browser-hosted navigation helpers for validated same-origin
+/// redirects and in-place query parameter cleanup without page reloads.
+abstract interface class SameOriginNavigationClient {
+  /// Navigates the current browser window to a validated same-origin
+  /// [relativePath]. Returns false when rejected or unsupported.
+  Future<bool> navigateSameOrigin(String relativePath);
+
+  /// Strips [paramNames] from the current browser URL via
+  /// `history.replaceState` without reloading the page.
+  void replaceBrowserQueryParamRemoval(Set<String> paramNames);
 }
 
 /// Optional lifecycle hook for hosted plan clients whose host tears down

@@ -5,8 +5,10 @@ import 'package:flutter/services.dart';
 
 /// Presentation only: callers own document state, editing and native handles.
 ///
-/// The inspector becomes a drawer below 900 logical pixels. The canvas stays
-/// mounted when the window crosses that breakpoint, preserving active input.
+/// Renders a calm two-row editor chrome (unified document/action top bar +
+/// focused drawing bar) above the workspace. The inspector becomes a drawer
+/// below 900 logical pixels. The canvas stays mounted when the window crosses
+/// that breakpoint, preserving active input.
 class EditorShell extends StatelessWidget {
   const EditorShell({
     super.key,
@@ -39,6 +41,12 @@ class EditorShell extends StatelessWidget {
     required this.canvas,
     required this.status,
     required this.statusIsError,
+    this.inspectorOpen = true,
+    this.onToggleInspector,
+    this.viewOptions,
+    this.showStatusBar = true,
+    this.canvasOverlay,
+    this.onDismissStatus,
   });
 
   final String fileName;
@@ -47,8 +55,8 @@ class EditorShell extends StatelessWidget {
   /// the user clicks the title to rename inline. Defaults to [fileName].
   final String? editableTitle;
 
-  /// When supplied, clicking the plan title under the Domowik heading opens an
-  /// inline text field and calls this callback with the committed trimmed name.
+  /// When supplied, clicking the plan title switches it into an inline text
+  /// field and calls this callback with the committed trimmed name.
   final ValueChanged<String>? onRenamePlan;
 
   /// Whether the open plan is currently stored online (vs offline / local).
@@ -99,6 +107,33 @@ class EditorShell extends StatelessWidget {
   final String status;
   final bool statusIsError;
 
+  /// Whether the desktop details inspector panel (280px) is currently shown.
+  /// Defaults to `true` for backward compatibility; when `false`, the canvas
+  /// spans 100% of the workspace width.
+  final bool inspectorOpen;
+
+  /// When supplied, renders an Inspector toggle button in the top bar on
+  /// desktop (`>= 900px`). Below 900px, the button opens the `endDrawer`.
+  final VoidCallback? onToggleInspector;
+
+  /// Optional right-aligned view/snap/zoom controls rendered on the drawing
+  /// bar (Row 2).
+  final Widget? viewOptions;
+
+  /// When `true` (default), renders the fixed two-line status bar beneath the
+  /// canvas. When `false`, hides the bottom bar and instead surfaces errors or
+  /// active non-idle messages in a calm floating pill over the canvas without
+  /// ever resizing the canvas.
+  final bool showStatusBar;
+
+  /// Optional non-blocking overlay stacked above the canvas (e.g., floating
+  /// floor switcher, start card, or zoom pill).
+  final Widget? canvasOverlay;
+
+  /// Optional dismiss callback shown as a close button on the floating status
+  /// pill when [showStatusBar] is `false`.
+  final VoidCallback? onDismissStatus;
+
   /// Vertical padding on each side of the status bar's content. Read by both
   /// [_statusBarHeight] (sizing) and the bar's own `Container` (layout) —
   /// one constant, so the two can never drift apart.
@@ -111,13 +146,6 @@ class EditorShell extends StatelessWidget {
   /// Resolves the status text's FULLY EXPLICIT style once per build: the
   /// same object is measured by [_statusBarHeight] and handed to the
   /// rendered `Text`, so the two can never disagree about line metrics.
-  ///
-  /// Non-inheriting: [DefaultTextStyle.of] is read once, merged with our
-  /// size override, and frozen (`inherit: false`). A bare `TextStyle(fontSize:
-  /// 12)` measured on its own does NOT see the font family, weight or line
-  /// height the ambient theme merges into the actually-rendered `Text` — so
-  /// measuring that instead of the resolved style could reserve a height for
-  /// different metrics than the ones on screen.
   static TextStyle _resolvedStatusStyle(BuildContext context, Color color) {
     return DefaultTextStyle.of(context).style
         .merge(const TextStyle(fontSize: 12))
@@ -126,17 +154,6 @@ class EditorShell extends StatelessWidget {
 
   /// A strut matching `style`, forced onto every line regardless of which
   /// glyphs actually appear on it.
-  ///
-  /// Without a forced strut, dart:ui derives each line's height from the
-  /// ACTUAL glyphs on it, so a status message containing a character the
-  /// primary font lacks (an emoji, a symbol, non-Latin script) can fall back
-  /// to a font with different metrics and render a taller or shorter line
-  /// than the plain-ASCII line this class would otherwise measure —
-  /// reintroducing exactly the per-message height drift issue 0048 is about,
-  /// just triggered by content instead of length. `forceStrutHeight: true`
-  /// makes every line exactly this height no matter what it contains, and
-  /// the SAME [StrutStyle] object is used for both [_statusBarHeight]'s
-  /// measurement and the rendered `Text` below.
   static StrutStyle _statusStrutStyle(TextStyle style) => StrutStyle(
     fontFamily: style.fontFamily,
     fontFamilyFallback: style.fontFamilyFallback,
@@ -149,17 +166,6 @@ class EditorShell extends StatelessWidget {
   /// current accessibility text scale, text direction and locale, plus the
   /// bar's own vertical padding — floored so the status icon itself is
   /// never squeezed shorter than its own size at a very small text scale.
-  ///
-  /// `style` and `strut` MUST be the same resolved objects passed to the
-  /// rendered `Text` (see [_resolvedStatusStyle]/[_statusStrutStyle]) —
-  /// measuring differently-resolved ones is exactly the mismatch this exists
-  /// to avoid. Measured as a genuine two-line paragraph (`maxLines: 2`, an
-  /// explicit line break), not one line's height doubled: multi-line layout
-  /// (leading distribution, line-spacing rounding) is not required to be
-  /// exactly linear in the line count, so doubling a single measured line
-  /// can undershoot a real two-line paragraph by a sub-pixel amount — and
-  /// `Text(maxLines: 2)` truncates on ANY shortfall, however small — which is
-  /// also why the strut is forced rather than left to vary by content.
   static double _statusBarHeight(
     BuildContext context,
     TextStyle style,
@@ -183,372 +189,716 @@ class EditorShell extends StatelessWidget {
   static String _sentence(String status) =>
       status.isEmpty ? status : status[0].toUpperCase() + status.substring(1);
 
-  /// A labelled header action; icon-only when the window is narrow.
+  static bool _isIdleStatus(String status) {
+    final normalized = status.trim().toLowerCase();
+    return normalized.isEmpty ||
+        normalized == 'ready' ||
+        normalized == 'ready to draw';
+  }
+
+  bool get _shouldShowFloatingStatus =>
+      status.trim().isNotEmpty && (statusIsError || !_isIdleStatus(status));
+
+  /// A quiet header action; icon-only when the window is narrow.
   static Widget _headerButton({
     Key? key,
+    required BuildContext context,
     required bool compact,
     required VoidCallback? onPressed,
     required String tooltip,
     required IconData icon,
     required String label,
-  }) => compact
-      ? IconButton(
-          key: key,
-          onPressed: onPressed,
-          tooltip: tooltip,
-          icon: Icon(icon),
-        )
-      : Tooltip(
-          message: tooltip,
-          child: TextButton.icon(
-            key: key,
-            onPressed: onPressed,
-            icon: Icon(icon, size: 20),
-            label: Text(label),
-          ),
-        );
+  }) {
+    final colors = Theme.of(context).colorScheme;
+    if (compact) {
+      return IconButton(
+        key: key,
+        onPressed: onPressed,
+        tooltip: tooltip,
+        visualDensity: VisualDensity.compact,
+        constraints: const BoxConstraints.tightFor(width: 34, height: 34),
+        padding: EdgeInsets.zero,
+        icon: Icon(icon, size: 19, color: colors.onSurfaceVariant),
+      );
+    }
+    return Tooltip(
+      message: tooltip,
+      child: TextButton.icon(
+        key: key,
+        onPressed: onPressed,
+        style: TextButton.styleFrom(
+          foregroundColor: colors.onSurfaceVariant,
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          minimumSize: const Size(0, 34),
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+          textStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+        ),
+        icon: Icon(icon, size: 17),
+        label: Text(label),
+      ),
+    );
+  }
 
   @override
-  Widget build(BuildContext context) => CallbackShortcuts(
-    bindings: {
-      const SingleActivator(
-        LogicalKeyboardKey.keyS,
-        control: true,
-        includeRepeats: false,
-      ): onSave,
-      const SingleActivator(
-        LogicalKeyboardKey.keyS,
-        meta: true,
-        includeRepeats: false,
-      ): onSave,
-    },
-    child: _buildLayout(context),
+  Widget build(BuildContext context) {
+    final primaryNew = onNewOnline ?? onNew;
+    final primaryOpen = onOpenOnline ?? onOpen;
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(
+          LogicalKeyboardKey.keyS,
+          control: true,
+          includeRepeats: false,
+        ): onSave,
+        const SingleActivator(
+          LogicalKeyboardKey.keyS,
+          meta: true,
+          includeRepeats: false,
+        ): onSave,
+        const SingleActivator(
+          LogicalKeyboardKey.keyO,
+          control: true,
+          includeRepeats: false,
+        ): primaryOpen,
+        const SingleActivator(
+          LogicalKeyboardKey.keyO,
+          meta: true,
+          includeRepeats: false,
+        ): primaryOpen,
+        const SingleActivator(
+          LogicalKeyboardKey.keyN,
+          control: true,
+          includeRepeats: false,
+        ): primaryNew,
+        const SingleActivator(
+          LogicalKeyboardKey.keyN,
+          meta: true,
+          includeRepeats: false,
+        ): primaryNew,
+      },
+      child: _buildLayout(context),
+    );
+  }
+
+  Widget _buildNewControl(BuildContext context, {required bool compact}) {
+    if (onNewOnline == null) {
+      return _headerButton(
+        key: const ValueKey('new-action'),
+        context: context,
+        compact: compact,
+        onPressed: onNew,
+        tooltip: 'New plan',
+        icon: Icons.note_add_outlined,
+        label: 'New',
+      );
+    }
+    return _HeaderSplitButton(
+      actionKey: const ValueKey('new-action'),
+      menuKey: const ValueKey('new-menu'),
+      compact: compact,
+      onPressed: onNewOnline!,
+      tooltip: newOnlineTooltip,
+      menuTooltip: 'More new plan options',
+      icon: Icons.note_add_outlined,
+      label: 'New',
+      items: {'New local plan': onNew},
+    );
+  }
+
+  Widget _buildOpenControl(BuildContext context, {required bool compact}) {
+    if (onOpenOnline == null) {
+      return _headerButton(
+        key: const ValueKey('open-action'),
+        context: context,
+        compact: compact,
+        onPressed: onOpen,
+        tooltip: 'Open plan',
+        icon: Icons.folder_open_outlined,
+        label: 'Open',
+      );
+    }
+    return _HeaderSplitButton(
+      actionKey: const ValueKey('open-action'),
+      menuKey: const ValueKey('open-menu'),
+      compact: compact,
+      onPressed: onOpenOnline!,
+      tooltip: 'Open online plan',
+      menuTooltip: 'More open options',
+      icon: Icons.folder_open_outlined,
+      label: 'Open',
+      items: {'Open local file…': onOpen},
+    );
+  }
+
+  Widget _buildViewModeMenu(BuildContext context, {required bool compact}) {
+    final colors = Theme.of(context).colorScheme;
+    return PopupMenuButton<String>(
+      key: const ValueKey('view-mode-menu'),
+      tooltip: 'Choose 2D / 3D view',
+      initialValue: viewMode,
+      position: PopupMenuPosition.under,
+      onSelected: onViewModeChanged,
+      padding: EdgeInsets.zero,
+      icon: compact
+          ? Icon(
+              Icons.view_in_ar_outlined,
+              size: 19,
+              color: colors.onSurfaceVariant,
+            )
+          : null,
+      child: compact ? null : _ViewModePill(viewMode: viewMode),
+      itemBuilder: (_) => const [
+        PopupMenuItem(value: '2d', child: Text('2D plan')),
+        PopupMenuItem(value: '3d', child: Text('3D view')),
+        PopupMenuItem(value: 'split', child: Text('2D + 3D split view')),
+      ],
+    );
+  }
+
+  Widget _buildUndoButton(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return IconButton(
+      onPressed: onUndo,
+      tooltip: 'Undo',
+      visualDensity: VisualDensity.compact,
+      constraints: const BoxConstraints.tightFor(width: 34, height: 34),
+      padding: EdgeInsets.zero,
+      icon: Icon(
+        Icons.undo,
+        size: 18,
+        color: onUndo != null
+            ? colors.onSurfaceVariant
+            : colors.onSurfaceVariant.withValues(alpha: 0.35),
+      ),
+    );
+  }
+
+  Widget _buildRedoButton(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return IconButton(
+      onPressed: onRedo,
+      tooltip: 'Redo',
+      visualDensity: VisualDensity.compact,
+      constraints: const BoxConstraints.tightFor(width: 34, height: 34),
+      padding: EdgeInsets.zero,
+      icon: Icon(
+        Icons.redo,
+        size: 18,
+        color: onRedo != null
+            ? colors.onSurfaceVariant
+            : colors.onSurfaceVariant.withValues(alpha: 0.35),
+      ),
+    );
+  }
+
+  Widget _buildBrandMark(ColorScheme colors, {required bool compact}) {
+    final boxSize = compact ? 26.0 : 30.0;
+    return Container(
+      width: boxSize,
+      height: boxSize,
+      decoration: BoxDecoration(
+        color: colors.primaryContainer.withValues(alpha: 0.65),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      alignment: Alignment.center,
+      child: Icon(
+        Icons.cottage_outlined,
+        color: colors.primary,
+        size: compact ? 16 : 18,
+      ),
+    );
+  }
+
+  Widget _buildPlanFileMenu({required bool compact}) => _PlanFileMenu(
+    compact: compact,
+    onNew: onNew,
+    onNewOnline: onNewOnline,
+    newOnlineTooltip: newOnlineTooltip,
+    onOpen: onOpen,
+    onOpenOnline: onOpenOnline,
+    onSaveAs: onSaveAs,
+    saveAsLabel: saveAsLabel,
+    onSaveAsOnline: onSaveAsOnline,
+    onExportUsdz: onExportUsdz,
   );
+
+  Widget _buildDesktopTopRow(
+    BuildContext context,
+    Color hairline,
+    double maxWidth,
+  ) {
+    final colors = Theme.of(context).colorScheme;
+    final identityMaxWidth = math.min(340.0, maxWidth * 0.28);
+    return Padding(
+      key: const ValueKey('header-top-row'),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+      child: Row(
+        children: [
+          // Left: Brand icon, inline-editable plan title, quiet online/local
+          // badge, and Plan/File menu.
+          ConstrainedBox(
+            constraints: BoxConstraints(maxWidth: identityMaxWidth),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _buildBrandMark(colors, compact: false),
+                const SizedBox(width: 10),
+                Flexible(
+                  child: _EditablePlanTitle(
+                    displayText: fileName,
+                    editableTitle: editableTitle ?? fileName,
+                    onRename: onRenamePlan,
+                    compact: false,
+                  ),
+                ),
+                const SizedBox(width: 6),
+                _PlanStorageBadge(isOnline: isOnline),
+                const SizedBox(width: 2),
+                _buildPlanFileMenu(compact: false),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          _ToolbarHairlineDivider(color: hairline),
+          const SizedBox(width: 6),
+          // Middle: Quick file/history controls on the left, contextual actions
+          // (Scan room, 2D/3D, property plans, inspector toggle) on the right.
+          // Gracefully scrolls horizontally if narrow between 900px and 1100px.
+          Expanded(
+            child: LayoutBuilder(
+              builder: (context, inner) => SingleChildScrollView(
+                key: const ValueKey('header-actions-scroll'),
+                scrollDirection: Axis.horizontal,
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(minWidth: inner.maxWidth),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          _buildNewControl(context, compact: false),
+                          const SizedBox(width: 2),
+                          _buildOpenControl(context, compact: false),
+                          const SizedBox(width: 4),
+                          _ToolbarHairlineDivider(color: hairline),
+                          const SizedBox(width: 4),
+                          _buildUndoButton(context),
+                          _buildRedoButton(context),
+                        ],
+                      ),
+                      const SizedBox(width: 12),
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (roomAction != null) ...[
+                            roomAction!,
+                            const SizedBox(width: 6),
+                          ],
+                          if (onViewModeChanged != null) ...[
+                            _buildViewModeMenu(context, compact: false),
+                            const SizedBox(width: 6),
+                          ],
+                          if (propertyPlans != null) ...[
+                            propertyPlans!,
+                            const SizedBox(width: 6),
+                          ],
+                          if (onToggleInspector != null) ...[
+                            _InspectorToggleButton(
+                              isOpen: inspectorOpen,
+                              tooltip: inspectorOpen
+                                  ? 'Hide details panel'
+                                  : 'Show details panel',
+                              onPressed: onToggleInspector!,
+                            ),
+                            const SizedBox(width: 2),
+                          ],
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 6),
+          // Far right: Primary Save split pill, Preferences, and Account.
+          _SaveSplitButton(
+            compact: false,
+            onSave: onSave,
+            saveTooltip: saveTooltip,
+            onSaveAs: onSaveAs,
+            saveAsLabel: saveAsLabel,
+            onSaveAsOnline: onSaveAsOnline,
+            onExportUsdz: onExportUsdz,
+          ),
+          if (onPreferences != null) ...[
+            const SizedBox(width: 4),
+            IconButton(
+              key: const ValueKey('preferences'),
+              onPressed: onPreferences,
+              tooltip: 'Preferences',
+              visualDensity: VisualDensity.compact,
+              constraints: const BoxConstraints.tightFor(width: 34, height: 34),
+              padding: EdgeInsets.zero,
+              icon: Icon(
+                Icons.settings_outlined,
+                size: 20,
+                color: colors.onSurfaceVariant,
+              ),
+            ),
+          ],
+          if (account != null) ...[const SizedBox(width: 4), account!],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCompactTopRow(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return Padding(
+      key: const ValueKey('header-top-row'),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      child: Row(
+        children: [
+          _buildBrandMark(colors, compact: true),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _EditablePlanTitle(
+                  displayText: fileName,
+                  editableTitle: editableTitle ?? fileName,
+                  onRename: onRenamePlan,
+                  compact: true,
+                ),
+                const SizedBox(height: 2),
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      _PlanStorageBadge(isOnline: isOnline, compact: true),
+                      const SizedBox(width: 2),
+                      _buildPlanFileMenu(compact: true),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 4),
+          if (onPreferences != null)
+            IconButton(
+              key: const ValueKey('preferences'),
+              onPressed: onPreferences,
+              tooltip: 'Preferences',
+              visualDensity: VisualDensity.compact,
+              constraints: const BoxConstraints.tightFor(width: 34, height: 34),
+              padding: EdgeInsets.zero,
+              icon: Icon(
+                Icons.settings_outlined,
+                size: 19,
+                color: colors.onSurfaceVariant,
+              ),
+            ),
+          if (account != null) ...[const SizedBox(width: 2), account!],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDrawingRow(
+    BuildContext context, {
+    required bool compact,
+    required Color hairline,
+  }) {
+    return Padding(
+      key: const ValueKey('header-actions-row'),
+      padding: EdgeInsets.symmetric(horizontal: compact ? 10 : 14, vertical: 6),
+      child: Row(
+        children: [
+          Expanded(
+            child: compact
+                ? ShaderMask(
+                    shaderCallback: (bounds) => const LinearGradient(
+                      begin: Alignment.centerLeft,
+                      end: Alignment.centerRight,
+                      colors: [Colors.white, Colors.white, Colors.transparent],
+                      stops: [0.0, 0.88, 1.0],
+                    ).createShader(bounds),
+                    blendMode: BlendMode.dstIn,
+                    child: SingleChildScrollView(
+                      key: const ValueKey('drawing-toolbar-scroll'),
+                      scrollDirection: Axis.horizontal,
+                      padding: const EdgeInsets.only(right: 14),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          tools,
+                          if (onAssets != null) ...[
+                            const SizedBox(width: 6),
+                            _ToolbarHairlineDivider(color: hairline),
+                            const SizedBox(width: 6),
+                            _headerButton(
+                              key: const ValueKey('asset-library'),
+                              context: context,
+                              compact: compact,
+                              onPressed: onAssets,
+                              tooltip: 'Furniture and model library',
+                              icon: Icons.chair_outlined,
+                              label: 'Furniture',
+                            ),
+                          ],
+                          if (roomAction != null) ...[
+                            const SizedBox(width: 4),
+                            roomAction!,
+                          ],
+                          const SizedBox(width: 4),
+                          _ToolbarHairlineDivider(color: hairline),
+                          const SizedBox(width: 2),
+                          _buildNewControl(context, compact: true),
+                          _buildOpenControl(context, compact: true),
+                          if (onViewModeChanged != null)
+                            _buildViewModeMenu(context, compact: true),
+                          if (propertyPlans != null) ...[
+                            const SizedBox(width: 4),
+                            propertyPlans!,
+                          ],
+                          if (viewOptions != null) ...[
+                            const SizedBox(width: 4),
+                            _ToolbarHairlineDivider(color: hairline),
+                            const SizedBox(width: 4),
+                            viewOptions!,
+                          ],
+                        ],
+                      ),
+                    ),
+                  )
+                : SingleChildScrollView(
+                    key: const ValueKey('drawing-toolbar-scroll'),
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        tools,
+                        if (onAssets != null) ...[
+                          const SizedBox(width: 6),
+                          _ToolbarHairlineDivider(color: hairline),
+                          const SizedBox(width: 6),
+                          _headerButton(
+                            key: const ValueKey('asset-library'),
+                            context: context,
+                            compact: compact,
+                            onPressed: onAssets,
+                            tooltip: 'Furniture and model library',
+                            icon: Icons.chair_outlined,
+                            label: 'Furniture',
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+          ),
+          if (!compact && viewOptions != null) ...[
+            const SizedBox(width: 8),
+            _ToolbarHairlineDivider(color: hairline),
+            const SizedBox(width: 8),
+            viewOptions!,
+          ],
+          if (compact) ...[
+            _ToolbarHairlineDivider(color: hairline),
+            const SizedBox(width: 4),
+            _buildUndoButton(context),
+            _buildRedoButton(context),
+            Builder(
+              builder: (context) => _InspectorToggleButton(
+                isOpen: false,
+                tooltip: 'Levels and plan details',
+                onPressed: () => Scaffold.of(context).openEndDrawer(),
+              ),
+            ),
+            const SizedBox(width: 4),
+            _SaveSplitButton(
+              compact: true,
+              onSave: onSave,
+              saveTooltip: saveTooltip,
+              onSaveAs: onSaveAs,
+              saveAsLabel: saveAsLabel,
+              onSaveAsOnline: onSaveAsOnline,
+              onExportUsdz: onExportUsdz,
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildLegacyStatusBar(BuildContext context, Color hairline) {
+    final colors = Theme.of(context).colorScheme;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Divider(height: 1, thickness: 1, color: hairline),
+        // Fixed height, reserved for two lines at the CURRENT text scale (see
+        // `_statusBarHeight`): a message changing length or error state must
+        // never resize this bar, because that resizes the canvas above it and
+        // moves geometry beneath an unchanged pointer (issue 0048).
+        Builder(
+          builder: (context) {
+            final statusColor = statusIsError
+                ? colors.onErrorContainer
+                : colors.onSurfaceVariant;
+            final statusStyle = _resolvedStatusStyle(context, statusColor);
+            final statusStrut = _statusStrutStyle(statusStyle);
+            void copyStatus() {
+              Clipboard.setData(ClipboardData(text: status));
+            }
+
+            return SizedBox(
+              key: const ValueKey('editor-status-bar'),
+              height: _statusBarHeight(context, statusStyle, statusStrut),
+              child: Container(
+                width: double.infinity,
+                color: statusIsError ? colors.errorContainer : colors.surface,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: _statusVerticalPadding,
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      statusIsError ? Icons.error_outline : Icons.info_outline,
+                      size: _statusIconSize,
+                      color: statusColor,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Tooltip(
+                        message: _sentence(status),
+                        child: Text(
+                          _sentence(status),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: statusStyle,
+                          strutStyle: statusStrut,
+                          locale: Localizations.maybeLocaleOf(context),
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'Copy status message',
+                      constraints: const BoxConstraints.tightFor(
+                        width: 32,
+                        height: 32,
+                      ),
+                      padding: EdgeInsets.zero,
+                      visualDensity: VisualDensity.compact,
+                      onPressed: copyStatus,
+                      icon: Icon(
+                        Icons.copy_outlined,
+                        size: 16,
+                        color: statusColor,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        ),
+      ],
+    );
+  }
 
   Widget _buildLayout(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
+    final hairline = colors.outlineVariant.withValues(alpha: 0.75);
     return LayoutBuilder(
       builder: (context, constraints) {
         final compact = constraints.maxWidth < 900;
         return Scaffold(
+          backgroundColor: colors.surfaceContainerLowest,
           endDrawer: compact ? Drawer(child: SafeArea(child: inspector)) : null,
           body: SafeArea(
             child: Column(
               children: [
-                // Row 1: General app/plan identity on the left (icon, Domowik,
-                // online/offline status, plan name) and high-level app/user
-                // management (Settings and Avatar / Sign in) on the top right.
-                Padding(
-                  key: const ValueKey('header-top-row'),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 16,
-                    vertical: 8,
-                  ),
-                  child: Row(
+                Material(
+                  color: colors.surface,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
                     children: [
-                      Icon(
-                        Icons.cottage_outlined,
-                        color: colors.primary,
-                        size: 28,
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Wrap(
-                              crossAxisAlignment: WrapCrossAlignment.center,
-                              spacing: 8,
-                              runSpacing: 2,
-                              children: [
-                                const Text(
-                                  'Domowik',
-                                  style: TextStyle(
-                                    fontSize: 18,
-                                    fontWeight: FontWeight.w700,
-                                  ),
-                                ),
-                                _PlanStorageBadge(isOnline: isOnline),
-                              ],
-                            ),
-                            _EditablePlanTitle(
-                              displayText: fileName,
-                              editableTitle: editableTitle ?? fileName,
-                              onRename: onRenamePlan,
-                            ),
-                          ],
-                        ),
-                      ),
-                      if (onPreferences != null)
-                        IconButton(
-                          key: const ValueKey('preferences'),
-                          onPressed: onPreferences,
-                          tooltip: 'Preferences',
-                          icon: const Icon(Icons.settings_outlined),
-                        ),
-                      if (account != null) ...[
-                        const SizedBox(width: 4),
-                        account!,
-                      ],
-                    ],
-                  ),
-                ),
-                const Divider(height: 1),
-                // Row 2: In-app actions aligned under the Domowik icon on the
-                // left (New, Open, Furniture, 2D/3D, Property plans) and the
-                // Save split button right-aligned on the right.
-                Padding(
-                  key: const ValueKey('header-actions-row'),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 16,
-                    vertical: 6,
-                  ),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: SingleChildScrollView(
-                          key: const ValueKey('header-actions-scroll'),
-                          scrollDirection: Axis.horizontal,
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              if (onNewOnline == null)
-                                _headerButton(
-                                  key: const ValueKey('new-action'),
-                                  compact: compact,
-                                  onPressed: onNew,
-                                  tooltip: 'New plan',
-                                  icon: Icons.note_add_outlined,
-                                  label: 'New',
-                                )
-                              else
-                                _HeaderSplitButton(
-                                  actionKey: const ValueKey('new-action'),
-                                  menuKey: const ValueKey('new-menu'),
-                                  compact: compact,
-                                  onPressed: onNewOnline!,
-                                  tooltip: newOnlineTooltip,
-                                  menuTooltip: 'More new plan options',
-                                  icon: Icons.note_add_outlined,
-                                  label: 'New',
-                                  items: {'New local plan': onNew},
-                                ),
-                              if (onOpenOnline == null)
-                                _headerButton(
-                                  key: const ValueKey('open-action'),
-                                  compact: compact,
-                                  onPressed: onOpen,
-                                  tooltip: 'Open plan',
-                                  icon: Icons.folder_open_outlined,
-                                  label: 'Open',
-                                )
-                              else
-                                _HeaderSplitButton(
-                                  actionKey: const ValueKey('open-action'),
-                                  menuKey: const ValueKey('open-menu'),
-                                  compact: compact,
-                                  onPressed: onOpenOnline!,
-                                  tooltip: 'Open online plan',
-                                  menuTooltip: 'More open options',
-                                  icon: Icons.folder_open_outlined,
-                                  label: 'Open',
-                                  items: {'Open local file…': onOpen},
-                                ),
-                              if (onAssets != null) ...[
-                                const SizedBox(width: 4),
-                                _headerButton(
-                                  key: const ValueKey('asset-library'),
-                                  compact: compact,
-                                  onPressed: onAssets,
-                                  tooltip: 'Furniture and model library',
-                                  icon: Icons.chair_outlined,
-                                  label: 'Furniture',
-                                ),
-                              ],
-                              if (roomAction != null) ...[
-                                const SizedBox(width: 4),
-                                roomAction!,
-                              ],
-                              if (onViewModeChanged != null)
-                                PopupMenuButton<String>(
-                                  key: const ValueKey('view-mode-menu'),
-                                  tooltip: 'Choose 2D / 3D view',
-                                  initialValue: viewMode,
-                                  onSelected: onViewModeChanged,
-                                  icon: compact
-                                      ? const Icon(Icons.view_in_ar_outlined)
-                                      : null,
-                                  child: compact
-                                      ? null
-                                      : _ViewModeLabel(viewMode: viewMode),
-                                  itemBuilder: (_) => const [
-                                    PopupMenuItem(
-                                      value: '2d',
-                                      child: Text('2D plan'),
-                                    ),
-                                    PopupMenuItem(
-                                      value: '3d',
-                                      child: Text('3D view'),
-                                    ),
-                                    PopupMenuItem(
-                                      value: 'split',
-                                      child: Text('2D + 3D split view'),
-                                    ),
-                                  ],
-                                ),
-                              if (propertyPlans != null) ...[
-                                const SizedBox(width: 4),
-                                propertyPlans!,
-                              ],
-                            ],
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      _SaveSplitButton(
-                        onSave: onSave,
-                        saveTooltip: saveTooltip,
-                        onSaveAs: onSaveAs,
-                        saveAsLabel: saveAsLabel,
-                        onSaveAsOnline: onSaveAsOnline,
-                        onExportUsdz: onExportUsdz,
-                      ),
-                    ],
-                  ),
-                ),
-                const Divider(height: 1),
-                Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 8,
-                  ),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: SingleChildScrollView(
-                          key: const ValueKey('drawing-toolbar-scroll'),
-                          scrollDirection: Axis.horizontal,
-                          child: tools,
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      IconButton(
-                        onPressed: onUndo,
-                        tooltip: 'Undo',
-                        icon: const Icon(Icons.undo),
-                      ),
-                      IconButton(
-                        onPressed: onRedo,
-                        tooltip: 'Redo',
-                        icon: const Icon(Icons.redo),
-                      ),
                       if (compact)
-                        Builder(
-                          builder: (context) => IconButton(
-                            onPressed: () =>
-                                Scaffold.of(context).openEndDrawer(),
-                            tooltip: 'Levels and plan details',
-                            icon: const Icon(Icons.layers_outlined),
-                          ),
+                        _buildCompactTopRow(context)
+                      else
+                        _buildDesktopTopRow(
+                          context,
+                          hairline,
+                          constraints.maxWidth,
                         ),
+                      Divider(height: 1, thickness: 1, color: hairline),
+                      _buildDrawingRow(
+                        context,
+                        compact: compact,
+                        hairline: hairline,
+                      ),
+                      Divider(height: 1, thickness: 1, color: hairline),
                     ],
                   ),
                 ),
-                const Divider(height: 1),
                 Expanded(
                   child: Row(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Expanded(child: ClipRect(child: canvas)),
-                      if (!compact) ...[
-                        const VerticalDivider(width: 1),
-                        SizedBox(width: 280, child: inspector),
+                      Expanded(
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            ClipRect(
+                              key: const ValueKey('editor-canvas-slot'),
+                              child: canvas,
+                            ),
+                            if (canvasOverlay != null) canvasOverlay!,
+                            if (!showStatusBar && _shouldShowFloatingStatus)
+                              Positioned(
+                                left: 16,
+                                right: 16,
+                                bottom: 16,
+                                child: Align(
+                                  alignment: Alignment.bottomLeft,
+                                  child: _FloatingStatusPill(
+                                    rawStatus: status,
+                                    displayText: _sentence(status),
+                                    isError: statusIsError,
+                                    onDismiss: onDismissStatus,
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                      if (!compact && inspectorOpen) ...[
+                        VerticalDivider(
+                          width: 1,
+                          thickness: 1,
+                          color: hairline,
+                        ),
+                        SizedBox(
+                          key: const ValueKey('editor-inspector-panel'),
+                          width: 280,
+                          child: Material(
+                            color: colors.surface,
+                            child: inspector,
+                          ),
+                        ),
                       ],
                     ],
                   ),
                 ),
-                const Divider(height: 1),
-                // Fixed height, reserved for two lines at the CURRENT text
-                // scale (see `_statusBarHeight`): a message changing length
-                // or error state must never resize this bar, because that
-                // resizes the canvas above it and moves geometry beneath an
-                // unchanged pointer (issue 0048). `statusStyle` is resolved
-                // ONCE and used for both the measurement and the rendered
-                // `Text` below, so they cannot disagree about line metrics.
-                Builder(
-                  builder: (context) {
-                    final statusColor = statusIsError
-                        ? colors.onErrorContainer
-                        : colors.onSurfaceVariant;
-                    final statusStyle = _resolvedStatusStyle(
-                      context,
-                      statusColor,
-                    );
-                    final statusStrut = _statusStrutStyle(statusStyle);
-                    void copyStatus() {
-                      Clipboard.setData(ClipboardData(text: status));
-                    }
-
-                    return SizedBox(
-                      height: _statusBarHeight(
-                        context,
-                        statusStyle,
-                        statusStrut,
-                      ),
-                      child: Container(
-                        width: double.infinity,
-                        color: statusIsError
-                            ? colors.errorContainer
-                            : colors.surface,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 16,
-                          vertical: _statusVerticalPadding,
-                        ),
-                        child: Row(
-                          children: [
-                            Icon(
-                              statusIsError
-                                  ? Icons.error_outline
-                                  : Icons.info_outline,
-                              size: _statusIconSize,
-                              color: statusColor,
-                            ),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Tooltip(
-                                message: _sentence(status),
-                                child: Text(
-                                  _sentence(status),
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: statusStyle,
-                                  strutStyle: statusStrut,
-                                  locale: Localizations.maybeLocaleOf(context),
-                                ),
-                              ),
-                            ),
-                            IconButton(
-                              tooltip: 'Copy status message',
-                              constraints: const BoxConstraints.tightFor(
-                                width: 32,
-                                height: 32,
-                              ),
-                              padding: EdgeInsets.zero,
-                              visualDensity: VisualDensity.compact,
-                              onPressed: copyStatus,
-                              icon: Icon(
-                                Icons.copy_outlined,
-                                size: 16,
-                                color: statusColor,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    );
-                  },
-                ),
+                if (showStatusBar) _buildLegacyStatusBar(context, hairline),
               ],
             ),
           ),
@@ -558,19 +908,343 @@ class EditorShell extends StatelessWidget {
   }
 }
 
+/// Subtle 1px vertical separator used to group chrome controls cleanly.
+class _ToolbarHairlineDivider extends StatelessWidget {
+  const _ToolbarHairlineDivider({required this.color});
+
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) =>
+      SizedBox(height: 20, child: VerticalDivider(width: 1, color: color));
+}
+
+/// Crisp Inspector panel toggle button, highlighted when the panel is open.
+class _InspectorToggleButton extends StatelessWidget {
+  const _InspectorToggleButton({
+    required this.isOpen,
+    required this.tooltip,
+    required this.onPressed,
+  });
+
+  final bool isOpen;
+  final String tooltip;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return Tooltip(
+      message: tooltip,
+      child: Material(
+        color: isOpen ? colors.primaryContainer : Colors.transparent,
+        borderRadius: BorderRadius.circular(8),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          key: const ValueKey('inspector-toggle'),
+          onTap: onPressed,
+          child: SizedBox(
+            width: 34,
+            height: 34,
+            child: Icon(
+              Icons.view_sidebar_outlined,
+              size: 18,
+              color: isOpen
+                  ? colors.onPrimaryContainer
+                  : colors.onSurfaceVariant,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Calm floating status pill displayed over the bottom-left of the canvas when
+/// [EditorShell.showStatusBar] is `false`. Never resizes the canvas.
+class _FloatingStatusPill extends StatelessWidget {
+  const _FloatingStatusPill({
+    required this.rawStatus,
+    required this.displayText,
+    required this.isError,
+    this.onDismiss,
+  });
+
+  final String rawStatus;
+  final String displayText;
+  final bool isError;
+  final VoidCallback? onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final foreground = isError
+        ? colors.onErrorContainer
+        : colors.onSurfaceVariant;
+    final background = isError
+        ? colors.errorContainer
+        : colors.surface.withValues(alpha: 0.96);
+    final borderColor = isError
+        ? colors.error.withValues(alpha: 0.35)
+        : colors.outlineVariant;
+
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 480),
+      child: Material(
+        key: const ValueKey('floating-status-pill'),
+        color: background,
+        elevation: 3,
+        shadowColor: Colors.black.withValues(alpha: 0.12),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: BorderSide(color: borderColor),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                isError ? Icons.error_outline : Icons.info_outline,
+                size: 16,
+                color: foreground,
+              ),
+              const SizedBox(width: 8),
+              Flexible(
+                child: Tooltip(
+                  message: displayText,
+                  child: Text(
+                    displayText,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: isError ? FontWeight.w500 : FontWeight.w400,
+                      color: foreground,
+                    ),
+                  ),
+                ),
+              ),
+              if (isError) ...[
+                const SizedBox(width: 4),
+                IconButton(
+                  tooltip: 'Copy status message',
+                  constraints: const BoxConstraints.tightFor(
+                    width: 28,
+                    height: 28,
+                  ),
+                  padding: EdgeInsets.zero,
+                  visualDensity: VisualDensity.compact,
+                  onPressed: () =>
+                      Clipboard.setData(ClipboardData(text: rawStatus)),
+                  icon: Icon(Icons.copy_outlined, size: 15, color: foreground),
+                ),
+              ],
+              if (onDismiss != null)
+                IconButton(
+                  tooltip: 'Dismiss message',
+                  constraints: const BoxConstraints.tightFor(
+                    width: 28,
+                    height: 28,
+                  ),
+                  padding: EdgeInsets.zero,
+                  visualDensity: VisualDensity.compact,
+                  onPressed: onDismiss,
+                  icon: Icon(Icons.close, size: 15, color: foreground),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Document / File menu anchored beside the plan title and storage badge.
+class _PlanFileMenu extends StatelessWidget {
+  const _PlanFileMenu({
+    required this.compact,
+    required this.onNew,
+    this.onNewOnline,
+    required this.newOnlineTooltip,
+    required this.onOpen,
+    this.onOpenOnline,
+    required this.onSaveAs,
+    required this.saveAsLabel,
+    this.onSaveAsOnline,
+    this.onExportUsdz,
+  });
+
+  final bool compact;
+  final VoidCallback onNew;
+  final VoidCallback? onNewOnline;
+  final String newOnlineTooltip;
+  final VoidCallback onOpen;
+  final VoidCallback? onOpenOnline;
+  final VoidCallback onSaveAs;
+  final String saveAsLabel;
+  final VoidCallback? onSaveAsOnline;
+  final VoidCallback? onExportUsdz;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return PopupMenuButton<String>(
+      key: const ValueKey('plan-file-menu'),
+      tooltip: 'Plan menu',
+      position: PopupMenuPosition.under,
+      padding: EdgeInsets.zero,
+      onSelected: (action) {
+        switch (action) {
+          case 'new-online':
+            onNewOnline?.call();
+          case 'new-local':
+            onNew();
+          case 'open-online':
+            onOpenOnline?.call();
+          case 'open-local':
+            onOpen();
+          case 'save-as':
+            onSaveAs();
+          case 'save-as-online':
+            onSaveAsOnline?.call();
+          case 'export-usdz':
+            onExportUsdz?.call();
+        }
+      },
+      itemBuilder: (_) => [
+        if (onNewOnline != null) ...[
+          PopupMenuItem<String>(
+            key: const ValueKey('plan-menu-new-online'),
+            value: 'new-online',
+            child: Row(
+              children: [
+                const Icon(Icons.note_add_outlined, size: 18),
+                const SizedBox(width: 8),
+                Flexible(child: Text(newOnlineTooltip)),
+              ],
+            ),
+          ),
+          const PopupMenuItem<String>(
+            key: ValueKey('plan-menu-new-local'),
+            value: 'new-local',
+            child: Row(
+              children: [
+                Icon(Icons.insert_drive_file_outlined, size: 18),
+                SizedBox(width: 8),
+                Flexible(child: Text('New local plan')),
+              ],
+            ),
+          ),
+        ] else
+          const PopupMenuItem<String>(
+            key: ValueKey('plan-menu-new'),
+            value: 'new-local',
+            child: Row(
+              children: [
+                Icon(Icons.note_add_outlined, size: 18),
+                SizedBox(width: 8),
+                Flexible(child: Text('New plan')),
+              ],
+            ),
+          ),
+        if (onOpenOnline != null) ...[
+          const PopupMenuItem<String>(
+            key: ValueKey('plan-menu-open-online'),
+            value: 'open-online',
+            child: Row(
+              children: [
+                Icon(Icons.cloud_outlined, size: 18),
+                SizedBox(width: 8),
+                Flexible(child: Text('Open online plan…')),
+              ],
+            ),
+          ),
+          const PopupMenuItem<String>(
+            key: ValueKey('plan-menu-open-local'),
+            value: 'open-local',
+            child: Row(
+              children: [
+                Icon(Icons.folder_open_outlined, size: 18),
+                SizedBox(width: 8),
+                Flexible(child: Text('Open local file…')),
+              ],
+            ),
+          ),
+        ] else
+          const PopupMenuItem<String>(
+            key: ValueKey('plan-menu-open'),
+            value: 'open-local',
+            child: Row(
+              children: [
+                Icon(Icons.folder_open_outlined, size: 18),
+                SizedBox(width: 8),
+                Flexible(child: Text('Open plan…')),
+              ],
+            ),
+          ),
+        const PopupMenuDivider(),
+        PopupMenuItem<String>(
+          key: const ValueKey('plan-menu-save-as'),
+          value: 'save-as',
+          child: Row(
+            children: [
+              const Icon(Icons.save_as_outlined, size: 18),
+              const SizedBox(width: 8),
+              Flexible(child: Text(saveAsLabel)),
+            ],
+          ),
+        ),
+        if (onSaveAsOnline != null)
+          const PopupMenuItem<String>(
+            key: ValueKey('plan-menu-save-as-online'),
+            value: 'save-as-online',
+            child: Row(
+              children: [
+                Icon(Icons.cloud_upload_outlined, size: 18),
+                SizedBox(width: 8),
+                Flexible(child: Text('Save as new online plan…')),
+              ],
+            ),
+          ),
+        if (onExportUsdz != null)
+          const PopupMenuItem<String>(
+            key: ValueKey('plan-menu-export-usdz'),
+            value: 'export-usdz',
+            child: Row(
+              children: [
+                Icon(Icons.view_in_ar_outlined, size: 18),
+                SizedBox(width: 8),
+                Flexible(
+                  child: Text(
+                    'Export 3D (.usdz)',
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+            ),
+          ),
+      ],
+      child: SizedBox(
+        width: compact ? 22 : 26,
+        height: compact ? 20 : 28,
+        child: Center(
+          child: Icon(
+            Icons.keyboard_arrow_down_rounded,
+            size: compact ? 16 : 18,
+            color: colors.onSurfaceVariant,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// The header's save control: one filled pill whose wide lead area runs
 /// [onSave] and whose fixed-width chevron area opens the save menu.
-///
-/// A press anywhere left of the divider saves — everything but the last
-/// chevron-wide strip, roughly three quarters of the pill at the default
-/// text scale, since the chevron strip does not grow with the label. A
-/// press on that strip opens the menu items below it: Save As ([onSaveAs],
-/// labelled [saveAsLabel]), Save as new online plan ([onSaveAsOnline]) and,
-/// where available, a 3D export ([onExportUsdz]). The control holds no state and is
-/// always enabled: the file-action gate covers the whole header while a
-/// file workflow runs, and a failed save or open menu changes nothing.
 class _SaveSplitButton extends StatelessWidget {
   const _SaveSplitButton({
+    required this.compact,
     required this.onSave,
     required this.saveTooltip,
     required this.onSaveAs,
@@ -579,6 +1253,7 @@ class _SaveSplitButton extends StatelessWidget {
     this.onExportUsdz,
   });
 
+  final bool compact;
   final VoidCallback onSave;
   final String saveTooltip;
   final VoidCallback onSaveAs;
@@ -590,12 +1265,9 @@ class _SaveSplitButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     return Material(
-      // The FilledButton face the header previously showed for Save.
       color: colors.primary,
       shape: const StadiumBorder(),
       clipBehavior: Clip.antiAlias,
-      // The stretch keeps both press zones the pill's full height at any
-      // text scale, one intrinsic height above the label deciding the pill.
       child: IntrinsicHeight(
         child: Row(
           mainAxisSize: MainAxisSize.min,
@@ -607,9 +1279,9 @@ class _SaveSplitButton extends StatelessWidget {
                 key: const ValueKey('save-action'),
                 onTap: onSave,
                 child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 10,
+                  padding: EdgeInsets.symmetric(
+                    horizontal: compact ? 10 : 12,
+                    vertical: compact ? 7 : 8,
                   ),
                   alignment: Alignment.center,
                   child: Row(
@@ -617,14 +1289,17 @@ class _SaveSplitButton extends StatelessWidget {
                     children: [
                       Icon(
                         Icons.save_outlined,
-                        size: 18,
+                        size: compact ? 16 : 17,
                         color: colors.onPrimary,
                       ),
-                      const SizedBox(width: 6),
+                      const SizedBox(width: 5),
                       Text(
                         'Save',
-                        style: Theme.of(context).textTheme.labelLarge
-                            ?.copyWith(color: colors.onPrimary),
+                        style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                          color: colors.onPrimary,
+                          fontSize: compact ? 12.5 : 13,
+                          fontWeight: FontWeight.w600,
+                        ),
                       ),
                     ],
                   ),
@@ -634,9 +1309,9 @@ class _SaveSplitButton extends StatelessWidget {
             VerticalDivider(
               width: 1,
               thickness: 1,
-              indent: 9,
-              endIndent: 9,
-              color: colors.onPrimary.withValues(alpha: 0.35),
+              indent: 8,
+              endIndent: 8,
+              color: colors.onPrimary.withValues(alpha: 0.3),
             ),
             PopupMenuButton<String>(
               key: const ValueKey('save-menu'),
@@ -690,11 +1365,11 @@ class _SaveSplitButton extends StatelessWidget {
                 if (action == 'export-usdz') onExportUsdz?.call();
               },
               child: SizedBox(
-                width: 28,
+                width: compact ? 24 : 26,
                 child: Center(
                   child: Icon(
                     Icons.arrow_drop_down,
-                    size: 26,
+                    size: compact ? 20 : 22,
                     color: colors.onPrimary,
                   ),
                 ),
@@ -707,25 +1382,32 @@ class _SaveSplitButton extends StatelessWidget {
   }
 }
 
-/// Status pill next to the app title showing whether the open plan is stored
-/// online or offline (local).
+/// Quiet status pill next to the plan title showing whether the open plan is
+/// stored online or offline (local).
 class _PlanStorageBadge extends StatelessWidget {
-  const _PlanStorageBadge({required this.isOnline});
+  const _PlanStorageBadge({required this.isOnline, this.compact = false});
 
   final bool isOnline;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     final background = isOnline
-        ? colors.primaryContainer
-        : colors.surfaceContainerHighest;
+        ? colors.primaryContainer.withValues(alpha: 0.75)
+        : colors.surfaceContainerHighest.withValues(alpha: 0.8);
     final foreground = isOnline
         ? colors.onPrimaryContainer
         : colors.onSurfaceVariant;
+    final dotColor = isOnline
+        ? colors.primary
+        : colors.onSurfaceVariant.withValues(alpha: 0.55);
     return Container(
       key: const ValueKey('plan-storage-badge'),
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+      padding: EdgeInsets.symmetric(
+        horizontal: compact ? 6 : 8,
+        vertical: compact ? 1.5 : 2.5,
+      ),
       decoration: BoxDecoration(
         color: background,
         borderRadius: BorderRadius.circular(999),
@@ -733,16 +1415,16 @@ class _PlanStorageBadge extends StatelessWidget {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(
-            isOnline ? Icons.cloud_done_outlined : Icons.cloud_off_outlined,
-            size: 13,
-            color: foreground,
+          Container(
+            width: 6,
+            height: 6,
+            decoration: BoxDecoration(color: dotColor, shape: BoxShape.circle),
           ),
-          const SizedBox(width: 4),
+          const SizedBox(width: 5),
           Text(
             isOnline ? 'Online' : 'Offline',
             style: TextStyle(
-              fontSize: 11,
+              fontSize: compact ? 10.5 : 11,
               fontWeight: isOnline ? FontWeight.w600 : FontWeight.w500,
               color: foreground,
             ),
@@ -753,8 +1435,8 @@ class _PlanStorageBadge extends StatelessWidget {
   }
 }
 
-/// A split header action: the main area runs [onPressed] (the default action),
-/// and the chevron opens secondary [items] in display order.
+/// A quiet split header action: the main area runs [onPressed] (the default
+/// action), and the chevron opens secondary [items] in display order.
 class _HeaderSplitButton extends StatelessWidget {
   const _HeaderSplitButton({
     required this.actionKey,
@@ -780,7 +1462,7 @@ class _HeaderSplitButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final color = Theme.of(context).colorScheme.primary;
+    final color = Theme.of(context).colorScheme.onSurfaceVariant;
     return Material(
       type: MaterialType.transparency,
       child: IntrinsicHeight(
@@ -793,23 +1475,24 @@ class _HeaderSplitButton extends StatelessWidget {
               child: InkWell(
                 key: actionKey,
                 borderRadius: const BorderRadius.horizontal(
-                  left: Radius.circular(20),
+                  left: Radius.circular(8),
                 ),
                 onTap: onPressed,
                 child: Padding(
                   padding: EdgeInsets.symmetric(
-                    horizontal: compact ? 8 : 10,
-                    vertical: 8,
+                    horizontal: compact ? 7 : 8,
+                    vertical: 6,
                   ),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Icon(icon, size: 20, color: color),
+                      Icon(icon, size: compact ? 19 : 17, color: color),
                       if (!compact) ...[
-                        const SizedBox(width: 6),
+                        const SizedBox(width: 5),
                         Text(
                           label,
                           style: TextStyle(
+                            fontSize: 13,
                             color: color,
                             fontWeight: FontWeight.w500,
                           ),
@@ -830,9 +1513,9 @@ class _HeaderSplitButton extends StatelessWidget {
                   PopupMenuItem(value: item, child: Text(item)),
               ],
               child: SizedBox(
-                width: 24,
+                width: 20,
                 child: Center(
-                  child: Icon(Icons.arrow_drop_down, size: 22, color: color),
+                  child: Icon(Icons.arrow_drop_down, size: 18, color: color),
                 ),
               ),
             ),
@@ -843,18 +1526,20 @@ class _HeaderSplitButton extends StatelessWidget {
   }
 }
 
-/// Displays the plan name below the Domowik heading; when [onRename] is
-/// supplied, clicking it switches inline into a compact text field.
+/// Displays the plan name in the unified top bar; when [onRename] is supplied,
+/// clicking it switches inline into a compact text field.
 class _EditablePlanTitle extends StatefulWidget {
   const _EditablePlanTitle({
     required this.displayText,
     required this.editableTitle,
     required this.onRename,
+    required this.compact,
   });
 
   final String displayText;
   final String editableTitle;
   final ValueChanged<String>? onRename;
+  final bool compact;
 
   @override
   State<_EditablePlanTitle> createState() => _EditablePlanTitleState();
@@ -929,7 +1614,7 @@ class _EditablePlanTitleState extends State<_EditablePlanTitle> {
     final colors = Theme.of(context).colorScheme;
     if (_editing) {
       return SizedBox(
-        width: 240,
+        width: widget.compact ? 140 : 200,
         child: Focus(
           onKeyEvent: (_, event) {
             if (event is KeyDownEvent &&
@@ -944,15 +1629,19 @@ class _EditablePlanTitleState extends State<_EditablePlanTitle> {
             controller: _controller,
             focusNode: _focusNode,
             autofocus: true,
-            style: TextStyle(fontSize: 12, color: colors.onSurface),
+            style: TextStyle(
+              fontSize: widget.compact ? 13 : 14,
+              fontWeight: FontWeight.w600,
+              color: colors.onSurface,
+            ),
             decoration: InputDecoration(
               isDense: true,
               contentPadding: const EdgeInsets.symmetric(
-                horizontal: 6,
-                vertical: 3,
+                horizontal: 8,
+                vertical: 5,
               ),
               border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(4),
+                borderRadius: BorderRadius.circular(6),
               ),
             ),
             onSubmitted: (_) => _commit(),
@@ -966,7 +1655,12 @@ class _EditablePlanTitleState extends State<_EditablePlanTitle> {
       key: const ValueKey('plan-title'),
       maxLines: 1,
       overflow: TextOverflow.ellipsis,
-      style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant),
+      style: TextStyle(
+        fontSize: widget.compact ? 13 : 14.5,
+        fontWeight: FontWeight.w600,
+        letterSpacing: -0.15,
+        color: colors.onSurface,
+      ),
     );
     if (widget.onRename == null) return text;
 
@@ -979,9 +1673,15 @@ class _EditablePlanTitleState extends State<_EditablePlanTitle> {
         child: InkWell(
           key: const ValueKey('plan-title-button'),
           onTap: _startEditing,
-          borderRadius: BorderRadius.circular(4),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 1),
+          borderRadius: BorderRadius.circular(6),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+            decoration: BoxDecoration(
+              color: _hovered
+                  ? colors.surfaceContainerHighest.withValues(alpha: 0.7)
+                  : Colors.transparent,
+              borderRadius: BorderRadius.circular(6),
+            ),
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -989,9 +1689,9 @@ class _EditablePlanTitleState extends State<_EditablePlanTitle> {
                 const SizedBox(width: 4),
                 Icon(
                   Icons.edit_outlined,
-                  size: 12,
+                  size: 13,
                   color: colors.onSurfaceVariant.withValues(
-                    alpha: _hovered ? 1.0 : 0.55,
+                    alpha: _hovered ? 0.95 : 0.45,
                   ),
                 ),
               ],
@@ -1003,28 +1703,49 @@ class _EditablePlanTitleState extends State<_EditablePlanTitle> {
   }
 }
 
-/// The view menu's face when there is room for words: the current mode.
-class _ViewModeLabel extends StatelessWidget {
-  const _ViewModeLabel({required this.viewMode});
+/// Compact pill face for the 2D / 3D view switcher on desktop.
+class _ViewModePill extends StatelessWidget {
+  const _ViewModePill({required this.viewMode});
 
   final String viewMode;
 
   @override
   Widget build(BuildContext context) {
-    final color = Theme.of(context).colorScheme.primary;
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+    final colors = Theme.of(context).colorScheme;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: colors.surfaceContainerHighest.withValues(alpha: 0.6),
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: colors.outlineVariant.withValues(alpha: 0.7)),
+      ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(Icons.view_in_ar_outlined, size: 20, color: color),
-          const SizedBox(width: 8),
-          Text(switch (viewMode) {
-            '3d' => '3D',
-            'split' => '2D + 3D',
-            _ => '2D',
-          }, style: TextStyle(color: color, fontWeight: FontWeight.w500)),
-          Icon(Icons.arrow_drop_down, color: color),
+          Icon(
+            Icons.view_in_ar_outlined,
+            size: 16,
+            color: colors.onSurfaceVariant,
+          ),
+          const SizedBox(width: 6),
+          Text(
+            switch (viewMode) {
+              '3d' => '3D',
+              'split' => '2D + 3D',
+              _ => '2D',
+            },
+            style: TextStyle(
+              fontSize: 12.5,
+              color: colors.onSurface,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(width: 2),
+          Icon(
+            Icons.keyboard_arrow_down_rounded,
+            size: 16,
+            color: colors.onSurfaceVariant,
+          ),
         ],
       ),
     );

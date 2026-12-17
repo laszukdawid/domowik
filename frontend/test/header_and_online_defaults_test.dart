@@ -111,8 +111,10 @@ class _FakeCore implements DomowikCore {
       const CoreReply(ok, text: '{"lines":[]}');
 
   @override
-  CoreReply roomPreview(int handle, String request) =>
-      const CoreReply(ok, text: '{"valid":false,"snappedTo":"none","resolvedPlacement":{"mode":"free","positionMm":[0,0],"rotationDeg":0,"anchor":"bboxCenter"},"clearRingMm":[],"error":"unimplemented"}');
+  CoreReply roomPreview(int handle, String request) => const CoreReply(
+    ok,
+    text: '{"valid":false,"snappedTo":"none","resolvedPlacement":{"mode":"free","positionMm":[0,0],"rotationDeg":0,"anchor":"bboxCenter"},"clearRingMm":[],"error":"unimplemented"}',
+  );
 
   @override
   CoreReply undo(int handle) => const CoreReply(ok, text: '{"batch_id":""}');
@@ -552,18 +554,12 @@ void main() {
       expect(account.center.dy, inInclusiveRange(topRow.top, topRow.bottom));
       expect(account.left, greaterThanOrEqualTo(prefs.right));
 
-      // Second row: New/Open/Furniture left-aligned under Domowik; Save right-aligned.
+      // Top row: New/Open sit beside the plan identity and Save is right-aligned.
       final newBtn = tester.getRect(find.byKey(const ValueKey('new-action')));
       final saveBtn = tester.getRect(find.byKey(const ValueKey('save-action')));
-      expect(
-        newBtn.center.dy,
-        inInclusiveRange(actionsRow.top, actionsRow.bottom),
-      );
-      expect(
-        saveBtn.center.dy,
-        inInclusiveRange(actionsRow.top, actionsRow.bottom),
-      );
-      expect(saveBtn.right, greaterThan(1100));
+      expect(newBtn.center.dy, inInclusiveRange(topRow.top, topRow.bottom));
+      expect(saveBtn.center.dy, inInclusiveRange(topRow.top, topRow.bottom));
+      expect(saveBtn.right, greaterThan(1000));
 
       // Default Save when logged out saves to a local file.
       await tester.tap(find.byKey(const ValueKey('save-action')));

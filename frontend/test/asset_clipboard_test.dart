@@ -105,6 +105,9 @@ class _Harness {
   }
 
   Future<void> floorAction(Finder finder) async {
+    if (find.byKey(const ValueKey('inspector-floor-tab')).evaluate().isEmpty) {
+      await tap(find.byKey(const ValueKey('inspector-toggle')));
+    }
     await tap(find.byKey(const ValueKey('inspector-floor-tab')));
     await tap(finder);
   }

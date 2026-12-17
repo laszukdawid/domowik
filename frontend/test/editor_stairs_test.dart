@@ -120,6 +120,10 @@ void main() {
       expect(core.openPlans(), 0);
       expect(core.outstandingBuffers(), 0);
     });
+    if (find.byKey(const ValueKey('inspector-floor-tab')).evaluate().isEmpty) {
+      await tester.tap(find.byKey(const ValueKey('inspector-toggle')));
+      await tester.pumpAndSettle();
+    }
     await tester.tap(find.byKey(const ValueKey('inspector-floor-tab')));
     await tester.pumpAndSettle();
     if (upper) {
@@ -730,6 +734,13 @@ void main() {
         await tester.tap(find.byTooltip('Redo'));
         await tester.pumpAndSettle();
         expect(core.document, moved);
+        if (find
+            .byKey(const ValueKey('inspector-floor-tab'))
+            .evaluate()
+            .isEmpty) {
+          await tester.tap(find.byKey(const ValueKey('inspector-toggle')));
+          await tester.pumpAndSettle();
+        }
         await tester.tap(find.byKey(const ValueKey('inspector-floor-tab')));
         await tester.pumpAndSettle();
         await tester.tap(find.text(lower ? 'Upper' : 'Level 1'));
@@ -1129,17 +1140,17 @@ void main() {
     await tester.pumpAndSettle();
     final toolbar = find.byKey(const ValueKey('drawing-toolbar-scroll'));
     final before = core.document;
-    await tester.drag(toolbar, const Offset(-1100, 0));
-    await tester.pumpAndSettle();
     final snap = find.byKey(const ValueKey('snap-angle'));
+    await tester.ensureVisible(snap);
+    await tester.pumpAndSettle();
     expect(tester.getRect(toolbar).contains(tester.getCenter(snap)), isTrue);
     await tester.tap(snap);
     await tester.pumpAndSettle();
     expect(tester.widget<IconButton>(snap).isSelected, isFalse);
     expect(core.document, before);
-    await tester.drag(toolbar, const Offset(1100, 0));
-    await tester.pumpAndSettle();
     final stairs = find.byKey(const ValueKey('add-stairs-tool'));
+    await tester.ensureVisible(stairs);
+    await tester.pumpAndSettle();
     expect(tester.getRect(toolbar).contains(tester.getCenter(stairs)), isTrue);
     await tester.tap(stairs);
     await tester.pumpAndSettle();
