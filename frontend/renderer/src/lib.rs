@@ -433,6 +433,16 @@ impl Renderer {
         stats
     }
 
+    /// Releases all resident scene meshes, instance buffers and depth targets
+    /// so switching plans or hiding 3D does not retain stale GPU allocations.
+    pub fn reset(&mut self) {
+        self.meshes.clear();
+        self.groups.clear();
+        self.depth = None;
+        self.stats.triangles = 0;
+        self.stats.draw_calls = 0;
+    }
+
     /// Replaces the scene. Meshes whose bytes are unchanged are not
     /// re-uploaded; meshes no instance references are released. Every
     /// instance's mesh must be in `meshes` or already resident.

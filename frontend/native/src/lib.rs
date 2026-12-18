@@ -821,7 +821,7 @@ static NEXT_BUFFER_TOKEN: AtomicU64 = AtomicU64::new(1);
 /// 2026-09-01).
 fn next_id(counter: &AtomicU64) -> Option<u64> {
     counter
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
         .ok()
 }
 

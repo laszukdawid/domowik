@@ -176,6 +176,13 @@ impl WebRenderer {
         Ok(crate::scene_summary(&frame))
     }
 
+    /// Releases resident scene meshes, textures and depth targets and marks the
+    /// canvas surface for reconfiguration on the next frame.
+    pub fn reset(&mut self) {
+        self.renderer.reset();
+        self.configured = false;
+    }
+
     /// Draws one frame of `width` × `height` device pixels with `camera`, a
     /// column-major GL-depth clip-from-world matrix, and presents it.
     pub fn render(&mut self, camera: &[f32], width: u32, height: u32) -> Result<(), JsError> {
@@ -192,8 +199,14 @@ impl WebRenderer {
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+            wgpu::CurrentSurfaceTexture::Lost => {
+                self.configured = false;
+                return Err(JsError::new(
+                    "surface lost: GPU device or canvas context lost",
+                ));
+            }
             other => {
-                // Lost or outdated: reconfigure for the next frame.
+                // Outdated/timeout: reconfigure for the next frame.
                 self.configured = false;
                 return Err(JsError::new(&format!("no canvas frame: {other:?}")));
             }

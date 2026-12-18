@@ -29,6 +29,10 @@ import 'host_web.dart' show hostGraphicsPolicy;
 ScenePresenter hostScenePresenter(MethodChannel channel, DomowikCore core) =>
     WebScenePresenter(core);
 
+extension type _Event(JSObject _) implements JSObject {
+  external void preventDefault();
+}
+
 extension type _Canvas(JSObject _) implements JSObject {
   external set width(int value);
   external set height(int value);
@@ -36,6 +40,8 @@ extension type _Canvas(JSObject _) implements JSObject {
   external int get height;
   external void remove();
   external _Style get style;
+  external void addEventListener(JSString type, JSFunction listener);
+  external void removeEventListener(JSString type, JSFunction listener);
 }
 
 extension type _Style(JSObject _) implements JSObject {
@@ -63,6 +69,7 @@ extension type _RendererClass(JSObject _) implements JSObject {
 extension type _Renderer(JSObject _) implements JSObject {
   external JSString setScene(JSUint8Array frame);
   external void render(JSFloat32Array camera, int width, int height);
+  external void reset();
   external JSString stats();
   external void free();
 }
@@ -79,10 +86,12 @@ Future<_RendererModule> _loadModule() => _module ??= () async {
 }();
 
 class _Session {
-  _Session(this.canvas, this.renderer);
+  _Session(this.canvas, this.renderer, this.onContextLost);
   final _Canvas canvas;
   final _Renderer renderer;
+  final JSFunction onContextLost;
   int cameraUpdates = 0;
+  bool lost = false;
 }
 
 /// The browser presenter. One instance per 3D view; sessions are canvases.
@@ -93,6 +102,19 @@ class WebScenePresenter implements ScenePresenter {
   final WebGraphicsPolicy _graphicsPolicy;
   static int _nextSession = 1;
   final Map<int, _Session> _sessions = {};
+  Future<Object?> Function(MethodCall)? _handler;
+
+  void _reportFatalLoss(int id, _Session session, String reason) {
+    if (session.lost) return;
+    session.lost = true;
+    _handler?.call(
+      MethodCall('health', {
+        'session': id,
+        'error': reason,
+        'fatal': true,
+      }),
+    );
+  }
 
   _Session _session(Object? arguments) {
     final id = (arguments as Map)['session'] as int?;
@@ -125,7 +147,14 @@ class WebScenePresenter implements ScenePresenter {
           throw PlatformException(code: 'no-webgpu', message: '$error');
         }
         final id = _nextSession++;
-        _sessions[id] = _Session(canvas, renderer);
+        late final _Session session;
+        final onContextLost = ((_Event event) {
+          event.preventDefault();
+          _reportFatalLoss(id, session, 'browser GPU context lost');
+        }).toJS;
+        canvas.addEventListener('webglcontextlost'.toJS, onContextLost);
+        session = _Session(canvas, renderer, onContextLost);
+        _sessions[id] = session;
         ui_web.platformViewRegistry.registerViewFactory(
           _viewType(id),
           (int viewId) => canvas,
@@ -134,11 +163,17 @@ class WebScenePresenter implements ScenePresenter {
       case 'destroy':
         final id = (arguments as Map)['session'] as int?;
         final session = _sessions.remove(id);
-        session?.renderer.free();
-        session?.canvas.remove();
+        if (session != null) {
+          session.canvas.removeEventListener(
+            'webglcontextlost'.toJS,
+            session.onContextLost,
+          );
+          session.renderer.free();
+          session.canvas.remove();
+        }
         return null;
       case 'reset':
-        _session(arguments);
+        _session(arguments).renderer.reset();
         return null;
       case 'loadScene':
         final args = arguments as Map;
@@ -185,7 +220,13 @@ class WebScenePresenter implements ScenePresenter {
         try {
           session.renderer.render(matrix.toJS, width, height);
         } catch (error) {
-          throw PlatformException(code: 'render', message: '$error');
+          final msg = '$error';
+          final lower = msg.toLowerCase();
+          if (lower.contains('lost') || lower.contains('device')) {
+            final id = args['session'] as int;
+            _reportFatalLoss(id, session, msg);
+          }
+          throw PlatformException(code: 'render', message: msg);
         }
         session.cameraUpdates++;
         return null;
@@ -217,7 +258,9 @@ class WebScenePresenter implements ScenePresenter {
   ]) async => (await _invoke(method, arguments) as Map?)?.cast<K, V>();
 
   @override
-  void setMethodCallHandler(Future<Object?> Function(MethodCall)? handler) {}
+  void setMethodCallHandler(Future<Object?> Function(MethodCall)? handler) {
+    _handler = handler;
+  }
 
   @override
   Widget surface(int textureId) =>

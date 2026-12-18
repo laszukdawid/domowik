@@ -210,33 +210,171 @@ pub const L23_SNAPSHOT_METADATA_BYTES: u64 = 16 * 1024 * 1024;
 /// content bounded by rows L3/L4, and folding it in would silently turn a
 /// metadata cap into a maximum document size.
 ///
-/// Returns `None` if the entry is not a JSON object, which is a shape error for
-/// its caller to report rather than something to score as zero.
+/// Streams the already-depth-checked JSON in O(1) memory without materialising
+/// a DOM, so a large or depth-128 snapshot cannot amplify heap usage or bypass
+/// L23.
 ///
-/// **Wired into the reader as of issue 0029's §7.5 work.** It was written
-/// ahead of the members it counts, and deliberately left unenforced while
-/// `Package.snapshot` was a bare `Document` with no metadata members to score.
-/// The §7.5 snapshot section now carries S2 and S4, so the accounting has
-/// something to enforce and `read_package_with_limits` enforces it.
+/// Returns `None` if the entry is not a valid JSON object or exceeds L11
+/// nesting depth.
 pub fn snapshot_metadata_bytes(entry: &[u8]) -> Option<u64> {
-    let value: serde_json::Value = serde_json::from_slice(entry).ok()?;
-    let object = value.as_object()?;
+    let checked = check_nesting_depth(entry, Limits::L11_NESTING_DEPTH).ok()?;
+    snapshot_metadata_bytes_checked(checked).ok().flatten()
+}
+
+/// Streaming O(1)-memory L23 metadata byte counter over a depth-checked JSON
+/// slice.
+///
+/// Returns `Err` when `checked` is malformed JSON, `Ok(None)` when the root
+/// value is valid JSON but not an object, and `Ok(Some(bytes))` for an object.
+fn snapshot_metadata_bytes_checked(
+    checked: DepthChecked<'_>,
+) -> Result<Option<u64>, serde_json::Error> {
+    // Validate full RFC 8259 JSON syntax in O(1) heap memory with serde_json's
+    // recursion limit stood down (depth is already bounded by `DepthChecked`).
+    let _: serde::de::IgnoredAny = parse_depth_checked(checked)?;
+
+    let bytes = checked.bytes();
+    let mut i = 0usize;
+    skip_json_ws(bytes, &mut i);
+    if bytes.get(i) != Some(&b'{') {
+        return Ok(None);
+    }
+    i += 1;
+    skip_json_ws(bytes, &mut i);
+    if bytes.get(i) == Some(&b'}') {
+        return Ok(Some(0));
+    }
+
     let mut total = 0u64;
-    for (name, member) in object {
-        // S1 under either name. §5.1 calls the projected state `entities`;
-        // this version serialises it as `document`, the named body deviation
-        // recorded on `SnapshotSection`. Both are S1, and counting either
-        // would turn a metadata cap into a maximum document size — the exact
-        // outcome this exclusion exists to prevent. The list collapses to
-        // `entities` alone when the §5.1 body lands.
-        if name == "entities" || name == "document" {
+    loop {
+        let member_start = i;
+        let Some((key_start, key_end)) = scan_json_string(bytes, &mut i) else {
+            return Ok(None);
+        };
+        let is_s1 = is_snapshot_s1_key(&bytes[key_start..key_end]);
+        skip_json_ws(bytes, &mut i);
+        if bytes.get(i) != Some(&b':') {
+            return Ok(None);
+        }
+        i += 1;
+        skip_json_ws(bytes, &mut i);
+        if !scan_json_value(bytes, &mut i) {
+            return Ok(None);
+        }
+        let member_end = i;
+        if !is_s1 {
+            total = total.saturating_add((member_end - member_start) as u64);
+        }
+        skip_json_ws(bytes, &mut i);
+        match bytes.get(i) {
+            Some(&b',') => {
+                i += 1;
+                skip_json_ws(bytes, &mut i);
+            }
+            Some(&b'}') => return Ok(Some(total)),
+            _ => return Ok(None),
+        }
+    }
+}
+
+fn skip_json_ws(bytes: &[u8], i: &mut usize) {
+    while let Some(&b) = bytes.get(*i) {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            *i += 1;
+        } else {
+            break;
+        }
+    }
+}
+
+fn scan_json_string(bytes: &[u8], i: &mut usize) -> Option<(usize, usize)> {
+    if bytes.get(*i) != Some(&b'"') {
+        return None;
+    }
+    *i += 1;
+    let content_start = *i;
+    let mut escaped = false;
+    while let Some(&b) = bytes.get(*i) {
+        *i += 1;
+        if escaped {
+            escaped = false;
             continue;
         }
-        // Key bytes, the quotes and the colon, then the member itself.
-        total = total.saturating_add(name.len() as u64 + 3);
-        total = total.saturating_add(serde_json::to_vec(member).ok()?.len() as u64);
+        match b {
+            b'\\' => escaped = true,
+            b'"' => return Some((content_start, *i - 1)),
+            _ => {}
+        }
     }
-    Some(total)
+    None
+}
+
+fn is_snapshot_s1_key(raw_key: &[u8]) -> bool {
+    // S1 under either name (`entities` or `document`). Excluding both keeps L23
+    // a metadata cap rather than a document-size cap.
+    if !raw_key.contains(&b'\\') {
+        return raw_key == b"entities" || raw_key == b"document";
+    }
+    // Even if every character of "entities" or "document" (8 chars) is
+    // \uXXXX-escaped, the raw slice is at most 48 bytes.
+    if raw_key.len() > 48 {
+        return false;
+    }
+    let Ok(raw_str) = std::str::from_utf8(raw_key) else {
+        return false;
+    };
+    let quoted = format!("\"{raw_str}\"");
+    matches!(
+        serde_json::from_str::<String>(&quoted).as_deref(),
+        Ok("entities" | "document")
+    )
+}
+
+fn scan_json_value(bytes: &[u8], i: &mut usize) -> bool {
+    match bytes.get(*i) {
+        Some(&b'"') => scan_json_string(bytes, i).is_some(),
+        Some(&b'{') | Some(&b'[') => {
+            let mut depth = 0u32;
+            let mut in_string = false;
+            let mut escaped = false;
+            while let Some(&b) = bytes.get(*i) {
+                *i += 1;
+                if in_string {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        in_string = false;
+                    }
+                    continue;
+                }
+                match b {
+                    b'"' => in_string = true,
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+        Some(_) => {
+            let start = *i;
+            while let Some(&b) = bytes.get(*i) {
+                if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b']') {
+                    break;
+                }
+                *i += 1;
+            }
+            *i > start
+        }
+        None => false,
+    }
 }
 
 /// Bytes that [`check_nesting_depth`] has cleared against row L11.
@@ -1853,15 +1991,26 @@ pub fn encode_package_with_limits(
 ) -> Result<Vec<u8>, ContainerError> {
     const DISPLAY: &str = "<memory>";
     preflight(package)?;
+    let entries = prepare_archive_entries(package, DISPLAY)?;
     let mut stored = Stored::default();
     loop {
-        let bytes = write_archive(std::io::Cursor::new(Vec::new()), package, DISPLAY, &stored)?
-            .into_inner();
+        let bytes =
+            write_prepared_archive(std::io::Cursor::new(Vec::new()), &entries, DISPLAY, &stored)?
+                .into_inner();
         let validated =
             read_package_bytes(DISPLAY, &bytes, limits).and_then(|p| p.project().map(drop));
         match validated {
             Ok(()) => return Ok(bytes),
-            Err(e) if stored.adapt(&e) => continue,
+            Err(e)
+                if matches!(
+                    e,
+                    ContainerError::ExpansionRatioExceeded { .. }
+                        | ContainerError::AggregateExpansionExceeded { .. }
+                ) && (stored.adapt_from_archive(std::io::Cursor::new(&bytes))
+                    || stored.adapt(&e)) =>
+            {
+                continue;
+            }
             Err(e) => {
                 return Err(ContainerError::CandidateInvalid {
                     path: DISPLAY.to_owned(),
@@ -1877,10 +2026,10 @@ pub fn encode_package_with_limits(
 /// DEFLATE is the default, but a very repetitive entry (an unknown manifest
 /// field of one repeated character, say) deflates beyond row L15's 1,000 : 1,
 /// and a reader must refuse it. FORMAT-SPEC §7.2 permits stored entries, so
-/// the writer stores exactly the entries the read-back check refuses on a
-/// ratio: L15 names its entry; L16 is a property of the whole package, so it
-/// stores everything. The normal path costs nothing: this only grows when a
-/// candidate was refused.
+/// the writer stores every entry whose deflated ratio exceeds L15 (or every
+/// entry when aggregate L16 would still be exceeded) in a single scan instead
+/// of retrying one entry at a time. The normal path costs nothing: this only
+/// runs when a candidate was refused.
 #[derive(Debug, Default)]
 struct Stored {
     entries: BTreeSet<String>,
@@ -1905,6 +2054,46 @@ impl Stored {
             }
             _ => false,
         }
+    }
+
+    /// Scans all entries of a rejected candidate archive in one pass and marks
+    /// every L15-violating entry (and `all` if projected L16 still fails) so a
+    /// multi-entry repetitive package settles in a single retry instead of O(N²).
+    fn adapt_from_archive<R: Read + Seek>(&mut self, reader: R) -> bool {
+        let Ok(mut archive) = zip::ZipArchive::new(reader) else {
+            return false;
+        };
+        let mut changed = false;
+        let mut total_expanded: u64 = 0;
+        let mut projected_physical: u64 = 0;
+        for i in 0..archive.len() {
+            let Ok(entry) = archive.by_index_raw(i) else {
+                continue;
+            };
+            let expanded = entry.size();
+            let physical = entry.compressed_size();
+            total_expanded = total_expanded.saturating_add(expanded);
+            let name = entry.name().to_owned();
+            if expanded > l15_bound(physical) {
+                if !self.contains(&name) {
+                    self.entries.insert(name);
+                    changed = true;
+                }
+                projected_physical = projected_physical.saturating_add(expanded);
+            } else if self.contains(&name) {
+                projected_physical = projected_physical.saturating_add(expanded);
+            } else {
+                projected_physical = projected_physical.saturating_add(physical);
+            }
+        }
+        if total_expanded > Limits::L16_AGGREGATE_FLOOR_BYTES
+            && total_expanded > projected_physical.saturating_mul(Limits::L16_AGGREGATE_RATIO)
+            && !self.all
+        {
+            self.all = true;
+            changed = true;
+        }
+        changed
     }
 }
 
@@ -1993,13 +2182,15 @@ pub fn write_package_with_limits(
 
     let dir = parent_dir(path);
     let tmp = dir.join(temporary_name(path));
+    let tmp_display = tmp.display().to_string();
+    let entries = prepare_archive_entries(package, &tmp_display)?;
 
     let mut stored = Stored::default();
     loop {
         // S1.
         {
             let file = std::fs::File::create(&tmp).map_err(io_err(&tmp))?;
-            let file = write_archive(file, package, &tmp.display().to_string(), &stored)?;
+            let file = write_prepared_archive(file, &entries, &tmp_display, &stored)?;
 
             // S3. Sync the CONTENTS before the rename, so a completed replace can
             // never point at bytes that never reached storage.
@@ -2017,9 +2208,20 @@ pub fn write_package_with_limits(
         // contents are stable.
         match validate_candidate(&tmp, limits) {
             Ok(()) => break,
-            // A ratio refusal: write the candidate again with the refused entries
-            // stored (see `Stored`).
-            Err(e) if stored.adapt(&e) => continue,
+            // A ratio refusal: scan the rejected candidate once and rewrite
+            // with all L15/L16-violating entries stored (see `Stored`).
+            Err(e)
+                if matches!(
+                    e,
+                    ContainerError::ExpansionRatioExceeded { .. }
+                        | ContainerError::AggregateExpansionExceeded { .. }
+                ) && (std::fs::File::open(&tmp)
+                    .ok()
+                    .is_some_and(|f| stored.adapt_from_archive(f))
+                    || stored.adapt(&e)) =>
+            {
+                continue;
+            }
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp);
                 return Err(ContainerError::CandidateInvalid {
@@ -2044,21 +2246,12 @@ pub fn write_package_with_limits(
     Ok(())
 }
 
-/// Writes `package` as an archive into `writer` and returns the writer.
-///
-/// §9.7 S1 for both [`write_package_with_limits`] and [`encode_package`]: one
-/// writer, so a file and an in-memory package are the same bytes. `display`
-/// labels diagnostics only.
-fn write_archive<W: Write + Seek>(
-    writer: W,
+/// Prepares the complete deterministic entry list (including the integrity
+/// manifest) once for [`write_prepared_archive`].
+fn prepare_archive_entries(
     package: &Package,
     display: &str,
-    stored: &Stored,
-) -> Result<W, ContainerError> {
-    let mut zip = zip::ZipWriter::new(writer);
-    let opts: zip::write::FileOptions<'_, ()> =
-        zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-
+) -> Result<Vec<(String, Vec<u8>)>, ContainerError> {
     // Everything EXCEPT the manifest first, because §7.4's `entries`
     // inventory lists every other entry and must be computed over the
     // exact bytes that get written. Building the manifest before them
@@ -2174,10 +2367,22 @@ fn write_archive<W: Write + Seek>(
             serde_json::to_vec_pretty(&manifest).expect("manifest is serialisable"),
         ),
     );
+    Ok(entries)
+}
 
+/// Writes pre-serialized package entries into `writer` and returns the writer.
+fn write_prepared_archive<W: Write + Seek>(
+    writer: W,
+    entries: &[(String, Vec<u8>)],
+    display: &str,
+    stored: &Stored,
+) -> Result<W, ContainerError> {
+    let mut zip = zip::ZipWriter::new(writer);
+    let opts: zip::write::FileOptions<'_, ()> =
+        zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     let stored_opts = opts.compression_method(zip::CompressionMethod::Stored);
     for (name, bytes) in entries {
-        let opts = if stored.contains(&name) {
+        let opts = if stored.contains(name) {
             stored_opts
         } else {
             opts
@@ -2187,7 +2392,7 @@ fn write_archive<W: Write + Seek>(
                 path: display.to_owned(),
                 source: e,
             })?;
-        zip.write_all(&bytes).map_err(|e| ContainerError::Io {
+        zip.write_all(bytes).map_err(|e| ContainerError::Io {
             path: display.to_owned(),
             source: e,
         })?;
@@ -2537,14 +2742,27 @@ fn read_package_from<R: Read + Seek>(
     // contents happen to deserialise into.
     verify_inventory(&mut archive, &manifest, &display, limits, manifest_sizes)?;
 
-    // Row L23's snapshot-metadata cap, over the DECOMPRESSED entry and before
-    // the section is turned into owned structures. The cap bounds what a reader
-    // must HOLD, so it has to be judged on the bytes rather than on the parsed
-    // result — measuring afterwards would mean allocating the thing the limit
-    // exists to refuse. S1 is excluded, so this caps metadata and not document
-    // size; see `snapshot_metadata_bytes`.
+    // Row L11 + Row L23's snapshot-metadata cap, over the DECOMPRESSED entry
+    // in a single read and before the section is turned into owned structures.
+    // Checking depth first gives `DepthChecked`, so `snapshot_metadata_bytes_checked`
+    // enforces L23 even at exact depth 128 in O(1) memory without building a DOM.
     let snapshot_bytes = read_entry_bytes(&mut archive, SNAPSHOT_ENTRY, &display, limits)?;
-    if let Some(found) = snapshot_metadata_bytes(&snapshot_bytes) {
+    let snapshot_checked =
+        check_nesting_depth(&snapshot_bytes, limits.max_nesting_depth).map_err(|found| {
+            ContainerError::NestingDepthExceeded {
+                path: display.clone(),
+                entry: SNAPSHOT_ENTRY.to_owned(),
+                found,
+                limit: limits.max_nesting_depth,
+            }
+        })?;
+    if let Some(found) =
+        snapshot_metadata_bytes_checked(snapshot_checked).map_err(|e| ContainerError::Json {
+            path: display.clone(),
+            entry: SNAPSHOT_ENTRY.to_owned(),
+            source: e,
+        })?
+    {
         if found > limits.max_snapshot_metadata_bytes {
             return Err(ContainerError::SnapshotMetadataExceeded {
                 path: display,
@@ -2553,10 +2771,14 @@ fn read_package_from<R: Read + Seek>(
             });
         }
     }
-    drop(snapshot_bytes);
 
     let snapshot_section: SnapshotSection =
-        read_json_entry(&mut archive, SNAPSHOT_ENTRY, &display, limits)?;
+        parse_depth_checked(snapshot_checked).map_err(|e| ContainerError::Json {
+            path: display.clone(),
+            entry: SNAPSHOT_ENTRY.to_owned(),
+            source: e,
+        })?;
+    drop(snapshot_bytes);
 
     // Optional per §7.3: a package with no assets has no descriptors, and an
     // absent derived or optional entry never fails anything.
@@ -2709,11 +2931,20 @@ fn verify_inventory<R: Read + Seek>(
     let mut total_expanded: u64 = manifest_expanded;
     let mut total_physical: u64 = manifest_physical;
     for (name, expected) in &manifest.entries {
-        let Ok(mut entry) = archive.by_name(name) else {
-            return Err(ContainerError::InventoryEntryMissing {
-                path: path.to_owned(),
-                entry: name.clone(),
-            });
+        let mut entry = match archive.by_name(name) {
+            Ok(entry) => entry,
+            Err(zip::result::ZipError::FileNotFound) => {
+                return Err(ContainerError::InventoryEntryMissing {
+                    path: path.to_owned(),
+                    entry: name.clone(),
+                });
+            }
+            Err(source) => {
+                return Err(ContainerError::Archive {
+                    path: path.to_owned(),
+                    source,
+                });
+            }
         };
         // The declared size is checked before anything is read, so a header
         // claiming 40 GB costs a comparison. The reader is then capped as
@@ -3174,17 +3405,27 @@ fn read_ops_and_blobs<R: Read + Seek>(
     Ok((batches, assets))
 }
 
+fn map_by_name_err(path: &str, entry: &str, err: zip::result::ZipError) -> ContainerError {
+    match err {
+        zip::result::ZipError::FileNotFound => ContainerError::MissingEntry {
+            path: path.to_owned(),
+            entry: entry.to_owned(),
+        },
+        other => ContainerError::Archive {
+            path: path.to_owned(),
+            source: other,
+        },
+    }
+}
+
 fn read_json_entry<T: serde::de::DeserializeOwned, R: Read + Seek>(
     archive: &mut zip::ZipArchive<R>,
     entry: &'static str,
     path: &str,
     limits: &Limits,
 ) -> Result<T, ContainerError> {
-    if archive.by_name(entry).is_err() {
-        return Err(ContainerError::MissingEntry {
-            path: path.to_owned(),
-            entry: entry.to_owned(),
-        });
+    if let Err(err) = archive.by_name(entry) {
+        return Err(map_by_name_err(path, entry, err));
     }
     read_json_named_entry(archive, entry, path, limits)
 }
@@ -3198,10 +3439,7 @@ fn read_entry_bytes<R: Read + Seek>(
 ) -> Result<Vec<u8>, ContainerError> {
     let mut file = archive
         .by_name(entry)
-        .map_err(|_| ContainerError::MissingEntry {
-            path: path.to_owned(),
-            entry: entry.to_owned(),
-        })?;
+        .map_err(|err| map_by_name_err(path, entry, err))?;
     let declared = file.size();
     if !limits.permits_entry_size(declared) {
         return Err(ContainerError::EntryTooLarge {
@@ -3238,10 +3476,7 @@ fn read_json_named_entry<T: serde::de::DeserializeOwned, R: Read + Seek>(
 ) -> Result<T, ContainerError> {
     let mut file = archive
         .by_name(entry)
-        .map_err(|_| ContainerError::MissingEntry {
-            path: path.to_owned(),
-            entry: entry.to_owned(),
-        })?;
+        .map_err(|err| map_by_name_err(path, entry, err))?;
 
     // Guard on the DECLARED size before reserving, then cap the reader itself so
     // a header that lies about its size cannot outrun the limit either. Trusting
@@ -4688,6 +4923,28 @@ mod snapshot_metadata_l23 {
         assert!(
             uncompressed > cap,
             "and the uncompressed form does not: {uncompressed} vs {cap}"
+        );
+    }
+
+    #[test]
+    fn depth_128_snapshot_metadata_still_enforces_l23() {
+        // Outer object is depth 1; nesting 127 arrays inside an unknown
+        // metadata member reaches exact L11 boundary depth 128.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(br#"{"entities":{},"deep":"#);
+        raw.extend(std::iter::repeat_n(b'[', 127));
+        raw.extend_from_slice(b"1");
+        raw.extend(std::iter::repeat_n(b']', 127));
+        raw.push(b'}');
+
+        let checked = check_nesting_depth(&raw, Limits::L11_NESTING_DEPTH)
+            .expect("depth 128 is inclusive under row L11");
+        let measured = snapshot_metadata_bytes_checked(checked)
+            .expect("valid JSON")
+            .expect("root is an object");
+        assert!(
+            measured >= 255,
+            "depth-128 metadata member must be counted rather than bypassed: {measured}"
         );
     }
 }

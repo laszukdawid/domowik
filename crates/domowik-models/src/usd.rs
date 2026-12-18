@@ -57,6 +57,9 @@ pub(crate) fn detect(bytes: &[u8]) -> Option<Kind> {
     if !bytes.starts_with(b"PK") {
         return None;
     }
+    if super::zip_declared_entry_count(bytes).is_some_and(|n| n > MAX_ENTRIES as u64) {
+        return None;
+    }
     let mut archive = zip::ZipArchive::new(io::Cursor::new(bytes)).ok()?;
     let first = archive.by_index_raw(0).ok()?;
     // Package limits are enforced by `preflight`, not by detection.
@@ -112,6 +115,9 @@ fn preflight(bytes: &[u8], kind: Kind) -> Result<(), String> {
         // Binary layers are bounded only by openusd itself; see "Known
         // limitation: binary layers" in docs/third-party/openusd.md.
         return Ok(());
+    }
+    if super::zip_declared_entry_count(bytes).is_some_and(|n| n > MAX_ENTRIES as u64) {
+        return Err(err(format!("package has more than {MAX_ENTRIES} entries")));
     }
     let mut archive = zip::ZipArchive::new(io::Cursor::new(bytes)).map_err(err)?;
     if archive.len() > MAX_ENTRIES {

@@ -179,7 +179,9 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
   }
 
   /// Calls the presenter makes on its own: `health` reports a frame failure
-  /// (`error` set) or the recovery that follows it (`error` null).
+  /// (`error` set) or the recovery that follows it (`error` null). A `fatal`
+  /// health event (such as browser WebGPU/WebGL device or context loss)
+  /// releases the dead GPU session and notifies the host via `onUnavailable`.
   Future<Object?> _fromPresenter(MethodCall call) async {
     final args = call.arguments;
     if (call.method != 'health' || args is! Map || args['session'] != session) {
@@ -187,6 +189,19 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
     }
     if (mounted) {
       final error = args['error'];
+      if (args['fatal'] == true && error is String) {
+        final details = '3D GPU surface lost: $error';
+        _releaseSurface();
+        setState(() {
+          _surfaceUnavailable = true;
+          _error = details;
+          _renderError = null;
+        });
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) widget.onUnavailable?.call(details);
+        });
+        return null;
+      }
       setState(
         () => _renderError = error is String
             ? '3D rendering failed: $error'
@@ -194,6 +209,28 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
       );
     }
     return null;
+  }
+
+  void _releaseSurface() {
+    final activeSession = session;
+    _generation++;
+    _loading = false;
+    _hasScene = false;
+    _poseOnly = false;
+    _sceneDirty = true;
+    _resetSurface = true;
+    _sceneToken = null;
+    _poseVersion = null;
+    _uploadedModels.clear();
+    _pendingCamera = null;
+    _cameraScheduled = false;
+    session = null;
+    textureId = null;
+    if (activeSession != null) {
+      _presenter
+          .invokeMethod<void>('destroy', {'session': activeSession})
+          .catchError((Object _) {});
+    }
   }
 
   @override
@@ -231,6 +268,9 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
       _ticker.stop();
       _flight.stop();
       _focus.unfocus();
+      if (old.active && session != null) {
+        _releaseSurface();
+      }
     }
   }
 
@@ -256,7 +296,7 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
         final result = (await _presenter.invokeMapMethod<String, Object?>(
           'create',
         ))!;
-        if (!mounted) {
+        if (!mounted || !widget.active) {
           await _presenter.invokeMethod<void>('destroy', {
             'session': result['session'],
           });
