@@ -127,6 +127,8 @@ class AssetLibraryDialog extends StatefulWidget {
     this.initialView = AssetLibraryView.list,
     this.onViewChanged,
     this.onDiscover,
+    this.initialSearch,
+    this.autofocusSearch = false,
   });
   final List<String> directories;
   final List<LibraryModel> embedded;
@@ -153,6 +155,12 @@ class AssetLibraryDialog extends StatefulWidget {
   /// Optional first-party metadata discovery, invoked only when this dialog is
   /// opened. It must never fetch or decode the catalog's model bytes.
   final Future<List<LibraryModel>> Function()? onDiscover;
+
+  /// Optional initial search filter (e.g. from compact-layout Furnish chords).
+  final String? initialSearch;
+
+  /// Whether to focus the search box immediately when the dialog opens.
+  final bool autofocusSearch;
 
   @override
   State<AssetLibraryDialog> createState() => _AssetLibraryDialogState();
@@ -183,6 +191,9 @@ class _AssetLibraryDialogState extends State<AssetLibraryDialog> {
   @override
   void initState() {
     super.initState();
+    if (widget.initialSearch case final q? when q.trim().isNotEmpty) {
+      _search.text = q.trim();
+    }
     _directories = List.of(widget.directories);
     _scan(widget.directories);
     if (widget.onDiscover != null) _discover();
@@ -398,6 +409,7 @@ class _AssetLibraryDialogState extends State<AssetLibraryDialog> {
                   child: TextField(
                     key: const ValueKey('asset-search'),
                     controller: _search,
+                    autofocus: widget.autofocusSearch,
                     decoration: const InputDecoration(
                       labelText: 'Search by name or path',
                     ),

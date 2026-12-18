@@ -146,7 +146,9 @@ void main() {
 
     dialogs.opening = () async => plan;
     await start(tester);
-    await tester.tap(find.byTooltip('Open plan'));
+    await tester.tap(find.byKey(const ValueKey('plan-file-menu')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('plan-menu-open')));
     await tester.pumpAndSettle();
     dialogs.exporting = '${scratch.path}/broken.usdz';
     await tester.tap(find.byKey(const ValueKey('save-menu')));
@@ -174,7 +176,9 @@ void main() {
       expect(dialogs.suggested, 'plan.domo');
       expect(File(path).existsSync(), isTrue);
       dialogs.opening = () async => path;
-      await tester.tap(find.byTooltip('Open plan'));
+      await tester.tap(find.byKey(const ValueKey('plan-file-menu')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('plan-menu-open')));
       await tester.pumpAndSettle();
       expect(find.text('service plan.domo'), findsOneWidget);
       expect(bridge.openPlans(), 1);
@@ -211,7 +215,9 @@ void main() {
 
     // Reopening binds the plan to the moved file, still saving silently.
     dialogs.opening = () async => second;
-    await tester.tap(find.byTooltip('Open plan'));
+    await tester.tap(find.byKey(const ValueKey('plan-file-menu')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('plan-menu-open')));
     await tester.pumpAndSettle();
     expect(find.text('moved.domo'), findsOneWidget);
     await tester.tap(find.text('Save'));
@@ -229,7 +235,9 @@ void main() {
     await start(tester);
     final pending = Completer<String?>();
     dialogs.opening = () => pending.future;
-    await tester.tap(find.byTooltip('Open plan'));
+    await tester.tap(find.byKey(const ValueKey('plan-file-menu')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('plan-menu-open')));
     await tester.pump();
     expect(await dialogs.close!(), isFalse);
     await tester.pumpWidget(const SizedBox.shrink());

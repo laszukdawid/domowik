@@ -433,6 +433,101 @@ class PlanLayer {
       Object.hash(levelId, ghosted, walls, derived, Object.hashAll(assets));
 }
 
+/// Presentation-only ghost footprint shown under the cursor while placing a
+/// furniture or appliance model before the user clicks to commit it.
+class AssetPlacementPreview {
+  const AssetPlacementPreview({
+    required this.centerMm,
+    this.widthMm,
+    this.depthMm,
+    required this.name,
+    this.previewKey,
+  });
+
+  final Offset centerMm;
+
+  /// Known footprint dimensions in mm (from catalog metadata), or `null` for
+  /// unmeasured local/custom models whose physical size is computed on import.
+  final double? widthMm;
+  final double? depthMm;
+  final String name;
+  final String? previewKey;
+
+  bool get hasDimensions => widthMm != null && depthMm != null;
+
+  @override
+  bool operator ==(Object other) =>
+      other is AssetPlacementPreview &&
+      other.centerMm == centerMm &&
+      other.widthMm == widthMm &&
+      other.depthMm == depthMm &&
+      other.name == name &&
+      other.previewKey == previewKey;
+
+  @override
+  int get hashCode => Object.hash(centerMm, widthMm, depthMm, name, previewKey);
+}
+
+/// Presentation-only ghost opening shown under the cursor while placing a door
+/// or window before clicking a wall.
+class OpeningPlacementPreview {
+  const OpeningPlacementPreview({
+    required this.kind,
+    required this.mechanism,
+    required this.cursorMm,
+    required this.widthMm,
+    this.startMm,
+    this.endMm,
+    this.thicknessMm = 200.0,
+    this.fits = true,
+    this.blockedReason,
+  });
+
+  /// `'door'` or `'window'`.
+  final String kind;
+  final String mechanism;
+  final Offset cursorMm;
+  final double widthMm;
+
+  /// Non-null when hovering over a host wall; endpoints along the host wall
+  /// centerline at the exact projected placement candidate.
+  final Offset? startMm;
+  final Offset? endMm;
+  final double thicknessMm;
+
+  /// Whether the default opening fits strictly inside the wall span.
+  final bool fits;
+  final String? blockedReason;
+
+  bool get onWall => startMm != null && endMm != null;
+
+  @override
+  bool operator ==(Object other) =>
+      other is OpeningPlacementPreview &&
+      other.kind == kind &&
+      other.mechanism == mechanism &&
+      other.cursorMm == cursorMm &&
+      other.widthMm == widthMm &&
+      other.startMm == startMm &&
+      other.endMm == endMm &&
+      other.thicknessMm == thicknessMm &&
+      other.fits == fits &&
+      other.blockedReason == blockedReason;
+
+  @override
+  int get hashCode => Object.hash(
+    kind,
+    mechanism,
+    cursorMm,
+    widthMm,
+    startMm,
+    endMm,
+    thicknessMm,
+    fits,
+    blockedReason,
+  );
+}
+
 class PlanPainter extends CustomPainter {
   const PlanPainter(
     this.walls,
@@ -455,6 +550,9 @@ class PlanPainter extends CustomPainter {
     this.snapGuide,
     this.assets = const [],
     this.assetPreview,
+    this.assetPlacementPreview,
+    this.openingPlacementPreview,
+    this.wallStartPreview,
     this.rotatingAssetId,
     this.groupPreview,
     this.modelPreviews = const {},
@@ -469,6 +567,9 @@ class PlanPainter extends CustomPainter {
   final Derived derived;
   final List<AssetFootprint> assets;
   final (String, Offset)? assetPreview;
+  final AssetPlacementPreview? assetPlacementPreview;
+  final OpeningPlacementPreview? openingPlacementPreview;
+  final Offset? wallStartPreview;
   final String? rotatingAssetId;
 
   /// Same logical-pixel handle position used by canvas hit testing.
@@ -1337,14 +1438,54 @@ class PlanPainter extends CustomPainter {
     // The wall being dragged out, so the drag is visible before it commits.
     final d = draft;
     if (d != null) {
+      final a = toScreen(d.$1);
+      final b = toScreen(d.$2);
       canvas.drawLine(
-        toScreen(d.$1),
-        toScreen(d.$2),
+        a,
+        b,
         Paint()
-          ..color = const Color(0x8833475B)
-          ..strokeWidth = math.max(2.0, 200.0 * scale)
+          ..color = const Color(0xAA176B52)
+          ..strokeWidth = math.max(3.0, 200.0 * scale)
           ..strokeCap = StrokeCap.butt,
       );
+      final lengthMm = (d.$2 - d.$1).distance;
+      if (lengthMm >= 50) {
+        final label = units.length(lengthMm);
+        _paintPreviewPill(canvas, (a + b) / 2 - const Offset(0, 18), label);
+      }
+    } else if (wallStartPreview case final startMm?) {
+      // Snapped start-point crosshair before the first click of a wall chain.
+      final p = toScreen(startMm);
+      final radius = math.max(6.0, 100.0 * scale);
+      canvas.drawCircle(p, radius, Paint()..color = const Color(0x22176B52));
+      canvas.drawCircle(
+        p,
+        radius,
+        Paint()
+          ..color = const Color(0xCC176B52)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.6,
+      );
+      canvas.drawLine(
+        p - const Offset(10, 0),
+        p + const Offset(10, 0),
+        Paint()
+          ..color = const Color(0xFF176B52)
+          ..strokeWidth = 1.4,
+      );
+      canvas.drawLine(
+        p - const Offset(0, 10),
+        p + const Offset(0, 10),
+        Paint()
+          ..color = const Color(0xFF176B52)
+          ..strokeWidth = 1.4,
+      );
+    }
+    if (openingPlacementPreview case final op?) {
+      _paintOpeningPlacementPreview(canvas, op);
+    }
+    if (assetPlacementPreview case final ap?) {
+      _paintAssetPlacementPreview(canvas, ap);
     }
     final guide = snapGuide;
     if (guide != null) {
@@ -1632,6 +1773,274 @@ class PlanPainter extends CustomPainter {
     }
   }
 
+  void _paintPreviewPill(
+    Canvas canvas,
+    Offset center,
+    String text, {
+    bool isError = false,
+  }) {
+    final fg = isError ? const Color(0xFF9B1C1C) : const Color(0xFF11523E);
+    final border = isError ? const Color(0x99C53030) : const Color(0x99176B52);
+    final fill = isError ? const Color(0xF5FDECEC) : const Color(0xF0FFFFFF);
+    final tp = TextPainter(
+      text: TextSpan(
+        text: text,
+        style: TextStyle(
+          fontFamily: editorFontFamily,
+          fontFamilyFallback: editorFontFallback,
+          color: fg,
+          fontSize: 11.5,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    final bg = RRect.fromRectAndRadius(
+      Rect.fromCenter(
+        center: center,
+        width: tp.width + 12,
+        height: tp.height + 6,
+      ),
+      const Radius.circular(6),
+    );
+    canvas.drawRRect(bg, Paint()..color = fill);
+    canvas.drawRRect(
+      bg,
+      Paint()
+        ..color = border
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.0,
+    );
+    tp.paint(canvas, center - Offset(tp.width / 2, tp.height / 2));
+    tp.dispose();
+  }
+
+  void _paintOpeningPlacementPreview(
+    Canvas canvas,
+    OpeningPlacementPreview op,
+  ) {
+    final scale = view.zoom;
+    final isDoor = op.kind == 'door';
+    final accent = !op.fits
+        ? const Color(0xFFC53030)
+        : isDoor
+        ? const Color(0xFFA65D12)
+        : const Color(0xFF176B52);
+    if (op.onWall) {
+      final a = toScreen(op.startMm!);
+      final b = toScreen(op.endMm!);
+      final spanPx = (b - a).distance;
+      final angle = math.atan2(b.dy - a.dy, b.dx - a.dx);
+      final mid = (a + b) / 2;
+      final thickPx = math.max(5.0, op.thicknessMm * scale);
+
+      canvas.save();
+      canvas.translate(mid.dx, mid.dy);
+      canvas.rotate(angle);
+      final half = spanPx / 2;
+      if (!op.fits) {
+        // Blocked candidate: show red span warning without clearing the wall.
+        canvas.drawRect(
+          Rect.fromLTRB(-half, -thickPx / 2 - 2, half, thickPx / 2 + 2),
+          Paint()..color = accent.withValues(alpha: 0.25),
+        );
+        canvas.drawRect(
+          Rect.fromLTRB(-half, -thickPx / 2 - 2, half, thickPx / 2 + 2),
+          Paint()
+            ..color = accent
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1.8,
+        );
+        canvas.restore();
+        _paintPreviewPill(
+          canvas,
+          mid - const Offset(0, 22),
+          op.blockedReason ?? 'Opening does not fit here',
+          isError: true,
+        );
+        return;
+      }
+      // Clear wall fill under the ghost opening.
+      canvas.drawRect(
+        Rect.fromLTRB(-half, -thickPx / 2 - 1, half, thickPx / 2 + 1),
+        Paint()..color = const Color(0xEEFAF8F4),
+      );
+      if (isDoor) {
+        if (op.mechanism == 'doorSliding') {
+          canvas.drawLine(
+            Offset(-half, -thickPx * 0.2),
+            Offset(half * 0.15, -thickPx * 0.2),
+            Paint()
+              ..color = accent
+              ..strokeWidth = 2.6
+              ..strokeCap = StrokeCap.round,
+          );
+          canvas.drawLine(
+            Offset(-half * 0.15, thickPx * 0.2),
+            Offset(half, thickPx * 0.2),
+            Paint()
+              ..color = accent
+              ..strokeWidth = 2.6
+              ..strokeCap = StrokeCap.round,
+          );
+        } else {
+          // Hinged leaf + 90-degree swing arc.
+          canvas.drawLine(
+            Offset(-half, 0),
+            Offset(-half, spanPx),
+            Paint()
+              ..color = accent
+              ..strokeWidth = 2.6
+              ..strokeCap = StrokeCap.round,
+          );
+          canvas.drawArc(
+            Rect.fromCircle(center: Offset(-half, 0), radius: spanPx),
+            0,
+            math.pi / 2,
+            false,
+            Paint()
+              ..color = accent.withValues(alpha: 0.55)
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = 1.5,
+          );
+        }
+      } else {
+        // Window double glazing bar.
+        canvas.drawRect(
+          Rect.fromLTRB(-half, -thickPx * 0.35, half, thickPx * 0.35),
+          Paint()..color = accent.withValues(alpha: 0.22),
+        );
+        canvas.drawRect(
+          Rect.fromLTRB(-half, -thickPx * 0.35, half, thickPx * 0.35),
+          Paint()
+            ..color = accent
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 2.0,
+        );
+        canvas.drawLine(
+          Offset(-half, 0),
+          Offset(half, 0),
+          Paint()
+            ..color = accent
+            ..strokeWidth = 1.2,
+        );
+      }
+      canvas.restore();
+      _paintPreviewPill(
+        canvas,
+        mid - const Offset(0, 22),
+        '${isDoor ? 'Door' : 'Window'} · ${units.length(op.widthMm)}',
+      );
+    } else {
+      // Off-wall hint ghost so the user always sees what opening tool is armed.
+      final p = toScreen(op.cursorMm);
+      final half = math.max(16.0, op.widthMm * scale * 0.5);
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromCenter(center: p, width: half * 2, height: 10),
+          const Radius.circular(3),
+        ),
+        Paint()..color = accent.withValues(alpha: 0.16),
+      );
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromCenter(center: p, width: half * 2, height: 10),
+          const Radius.circular(3),
+        ),
+        Paint()
+          ..color = accent.withValues(alpha: 0.7)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.4,
+      );
+      _paintPreviewPill(
+        canvas,
+        p - const Offset(0, 20),
+        'Move onto a wall to place ${op.kind}',
+      );
+    }
+  }
+
+  void _paintAssetPlacementPreview(Canvas canvas, AssetPlacementPreview ap) {
+    final scale = view.zoom;
+    final center = toScreen(ap.centerMm);
+    if (!ap.hasDimensions) {
+      // Unmeasured custom/local model: show a clean placement reticle without
+      // fabricating misleading footprint dimensions.
+      canvas.drawCircle(center, 10, Paint()..color = const Color(0x2B176B52));
+      canvas.drawCircle(
+        center,
+        10,
+        Paint()
+          ..color = const Color(0xFF176B52)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.8,
+      );
+      canvas.drawLine(
+        center - const Offset(14, 0),
+        center + const Offset(14, 0),
+        Paint()
+          ..color = const Color(0xFF176B52)
+          ..strokeWidth = 1.4,
+      );
+      canvas.drawLine(
+        center - const Offset(0, 14),
+        center + const Offset(0, 14),
+        Paint()
+          ..color = const Color(0xFF176B52)
+          ..strokeWidth = 1.4,
+      );
+      _paintPreviewPill(canvas, center - const Offset(0, 24), ap.name);
+      return;
+    }
+
+    final wPx = math.max(18.0, ap.widthMm! * scale);
+    final dPx = math.max(14.0, ap.depthMm! * scale);
+    final rect = Rect.fromCenter(center: center, width: wPx, height: dPx);
+    final rrect = RRect.fromRectAndRadius(
+      rect,
+      Radius.circular(math.min(6.0, math.min(wPx, dPx) * 0.18)),
+    );
+
+    canvas.drawRRect(rrect, Paint()..color = const Color(0x2B176B52));
+
+    final previewImg = ap.previewKey == null
+        ? null
+        : modelPreviews[ap.previewKey!];
+    if (previewImg != null) {
+      canvas.save();
+      canvas.clipRRect(rrect);
+      paintImage(
+        canvas: canvas,
+        rect: rect,
+        image: previewImg,
+        fit: BoxFit.contain,
+        opacity: 0.8,
+      );
+      canvas.restore();
+    }
+
+    canvas.drawRRect(
+      rrect,
+      Paint()
+        ..color = const Color(0xFF176B52)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.8,
+    );
+    // Front orientation indicator bar.
+    final barW = math.min(20.0, wPx * 0.4);
+    canvas.drawRect(
+      Rect.fromLTWH(center.dx - barW / 2, rect.top, barW, 3),
+      Paint()..color = const Color(0xFF176B52),
+    );
+
+    final dims = '${units.length(ap.widthMm!)} × ${units.length(ap.depthMm!)}';
+    _paintPreviewPill(
+      canvas,
+      Offset(center.dx, rect.top - 16),
+      '${ap.name} · $dims',
+    );
+  }
+
   @override
   bool shouldRepaint(PlanPainter old) =>
       old.constructionPreview != constructionPreview ||
@@ -1641,6 +2050,10 @@ class PlanPainter extends CustomPainter {
       old.units != units ||
       old.assets != assets ||
       old.assetPreview != assetPreview ||
+      old.assetPlacementPreview != assetPlacementPreview ||
+      old.openingPlacementPreview != openingPlacementPreview ||
+      old.wallStartPreview != wallStartPreview ||
+      old.openingPreview != openingPreview ||
       old.rotatingAssetId != rotatingAssetId ||
       old.groupPreview != groupPreview ||
       old.modelPreviews != modelPreviews ||

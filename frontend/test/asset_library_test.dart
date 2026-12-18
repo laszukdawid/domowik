@@ -18,81 +18,73 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  test(
-    'directory import lazily finds nested model files and cancellation is inert',
-    () async {
-      if (!modelDirectoryImportAvailable) return;
-      final root = await Directory.systemTemp.createTemp(
-        'domowik-import-models-',
-      );
-      addTearDown(() => root.delete(recursive: true));
-      final nested = await Directory(
-        '${root.path}/room/chairs',
-      ).create(recursive: true);
-      await File('${root.path}/chair.GLB').writeAsBytes([1, 2, 3]);
-      await File('${nested.path}/table with spaces.zip').writeAsBytes([4, 5]);
-      await File('${nested.path}/notes.txt').writeAsString('not a model');
+  test('directory import lazily finds nested model files and cancellation is inert', () async {
+    if (!modelDirectoryImportAvailable) return;
+    final root = await Directory.systemTemp.createTemp(
+      'domowik-import-models-',
+    );
+    addTearDown(() => root.delete(recursive: true));
+    final nested = await Directory('${root.path}/room/chairs')
+        .create(recursive: true);
+    await File('${root.path}/chair.GLB').writeAsBytes([1, 2, 3]);
+    await File('${nested.path}/table with spaces.zip').writeAsBytes([4, 5]);
+    await File('${nested.path}/notes.txt').writeAsString('not a model');
 
-      const channel = MethodChannel('invalid.domowik-spike/files');
-      String? selected;
-      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-          .setMockMethodCallHandler(channel, (call) async {
-            expect(call.method, 'pickAssetDirectory');
-            return selected;
-          });
-      addTearDown(
-        () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-            .setMockMethodCallHandler(channel, null),
-      );
+    const channel = MethodChannel('invalid.domowik-spike/files');
+    String? selected;
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+          expect(call.method, 'pickAssetDirectory');
+          return selected;
+        });
+    addTearDown(
+      () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null),
+    );
 
-      expect(await pickModelDirectory(), isNull, reason: 'cancel is unchanged');
-      selected = root.path;
-      final selection = (await pickModelDirectory())!;
-      final imported = <String, List<int>>{};
-      final sources = <String, String?>{};
-      await for (final file in selection.files) {
-        imported[file.name] = (await file.readBytes()).toList();
-        sources[file.name] = file.sourcePath;
-      }
-      expect(imported, {
-        'chair.GLB': [1, 2, 3],
-        'table with spaces.zip': [4, 5],
-      });
-      expect(sources, {
-        'chair.GLB': File('${root.path}/chair.GLB').absolute.path,
-        'table with spaces.zip': File(
-          '${nested.path}/table with spaces.zip',
-        ).absolute.path,
-      });
-      expect(selection.diagnostics, isEmpty);
-    },
-  );
+    expect(await pickModelDirectory(), isNull, reason: 'cancel is unchanged');
+    selected = root.path;
+    final selection = (await pickModelDirectory())!;
+    final imported = <String, List<int>>{};
+    final sources = <String, String?>{};
+    await for (final file in selection.files) {
+      imported[file.name] = (await file.readBytes()).toList();
+      sources[file.name] = file.sourcePath;
+    }
+    expect(imported, {
+      'chair.GLB': [1, 2, 3],
+      'table with spaces.zip': [4, 5],
+    });
+    expect(sources, {
+      'chair.GLB': File('${root.path}/chair.GLB').absolute.path,
+      'table with spaces.zip': File('${nested.path}/table with spaces.zip')
+          .absolute
+          .path,
+    });
+    expect(selection.diagnostics, isEmpty);
+  });
 
-  test(
-    'recursive model discovery handles spaces, mixed case, missing paths and symlinks',
-    () async {
-      final root = await Directory.systemTemp.createTemp('domowik-model-scan-');
-      addTearDown(() => root.delete(recursive: true));
-      final nested = await Directory('${root.path}/furniture').create();
-      await File('${root.path}/chair.GLB').writeAsString('original model');
-      await File(
-        '${nested.path}/table with spaces.zip',
-      ).writeAsString('original bundle');
-      await File('${nested.path}/sofa.obj').writeAsString('original mesh');
-      await File('${nested.path}/notes.txt').writeAsString('not a model');
-      await Link('${nested.path}/loop').create(root.path);
-      final result = await scanAssetDirectories([
-        root.path,
-        '${root.path}/missing',
-      ]);
-      expect(
-        result.models.map((m) => m.name),
-        containsAll(['chair', 'table with spaces', 'sofa']),
-      );
-      expect(result.models, hasLength(3));
-      expect(result.diagnostics.single, contains('missing'));
-    },
-  );
+  test('recursive model discovery handles spaces, mixed case, missing paths and symlinks', () async {
+    final root = await Directory.systemTemp.createTemp('domowik-model-scan-');
+    addTearDown(() => root.delete(recursive: true));
+    final nested = await Directory('${root.path}/furniture').create();
+    await File('${root.path}/chair.GLB').writeAsString('original model');
+    await File('${nested.path}/table with spaces.zip')
+        .writeAsString('original bundle');
+    await File('${nested.path}/sofa.obj').writeAsString('original mesh');
+    await File('${nested.path}/notes.txt').writeAsString('not a model');
+    await Link('${nested.path}/loop').create(root.path);
+    final result = await scanAssetDirectories([
+      root.path,
+      '${root.path}/missing',
+    ]);
+    expect(
+      result.models.map((m) => m.name),
+      containsAll(['chair', 'table with spaces', 'sofa']),
+    );
+    expect(result.models, hasLength(3));
+    expect(result.diagnostics.single, contains('missing'));
+  });
 
   testWidgets(
     'directory library places, edits, moves, saves and reopens a model without its source',
@@ -701,7 +693,8 @@ void main() {
       await tap(find.text('Save'));
       expect(output.existsSync(), isTrue);
       root.deleteSync(recursive: true);
-      await tap(find.byTooltip('Open plan'));
+      await tap(find.byKey(const ValueKey('plan-file-menu')));
+      await tap(find.byKey(const ValueKey('plan-menu-open')));
       expect(scene().assets, hasLength(1));
       expect(scene().assets.single.rotationDeg, 90);
       expect(scene().assets.single.rotationXDeg, 100);
@@ -1183,8 +1176,7 @@ void main() {
     final asset = AssetFootprint.fromJson({
       'id': 'a',
       'levelId': 'l',
-      'digest':
-          'sha256:72a08d5b1e5ac4d3a91b8a5c45ee1f9f72a08d5b1e5ac4d3a91b8a5c45ee1f9f',
+      'digest': 'sha256:72a08d5b1e5ac4d3a91b8a5c45ee1f9f72a08d5b1e5ac4d3a91b8a5c45ee1f9f',
       'name': 'Chair',
       'positionMm': [10494.436709540969, 2093.5],
       'dimensionsMm': [800, 600],

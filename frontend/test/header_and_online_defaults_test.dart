@@ -514,21 +514,22 @@ void main() {
   }
 
   testWidgets(
-    'signed-out user sees two-row header with Offline badge, top-right settings+login, and local Save/New defaults',
+    'signed-out user sees single top bar + studio rail with Offline badge, top-right settings+login, and local Save/New defaults',
     (tester) async {
       final core = _FakeCore();
       final client = _WebPropertyAccountClient(restoredSession: null);
       final dialogs = _FakeFileDialogs();
       await pumpEditor(tester, core: core, client: client, dialogs: dialogs);
 
-      // Row 1 vs Row 2 placement.
+      // Single desktop top bar above the left studio rail and canvas.
       final topRow = tester.getRect(
         find.byKey(const ValueKey('header-top-row')),
       );
-      final actionsRow = tester.getRect(
-        find.byKey(const ValueKey('header-actions-row')),
+      final rail = tester.getRect(
+        find.byKey(const ValueKey('studio-tool-rail')),
       );
-      expect(topRow.bottom, lessThanOrEqualTo(actionsRow.top + 1));
+      expect(find.byKey(const ValueKey('header-actions-row')), findsNothing);
+      expect(topRow.bottom, lessThanOrEqualTo(rail.top + 1));
 
       // Top-left identity: Offline badge + Untitled plan.
       expect(
@@ -554,10 +555,13 @@ void main() {
       expect(account.center.dy, inInclusiveRange(topRow.top, topRow.bottom));
       expect(account.left, greaterThanOrEqualTo(prefs.right));
 
-      // Top row: New/Open sit beside the plan identity and Save is right-aligned.
-      final newBtn = tester.getRect(find.byKey(const ValueKey('new-action')));
+      // Top row: Plan/File menu sits beside the plan identity (no duplicate
+      // inline New/Open buttons) and Save is right-aligned.
+      final planMenu = tester.getRect(
+        find.byKey(const ValueKey('plan-file-menu')),
+      );
       final saveBtn = tester.getRect(find.byKey(const ValueKey('save-action')));
-      expect(newBtn.center.dy, inInclusiveRange(topRow.top, topRow.bottom));
+      expect(planMenu.center.dy, inInclusiveRange(topRow.top, topRow.bottom));
       expect(saveBtn.center.dy, inInclusiveRange(topRow.top, topRow.bottom));
       expect(saveBtn.right, greaterThan(1000));
 
@@ -576,8 +580,10 @@ void main() {
         findsOneWidget,
       );
 
-      // Default New when logged out creates a new local plan.
-      await tester.tap(find.byKey(const ValueKey('new-action')));
+      // Default New when logged out creates a new local plan via plan menu.
+      await tester.tap(find.byKey(const ValueKey('plan-file-menu')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('plan-menu-new')));
       await tester.pumpAndSettle();
       expect(client.calls, isEmpty);
       expect(
@@ -612,10 +618,10 @@ void main() {
       expect(dialogs.saveCalls, 1);
       expect(client.calls, isEmpty);
 
-      // Reset to a fresh local untitled plan (unbound) via New dropdown.
-      await tester.tap(find.byKey(const ValueKey('new-menu')));
+      // Reset to a fresh local untitled plan (unbound) via plan menu.
+      await tester.tap(find.byKey(const ValueKey('plan-file-menu')));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('New local plan'));
+      await tester.tap(find.byKey(const ValueKey('plan-menu-new-local')));
       await tester.pumpAndSettle();
 
       // Default Save on an unbound plan while signed in saves to online storage.
@@ -671,7 +677,9 @@ void main() {
       final dialogs = _FakeFileDialogs();
       await pumpEditor(tester, core: core, client: client, dialogs: dialogs);
 
-      await tester.tap(find.byKey(const ValueKey('new-action')));
+      await tester.tap(find.byKey(const ValueKey('plan-file-menu')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('plan-menu-new-online')));
       await tester.pumpAndSettle();
       expect(find.text('New property plan'), findsOneWidget);
       await tester.enterText(
@@ -720,7 +728,9 @@ void main() {
       final dialogs = _FakeFileDialogs();
       await pumpEditor(tester, core: core, client: client, dialogs: dialogs);
 
-      await tester.tap(find.byKey(const ValueKey('new-action')));
+      await tester.tap(find.byKey(const ValueKey('plan-file-menu')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('plan-menu-new-online')));
       await tester.pumpAndSettle();
       await tester.enterText(
         find.byKey(const ValueKey('online-plan-title')),
@@ -754,18 +764,20 @@ void main() {
         ..nextOpen = PlanBytes('disk.domo', Uint8List.fromList([1, 2, 3]));
       await pumpEditor(tester, core: core, client: client, dialogs: dialogs);
 
-      // Primary Open action opens online plans dialog directly.
-      await tester.tap(find.byKey(const ValueKey('open-action')));
+      // Primary Open action opens online plans dialog from the plan menu.
+      await tester.tap(find.byKey(const ValueKey('plan-file-menu')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('plan-menu-open-online')));
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('online-plans-dialog')), findsOneWidget);
       expect(find.text('Existing Home'), findsOneWidget);
       await tester.tap(find.text('Close'));
       await tester.pumpAndSettle();
 
-      // Secondary Open menu opens a local file.
-      await tester.tap(find.byKey(const ValueKey('open-menu')));
+      // Local open option in the same plan menu opens a local file.
+      await tester.tap(find.byKey(const ValueKey('plan-file-menu')));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Open local file…'));
+      await tester.tap(find.byKey(const ValueKey('plan-menu-open-local')));
       await tester.pumpAndSettle();
       expect(dialogs.openCalls, 1);
       expect(
@@ -814,9 +826,9 @@ void main() {
 
       // Reset to fresh offline plan, rename inline, then click Save -> saves
       // directly online under that name without prompting a second time.
-      await tester.tap(find.byKey(const ValueKey('new-menu')));
+      await tester.tap(find.byKey(const ValueKey('plan-file-menu')));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('New local plan'));
+      await tester.tap(find.byKey(const ValueKey('plan-menu-new-local')));
       await tester.pumpAndSettle();
 
       await tester.tap(find.byKey(const ValueKey('plan-title')));

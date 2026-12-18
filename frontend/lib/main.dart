@@ -43,6 +43,8 @@ import 'planner_theme.dart';
 import 'editor_shell.dart';
 import 'editor_start_card.dart';
 import 'scan_room_controls.dart';
+import 'studio_rail.dart';
+import 'tool_shortcuts.dart';
 import 'editor_workflows.dart';
 import 'file_workflows.dart';
 import 'plan_session.dart';
@@ -498,12 +500,30 @@ class _PlanPageState extends State<PlanPage>
 
   /// Whether the creation-only Walls chain tool (`wall-chain-tool`) is armed.
   bool _wallChainTool = false;
+  bool _catalogDrawerOpen = false;
+  String _catalogBucketId = 'storage';
+  final TextEditingController _catalogSearchController =
+      TextEditingController();
+  final FocusNode _catalogSearchFocus = FocusNode();
+  final FocusNode _drawerSearchFocus = FocusNode();
+  List<LibraryModel> _drawerCatalogModels = const [];
+  bool _drawerCatalogLoading = false;
+  bool _drawerCatalogLoaded = false;
+  String? _drawerCatalogError;
+  final List<String> _recentAssetDigests = [];
+  ChordPrefix? _activeChord;
+  Timer? _chordTimer;
+  Duration? _chordEscapeTimestamp;
+  Offset? _lastCanvasHoverScreen;
+  bool _hoverPreviewReevalScheduled = false;
   MouseCursor _hoverCursor = SystemMouseCursors.basic;
 
   /// Whether the pointer is over a wall that can host the opening being placed.
   bool _hoverOnOpeningHost = false;
   Offset? _openingHoverScreen;
   bool _openingHoverReevalScheduled = false;
+  OpeningPlacementPreview? _openingPlacementPreview;
+  Offset? _wallStartPreview;
   final WallChainState _chain = WallChainState();
   Offset? _chainHoverAt;
   Offset? _chainHoverScreen;
@@ -1170,6 +1190,10 @@ class _PlanPageState extends State<PlanPage>
     _fileWorkflow.dispose();
     _fileDialogs.setCloseHandler(null);
     _geometryCache.clear();
+    _chordTimer?.cancel();
+    _catalogSearchController.dispose();
+    _catalogSearchFocus.dispose();
+    _drawerSearchFocus.dispose();
     _canvasFocus.dispose();
     _session?.dispose();
     _propertyContextChanges.dispose();
@@ -1228,30 +1252,59 @@ class _PlanPageState extends State<PlanPage>
       if (controlChanged && _mode == _DragMode.stairResize && _dragClassified) {
         _updateStairResizePreview();
       }
+      if ((event.logicalKey == LogicalKeyboardKey.altLeft ||
+              event.logicalKey == LogicalKeyboardKey.altRight) &&
+          _wallChainTool &&
+          _chain.anchor == null &&
+          _activePointer == null &&
+          _lastCanvasHoverScreen != null) {
+        _evaluateWallStartHover(_lastCanvasHoverScreen!);
+      }
     }
     final keyboard = HardwareKeyboard.instance;
     if (event is KeyDownEvent &&
-        event.logicalKey == LogicalKeyboardKey.keyR &&
-        !keyboard.isControlPressed &&
-        !keyboard.isMetaPressed &&
-        !keyboard.isAltPressed &&
         !_fileActionPending &&
         _activePointer == null &&
         _navigationStart == null &&
         _poseAssetId == null &&
         ModalRoute.of(context)?.isCurrent == true) {
-      final focus = FocusManager.instance.primaryFocus?.context;
-      final typing =
-          focus?.widget is EditableText ||
-          focus?.findAncestorWidgetOfExactType<EditableText>() != null;
-      if (!typing && _placing == 'room' && _roomFragment != null) {
-        _rotateRoomPreview(keyboard.isShiftPressed ? -90 : 90);
-        return true;
+      final typing = ToolShortcutMatcher.isTextInputFocused();
+      final inThreeD = _effectiveViewMode == '3d' || _isThreeDViewFocused();
+      final hasModifier =
+          keyboard.isControlPressed ||
+          keyboard.isMetaPressed ||
+          keyboard.isAltPressed;
+      if (!typing && !inThreeD) {
+        final hadChord = _activeChord != null;
+        final resolution = ToolShortcutMatcher.match(
+          key: event.logicalKey,
+          activePrefix: _activeChord,
+          hasModifier: hasModifier,
+        );
+        if (resolution.handled) {
+          if (hadChord && event.logicalKey == LogicalKeyboardKey.escape) {
+            _chordEscapeTimestamp = event.timeStamp;
+          }
+          _setChordPrefix(resolution.nextPrefix);
+          if (resolution.action case final action?) {
+            _dispatchToolShortcut(action);
+          }
+          return true;
+        }
       }
-      final asset = _activeAssets.where((a) => a.id == _selected).firstOrNull;
-      if (!typing && asset != null) {
-        _rotateAsset(asset, show3d: false);
-        return true;
+      if (!typing &&
+          !hasModifier &&
+          _activeChord == null &&
+          event.logicalKey == LogicalKeyboardKey.keyR) {
+        if (_placing == 'room' && _roomFragment != null) {
+          _rotateRoomPreview(keyboard.isShiftPressed ? -90 : 90);
+          return true;
+        }
+        final asset = _activeAssets.where((a) => a.id == _selected).firstOrNull;
+        if (asset != null) {
+          _rotateAsset(asset, show3d: false);
+          return true;
+        }
       }
     }
     return false;
@@ -1277,8 +1330,52 @@ class _PlanPageState extends State<PlanPage>
       // Preview follows hover between segments (mouse/stylus). Native
       // snapping owns the winning point and guide, same as a live drag —
       // this is the input event, not build/paint, so the FFI call is fine.
+      _wallStartPreview = null;
       _chainHoverScreen = at;
       _evaluateChainHover(at);
+    } else if (_wallChainTool && _chain.anchor == null) {
+      final insideCanvas =
+          at.dx >= 0 &&
+          at.dy >= 0 &&
+          at.dx <= box.size.width &&
+          at.dy <= box.size.height;
+      if (!insideCanvas) {
+        _lastCanvasHoverScreen = null;
+        if (_wallStartPreview != null || _snapPreview != null) {
+          setState(() {
+            _wallStartPreview = null;
+            _snapPreview = null;
+          });
+        }
+      } else {
+        _lastCanvasHoverScreen = at;
+        _evaluateWallStartHover(at);
+      }
+    }
+  }
+
+  bool _isThreeDViewFocused() {
+    final ctx = FocusManager.instance.primaryFocus?.context;
+    if (ctx == null) return false;
+    if (ctx.widget is ThreeDView) return true;
+    return ctx.findAncestorWidgetOfExactType<ThreeDView>() != null;
+  }
+
+  void _evaluateWallStartHover(Offset screenAt) {
+    if (!_wallChainTool || _chain.anchor != null || !_finite(screenAt)) return;
+    final raw = _view.toPlan(screenAt);
+    if (!_finite(raw)) return;
+    final altHeld = HardwareKeyboard.instance.isAltPressed;
+    final result = _queryNativeSnap(raw, altDisabled: altHeld);
+    final nextStart = result?.point ?? raw;
+    final nextSnap = (result != null && result.snapped)
+        ? _SnapPreview(result.point, result.guide)
+        : null;
+    if (nextStart != _wallStartPreview || nextSnap != _snapPreview) {
+      setState(() {
+        _wallStartPreview = nextStart;
+        _snapPreview = nextSnap;
+      });
     }
   }
 
@@ -1521,7 +1618,317 @@ class _PlanPageState extends State<PlanPage>
     });
   }
 
-  Future<void> _openAssetLibrary() async {
+  Future<Uint8List> _previewLibraryModel(LibraryModel model) async {
+    final handle = _handle;
+    if (model.catalog case final entry?) {
+      return _catalogClient!.preview(entry);
+    }
+    final core = _bridge;
+    if (!mounted || core == null || _handle != handle) {
+      throw StateError('The plan is no longer open');
+    }
+    final result = await core.assetsInBackground(handle, {
+      'kind': 'thumbnail',
+      if (model.file != null) 'file': model.file,
+      if (model.file != null && model.sourceDirectory != null)
+        'sourceDirectory': model.sourceDirectory,
+      if (model.file == null) 'digest': model.digest,
+    }) as Map<String, Object?>;
+    return Uint8List.fromList((result['png'] as List).cast<int>());
+  }
+
+  Future<void> _ensureDrawerCatalogDiscovered({bool force = false}) async {
+    final client = _catalogClient;
+    if (client == null) return;
+    if (_drawerCatalogLoading || (_drawerCatalogLoaded && !force)) return;
+    setState(() {
+      _drawerCatalogLoading = true;
+      _drawerCatalogError = null;
+    });
+    try {
+      final entries = await client.discover();
+      if (!mounted) return;
+      setState(() {
+        _drawerCatalogModels = [
+          for (final entry in entries)
+            LibraryModel(
+              name: entry.name,
+              digest: entry.digest,
+              sourceDescription: entry.description,
+              catalog: entry,
+            ),
+        ];
+        _drawerCatalogLoaded = true;
+      });
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _drawerCatalogError = 'Online catalog unavailable. Uploads and embedded models still work.';
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _drawerCatalogLoading = false);
+    }
+  }
+
+  void _openCatalogBucket(
+    String bucketId, {
+    bool toggle = false,
+    bool focusSearch = false,
+    bool clearSearch = false,
+  }) {
+    // Below the 900px desktop breakpoint the left studio rail and docked
+    // catalog drawer are not mounted; fall back to the full modal library while
+    // preserving the requested category filter or search focus.
+    if (MediaQuery.sizeOf(context).width < 900) {
+      final bucket = furnishBucketById(bucketId);
+      final initialSearch = focusSearch
+          ? _catalogSearchController.text
+          : (bucket.categories?.length == 1
+                ? bucket.categories!.first
+                : bucket.id == 'all'
+                ? null
+                : bucket.shortLabel);
+      _openAssetLibrary(
+        initialSearch: initialSearch,
+        autofocusSearch: focusSearch,
+      );
+      return;
+    }
+    if (toggle &&
+        _catalogDrawerOpen &&
+        _catalogBucketId == bucketId &&
+        _catalogSearchController.text.isEmpty) {
+      setState(() => _catalogDrawerOpen = false);
+      return;
+    }
+    setState(() {
+      _startCardDismissedForPlan = true;
+      _catalogDrawerOpen = true;
+      _catalogBucketId = bucketId;
+      if (clearSearch && _catalogSearchController.text.isNotEmpty) {
+        _catalogSearchController.clear();
+      }
+    });
+    _ensureDrawerCatalogDiscovered();
+    if (focusSearch) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _drawerSearchFocus.requestFocus();
+      });
+    }
+  }
+
+  Future<void> _armLibraryModel(LibraryModel model) async {
+    if (!_acceptAssetPose()) return;
+    _cancelDrag();
+    final handle = _handle;
+    var selected = AssetChoice(model);
+    if (model.catalog case final entry?) {
+      final alreadyEmbedded = _embeddedModels.any(
+        (m) => m.digest == entry.digest,
+      );
+      if (alreadyEmbedded) {
+        selected = AssetChoice(
+          LibraryModel(name: entry.name, digest: entry.digest, catalog: entry),
+        );
+      } else {
+        final imported = await _fileAction(() async {
+          _setStatus('Downloading ${entry.name}…', isError: false);
+          try {
+            final bytes = await _catalogClient!.download(entry);
+            if (!mounted || _handle != handle) return false;
+            final core = _bridge!;
+            final reply = core.importModel(
+              handle,
+              'Domowik catalog (Apache-2.0)/${entry.name}.glb',
+              bytes,
+            );
+            if (!reply.succeeded) {
+              throw CoreException(reply.code, _lastError(core));
+            }
+            final result = jsonDecode(reply.text!) as Map<String, Object?>;
+            if (result['digest'] != entry.digest) {
+              throw StateError('Imported catalog digest changed');
+            }
+            _refresh();
+            selected = AssetChoice(
+              LibraryModel(
+                name: entry.name,
+                digest: entry.digest,
+                catalog: entry,
+              ),
+            );
+            return true;
+          } catch (_) {
+            if (mounted) {
+              setState(
+                () => _setStatus(
+                  'Could not add ${entry.name} from the catalog. Try again.',
+                  isError: true,
+                ),
+              );
+            }
+            return false;
+          }
+        });
+        if (!imported || !mounted || _handle != handle) return;
+      }
+    }
+    final digest = selected.model.digest;
+    setState(() {
+      _startCardDismissedForPlan = true;
+      _clearRoomPlacement();
+      _assetChoice = selected;
+      _placing = 'asset';
+      _wallChainTool = false;
+      _hoverCursor = SystemMouseCursors.basic;
+      if (digest != null) {
+        _recentAssetDigests.remove(digest);
+        _recentAssetDigests.insert(0, digest);
+        if (_recentAssetDigests.length > 8) {
+          _recentAssetDigests.removeRange(8, _recentAssetDigests.length);
+        }
+      }
+    });
+    _canvasFocus.requestFocus();
+  }
+
+  void _setChordPrefix(ChordPrefix? prefix) {
+    _chordTimer?.cancel();
+    if (_activeChord != prefix) {
+      setState(() => _activeChord = prefix);
+    }
+    if (prefix != null) {
+      _chordTimer = Timer(const Duration(seconds: 3), () {
+        if (mounted && _activeChord != null) {
+          setState(() => _activeChord = null);
+        }
+      });
+    }
+  }
+
+  void _activateSelectTool() {
+    if (!_acceptAssetPose()) return;
+    _cancelDrag();
+    setState(() {
+      _clearRoomPlacement();
+      _wallChainTool = false;
+      _chain.clear();
+      _placing = null;
+      _assetChoice = null;
+      _openingPlacementPreview = null;
+      _wallStartPreview = null;
+      _snapPreview = null;
+      _hoverCursor = SystemMouseCursors.basic;
+    });
+    _canvasFocus.requestFocus();
+  }
+
+  void _activateDoorTool({String? mechanism}) {
+    if (!_acceptAssetPose()) return;
+    _cancelDrag();
+    setState(() {
+      _startCardDismissedForPlan = true;
+      _clearRoomPlacement();
+      _wallChainTool = false;
+      _chain.clear();
+      if (mechanism != null) _doorMechanism = mechanism;
+      _placing = 'door';
+      _catalogDrawerOpen = false;
+      _wallStartPreview = null;
+      _snapPreview = null;
+      _hoverCursor = SystemMouseCursors.basic;
+      _openingPlacementPreview = _hoverPlanMm == null
+          ? null
+          : _computeOpeningPlacementPreview(_hoverPlanMm!);
+      _hoverOnOpeningHost = _openingPlacementPreview?.onWall ?? false;
+    });
+    _canvasFocus.requestFocus();
+  }
+
+  void _activateWindowTool({String? mechanism}) {
+    if (!_acceptAssetPose()) return;
+    _cancelDrag();
+    setState(() {
+      _startCardDismissedForPlan = true;
+      _clearRoomPlacement();
+      _wallChainTool = false;
+      _chain.clear();
+      if (mechanism != null) _windowMechanism = mechanism;
+      _placing = 'window';
+      _catalogDrawerOpen = false;
+      _wallStartPreview = null;
+      _snapPreview = null;
+      _hoverCursor = SystemMouseCursors.basic;
+      _openingPlacementPreview = _hoverPlanMm == null
+          ? null
+          : _computeOpeningPlacementPreview(_hoverPlanMm!);
+      _hoverOnOpeningHost = _openingPlacementPreview?.onWall ?? false;
+    });
+    _canvasFocus.requestFocus();
+  }
+
+  void _activateStairsTool() {
+    if (!_canAddStairs) {
+      setState(
+        () => _setStatus(
+          'Add a level below this floor before drawing stairs',
+          isError: false,
+        ),
+      );
+      return;
+    }
+    if (!_acceptAssetPose()) return;
+    _cancelDrag();
+    setState(() {
+      _startCardDismissedForPlan = true;
+      _clearRoomPlacement();
+      _wallChainTool = false;
+      _chain.clear();
+      _placing = 'staircase';
+      _catalogDrawerOpen = false;
+      _hoverCursor = SystemMouseCursors.basic;
+    });
+    _canvasFocus.requestFocus();
+  }
+
+  void _dispatchToolShortcut(ToolShortcutAction action) {
+    switch (action.kind) {
+      case ToolShortcutKind.select:
+        _activateSelectTool();
+      case ToolShortcutKind.buildWalls:
+        setState(() => _catalogDrawerOpen = false);
+        _activateWallDrawingTool();
+      case ToolShortcutKind.buildDoors:
+        _activateDoorTool();
+      case ToolShortcutKind.buildWindows:
+        _activateWindowTool();
+      case ToolShortcutKind.buildStairs:
+        _activateStairsTool();
+      case ToolShortcutKind.buildScanRoom:
+        if (_canScanFromPhotos) {
+          _startRoomScan();
+        } else if (widget.roomFragmentPicker != null ||
+            roomFragmentImportAvailable ||
+            _hostedRoomDraftClient != null) {
+          _onRoomToolPressed();
+        }
+      case ToolShortcutKind.furnishBucket:
+        _openCatalogBucket(action.bucketId ?? 'all', clearSearch: true);
+      case ToolShortcutKind.furnishSearch:
+        _openCatalogBucket('all', focusSearch: true);
+    }
+  }
+
+  String get _activeRailTool {
+    if (_wallChainTool) return 'wall';
+    return _placing ?? 'select';
+  }
+
+  Future<void> _openAssetLibrary({
+    String? initialSearch,
+    bool autofocusSearch = false,
+  }) async {
     if (!_acceptAssetPose()) return;
     await _configReady;
     if (!mounted) return;
@@ -1533,6 +1940,8 @@ class _PlanPageState extends State<PlanPage>
         directories: _libraryDirectories,
         embedded: _embeddedModels,
         initialView: _userConfig.assetLibraryView,
+        initialSearch: initialSearch,
+        autofocusSearch: autofocusSearch,
         onViewChanged: (view) async {
           try {
             await _userConfig.saveAssetLibraryView(view);
@@ -1640,7 +2049,11 @@ class _PlanPageState extends State<PlanPage>
             throw StateError('Imported catalog digest changed');
           _refresh();
           selected = AssetChoice(
-            LibraryModel(name: entry.name, digest: entry.digest),
+            LibraryModel(
+              name: entry.name,
+              digest: entry.digest,
+              catalog: entry,
+            ),
           );
           return true;
         } catch (_) {
@@ -6043,6 +6456,79 @@ class _PlanPageState extends State<PlanPage>
         onViewModeChanged: _changeViewMode,
         onUndo: _undoDepth > 0 || _poseHasChanges ? _changeHistory : null,
         onRedo: _redoDepth > 0 ? () => _changeHistory(redo: true) : null,
+        topCenter: TopCatalogSearchBox(
+          controller: _catalogSearchController,
+          focusNode: _catalogSearchFocus,
+          onTap: () => _openCatalogBucket(_catalogBucketId),
+          onChanged: (value) {
+            setState(() {
+              _startCardDismissedForPlan = true;
+              _catalogDrawerOpen = true;
+              if (value.trim().isNotEmpty) {
+                _catalogBucketId = 'all';
+              }
+            });
+            _ensureDrawerCatalogDiscovered();
+          },
+          onClear: () {
+            _catalogSearchController.clear();
+            setState(() {});
+          },
+        ),
+        leftRail: StudioToolRail(
+          activeTool: _activeRailTool,
+          canAddStairs: _canAddStairs,
+          doorMechanism: _doorMechanism,
+          windowMechanism: _windowMechanism,
+          drawerOpen: _catalogDrawerOpen,
+          activeBucketId: _catalogBucketId,
+          activeChord: _activeChord,
+          onSelect: _activateSelectTool,
+          onWalls: () {
+            setState(() => _catalogDrawerOpen = false);
+            _activateWallDrawingTool();
+          },
+          onDoors: _activateDoorTool,
+          onDoorMechanismChanged: (type) => _activateDoorTool(mechanism: type),
+          onWindows: _activateWindowTool,
+          onWindowMechanismChanged: (type) =>
+              _activateWindowTool(mechanism: type),
+          onStairs: _activateStairsTool,
+          onBucketTap: (bucketId) =>
+              _openCatalogBucket(bucketId, toggle: true, clearSearch: true),
+          onOpenLibrary: _openAssetLibrary,
+        ),
+        leftDrawer: _catalogDrawerOpen
+            ? StudioCatalogDrawer(
+                activeBucketId: _catalogBucketId,
+                onBucketChanged: (bucketId) =>
+                    _openCatalogBucket(bucketId, clearSearch: true),
+                searchController: _catalogSearchController,
+                searchFocusNode: _drawerSearchFocus,
+                onSearchChanged: (value) {
+                  setState(() {
+                    if (value.trim().isNotEmpty) {
+                      _catalogBucketId = 'all';
+                    }
+                  });
+                },
+                embedded: _embeddedModels,
+                catalogModels: _drawerCatalogModels,
+                catalogLoading: _drawerCatalogLoading,
+                catalogError: _drawerCatalogError,
+                onRetryDiscover: () =>
+                    _ensureDrawerCatalogDiscovered(force: true),
+                onPreview: _previewLibraryModel,
+                recentDigests: _recentAssetDigests,
+                activeDigest: _placing == 'asset'
+                    ? _assetChoice?.model.digest
+                    : null,
+                onSelectModel: _armLibraryModel,
+                onClose: () => setState(() => _catalogDrawerOpen = false),
+                onOpenFullLibrary: _openAssetLibrary,
+              )
+            : null,
+        floatingBottomLeft: _viewOptions(context),
         tools: Row(
           children: [
             _tool('Select', Icons.near_me_outlined, null),
@@ -6184,6 +6670,25 @@ class _PlanPageState extends State<PlanPage>
                   ),
                 ),
               if (_placing == 'room') _roomPlacementHud(context),
+              if (_activeChord case final prefix?)
+                Positioned(
+                  left: 16,
+                  right: 16,
+                  bottom: 58,
+                  child: Align(
+                    alignment: Alignment.bottomCenter,
+                    child: ChordShortcutHud(
+                      prefix: prefix,
+                      canAddStairs: _canAddStairs,
+                      canScanRoom:
+                          _canScanFromPhotos ||
+                          widget.roomFragmentPicker != null ||
+                          roomFragmentImportAvailable ||
+                          _hostedRoomDraftClient != null,
+                      onCancel: () => _setChordPrefix(null),
+                    ),
+                  ),
+                ),
             ],
           ),
         ),
@@ -6757,7 +7262,8 @@ class _PlanPageState extends State<PlanPage>
         }
       });
     }
-    // A view change moves walls under a still pointer; recheck the host.
+    // A view change moves walls/plan coordinates under a still pointer;
+    // reproject active hover previews so the ghost never lags behind clicks.
     if ((_placing == 'door' || _placing == 'window') &&
         _openingHoverScreen != null &&
         !_openingHoverReevalScheduled) {
@@ -6766,10 +7272,36 @@ class _PlanPageState extends State<PlanPage>
         _openingHoverReevalScheduled = false;
         final screen = _openingHoverScreen;
         if (!mounted || screen == null) return;
-        _hoverPlanMm = _view.toPlan(screen);
-        final onHost = _openingHostUnder(_hoverPlanMm);
-        if (onHost != _hoverOnOpeningHost) {
-          setState(() => _hoverOnOpeningHost = onHost);
+        final at = _view.toPlan(screen);
+        if (!_finite(at)) return;
+        _hoverPlanMm = at;
+        final preview = _computeOpeningPlacementPreview(at);
+        final onHost = preview?.onWall ?? false;
+        if (preview != _openingPlacementPreview ||
+            onHost != _hoverOnOpeningHost) {
+          setState(() {
+            _openingPlacementPreview = preview;
+            _hoverOnOpeningHost = onHost;
+          });
+        }
+      });
+    }
+    if (_activePointer == null &&
+        _lastCanvasHoverScreen != null &&
+        (_placing == 'asset' || (_wallChainTool && _chain.anchor == null)) &&
+        !_hoverPreviewReevalScheduled) {
+      _hoverPreviewReevalScheduled = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _hoverPreviewReevalScheduled = false;
+        final screen = _lastCanvasHoverScreen;
+        if (!mounted || screen == null || _activePointer != null) return;
+        if (_placing == 'asset') {
+          final at = _view.toPlan(screen);
+          if (_finite(at) && at != _hoverPlanMm) {
+            setState(() => _hoverPlanMm = at);
+          }
+        } else if (_wallChainTool && _chain.anchor == null) {
+          _evaluateWallStartHover(screen);
         }
       });
     }
@@ -7017,6 +7549,12 @@ class _PlanPageState extends State<PlanPage>
               // mid-drag — the in-flight preview is cancelled first.
               _finishChain();
             } else if (key == LogicalKeyboardKey.escape) {
+              if (_activeChord != null ||
+                  event.timeStamp == _chordEscapeTimestamp) {
+                _chordEscapeTimestamp = null;
+                _setChordPrefix(null);
+                return KeyEventResult.handled;
+              }
               _cancelAssetPose();
               if (_placing == 'room') {
                 setState(() {
@@ -7270,16 +7808,27 @@ class _PlanPageState extends State<PlanPage>
               onHover: (event) {
                 final at = _view.toPlan(event.localPosition);
                 if (!_finite(at)) return;
+                _lastCanvasHoverScreen = event.localPosition;
                 _hoverPlanMm = at;
                 if (_placing == 'room') {
                   _scheduleRoomPreview(at, screen: event.localPosition);
                   return;
                 }
+                if (_placing == 'asset') {
+                  setState(() => _hoverPlanMm = at);
+                  return;
+                }
                 if (_placing == 'door' || _placing == 'window') {
                   _openingHoverScreen = event.localPosition;
-                  final onHost = _openingHostUnder(at);
-                  if (onHost != _hoverOnOpeningHost)
-                    setState(() => _hoverOnOpeningHost = onHost);
+                  final preview = _computeOpeningPlacementPreview(at);
+                  final onHost = preview?.onWall ?? false;
+                  if (preview != _openingPlacementPreview ||
+                      onHost != _hoverOnOpeningHost) {
+                    setState(() {
+                      _openingPlacementPreview = preview;
+                      _hoverOnOpeningHost = onHost;
+                    });
+                  }
                   return;
                 }
                 if (_placing == 'staircase' &&
@@ -7340,9 +7889,21 @@ class _PlanPageState extends State<PlanPage>
                 if (next != _hoverCursor) setState(() => _hoverCursor = next);
               },
               onExit: (_) {
+                final hadPreview =
+                    _placing == 'asset' ||
+                    _openingPlacementPreview != null ||
+                    _wallStartPreview != null;
+                _lastCanvasHoverScreen = null;
                 _hoverPlanMm = null;
                 _stairHoverScreen = null;
                 _openingHoverScreen = null;
+                if (hadPreview) {
+                  setState(() {
+                    _openingPlacementPreview = null;
+                    _wallStartPreview = null;
+                    if (_chain.anchor == null) _snapPreview = null;
+                  });
+                }
               },
               child: ColoredBox(
                 color: const Color(0xFFFAFAF7),
@@ -7381,6 +7942,18 @@ class _PlanPageState extends State<PlanPage>
                             _dragFrom != null &&
                             _dragTo != null
                         ? (_dragWall!, _dragTo! - _dragFrom!)
+                        : null,
+                    assetPlacementPreview: _assetPlacementPreview,
+                    openingPlacementPreview:
+                        (_placing == 'door' || _placing == 'window') &&
+                            _activePointer == null
+                        ? _openingPlacementPreview
+                        : null,
+                    wallStartPreview:
+                        _wallChainTool &&
+                            _chain.anchor == null &&
+                            _activePointer == null
+                        ? _wallStartPreview
                         : null,
                     selectedJoin: _selectedJoinPosition,
                     selectedIds: _selection.ids,
@@ -7684,6 +8257,7 @@ class _PlanPageState extends State<PlanPage>
     List<String> excludedWallIds = const [],
     List<String> excludedJoinIds = const [],
     bool angleTargets = true,
+    bool? altDisabled,
   }) {
     final bridge = _bridge;
     final level = _levelId;
@@ -7721,7 +8295,7 @@ class _PlanPageState extends State<PlanPage>
       // edit drag passes an anchor for the R6.1.3 exclusions without turning
       // that anchor into a ray origin.
       'angleEnabled': angleTargets && _snapAngle,
-      'altDisabled': _snapAltDisabled,
+      'altDisabled': altDisabled ?? _snapAltDisabled,
     };
     {
       final reply = bridge.snap(_handle, jsonEncode(request));
@@ -8473,6 +9047,86 @@ class _PlanPageState extends State<PlanPage>
     return draggingStart ? w.end : w.start;
   }
 
+  /// Live presentation preview for an armed furniture/appliance item under
+  /// the cursor prior to clicking. Only measured catalog models show a scaled
+  /// footprint; custom unmeasured models render an honest reticle instead of
+  /// copying an edited instance or inventing a synthetic size.
+  AssetPlacementPreview? get _assetPlacementPreview {
+    if (_placing != 'asset' || _activePointer != null) return null;
+    final choice = _assetChoice;
+    final at = _hoverPlanMm;
+    if (choice == null || at == null || !_finite(at)) return null;
+    final dims = choice.model.catalog?.dimensionsMm;
+    final double? widthMm = (dims != null && dims.length >= 2)
+        ? dims[0].toDouble()
+        : null;
+    final double? depthMm = (dims != null && dims.length >= 2)
+        ? dims[1].toDouble()
+        : null;
+    return AssetPlacementPreview(
+      centerMm: Offset(roundPositionMm(at.dx), roundPositionMm(at.dy)),
+      widthMm: widthMm,
+      depthMm: depthMm,
+      name: choice.model.name,
+      previewKey: choice.model.digest,
+    );
+  }
+
+  /// Live presentation preview for a door or window under the cursor before
+  /// clicking a wall. Uses the exact same host lookup, projected `u`, and
+  /// strict endpoint clearance rule as [_placeOpeningAt] so the preview never
+  /// silently shifts or shrinks a placement that the core would refuse.
+  OpeningPlacementPreview? _computeOpeningPlacementPreview(Offset at) {
+    final kind = _placing;
+    if (kind == null || (kind != 'door' && kind != 'window')) return null;
+    final defaultWidth = kind == 'door' ? 900.0 : 1200.0;
+    final mechanism = kind == 'door' ? _doorMechanism : _windowMechanism;
+    final hits = _hitsAt(at);
+    final host = hits == null ? null : _openingHostIn(hits);
+    if (host == null) {
+      return OpeningPlacementPreview(
+        kind: kind,
+        mechanism: mechanism,
+        cursorMm: at,
+        widthMm: defaultWidth,
+      );
+    }
+    final ab = host.end - host.start;
+    final len = ab.distance;
+    if (len < 1.0) {
+      return OpeningPlacementPreview(
+        kind: kind,
+        mechanism: mechanism,
+        cursorMm: at,
+        widthMm: defaultWidth,
+      );
+    }
+    final dir = ab / len;
+    final u =
+        (((at - host.start).dx * ab.dx + (at - host.start).dy * ab.dy) /
+                (len * len))
+            .clamp(0.0, 1.0);
+    final centerDist = u * len;
+    final half = defaultWidth / 2;
+    final fits = centerDist - half > 0.0 && centerDist + half < len;
+    final blockedReason = len <= defaultWidth
+        ? 'Wall too short for ${kind == 'door' ? 'door' : 'window'}'
+        : 'Too close to wall end';
+    final displayStart = host.start + dir * (centerDist - half).clamp(0.0, len);
+    final displayEnd = host.start + dir * (centerDist + half).clamp(0.0, len);
+    return OpeningPlacementPreview(
+      kind: kind,
+      mechanism: mechanism,
+      cursorMm: at,
+      widthMm: defaultWidth,
+      startMm: displayStart,
+      endMm: displayEnd,
+      thicknessMm: host.thicknessMm,
+      fits: fits,
+      blockedReason: fits ? null : blockedReason,
+    );
+  }
+
   /// Whether `at` is over a wall that can host the opening being placed.
   bool _openingHostUnder(Offset? at) {
     if (at == null || (_placing != 'door' && _placing != 'window')) {
@@ -8520,7 +9174,11 @@ class _PlanPageState extends State<PlanPage>
       'sillMm': kind == 'door' ? 0.0 : 900.0,
       'mechanism': kind == 'door' ? _doorMechanism : _windowMechanism,
     }, 'place $kind');
-    setState(() => _placing = null);
+    setState(() {
+      _placing = null;
+      _openingPlacementPreview = null;
+      _hoverOnOpeningHost = false;
+    });
     return true;
   }
 

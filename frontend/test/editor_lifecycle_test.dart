@@ -255,7 +255,8 @@ void main() {
       release(handle);
     }
     dialog = (_) async => path;
-    await tap(tester, find.byTooltip('Open plan'));
+    await tap(tester, find.byKey(const ValueKey('plan-file-menu')));
+    await tap(tester, find.byKey(const ValueKey('plan-menu-open')));
     expect(walls(tester), segments.length);
     expect(dirty(), isFalse);
     return ids;
@@ -346,7 +347,8 @@ void main() {
       release(handle);
     }
     dialog = (_) async => path;
-    await tap(tester, find.byTooltip('Open plan'));
+    await tap(tester, find.byKey(const ValueKey('plan-file-menu')));
+    await tap(tester, find.byKey(const ValueKey('plan-menu-open')));
     expect(
       painter(tester).walls.map((wall) => wall.id),
       wallIds[upperFirst ? 0 : 2],
@@ -608,9 +610,11 @@ void main() {
       expect(painter(tester).backgroundLevels.map((level) => level.levelId), [
         lowerA,
       ]);
-      await tap(tester, find.byTooltip('New plan'));
+      await tap(tester, find.byKey(const ValueKey('plan-file-menu')));
+      await tap(tester, find.byKey(const ValueKey('plan-menu-new')));
       expect(painter(tester).showGrid, isTrue);
-      await tap(tester, find.byTooltip('Open plan'));
+      await tap(tester, find.byKey(const ValueKey('plan-file-menu')));
+      await tap(tester, find.byKey(const ValueKey('plan-menu-open')));
       expect(painter(tester).walls.map((wall) => wall.id), scene.walls[1]);
       expect(painter(tester).backgroundLevels.map((level) => level.levelId), [
         lowerA,
@@ -1139,10 +1143,12 @@ void main() {
       expect(painter(tester).selectedIds, ids.toSet());
       await tap(tester, find.text('Save'));
       expect(painter(tester).selectedIds, ids.toSet());
-      await tap(tester, find.byTooltip('New plan'));
+      await tap(tester, find.byKey(const ValueKey('plan-file-menu')));
+      await tap(tester, find.byKey(const ValueKey('plan-menu-new')));
       expect(painter(tester).selectedIds, isEmpty);
       expect(painter(tester).selected, isNull);
-      await tap(tester, find.byTooltip('Open plan'));
+      await tap(tester, find.byKey(const ValueKey('plan-file-menu')));
+      await tap(tester, find.byKey(const ValueKey('plan-menu-open')));
       expect(walls(tester), 2);
       expect(painter(tester).selectedIds, isEmpty);
       await selectBoth(tester);
@@ -1463,7 +1469,8 @@ void main() {
         final path = '${scratch.path}/sliding-door.domo';
         dialog = (_) async => path;
         await tap(tester, find.text('Save'));
-        await tap(tester, find.byTooltip('Open plan'));
+        await tap(tester, find.byKey(const ValueKey('plan-file-menu')));
+        await tap(tester, find.byKey(const ValueKey('plan-menu-open')));
         expect(painter(tester).derived.openings.single.mechanism, expected);
       }
     });
@@ -1542,7 +1549,8 @@ void main() {
         final path = '${scratch.path}/door-appearance.domo';
         dialog = (_) async => path;
         await tap(tester, find.text('Save'));
-        await tap(tester, find.byTooltip('Open plan'));
+        await tap(tester, find.byKey(const ValueKey('plan-file-menu')));
+        await tap(tester, find.byKey(const ValueKey('plan-menu-open')));
         final reopened = painter(tester).derived.openings.single;
         expect(reopened.doorStyle, 'glass');
         expect(reopened.color, '#DCC8B4');
@@ -2162,7 +2170,8 @@ void main() {
       expect(dialogs, isEmpty, reason: 'a saved file needs no save picker');
       expect(dirty(), isFalse);
 
-      await tap(tester, find.byTooltip('Open plan'));
+      await tap(tester, find.byKey(const ValueKey('plan-file-menu')));
+      await tap(tester, find.byKey(const ValueKey('plan-menu-open')));
       expect(walls(tester), 0, reason: 'the same file contains the saved undo');
       await draw(tester);
       dialogs.clear();
@@ -2187,11 +2196,13 @@ void main() {
       await start(tester);
       expect(dirty(), isFalse);
       await draw(tester);
-      await tap(tester, find.byTooltip('New plan'));
+      await tap(tester, find.byKey(const ValueKey('plan-file-menu')));
+      await tap(tester, find.byKey(const ValueKey('plan-menu-new')));
       await tap(tester, find.text('Cancel'));
       expect(walls(tester), 1);
       expect(dirty(), isTrue);
-      await tap(tester, find.byTooltip('New plan'));
+      await tap(tester, find.byKey(const ValueKey('plan-file-menu')));
+      await tap(tester, find.byKey(const ValueKey('plan-menu-new')));
       await tap(tester, find.text("Don't save"));
       expect(walls(tester), 0);
       expect(dirty(), isFalse);
@@ -2204,14 +2215,16 @@ void main() {
     (tester) async {
       await start(tester);
       await draw(tester);
-      await tap(tester, find.byTooltip('Open plan'));
+      await tap(tester, find.byKey(const ValueKey('plan-file-menu')));
+      await tap(tester, find.byKey(const ValueKey('plan-menu-open')));
       await tap(tester, find.widgetWithText(FilledButton, 'Save'));
       expect(dialogs, ['savePlan']);
       expect(walls(tester), 1);
       expect(dirty(), isTrue);
 
       dialog = (_) async => '${scratch.path}/missing/plan.domo';
-      await tap(tester, find.byTooltip('Open plan'));
+      await tap(tester, find.byKey(const ValueKey('plan-file-menu')));
+      await tap(tester, find.byKey(const ValueKey('plan-menu-open')));
       await tap(tester, find.widgetWithText(FilledButton, 'Save'));
       expect(dialogs, ['savePlan', 'savePlan']);
       expect(find.textContaining('Could not save'), findsOneWidget);
@@ -2219,16 +2232,19 @@ void main() {
 
       final saved = '${scratch.path}/plan.domo';
       dialog = (call) async => call.method == 'savePlan' ? saved : null;
-      await tap(tester, find.byTooltip('Open plan'));
+      await tap(tester, find.byKey(const ValueKey('plan-file-menu')));
+      await tap(tester, find.byKey(const ValueKey('plan-menu-open')));
       await tap(tester, find.widgetWithText(FilledButton, 'Save'));
       expect(File(saved).existsSync(), isTrue);
       expect(dialogs.last, 'openPlan');
       expect(walls(tester), 1);
       expect(dirty(), isFalse);
-      await tap(tester, find.byTooltip('New plan'));
+      await tap(tester, find.byKey(const ValueKey('plan-file-menu')));
+      await tap(tester, find.byKey(const ValueKey('plan-menu-new')));
       expect(walls(tester), 0);
       dialog = (_) async => saved;
-      await tap(tester, find.byTooltip('Open plan'));
+      await tap(tester, find.byKey(const ValueKey('plan-file-menu')));
+      await tap(tester, find.byKey(const ValueKey('plan-menu-open')));
       expect(walls(tester), 1);
       expect(dirty(), isFalse);
     },
@@ -2239,12 +2255,14 @@ void main() {
     (tester) async {
       await start(tester);
       await draw(tester);
-      await tap(tester, find.byTooltip('Open plan'));
+      await tap(tester, find.byKey(const ValueKey('plan-file-menu')));
+      await tap(tester, find.byKey(const ValueKey('plan-menu-open')));
       await tap(tester, find.text("Don't save"));
       expect(walls(tester), 1);
       expect(dirty(), isTrue);
       dialog = (_) async => '${scratch.path}/absent.domo';
-      await tap(tester, find.byTooltip('Open plan'));
+      await tap(tester, find.byKey(const ValueKey('plan-file-menu')));
+      await tap(tester, find.byKey(const ValueKey('plan-menu-open')));
       await tap(tester, find.text("Don't save"));
       expect(find.textContaining('Could not open'), findsOneWidget);
       expect(walls(tester), 1);
@@ -2412,7 +2430,8 @@ void main() {
       expect(find.text('Level 2'), findsNothing);
       dialog = (_) async => '${scratch.path}/deleted-level.domo';
       await tap(tester, find.text('Save'));
-      await tap(tester, find.byTooltip('Open plan'));
+      await tap(tester, find.byKey(const ValueKey('plan-file-menu')));
+      await tap(tester, find.byKey(const ValueKey('plan-menu-open')));
       await ensureInspectorOpen(tester);
       await tap(tester, find.byKey(const ValueKey('inspector-floor-tab')));
       expect(find.text('Level 1'), findsOneWidget);
@@ -2509,7 +2528,8 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
       await start(tester, configStore: UserConfigStore(storage));
       dialog = (_) async => path;
-      await tap(tester, find.byTooltip('Open plan'));
+      await tap(tester, find.byKey(const ValueKey('plan-file-menu')));
+      await tap(tester, find.byKey(const ValueKey('plan-menu-open')));
       expect(painter(tester).walls.map((wall) => wall.id), scene.walls[1]);
       expect(
         painter(tester).backgroundLevels.every((level) => level.ghosted),
@@ -2521,7 +2541,8 @@ void main() {
       final copy = '${scratch.path}/other.domo';
       File(copy).writeAsBytesSync(original);
       dialog = (_) async => copy;
-      await tap(tester, find.byTooltip('Open plan'));
+      await tap(tester, find.byKey(const ValueKey('plan-file-menu')));
+      await tap(tester, find.byKey(const ValueKey('plan-menu-open')));
       expect(painter(tester).walls.map((wall) => wall.id), scene.walls[0]);
       expect(tester.takeException(), isNull);
     },
@@ -2586,7 +2607,8 @@ void main() {
     );
     await tester.pumpAndSettle();
     dialog = (_) async => '${scratch.path}/remembered.domo';
-    await tap(tester, find.byTooltip('Open plan'));
+    await tap(tester, find.byKey(const ValueKey('plan-file-menu')));
+    await tap(tester, find.byKey(const ValueKey('plan-menu-open')));
     final reopenedStore = UserConfigStore(storage);
     await reopenedStore.load();
 
@@ -2675,7 +2697,8 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      await tap(tester, find.byTooltip('Open plan'));
+      await tap(tester, find.byKey(const ValueKey('plan-file-menu')));
+      await tap(tester, find.byKey(const ValueKey('plan-menu-open')));
       await ensureInspectorOpen(tester);
       await tap(tester, find.byKey(const ValueKey('inspector-floor-tab')));
       expect(
@@ -2779,7 +2802,8 @@ void main() {
       dialog = (_) async => '${scratch.path}/level-properties.domo';
       await tap(tester, find.text('Save'));
       expect(dirty(), isFalse);
-      await tap(tester, find.byTooltip('Open plan'));
+      await tap(tester, find.byKey(const ValueKey('plan-file-menu')));
+      await tap(tester, find.byKey(const ValueKey('plan-menu-open')));
       await ensureInspectorOpen(tester);
       await tap(tester, find.byKey(const ValueKey('inspector-floor-tab')));
       expect(find.text('Ground Floor'), findsOneWidget);
@@ -3205,7 +3229,8 @@ void main() {
       expect(dirty(), isTrue);
       expect(camera(tester), before);
       await tap(tester, find.text('Save'));
-      await tap(tester, find.byTooltip('Open plan'));
+      await tap(tester, find.byKey(const ValueKey('plan-file-menu')));
+      await tap(tester, find.byKey(const ValueKey('plan-menu-open')));
       expect(walls(tester), 1);
       expect(dirty(), isFalse);
       expect(historyButton(tester, 'Undo').onPressed, isNull);
@@ -3532,7 +3557,14 @@ void main() {
     await tester.binding.setSurfaceSize(Size(1200, chromeHeight));
     await tester.pumpAndSettle();
     expect(tester.getSize(getCanvas()).height, 0);
-    await tap(tester, find.byTooltip('Fit plan'));
+    tester
+        .widget<IconButton>(
+          find.byWidgetPredicate(
+            (w) => w is IconButton && w.tooltip == 'Fit plan',
+          ),
+        )
+        .onPressed!();
+    await tester.pump();
     await tester.binding.setSurfaceSize(const Size(1200, 800));
     await tester.pumpAndSettle();
     final expected = PlanViewport.fit(
@@ -3867,7 +3899,9 @@ with zipfile.ZipFile(path, "w") as z:
     ]);
     expect(result.exitCode, 0, reason: '${result.stderr}');
     dialog = (call) async => call.method == 'openPlan' ? path : null;
-    await tester.tap(find.byTooltip('Open plan'));
+    await tester.tap(find.byKey(const ValueKey('plan-file-menu')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('plan-menu-open')));
     await tester.pumpAndSettle();
     expect(painter(tester).assets.single.id, instance);
     return instance;

@@ -128,9 +128,13 @@ void main() {
     expect(find.text('Our house.domo'), findsOneWidget);
     expect(find.text('Level details'), findsOneWidget);
     expect(find.byTooltip('Levels and plan details'), findsNothing);
-    for (final tooltip in ['New plan', 'Open plan', 'Undo']) {
-      await tester.tap(find.byTooltip(tooltip));
+    for (final menuKey in ['plan-menu-new', 'plan-menu-open']) {
+      await tester.tap(find.byKey(const ValueKey('plan-file-menu')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(ValueKey(menuKey)));
+      await tester.pumpAndSettle();
     }
+    await tester.tap(find.byTooltip('Undo'));
     await tester.tap(find.text('Save'));
     await tester.tap(find.byKey(const ValueKey('save-menu')));
     await tester.pumpAndSettle();
@@ -179,9 +183,14 @@ void main() {
       await tester.binding.setSurfaceSize(const Size(1200, 800));
       final calls = <String>[];
       await tester.pumpWidget(withExtras(calls));
-      for (final label in ['New', 'Open', 'Furniture', '2D + 3D']) {
+      for (final label in ['Furniture', '2D + 3D']) {
         expect(find.text(label), findsOneWidget, reason: label);
       }
+      // New and Open are consolidated inside the Plan/File dropdown, never
+      // duplicated as inline buttons next to the chevron.
+      expect(find.text('New'), findsNothing);
+      expect(find.text('Open'), findsNothing);
+      expect(find.byKey(const ValueKey('plan-file-menu')), findsOneWidget);
       // The save control is one split pill: the Save face in both modes, the
       // chevron menu in both modes, and the Save As item only when open.
       expect(find.text('Save'), findsOneWidget);
@@ -516,9 +525,9 @@ void main() {
       expect(topRow.bottom, lessThanOrEqualTo(drawingRow.top + 1.0));
       expect(drawingRow.bottom, lessThanOrEqualTo(canvasRect.top + 1.0));
 
-      // Row 1: Brand icon, inline title, Online badge, Plan file menu,
-      // New/Open, Undo/Redo, Scan room, 2D/3D, Inspector toggle, Save,
-      // Settings, and Account.
+      // Row 1: Brand icon, inline title, Online badge, Plan file menu (with
+      // New/Open consolidated inside it — no duplicate inline buttons),
+      // Undo/Redo, Scan room, 2D/3D, Inspector toggle, Save, Settings, Account.
       final brandIcon = tester.getRect(find.byIcon(Icons.cottage_outlined));
       final title = tester.getRect(find.byKey(const ValueKey('plan-title')));
       final badge = tester.getRect(
@@ -527,8 +536,8 @@ void main() {
       final fileMenu = tester.getRect(
         find.byKey(const ValueKey('plan-file-menu')),
       );
-      final newBtn = tester.getRect(find.byKey(const ValueKey('new-action')));
-      final openBtn = tester.getRect(find.byKey(const ValueKey('open-action')));
+      expect(find.byKey(const ValueKey('new-action')), findsNothing);
+      expect(find.byKey(const ValueKey('open-action')), findsNothing);
       final scanBtn = tester.getRect(
         find.byKey(const ValueKey('tool-scan-room')),
       );
@@ -549,8 +558,6 @@ void main() {
         title,
         badge,
         fileMenu,
-        newBtn,
-        openBtn,
         scanBtn,
         viewBtn,
         inspectorBtn,
@@ -580,17 +587,19 @@ void main() {
       expect(furnitureBtn.left, greaterThan(wallsBtn.right));
       expect(viewOptionsBtn.right, greaterThan(1100));
 
-      // Signed-in split New & Open default to online, with local options in dropdown.
-      await tester.tap(find.byKey(const ValueKey('new-action')));
-      await tester.tap(find.byKey(const ValueKey('open-action')));
-      await tester.tap(find.byKey(const ValueKey('new-menu')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('New local plan'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('open-menu')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Open local file…'));
-      await tester.pumpAndSettle();
+      // Signed-in New & Open (both online and local) are reached cleanly from
+      // the single Plan/File menu next to the title.
+      for (final itemKey in [
+        'plan-menu-new-online',
+        'plan-menu-open-online',
+        'plan-menu-new-local',
+        'plan-menu-open-local',
+      ]) {
+        await tester.tap(find.byKey(const ValueKey('plan-file-menu')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(ValueKey(itemKey)));
+        await tester.pumpAndSettle();
+      }
       expect(calls, ['new-online', 'open-online', 'new-local', 'open-local']);
       expect(tester.takeException(), isNull);
     },

@@ -287,7 +287,9 @@ void main() {
     await tester.pumpAndSettle();
     expect(scene(tester).walls, isEmpty);
     dialogs.opening = PlanBytes('reopened.domo', dialogs.saved.single);
-    await tester.tap(find.byTooltip('Open plan'));
+    await tester.tap(find.byKey(const ValueKey('plan-file-menu')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('plan-menu-open')));
     await tester.pumpAndSettle();
     expect(scene(tester).walls, hasLength(1));
     expect(find.text('reopened.domo'), findsOneWidget);
@@ -295,7 +297,9 @@ void main() {
 
     // A file that is not a plan is refused and the open plan survives.
     dialogs.opening = PlanBytes('junk.domo', Uint8List.fromList([1, 2, 3]));
-    await tester.tap(find.byTooltip('Open plan'));
+    await tester.tap(find.byKey(const ValueKey('plan-file-menu')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('plan-menu-open')));
     await tester.pumpAndSettle();
     expect(find.textContaining('ould not open'), findsOneWidget);
     expect(scene(tester).walls, hasLength(1));

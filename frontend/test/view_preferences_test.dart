@@ -131,7 +131,8 @@ void main() {
 
   Future<void> open(WidgetTester tester, String path) async {
     dialogs.path = path;
-    await tap(tester, find.byTooltip('Open plan'));
+    await tap(tester, find.byKey(const ValueKey('plan-file-menu')));
+    await tap(tester, find.byKey(const ValueKey('plan-menu-open')));
   }
 
   Future<void> chooseView(WidgetTester tester, String label) async {
@@ -341,7 +342,8 @@ void main() {
       expect(mode(tester), '3d');
       await open(tester, second);
       expect(mode(tester), 'split');
-      await tap(tester, find.byTooltip('New plan'));
+      await tap(tester, find.byKey(const ValueKey('plan-file-menu')));
+      await tap(tester, find.byKey(const ValueKey('plan-menu-new')));
       expect(mode(tester), 'split');
       await open(tester, first);
       expect(mode(tester), '3d');

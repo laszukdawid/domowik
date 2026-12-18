@@ -342,7 +342,9 @@ void main() {
       );
 
       // Starting a genuinely new blank plan shows the Start Card again.
-      await tester.tap(find.byKey(const ValueKey('new-action')));
+      await tester.tap(find.byKey(const ValueKey('plan-file-menu')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('plan-menu-new')));
       await tester.pumpAndSettle();
       await tester.tap(find.text("Don't save"));
       await tester.pumpAndSettle();
@@ -538,7 +540,9 @@ void main() {
           .queryParameters['launchToken']!;
 
       // Replace the plan via New -> stale launch tokens must be cleared.
-      await tester.tap(find.byKey(const ValueKey('new-action')));
+      await tester.tap(find.byKey(const ValueKey('plan-file-menu')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('plan-menu-new')));
       await tester.pumpAndSettle();
 
       client.drafts['draft-stale'] = (
