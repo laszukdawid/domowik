@@ -17,7 +17,44 @@ pub use texture::ModelTexture;
 pub(crate) const MAX_TRIANGLES: usize = 1_000_000;
 pub(crate) const MAX_VERTICES: usize = 1_000_000;
 pub(crate) const MAX_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_ZIP_ENTRIES: usize = 4096;
 const SIZE: usize = 256;
+
+/// Reads the ZIP end-of-central-directory declared entry count (including
+/// Zip64 EOCD when saturated) BEFORE `zip::ZipArchive::new` parses every
+/// central-directory header.
+pub(crate) fn zip_declared_entry_count(bytes: &[u8]) -> Option<u64> {
+    const EOCD_SIGNATURE: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
+    const ZIP64_LOCATOR_SIGNATURE: [u8; 4] = [0x50, 0x4b, 0x06, 0x07];
+    const ZIP64_EOCD_SIGNATURE: [u8; 4] = [0x50, 0x4b, 0x06, 0x06];
+    const MAX_TRAILER: usize = 22 + 65_535;
+
+    if bytes.len() < 22 {
+        return None;
+    }
+    let start = bytes.len().saturating_sub(MAX_TRAILER);
+    let tail = &bytes[start..];
+    let eocd = (0..=tail.len().checked_sub(22)?)
+        .rev()
+        .find(|&i| tail[i..i + 4] == EOCD_SIGNATURE)?;
+    let count16 = u16::from_le_bytes([tail[eocd + 10], tail[eocd + 11]]);
+    if count16 != u16::MAX {
+        return Some(u64::from(count16));
+    }
+    let locator = eocd.checked_sub(20)?;
+    if tail[locator..locator + 4] != ZIP64_LOCATOR_SIGNATURE {
+        return Some(u64::from(count16));
+    }
+    let zip64_offset = usize::try_from(u64::from_le_bytes(
+        tail[locator + 8..locator + 16].try_into().ok()?,
+    ))
+    .ok()?;
+    let record = bytes.get(zip64_offset..zip64_offset.checked_add(40)?)?;
+    if record[..4] != ZIP64_EOCD_SIGNATURE {
+        return Some(u64::from(count16));
+    }
+    Some(u64::from_le_bytes(record[32..40].try_into().ok()?))
+}
 
 #[derive(Clone)]
 pub(crate) struct Triangle {
@@ -490,4 +527,25 @@ fn render(triangles: &[Triangle], angled: bool) -> Result<Preview, String> {
         covered_pixels,
         model_extents: extent,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zip_eocd_entry_count_precheck_rejects_excessive_declared_entries() {
+        // Minimal crafted ZIP EOCD claiming 5,000 entries without central directory.
+        let mut fake_zip = vec![b'P', b'K', 0x03, 0x04];
+        let mut eocd = [0u8; 22];
+        eocd[0..4].copy_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        eocd[10..12].copy_from_slice(&(5000u16).to_le_bytes());
+        fake_zip.extend_from_slice(&eocd);
+
+        assert_eq!(zip_declared_entry_count(&fake_zip), Some(5000));
+        let err = preview(&fake_zip)
+            .err()
+            .expect("excessive entries rejected");
+        assert!(err.contains("too many entries"), "unexpected error: {err}");
+    }
 }

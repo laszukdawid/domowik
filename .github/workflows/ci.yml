@@ -43,7 +43,7 @@ jobs:
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0; same reviewed MIT pin as macOS
         with:
           channel: stable
-          flutter-version: 3.47.7
+          flutter-version: 3.50.3
           cache: false
           pub-cache: false
       - name: Install Linux editor prerequisites
@@ -187,8 +187,7 @@ jobs:
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
 
       # Same pin/rationale as the verify job; macos-15 already ships
-      # rustup/cargo/rustc 1.98.0 matching rust-toolchain.toml (confirmed
-      # 2026-09-07).
+      # rustup/cargo/rustc matching rust-toolchain.toml.
       #
       # BOTH darwin targets, and this is not optional. The plugin's podspec
       # build script maps each Xcode `ARCHS` entry to a Rust triple and hard-
@@ -220,7 +219,7 @@ jobs:
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
           channel: stable
-          flutter-version: 3.47.7
+          flutter-version: 3.50.3
           cache: false
           pub-cache: false
 

@@ -5,9 +5,16 @@ use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
 
 pub(crate) fn archive(bytes: &[u8]) -> Result<Vec<Triangle>, String> {
+    if super::zip_declared_entry_count(bytes).is_some_and(|n| n > MAX_ZIP_ENTRIES as u64) {
+        return Err(format!(
+            "Model archive has too many entries (limit {MAX_ZIP_ENTRIES})"
+        ));
+    }
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
-    if zip.len() > 4096 {
-        return Err("Model archive has too many entries".into());
+    if zip.len() > MAX_ZIP_ENTRIES {
+        return Err(format!(
+            "Model archive has too many entries (limit {MAX_ZIP_ENTRIES})"
+        ));
     }
     let mut objects = Vec::new();
     let mut materials = BTreeMap::new();

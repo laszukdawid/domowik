@@ -1,0 +1,12 @@
+# Flutter 3.50 deprecates the bundled `package:flutter/material.dart` barrel
+# in favor of the external `material_ui` package; Domowik intentionally keeps
+# zero third-party Dart dependencies (see pubspec.yaml and THIRD-PARTY-POLICY).
+analyzer:
+  errors:
+    deprecated_member_use: ignore
+  exclude:
+    - build/**
+    - android/**
+    - web/**
+    - macos/**
+    - linux/**
