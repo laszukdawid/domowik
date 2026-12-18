@@ -78,7 +78,9 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.byTooltip('Open plan'));
+    await tester.tap(find.byKey(const ValueKey('plan-file-menu')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('plan-menu-open')));
     await tester.pumpAndSettle();
     PlanPainter painter() =>
         tester

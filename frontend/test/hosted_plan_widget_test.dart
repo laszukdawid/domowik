@@ -434,7 +434,8 @@ void main() {
   }
 
   Future<HostedPlan> createHosted(WidgetTester tester, String title) async {
-    await tap(tester, find.byKey(const ValueKey('new-action')));
+    await tap(tester, find.byKey(const ValueKey('plan-file-menu')));
+    await tap(tester, find.byKey(const ValueKey('plan-menu-new-online')));
     await tester.enterText(
       find.byKey(const ValueKey('online-plan-title')),
       title,
@@ -445,7 +446,8 @@ void main() {
   }
 
   Future<void> showOnlinePlans(WidgetTester tester) async {
-    await tap(tester, find.byKey(const ValueKey('open-action')));
+    await tap(tester, find.byKey(const ValueKey('plan-file-menu')));
+    await tap(tester, find.byKey(const ValueKey('plan-menu-open-online')));
   }
 
   Future<void> openHosted(WidgetTester tester, HostedPlan plan) async {
@@ -460,8 +462,8 @@ void main() {
   }
 
   Future<void> newLocalPlan(WidgetTester tester) async {
-    await tap(tester, find.byKey(const ValueKey('new-menu')));
-    await tap(tester, find.text('New local plan'));
+    await tap(tester, find.byKey(const ValueKey('plan-file-menu')));
+    await tap(tester, find.byKey(const ValueKey('plan-menu-new-local')));
   }
 
   void expectOnlineTitle(String title) {
@@ -567,8 +569,8 @@ void main() {
       );
 
       dialogs.nextOpen = PlanBytes('bad.domo', Uint8List.fromList([1, 2, 3]));
-      await tap(tester, find.byKey(const ValueKey('open-menu')));
-      await tap(tester, find.text('Open local file…'));
+      await tap(tester, find.byKey(const ValueKey('plan-file-menu')));
+      await tap(tester, find.byKey(const ValueKey('plan-menu-open-local')));
       expect(find.text('Save your changes?'), findsOneWidget);
       await tap(tester, find.text("Don't save"));
       await tester.pumpAndSettle();

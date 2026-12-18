@@ -112,7 +112,9 @@ void main() {
         isNull,
         reason: 'preferences must not enter undo history',
       );
-      await tester.tap(find.byTooltip('New plan'));
+      await tester.tap(find.byKey(const ValueKey('plan-file-menu')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('plan-menu-new')));
       await tester.pumpAndSettle();
       for (final key in ['snap-grid', 'snap-object', 'snap-angle']) {
         expect(snapButton(tester, key).isSelected, isTrue);

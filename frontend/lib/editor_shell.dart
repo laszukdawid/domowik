@@ -5,10 +5,11 @@ import 'package:flutter/services.dart';
 
 /// Presentation only: callers own document state, editing and native handles.
 ///
-/// Renders a calm two-row editor chrome (unified document/action top bar +
-/// focused drawing bar) above the workspace. The inspector becomes a drawer
-/// below 900 logical pixels. The canvas stays mounted when the window crosses
-/// that breakpoint, preserving active input.
+/// Renders a clean single-row top bar on desktop when [leftRail] is supplied
+/// (with optional collapsible [leftDrawer] and [floatingBottomLeft] canvas
+/// controls), or a compact two-row chrome below 900 logical pixels. The
+/// inspector becomes a drawer below 900 logical pixels while keeping the canvas
+/// mounted across that breakpoint to preserve active input.
 class EditorShell extends StatelessWidget {
   const EditorShell({
     super.key,
@@ -44,6 +45,10 @@ class EditorShell extends StatelessWidget {
     this.inspectorOpen = true,
     this.onToggleInspector,
     this.viewOptions,
+    this.topCenter,
+    this.leftRail,
+    this.leftDrawer,
+    this.floatingBottomLeft,
     this.showStatusBar = true,
     this.canvasOverlay,
     this.onDismissStatus,
@@ -117,8 +122,23 @@ class EditorShell extends StatelessWidget {
   final VoidCallback? onToggleInspector;
 
   /// Optional right-aligned view/snap/zoom controls rendered on the drawing
-  /// bar (Row 2).
+  /// bar when [leftRail] is absent (or on compact viewports).
   final Widget? viewOptions;
+
+  /// Optional centered control in the desktop top bar (e.g. quick catalog
+  /// search), shown when horizontal width allows without crowding actions.
+  final Widget? topCenter;
+
+  /// Optional left vertical studio rail shown on desktop (`>= 900px`). When
+  /// provided, desktop uses a single top bar instead of a second top ribbon.
+  final Widget? leftRail;
+
+  /// Optional collapsible docked drawer rendered immediately beside [leftRail].
+  final Widget? leftDrawer;
+
+  /// Optional floating control group stacked at the bottom-left of the canvas
+  /// on desktop (e.g. zoom and grid/snap pills).
+  final Widget? floatingBottomLeft;
 
   /// When `true` (default), renders the fixed two-line status bar beneath the
   /// canvas. When `false`, hides the bottom bar and instead surfaces errors or
@@ -429,127 +449,148 @@ class EditorShell extends StatelessWidget {
     double maxWidth,
   ) {
     final colors = Theme.of(context).colorScheme;
-    final identityMaxWidth = math.min(340.0, maxWidth * 0.28);
+    final showTopCenter = topCenter != null && maxWidth >= 1220;
+    final tight = maxWidth < 1080;
+    final veryTight = maxWidth < 980;
+    final gap = tight ? 4.0 : 6.0;
     return Padding(
       key: const ValueKey('header-top-row'),
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+      padding: EdgeInsets.symmetric(horizontal: tight ? 10 : 14, vertical: 7),
       child: Row(
         children: [
           // Left: Brand icon, inline-editable plan title, quiet online/local
-          // badge, and Plan/File menu.
-          ConstrainedBox(
-            constraints: BoxConstraints(maxWidth: identityMaxWidth),
+          // status, single Plan/File menu (New, Open, Save as, Export), and
+          // Undo/Redo history controls.
+          Expanded(
             child: Row(
-              mainAxisSize: MainAxisSize.min,
               children: [
-                _buildBrandMark(colors, compact: false),
-                const SizedBox(width: 10),
+                _buildBrandMark(colors, compact: tight),
+                SizedBox(width: tight ? 6 : 8),
                 Flexible(
                   child: _EditablePlanTitle(
                     displayText: fileName,
                     editableTitle: editableTitle ?? fileName,
                     onRename: onRenamePlan,
-                    compact: false,
+                    compact: tight,
                   ),
                 ),
-                const SizedBox(width: 6),
-                _PlanStorageBadge(isOnline: isOnline),
+                const SizedBox(width: 5),
+                if (veryTight)
+                  Tooltip(
+                    message: isOnline ? 'Online plan' : 'Offline plan',
+                    child: Container(
+                      key: const ValueKey('plan-storage-badge'),
+                      width: 8,
+                      height: 8,
+                      decoration: BoxDecoration(
+                        color: isOnline
+                            ? colors.primary
+                            : colors.onSurfaceVariant.withValues(alpha: 0.5),
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                  )
+                else
+                  _PlanStorageBadge(isOnline: isOnline, compact: tight),
                 const SizedBox(width: 2),
-                _buildPlanFileMenu(compact: false),
+                _buildPlanFileMenu(compact: tight),
+                SizedBox(width: tight ? 3 : 6),
+                _ToolbarHairlineDivider(color: hairline),
+                const SizedBox(width: 2),
+                _buildUndoButton(context),
+                _buildRedoButton(context),
+                if (showTopCenter) ...[
+                  const SizedBox(width: 10),
+                  Flexible(
+                    flex: 2,
+                    child: Align(
+                      alignment: Alignment.center,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 230),
+                        child: topCenter!,
+                      ),
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
-          const SizedBox(width: 8),
-          _ToolbarHairlineDivider(color: hairline),
-          const SizedBox(width: 6),
-          // Middle: Quick file/history controls on the left, contextual actions
-          // (Scan room, 2D/3D, property plans, inspector toggle) on the right.
-          // Gracefully scrolls horizontally if narrow between 900px and 1100px.
-          Expanded(
-            child: LayoutBuilder(
-              builder: (context, inner) => SingleChildScrollView(
-                key: const ValueKey('header-actions-scroll'),
-                scrollDirection: Axis.horizontal,
-                child: ConstrainedBox(
-                  constraints: BoxConstraints(minWidth: inner.maxWidth),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          _buildNewControl(context, compact: false),
-                          const SizedBox(width: 2),
-                          _buildOpenControl(context, compact: false),
-                          const SizedBox(width: 4),
-                          _ToolbarHairlineDivider(color: hairline),
-                          const SizedBox(width: 4),
-                          _buildUndoButton(context),
-                          _buildRedoButton(context),
-                        ],
+          SizedBox(width: gap),
+          // Right: Contextual actions (Scan room, 2D/3D, property plans,
+          // inspector toggle), Primary Save split pill, Preferences, Account.
+          // Constrained cleanly so wide caller widgets never cause RenderFlex
+          // overflow or silent horizontal clipping.
+          Flexible(
+            flex: 0,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                maxWidth: math.max(320.0, maxWidth * (veryTight ? 0.68 : 0.66)),
+              ),
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.centerRight,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (roomAction != null) ...[
+                      roomAction!,
+                      SizedBox(width: gap),
+                    ],
+                    if (onViewModeChanged != null) ...[
+                      _buildViewModeMenu(context, compact: tight),
+                      SizedBox(width: gap),
+                    ],
+                    if (propertyPlans != null) ...[
+                      propertyPlans!,
+                      SizedBox(width: gap),
+                    ],
+                    if (onToggleInspector != null) ...[
+                      _InspectorToggleButton(
+                        isOpen: inspectorOpen,
+                        tooltip: inspectorOpen
+                            ? 'Hide details panel'
+                            : 'Show details panel',
+                        onPressed: onToggleInspector!,
                       ),
-                      const SizedBox(width: 12),
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          if (roomAction != null) ...[
-                            roomAction!,
-                            const SizedBox(width: 6),
-                          ],
-                          if (onViewModeChanged != null) ...[
-                            _buildViewModeMenu(context, compact: false),
-                            const SizedBox(width: 6),
-                          ],
-                          if (propertyPlans != null) ...[
-                            propertyPlans!,
-                            const SizedBox(width: 6),
-                          ],
-                          if (onToggleInspector != null) ...[
-                            _InspectorToggleButton(
-                              isOpen: inspectorOpen,
-                              tooltip: inspectorOpen
-                                  ? 'Hide details panel'
-                                  : 'Show details panel',
-                              onPressed: onToggleInspector!,
-                            ),
-                            const SizedBox(width: 2),
-                          ],
-                        ],
+                      SizedBox(width: gap),
+                    ],
+                    _SaveSplitButton(
+                      compact: tight,
+                      onSave: onSave,
+                      saveTooltip: saveTooltip,
+                      onSaveAs: onSaveAs,
+                      saveAsLabel: saveAsLabel,
+                      onSaveAsOnline: onSaveAsOnline,
+                      onExportUsdz: onExportUsdz,
+                    ),
+                    if (onPreferences != null) ...[
+                      const SizedBox(width: 4),
+                      IconButton(
+                        key: const ValueKey('preferences'),
+                        onPressed: onPreferences,
+                        tooltip: 'Preferences',
+                        visualDensity: VisualDensity.compact,
+                        constraints: const BoxConstraints.tightFor(
+                          width: 34,
+                          height: 34,
+                        ),
+                        padding: EdgeInsets.zero,
+                        icon: Icon(
+                          Icons.settings_outlined,
+                          size: 20,
+                          color: colors.onSurfaceVariant,
+                        ),
                       ),
                     ],
-                  ),
+                    if (account != null) ...[
+                      const SizedBox(width: 4),
+                      account!,
+                    ],
+                  ],
                 ),
               ),
             ),
           ),
-          const SizedBox(width: 6),
-          // Far right: Primary Save split pill, Preferences, and Account.
-          _SaveSplitButton(
-            compact: false,
-            onSave: onSave,
-            saveTooltip: saveTooltip,
-            onSaveAs: onSaveAs,
-            saveAsLabel: saveAsLabel,
-            onSaveAsOnline: onSaveAsOnline,
-            onExportUsdz: onExportUsdz,
-          ),
-          if (onPreferences != null) ...[
-            const SizedBox(width: 4),
-            IconButton(
-              key: const ValueKey('preferences'),
-              onPressed: onPreferences,
-              tooltip: 'Preferences',
-              visualDensity: VisualDensity.compact,
-              constraints: const BoxConstraints.tightFor(width: 34, height: 34),
-              padding: EdgeInsets.zero,
-              icon: Icon(
-                Icons.settings_outlined,
-                size: 20,
-                color: colors.onSurfaceVariant,
-              ),
-            ),
-          ],
-          if (account != null) ...[const SizedBox(width: 4), account!],
         ],
       ),
     );
@@ -820,6 +861,7 @@ class EditorShell extends StatelessWidget {
     return LayoutBuilder(
       builder: (context, constraints) {
         final compact = constraints.maxWidth < 900;
+        final useDesktopRail = !compact && leftRail != null;
         return Scaffold(
           backgroundColor: colors.surfaceContainerLowest,
           endDrawer: compact ? Drawer(child: SafeArea(child: inspector)) : null,
@@ -840,12 +882,14 @@ class EditorShell extends StatelessWidget {
                           constraints.maxWidth,
                         ),
                       Divider(height: 1, thickness: 1, color: hairline),
-                      _buildDrawingRow(
-                        context,
-                        compact: compact,
-                        hairline: hairline,
-                      ),
-                      Divider(height: 1, thickness: 1, color: hairline),
+                      if (!useDesktopRail) ...[
+                        _buildDrawingRow(
+                          context,
+                          compact: compact,
+                          hairline: hairline,
+                        ),
+                        Divider(height: 1, thickness: 1, color: hairline),
+                      ],
                     ],
                   ),
                 ),
@@ -853,6 +897,8 @@ class EditorShell extends StatelessWidget {
                   child: Row(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
+                      if (useDesktopRail) leftRail!,
+                      if (useDesktopRail && leftDrawer != null) leftDrawer!,
                       Expanded(
                         child: Stack(
                           fit: StackFit.expand,
@@ -862,11 +908,20 @@ class EditorShell extends StatelessWidget {
                               child: canvas,
                             ),
                             if (canvasOverlay != null) canvasOverlay!,
+                            if (useDesktopRail && floatingBottomLeft != null)
+                              Positioned(
+                                left: 14,
+                                bottom: 12,
+                                child: floatingBottomLeft!,
+                              ),
                             if (!showStatusBar && _shouldShowFloatingStatus)
                               Positioned(
                                 left: 16,
                                 right: 16,
-                                bottom: 16,
+                                bottom:
+                                    useDesktopRail && floatingBottomLeft != null
+                                    ? 58
+                                    : 16,
                                 child: Align(
                                   alignment: Alignment.bottomLeft,
                                   child: _FloatingStatusPill(

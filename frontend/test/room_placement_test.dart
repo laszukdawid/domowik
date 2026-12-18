@@ -643,7 +643,9 @@ void main() {
         // 3. Delayed picker that resolves after starting New Plan is ignored (generation guard).
         await tester.tap(importBtn);
         await tester.pump();
-        await tester.tap(find.byTooltip('New plan'));
+        await tester.tap(find.byKey(const ValueKey('plan-file-menu')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('plan-menu-new')));
         await tester.pumpAndSettle();
         // Confirm discarding unsaved changes so the plan is actually replaced.
         final dontSaveBtn = find.text("Don't save");
