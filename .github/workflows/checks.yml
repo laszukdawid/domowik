@@ -27,11 +27,11 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  checks:
-    name: checks (rust + catalog + flutter)
+  rust:
+    name: checks (rust)
     runs-on: ubuntu-24.04
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
-    timeout-minutes: 35
+    timeout-minutes: 25
     steps:
       - name: Check out repository
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
@@ -49,6 +49,21 @@ jobs:
           cargo fmt --check
           cargo clippy --workspace --locked --all-targets -- -D warnings
           cargo test --workspace --locked
+
+  flutter:
+    name: checks (catalog + flutter)
+    runs-on: ubuntu-24.04
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    timeout-minutes: 25
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+
+      - name: Set up Rust
+        shell: bash
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo --version && rustc --version
 
       - name: Build FFI bridge and run catalog tests
         shell: bash
@@ -81,7 +96,30 @@ jobs:
           cd frontend
           flutter pub get
           flutter analyze --no-pub
-          flutter test --no-pub --concurrency=2
+          flutter test --no-pub --concurrency=4
+
+  web:
+    name: checks (browser build + probe)
+    runs-on: ubuntu-24.04
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    timeout-minutes: 25
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+
+      - name: Set up Rust
+        shell: bash
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo --version && rustc --version
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          channel: stable
+          flutter-version: 3.50.3
+          cache: false
+          pub-cache: false
 
       - name: Build and probe browser editor (wasm-opt + WOFF2)
         shell: bash
@@ -113,7 +151,9 @@ jobs:
 
   notify-downstream:
     name: notify downstream (domowik-serve)
-    needs: [checks]
+    # Downstream Woodpecker builds and verifies the production web bundle
+    # itself before deploying, so dispatch as soon as Rust and Flutter tests pass.
+    needs: [rust, flutter]
     runs-on: ubuntu-24.04
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     timeout-minutes: 5
@@ -177,13 +217,25 @@ jobs:
                   if changed is not None:
                       break
 
+          # Crates used only for local CLI / benchmarks / dev tooling never affect
+          # the hosted server, web editor, or catalog images.
+          local_only_crate_prefixes = (
+              "crates/domowik-cli/",
+              "crates/domowik-bench/",
+              "crates/domowik-devtools/",
+          )
+
           if changed is None:
               core_changed = True
               web_changed = True
               catalog_changed = True
           else:
               core_changed = any(
-                  p.startswith("crates/") or p in ("Cargo.toml", "Cargo.lock")
+                  (
+                      p.startswith("crates/")
+                      and not p.startswith(local_only_crate_prefixes)
+                  )
+                  or p in ("Cargo.toml", "Cargo.lock")
                   for p in changed
               )
               web_changed = core_changed or any(
@@ -197,6 +249,13 @@ jobs:
                   for p in changed
               )
 
+          if not (core_changed or web_changed or catalog_changed):
+              print(
+                  f"No hosted server, web, or catalog inputs changed in {commit[:8]}; "
+                  "skipping downstream trigger."
+              )
+              sys.exit(0)
+
           payload = {
               "branch": "main",
               "message": f"upstream: {commit[:8]}",
@@ -205,6 +264,7 @@ jobs:
                   "UPSTREAM_CORE_CHANGED": "true" if core_changed else "false",
                   "UPSTREAM_WEB_CHANGED": "true" if web_changed else "false",
                   "UPSTREAM_CATALOG_CHANGED": "true" if catalog_changed else "false",
+                  "UPSTREAM_ROOM_SURVEY_CHANGED": "false",
               },
           }
           print(
