@@ -3,13 +3,39 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+/// Exposes whether [EditorShell] is currently rendering its compact (`< 900px`)
+/// chrome so child controls like [AccountButton] can adapt without relying on
+/// [MediaQuery.sizeOf] (which ignores parent constraints and `setSurfaceSize`).
+class EditorCompactScope extends InheritedWidget {
+  const EditorCompactScope({
+    super.key,
+    required this.compact,
+    required super.child,
+  });
+
+  final bool compact;
+
+  static bool of(BuildContext context) =>
+      context
+          .dependOnInheritedWidgetOfExactType<EditorCompactScope>()
+          ?.compact ??
+      false;
+
+  @override
+  bool updateShouldNotify(EditorCompactScope oldWidget) =>
+      compact != oldWidget.compact;
+}
+
 /// Presentation only: callers own document state, editing and native handles.
 ///
 /// Renders a clean single-row top bar on desktop when [leftRail] is supplied
 /// (with optional collapsible [leftDrawer] and [floatingBottomLeft] canvas
-/// controls), or a compact two-row chrome below 900 logical pixels. The
-/// inspector becomes a drawer below 900 logical pixels while keeping the canvas
-/// mounted across that breakpoint to preserve active input.
+/// controls), a single-row top bar + thumb-reachable bottom dock on compact
+/// viewports (`< 900px`) when [mobileBottomDock] is supplied (with optional
+/// [mobileOverlaySheet] stacked over the canvas without resizing it), or a
+/// compact two-row fallback chrome when neither is provided. The inspector
+/// becomes a drawer below 900 logical pixels while keeping the canvas mounted
+/// across that breakpoint to preserve active input.
 class EditorShell extends StatelessWidget {
   const EditorShell({
     super.key,
@@ -49,6 +75,8 @@ class EditorShell extends StatelessWidget {
     this.leftRail,
     this.leftDrawer,
     this.floatingBottomLeft,
+    this.mobileBottomDock,
+    this.mobileOverlaySheet,
     this.showStatusBar = true,
     this.canvasOverlay,
     this.onDismissStatus,
@@ -139,6 +167,16 @@ class EditorShell extends StatelessWidget {
   /// Optional floating control group stacked at the bottom-left of the canvas
   /// on desktop (e.g. zoom and grid/snap pills).
   final Widget? floatingBottomLeft;
+
+  /// Optional bottom navigation dock rendered on compact (`< 900px`) viewports.
+  /// When provided, compact mode uses a single clean top bar instead of a
+  /// horizontally scrolling second toolbar row.
+  final Widget? mobileBottomDock;
+
+  /// Optional non-blocking tray, catalog sheet, or active-tool pill stacked at
+  /// the bottom of the canvas above [mobileBottomDock] without resizing the
+  /// canvas.
+  final Widget? mobileOverlaySheet;
 
   /// When `true` (default), renders the fixed two-line status bar beneath the
   /// canvas. When `false`, hides the bottom bar and instead surfaces errors or
@@ -298,56 +336,6 @@ class EditorShell extends StatelessWidget {
         ): primaryNew,
       },
       child: _buildLayout(context),
-    );
-  }
-
-  Widget _buildNewControl(BuildContext context, {required bool compact}) {
-    if (onNewOnline == null) {
-      return _headerButton(
-        key: const ValueKey('new-action'),
-        context: context,
-        compact: compact,
-        onPressed: onNew,
-        tooltip: 'New plan',
-        icon: Icons.note_add_outlined,
-        label: 'New',
-      );
-    }
-    return _HeaderSplitButton(
-      actionKey: const ValueKey('new-action'),
-      menuKey: const ValueKey('new-menu'),
-      compact: compact,
-      onPressed: onNewOnline!,
-      tooltip: newOnlineTooltip,
-      menuTooltip: 'More new plan options',
-      icon: Icons.note_add_outlined,
-      label: 'New',
-      items: {'New local plan': onNew},
-    );
-  }
-
-  Widget _buildOpenControl(BuildContext context, {required bool compact}) {
-    if (onOpenOnline == null) {
-      return _headerButton(
-        key: const ValueKey('open-action'),
-        context: context,
-        compact: compact,
-        onPressed: onOpen,
-        tooltip: 'Open plan',
-        icon: Icons.folder_open_outlined,
-        label: 'Open',
-      );
-    }
-    return _HeaderSplitButton(
-      actionKey: const ValueKey('open-action'),
-      menuKey: const ValueKey('open-menu'),
-      compact: compact,
-      onPressed: onOpenOnline!,
-      tooltip: 'Open online plan',
-      menuTooltip: 'More open options',
-      icon: Icons.folder_open_outlined,
-      label: 'Open',
-      items: {'Open local file…': onOpen},
     );
   }
 
@@ -596,6 +584,113 @@ class EditorShell extends StatelessWidget {
     );
   }
 
+  Widget _buildMobileStudioTopRow(BuildContext context, double maxWidth) {
+    final colors = Theme.of(context).colorScheme;
+    final showStoragePill = maxWidth >= 540;
+    final iconOnlySave = maxWidth < 460;
+    final tight = maxWidth < 420;
+    return Padding(
+      key: const ValueKey('header-top-row'),
+      padding: EdgeInsets.symmetric(horizontal: tight ? 8 : 10, vertical: 6),
+      child: Row(
+        children: [
+          Expanded(
+            child: Row(
+              children: [
+                _buildBrandMark(colors, compact: true),
+                SizedBox(width: tight ? 6 : 8),
+                Flexible(
+                  child: _EditablePlanTitle(
+                    displayText: fileName,
+                    editableTitle: editableTitle ?? fileName,
+                    onRename: onRenamePlan,
+                    compact: true,
+                  ),
+                ),
+                const SizedBox(width: 4),
+                if (showStoragePill)
+                  _PlanStorageBadge(isOnline: isOnline, compact: true)
+                else
+                  Tooltip(
+                    message: isOnline ? 'Online plan' : 'Offline plan',
+                    child: Container(
+                      key: const ValueKey('plan-storage-badge'),
+                      width: 8,
+                      height: 8,
+                      decoration: BoxDecoration(
+                        color: isOnline
+                            ? colors.primary
+                            : colors.onSurfaceVariant.withValues(alpha: 0.5),
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                  ),
+                const SizedBox(width: 2),
+                _buildPlanFileMenu(compact: true),
+              ],
+            ),
+          ),
+          SizedBox(width: tight ? 4 : 6),
+          Flexible(
+            flex: 0,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                maxWidth: math.max(210.0, maxWidth * 0.64),
+              ),
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.centerRight,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    _buildUndoButton(context),
+                    _buildRedoButton(context),
+                    if (onViewModeChanged != null)
+                      _buildViewModeMenu(context, compact: true),
+                    const SizedBox(width: 2),
+                    _SaveSplitButton(
+                      compact: true,
+                      iconOnly: iconOnlySave,
+                      onSave: onSave,
+                      saveTooltip: saveTooltip,
+                      onSaveAs: onSaveAs,
+                      saveAsLabel: saveAsLabel,
+                      onSaveAsOnline: onSaveAsOnline,
+                      onExportUsdz: onExportUsdz,
+                    ),
+                    if (onPreferences != null) ...[
+                      const SizedBox(width: 2),
+                      IconButton(
+                        key: const ValueKey('preferences'),
+                        onPressed: onPreferences,
+                        tooltip: 'Preferences',
+                        visualDensity: VisualDensity.compact,
+                        constraints: const BoxConstraints.tightFor(
+                          width: 32,
+                          height: 32,
+                        ),
+                        padding: EdgeInsets.zero,
+                        icon: Icon(
+                          Icons.settings_outlined,
+                          size: 19,
+                          color: colors.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                    if (account != null) ...[
+                      const SizedBox(width: 2),
+                      account!,
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildCompactTopRow(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     return Padding(
@@ -698,11 +793,12 @@ class EditorShell extends StatelessWidget {
                             const SizedBox(width: 4),
                             roomAction!,
                           ],
-                          const SizedBox(width: 4),
-                          _ToolbarHairlineDivider(color: hairline),
-                          const SizedBox(width: 2),
-                          _buildNewControl(context, compact: true),
-                          _buildOpenControl(context, compact: true),
+                          if (onViewModeChanged != null ||
+                              propertyPlans != null) ...[
+                            const SizedBox(width: 4),
+                            _ToolbarHairlineDivider(color: hairline),
+                            const SizedBox(width: 2),
+                          ],
                           if (onViewModeChanged != null)
                             _buildViewModeMenu(context, compact: true),
                           if (propertyPlans != null) ...[
@@ -862,99 +958,134 @@ class EditorShell extends StatelessWidget {
       builder: (context, constraints) {
         final compact = constraints.maxWidth < 900;
         final useDesktopRail = !compact && leftRail != null;
-        return Scaffold(
-          backgroundColor: colors.surfaceContainerLowest,
-          endDrawer: compact ? Drawer(child: SafeArea(child: inspector)) : null,
-          body: SafeArea(
-            child: Column(
-              children: [
-                Material(
-                  color: colors.surface,
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (compact)
-                        _buildCompactTopRow(context)
-                      else
-                        _buildDesktopTopRow(
-                          context,
-                          hairline,
-                          constraints.maxWidth,
-                        ),
-                      Divider(height: 1, thickness: 1, color: hairline),
-                      if (!useDesktopRail) ...[
-                        _buildDrawingRow(
-                          context,
-                          compact: compact,
-                          hairline: hairline,
-                        ),
+        final useMobileDock = compact && mobileBottomDock != null;
+        return EditorCompactScope(
+          compact: useMobileDock,
+          child: Scaffold(
+            backgroundColor: colors.surfaceContainerLowest,
+            endDrawer: compact
+                ? Drawer(child: SafeArea(child: inspector))
+                : null,
+            body: SafeArea(
+              child: Column(
+                children: [
+                  Material(
+                    color: colors.surface,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (useMobileDock)
+                          _buildMobileStudioTopRow(
+                            context,
+                            constraints.maxWidth,
+                          )
+                        else if (compact)
+                          _buildCompactTopRow(context)
+                        else
+                          _buildDesktopTopRow(
+                            context,
+                            hairline,
+                            constraints.maxWidth,
+                          ),
                         Divider(height: 1, thickness: 1, color: hairline),
+                        if (!useDesktopRail && !useMobileDock) ...[
+                          _buildDrawingRow(
+                            context,
+                            compact: compact,
+                            hairline: hairline,
+                          ),
+                          Divider(height: 1, thickness: 1, color: hairline),
+                        ],
                       ],
-                    ],
+                    ),
                   ),
-                ),
-                Expanded(
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      if (useDesktopRail) leftRail!,
-                      if (useDesktopRail && leftDrawer != null) leftDrawer!,
-                      Expanded(
-                        child: Stack(
-                          fit: StackFit.expand,
-                          children: [
-                            ClipRect(
-                              key: const ValueKey('editor-canvas-slot'),
-                              child: canvas,
-                            ),
-                            if (canvasOverlay != null) canvasOverlay!,
-                            if (useDesktopRail && floatingBottomLeft != null)
-                              Positioned(
-                                left: 14,
-                                bottom: 12,
-                                child: floatingBottomLeft!,
+                  Expanded(
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        if (useDesktopRail) leftRail!,
+                        if (useDesktopRail && leftDrawer != null) leftDrawer!,
+                        Expanded(
+                          key: const ValueKey('editor-canvas-expanded'),
+                          child: Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              ClipRect(
+                                key: const ValueKey('editor-canvas-slot'),
+                                child: canvas,
                               ),
-                            if (!showStatusBar && _shouldShowFloatingStatus)
-                              Positioned(
-                                left: 16,
-                                right: 16,
-                                bottom:
-                                    useDesktopRail && floatingBottomLeft != null
-                                    ? 58
-                                    : 16,
-                                child: Align(
-                                  alignment: Alignment.bottomLeft,
-                                  child: _FloatingStatusPill(
-                                    rawStatus: status,
-                                    displayText: _sentence(status),
-                                    isError: statusIsError,
-                                    onDismiss: onDismissStatus,
+                              if (canvasOverlay != null) canvasOverlay!,
+                              if (useDesktopRail && floatingBottomLeft != null)
+                                Positioned(
+                                  left: 14,
+                                  bottom: 12,
+                                  child: floatingBottomLeft!,
+                                ),
+                              if (useMobileDock && mobileOverlaySheet != null)
+                                Positioned.fill(
+                                  child: Align(
+                                    alignment: Alignment.bottomCenter,
+                                    child: mobileOverlaySheet!,
                                   ),
                                 ),
-                              ),
-                          ],
-                        ),
-                      ),
-                      if (!compact && inspectorOpen) ...[
-                        VerticalDivider(
-                          width: 1,
-                          thickness: 1,
-                          color: hairline,
-                        ),
-                        SizedBox(
-                          key: const ValueKey('editor-inspector-panel'),
-                          width: 280,
-                          child: Material(
-                            color: colors.surface,
-                            child: inspector,
+                              if (!showStatusBar && _shouldShowFloatingStatus)
+                                Positioned(
+                                  left: useMobileDock ? 12 : 16,
+                                  right: useMobileDock ? 12 : 16,
+                                  top:
+                                      useMobileDock &&
+                                          mobileOverlaySheet != null
+                                      ? 10
+                                      : null,
+                                  bottom:
+                                      useMobileDock &&
+                                          mobileOverlaySheet != null
+                                      ? null
+                                      : (useDesktopRail &&
+                                                floatingBottomLeft != null
+                                            ? 58
+                                            : useMobileDock
+                                            ? 12
+                                            : 16),
+                                  child: Align(
+                                    alignment:
+                                        useMobileDock &&
+                                            mobileOverlaySheet != null
+                                        ? Alignment.topCenter
+                                        : Alignment.bottomLeft,
+                                    child: _FloatingStatusPill(
+                                      rawStatus: status,
+                                      displayText: _sentence(status),
+                                      isError: statusIsError,
+                                      onDismiss: onDismissStatus,
+                                    ),
+                                  ),
+                                ),
+                            ],
                           ),
                         ),
+                        if (!compact && inspectorOpen) ...[
+                          VerticalDivider(
+                            width: 1,
+                            thickness: 1,
+                            color: hairline,
+                          ),
+                          SizedBox(
+                            key: const ValueKey('editor-inspector-panel'),
+                            width: 280,
+                            child: Material(
+                              color: colors.surface,
+                              child: inspector,
+                            ),
+                          ),
+                        ],
                       ],
-                    ],
+                    ),
                   ),
-                ),
-                if (showStatusBar) _buildLegacyStatusBar(context, hairline),
-              ],
+                  if (useMobileDock) mobileBottomDock!,
+                  if (showStatusBar) _buildLegacyStatusBar(context, hairline),
+                ],
+              ),
             ),
           ),
         );
@@ -1300,6 +1431,7 @@ class _PlanFileMenu extends StatelessWidget {
 class _SaveSplitButton extends StatelessWidget {
   const _SaveSplitButton({
     required this.compact,
+    this.iconOnly = false,
     required this.onSave,
     required this.saveTooltip,
     required this.onSaveAs,
@@ -1309,6 +1441,7 @@ class _SaveSplitButton extends StatelessWidget {
   });
 
   final bool compact;
+  final bool iconOnly;
   final VoidCallback onSave;
   final String saveTooltip;
   final VoidCallback onSaveAs;
@@ -1335,7 +1468,11 @@ class _SaveSplitButton extends StatelessWidget {
                 onTap: onSave,
                 child: Container(
                   padding: EdgeInsets.symmetric(
-                    horizontal: compact ? 10 : 12,
+                    horizontal: iconOnly
+                        ? 8
+                        : compact
+                        ? 10
+                        : 12,
                     vertical: compact ? 7 : 8,
                   ),
                   alignment: Alignment.center,
@@ -1347,15 +1484,18 @@ class _SaveSplitButton extends StatelessWidget {
                         size: compact ? 16 : 17,
                         color: colors.onPrimary,
                       ),
-                      const SizedBox(width: 5),
-                      Text(
-                        'Save',
-                        style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                          color: colors.onPrimary,
-                          fontSize: compact ? 12.5 : 13,
-                          fontWeight: FontWeight.w600,
+                      if (!iconOnly) ...[
+                        const SizedBox(width: 5),
+                        Text(
+                          'Save',
+                          style: Theme.of(context).textTheme.labelLarge
+                              ?.copyWith(
+                                color: colors.onPrimary,
+                                fontSize: compact ? 12.5 : 13,
+                                fontWeight: FontWeight.w600,
+                              ),
                         ),
-                      ),
+                      ],
                     ],
                   ),
                 ),
@@ -1485,97 +1625,6 @@ class _PlanStorageBadge extends StatelessWidget {
             ),
           ),
         ],
-      ),
-    );
-  }
-}
-
-/// A quiet split header action: the main area runs [onPressed] (the default
-/// action), and the chevron opens secondary [items] in display order.
-class _HeaderSplitButton extends StatelessWidget {
-  const _HeaderSplitButton({
-    required this.actionKey,
-    required this.menuKey,
-    required this.compact,
-    required this.onPressed,
-    required this.tooltip,
-    required this.menuTooltip,
-    required this.icon,
-    required this.label,
-    required this.items,
-  });
-
-  final Key actionKey;
-  final Key menuKey;
-  final bool compact;
-  final VoidCallback onPressed;
-  final String tooltip;
-  final String menuTooltip;
-  final IconData icon;
-  final String label;
-  final Map<String, VoidCallback> items;
-
-  @override
-  Widget build(BuildContext context) {
-    final color = Theme.of(context).colorScheme.onSurfaceVariant;
-    return Material(
-      type: MaterialType.transparency,
-      child: IntrinsicHeight(
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Tooltip(
-              message: tooltip,
-              child: InkWell(
-                key: actionKey,
-                borderRadius: const BorderRadius.horizontal(
-                  left: Radius.circular(8),
-                ),
-                onTap: onPressed,
-                child: Padding(
-                  padding: EdgeInsets.symmetric(
-                    horizontal: compact ? 7 : 8,
-                    vertical: 6,
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(icon, size: compact ? 19 : 17, color: color),
-                      if (!compact) ...[
-                        const SizedBox(width: 5),
-                        Text(
-                          label,
-                          style: TextStyle(
-                            fontSize: 13,
-                            color: color,
-                            fontWeight: FontWeight.w500,
-                          ),
-                        ),
-                      ],
-                    ],
-                  ),
-                ),
-              ),
-            ),
-            PopupMenuButton<String>(
-              key: menuKey,
-              tooltip: menuTooltip,
-              position: PopupMenuPosition.under,
-              onSelected: (item) => items[item]!(),
-              itemBuilder: (_) => [
-                for (final item in items.keys)
-                  PopupMenuItem(value: item, child: Text(item)),
-              ],
-              child: SizedBox(
-                width: 20,
-                child: Center(
-                  child: Icon(Icons.arrow_drop_down, size: 18, color: color),
-                ),
-              ),
-            ),
-          ],
-        ),
       ),
     );
   }

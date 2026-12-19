@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import 'account.dart';
+import 'editor_shell.dart';
 
 /// The header's account control, shown only when a server is configured.
 /// Signed out it signs in; signed in it names the account and opens a menu
@@ -14,6 +15,7 @@ class AccountButton extends StatefulWidget {
     this.beforeSignIn,
     this.onSignOut,
     this.restoreOnInit = true,
+    this.compact,
   });
 
   final AccountClient client;
@@ -28,6 +30,11 @@ class AccountButton extends StatefulWidget {
   /// the page was opened in local-only mode (`?local=1`) or returned from a
   /// failed sign-in callback (`?auth_error=<code>`).
   final bool restoreOnInit;
+
+  /// When `true`, renders an icon-only / avatar-only control for compact mobile
+  /// headers while preserving the sign-in workflow and account menu. Defaults
+  /// to [EditorCompactScope.of] when omitted.
+  final bool? compact;
 
   @override
   State<AccountButton> createState() => _AccountButtonState();
@@ -146,7 +153,24 @@ class _AccountButtonState extends State<AccountButton> {
 
   @override
   Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final isCompact = widget.compact ?? EditorCompactScope.of(context);
     if (_busy || _session == null) {
+      if (isCompact) {
+        return IconButton(
+          key: const ValueKey('account'),
+          onPressed: _busy ? null : _signIn,
+          tooltip: _busy ? 'Working…' : 'Sign in',
+          visualDensity: VisualDensity.compact,
+          constraints: const BoxConstraints.tightFor(width: 32, height: 32),
+          padding: EdgeInsets.zero,
+          icon: Icon(
+            Icons.account_circle_outlined,
+            size: 20,
+            color: colors.onSurfaceVariant,
+          ),
+        );
+      }
       return TextButton.icon(
         key: const ValueKey('account'),
         onPressed: _busy ? null : _signIn,
@@ -169,25 +193,40 @@ class _AccountButtonState extends State<AccountButton> {
           child: const Text('Sign out'),
         ),
       ],
-      builder: (context, controller, _) => TextButton.icon(
-        key: const ValueKey('account'),
-        onPressed: () {
+      builder: (context, controller, _) {
+        void toggleMenu() {
           if (controller.isOpen) {
             controller.close();
           } else {
             controller.open();
             _loadProfile();
           }
-        },
-        icon: _AccountAvatar(email: _profile?.email),
-        label: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 180),
-          child: Text(
-            _profile?.email ?? 'Signed in',
-            overflow: TextOverflow.ellipsis,
+        }
+
+        if (isCompact) {
+          return IconButton(
+            key: const ValueKey('account'),
+            onPressed: toggleMenu,
+            tooltip: _profile?.email ?? 'Account',
+            visualDensity: VisualDensity.compact,
+            constraints: const BoxConstraints.tightFor(width: 32, height: 32),
+            padding: EdgeInsets.zero,
+            icon: _AccountAvatar(email: _profile?.email),
+          );
+        }
+        return TextButton.icon(
+          key: const ValueKey('account'),
+          onPressed: toggleMenu,
+          icon: _AccountAvatar(email: _profile?.email),
+          label: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 180),
+            child: Text(
+              _profile?.email ?? 'Signed in',
+              overflow: TextOverflow.ellipsis,
+            ),
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 }

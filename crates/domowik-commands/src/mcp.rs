@@ -1,0 +1,1555 @@
+//! Transport-agnostic Model Context Protocol (MCP) types, JSON-RPC 2.0 framing,
+//! shared semantic batch execution, and drafting prompts.
+//!
+//! Shared between the local stdio server (`domowik mcp` in `domowik-cli`) and
+//! any hosted MCP transport (such as Streamable HTTP in a plan service).
+//! Keeps zero external dependencies beyond `serde` and `serde_json`.
+
+use crate::edit::{self, NewOpening, NewRoom, OpeningChanges, Orientation, Placement, RoomChanges};
+use crate::{levels, refs, CommandError, Result};
+use domowik_container::Plan;
+use domowik_edit::architecture::{self as arch_edit, StairFields, StairRequest, UpperEdge};
+use domowik_edit::{FieldEdit, LevelFields};
+use domowik_format::appearance::{self as fmt_appearance, DoorStyle, RgbColor};
+use domowik_format::layout::AssetRole;
+use domowik_format::{
+    ConnectionEndpoint, Hinge, OpeningKind, OpeningMechanism, Point, Side, WindowSill,
+};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+/// Latest MCP protocol revision this server advertises.
+pub const LATEST_PROTOCOL_VERSION: &str = "2025-06-18";
+
+/// MCP protocol revisions accepted during `initialize` negotiation (newest first).
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// Negotiates a protocol version with the client per MCP lifecycle rules:
+/// echo back the client's requested version when supported, otherwise reply
+/// with [`LATEST_PROTOCOL_VERSION`].
+pub fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
+    if let Some(req) = requested {
+        for &supported in SUPPORTED_PROTOCOL_VERSIONS {
+            if supported == req {
+                return supported;
+            }
+        }
+    }
+    LATEST_PROTOCOL_VERSION
+}
+
+// ----------------------------------------------------------------- JSON-RPC 2.0
+
+pub const JSONRPC_VERSION: &str = "2.0";
+
+pub const PARSE_ERROR: i32 = -32700;
+pub const INVALID_REQUEST: i32 = -32600;
+pub const METHOD_NOT_FOUND: i32 = -32601;
+pub const INVALID_PARAMS: i32 = -32602;
+pub const INTERNAL_ERROR: i32 = -32603;
+
+/// Incoming JSON-RPC 2.0 request or notification.
+#[derive(Debug, Clone, Deserialize)]
+pub struct JsonRpcRequest {
+    pub jsonrpc: String,
+    #[serde(default)]
+    pub id: Option<Value>,
+    pub method: String,
+    #[serde(default)]
+    pub params: Option<Value>,
+}
+
+/// Outgoing JSON-RPC 2.0 response.
+#[derive(Debug, Clone, Serialize)]
+pub struct JsonRpcResponse {
+    pub jsonrpc: &'static str,
+    pub id: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<JsonRpcError>,
+}
+
+/// JSON-RPC 2.0 error object.
+#[derive(Debug, Clone, Serialize)]
+pub struct JsonRpcError {
+    pub code: i32,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+}
+
+impl JsonRpcResponse {
+    pub fn ok(id: Value, result: Value) -> Self {
+        Self {
+            jsonrpc: JSONRPC_VERSION,
+            id,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    pub fn err(id: Value, code: i32, message: impl Into<String>, data: Option<Value>) -> Self {
+        Self {
+            jsonrpc: JSONRPC_VERSION,
+            id,
+            result: None,
+            error: Some(JsonRpcError {
+                code,
+                message: message.into(),
+                data,
+            }),
+        }
+    }
+}
+
+// ----------------------------------------------------------------- MCP payloads
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerInfo {
+    pub name: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmptyCapability {}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerCapabilities {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<EmptyCapability>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompts: Option<EmptyCapability>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resources: Option<EmptyCapability>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InitializeResult {
+    pub protocol_version: &'static str,
+    pub capabilities: ServerCapabilities,
+    pub server_info: ServerInfo,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolAnnotations {
+    pub read_only_hint: bool,
+    pub destructive_hint: bool,
+    pub idempotent_hint: bool,
+    pub open_world_hint: bool,
+}
+
+impl ToolAnnotations {
+    pub const fn read_only() -> Self {
+        Self {
+            read_only_hint: true,
+            destructive_hint: false,
+            idempotent_hint: true,
+            open_world_hint: false,
+        }
+    }
+
+    pub const fn additive() -> Self {
+        Self {
+            read_only_hint: false,
+            destructive_hint: false,
+            idempotent_hint: false,
+            open_world_hint: false,
+        }
+    }
+
+    pub const fn mutating() -> Self {
+        Self {
+            read_only_hint: false,
+            destructive_hint: false,
+            idempotent_hint: true,
+            open_world_hint: false,
+        }
+    }
+
+    pub const fn destructive() -> Self {
+        Self {
+            read_only_hint: false,
+            destructive_hint: true,
+            idempotent_hint: false,
+            open_world_hint: false,
+        }
+    }
+
+    pub const fn destructive_idempotent() -> Self {
+        Self {
+            read_only_hint: false,
+            destructive_hint: true,
+            idempotent_hint: true,
+            open_world_hint: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Tool {
+    pub name: String,
+    pub description: String,
+    pub input_schema: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<ToolAnnotations>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum ContentBlock {
+    Text {
+        text: String,
+    },
+    Image {
+        data: String,
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallToolResult {
+    pub content: Vec<ContentBlock>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_error: Option<bool>,
+}
+
+impl CallToolResult {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            content: vec![ContentBlock::Text { text: text.into() }],
+            is_error: None,
+        }
+    }
+
+    pub fn json<T: Serialize>(value: &T) -> Self {
+        let text = serde_json::to_string_pretty(value)
+            .unwrap_or_else(|e| format!("{{\"error\":\"serialization failed: {e}\"}}"));
+        Self::text(text)
+    }
+
+    pub fn error(message: impl Into<String>) -> Self {
+        Self {
+            content: vec![ContentBlock::Text {
+                text: message.into(),
+            }],
+            is_error: Some(true),
+        }
+    }
+
+    pub fn command_error(err: &CommandError) -> Self {
+        let payload = if err.candidates.is_empty() {
+            json!({
+                "error": err.kind,
+                "message": err.message,
+            })
+        } else {
+            json!({
+                "error": err.kind,
+                "message": err.message,
+                "candidates": err.candidates,
+            })
+        };
+        Self {
+            content: vec![ContentBlock::Text {
+                text: serde_json::to_string_pretty(&payload)
+                    .unwrap_or_else(|_| err.message.clone()),
+            }],
+            is_error: Some(true),
+        }
+    }
+
+    pub fn image_with_summary(png_bytes: &[u8], summary: impl Into<String>) -> Self {
+        Self {
+            content: vec![
+                ContentBlock::Text {
+                    text: summary.into(),
+                },
+                ContentBlock::Image {
+                    data: encode_base64(png_bytes),
+                    mime_type: "image/png".to_owned(),
+                },
+            ],
+            is_error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptArgument {
+    pub name: String,
+    pub description: String,
+    pub required: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Prompt {
+    pub name: String,
+    pub description: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub arguments: Vec<PromptArgument>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptMessage {
+    pub role: &'static str,
+    pub content: ContentBlock,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetPromptResult {
+    pub description: String,
+    pub messages: Vec<PromptMessage>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Resource {
+    pub uri: String,
+    pub name: String,
+    pub description: String,
+    pub mime_type: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceContents {
+    pub uri: String,
+    pub mime_type: String,
+    pub text: String,
+}
+
+// ------------------------------------------------------------ Drafting prompts
+
+/// Concise server instructions returned in `initialize`.
+pub fn drafting_instructions() -> &'static str {
+    "Domowik floor-plan MCP server. Rules: \
+     (1) Millimetres everywhere (+X east, +Y north). \
+     (2) Walls use centre lines: add half of each bounding wall's thickness to clear interior spans (defaults: 200 mm outer, 120 mm interior). \
+     (3) Touching walls auto-join/split; closed rings auto-detect rooms. \
+     (4) Reference walls/openings by point 'X,Y', 6-hex short ID (no '#'), or UUID (never reuse positional numbers after splits). \
+     (5) Use wall_edit for precise wall moves, furniture_edit for furniture/appliances, plan_edit for atomic multi-step edits, and plan_inspect + plan_render_png (review mode) to verify visually. \
+     (6) Read resource domowik://guide/commands for the full plan_edit command field table."
+}
+
+/// Complete field reference for `plan_edit` commands, served on demand via the
+/// `domowik://guide/commands` MCP resource (zero upfront token cost).
+pub fn command_reference_markdown() -> &'static str {
+    "# Domowik `plan_edit` Command Reference\n\
+\n\
+Pass an ordered `commands` array to `plan_edit`. Every object has a `type` field\n\
+and camelCase fields. When `stop_on_error` is `true` (default), any failure leaves\n\
+the plan untouched.\n\
+\n\
+## Levels\n\
+- `level.add`: `{ \"type\": \"level.add\", \"name\": \"Upper\", \"elevationMm\": 2800 }`\n\
+- `level.set`: `{ \"type\": \"level.set\", \"level\": \"Level 1\", \"name\"?, \"elevationMm\"?, \"floorThicknessMm\"?, \"wallHeightMm\"?, \"ceilingHeightMm\"? }`\n\
+- `level.order`: `{ \"type\": \"level.order\", \"levels\": [\"Upper\", \"Level 1\"] }`\n\
+- `level.remove`: `{ \"type\": \"level.remove\", \"level\": \"Upper\" }` (empty, unreferenced, non-last level only)\n\
+\n\
+## Walls (prefer `wall_edit` for single high-precision moves)\n\
+- `wall.add`: `{ \"type\": \"wall.add\", \"startMm\": [0,0], \"endMm\": [4000,0], \"thicknessMm\"?: 120, \"heightMm\"?, \"level\"? }`\n\
+- `wall.set`: `{ \"type\": \"wall.set\", \"wall\": \"2000,0\", \"startMm\"?, \"endMm\"?, \"thicknessMm\"?, \"heightMm\"? }`\n\
+- `wall.remove`: `{ \"type\": \"wall.remove\", \"wall\": \"2000,0\" }`\n\
+- `wall.reverse`: `{ \"type\": \"wall.reverse\", \"wall\": \"2000,0\" }`\n\
+- `wall.detach`: `{ \"type\": \"wall.detach\", \"wall\": \"2000,0\", \"end\": \"start\"|\"end\" }`\n\
+\n\
+## Openings & Window Sills\n\
+- `opening.add`: `{ \"type\": \"opening.add\", \"wall\": \"2000,0\", \"kind\": \"door\"|\"window\", \"offsetMm\"?, \"at\"?, \"widthMm\"?: 900, \"heightMm\"?, \"sillMm\"?: 900, \"hinge\"?: \"near-start\"|\"near-end\", \"opensToward\"?: \"left\"|\"right\", \"swingDeg\"?, \"mechanism\"?: \"hinged\"|\"sliding\"|\"side-hung\"|\"double-swing\"|\"lift\" }`\n\
+- `opening.set`: `{ \"type\": \"opening.set\", \"opening\": \"...\", ...same optional fields }`\n\
+- `opening.remove`: `{ \"type\": \"opening.remove\", \"opening\": \"...\" }`\n\
+- `window_sill.set`: `{ \"type\": \"window_sill.set\", \"window\": \"...\", \"clear\"?: false, \"leftMm\"?: 50, \"rightMm\"?: 50, \"sideExtensionMm\"?: 30, \"thicknessMm\"?: 30, \"color\"?: \"#EFECE6\" }`\n\
+\n\
+## Rooms\n\
+- `room.add`: `{ \"type\": \"room.add\", \"seedMm\": [2000,1500], \"name\"?: \"Kitchen\", \"level\"?, \"floorStyle\"?, \"ceilingStyle\"? }`\n\
+- `room.set`: `{ \"type\": \"room.set\", \"room\": \"<shortId|uuid|recordNumber>\", \"seedMm\"?, \"name\"?: string|null, \"floorStyle\"?: string|null, \"ceilingStyle\"?: string|null, \"level\"? }`\n\
+- `room.remove`: `{ \"type\": \"room.remove\", \"room\": \"<shortId|uuid|recordNumber>\" }`\n\
+\n\
+## Stairs\n\
+- `stair.add`: `{ \"type\": \"stair.add\", \"name\"?: \"Stairs\", \"lowerLevel\": \"Level 1\", \"upperLevel\": \"Upper\", \"lowerMm\": [1000,1000], \"upperMm\": [3600,1000], \"widthMm\": 1000, \"risers\": 14, \"guardHeightMm\"?: 0, \"cutUpperFloor\"?: false }`\n\
+- `stair.from_room`: `{ \"type\": \"stair.from_room\", \"room\": \"Stairwell\", \"lowerLevel\": \"Level 1\", \"upperEdge\": \"east\"|\"west\"|\"north\"|\"south\", \"goingMm\": 260, \"risers\": 14, \"guardHeightMm\"?: 0 }`\n\
+- `stair.set`: `{ \"type\": \"stair.set\", \"staircase\": \"Stairs\", \"name\"?, \"widthMm\"?, \"risers\"?, \"guardHeightMm\"?, \"startElevationMm\"?, \"endElevationMm\"? }`\n\
+- `stair.remove`: `{ \"type\": \"stair.remove\", \"staircase\": \"Stairs\" }`\n\
+\n\
+## Appearance & Colors\n\
+- `color.wall`: `{ \"type\": \"color.wall\", \"wall\": \"2000,0\", \"color\"?: \"#D8CDB7\", \"side\"?: \"left\"|\"right\", \"reset\"?: false }`\n\
+- `color.room`: `{ \"type\": \"color.room\", \"room\": \"Kitchen\", \"color\"?: \"#D8CDB7\", \"reset\"?: false }`\n\
+- `color.door`: `{ \"type\": \"color.door\", \"door\": \"...\", \"color\"?: \"#F2F0E8\"|\"original\", \"style\"?: \"solid\"|\"glass\", \"reset\"?: false }`\n\
+- `color.asset`: `{ \"type\": \"color.asset\", \"asset\": \"...\", \"materials\"?: [\"gltf:0=#F2F0E8\"], \"reset\"?: false }` (local CLI MCP)\n\
+\n\
+## Within-Batch History\n\
+- `undo` / `redo`: `{ \"type\": \"undo\" }` / `{ \"type\": \"redo\" }` (session-local to earlier steps in the same `plan_edit` call; use `plan_undo` to undo the last persisted batch).\n"
+}
+
+/// Full structured prompt for drafting a floor plan from measurements or photos.
+pub fn draft_floor_plan_prompt(plan_ref: Option<&str>) -> GetPromptResult {
+    let target = match plan_ref {
+        Some(p) if !p.trim().is_empty() => format!("Target plan: `{}`.\n\n", p.trim()),
+        _ => String::new(),
+    };
+    let text = format!(
+        "{target}Follow this Domowik drafting workflow:\n\
+         1. Units & coordinates: millimetres everywhere (+X east, +Y north; origin at one outer corner).\n\
+         2. Centre lines: owners measure clear interior spans. Convert to centre-line distance by adding \
+            half of each bounding wall's thickness (default assumptions if unknown: 200 mm outer, 120 mm interior, \
+            2500 mm ceiling height). Never present assumed values as measured.\n\
+         3. Opening centres: convert corner-to-frame distances to a centre point on the wall centre line: \
+            centre = corner wall interior face + measured distance + opening width / 2.\n\
+         4. Stable references: wall/opening numbers change after splits. Reference walls and openings by \
+            a point \"X,Y\" on them, their 6-hex-char short ID (without '#'), or full UUID.\n\
+         5. Draft order: create plan (if new) -> outer walls -> interior walls -> openings -> door swing/hinge -> \
+            room labels. Prefer `plan_batch` to apply a cohesive set of edits atomically.\n\
+         6. Verify: run `plan_check` (resolve warnings intentionally; do not blindly apply candidates), \
+            verify room areas and opening centres in `plan_info`, then call `plan_render_png` (review=true) \
+            to visually inspect wall IDs, lengths, openings, and scale bar.\n\
+         7. Report clearly which dimensions were measured by the owner vs. assumed."
+    );
+    GetPromptResult {
+        description: "Domowik floor-plan drafting conventions and verification workflow".to_owned(),
+        messages: vec![PromptMessage {
+            role: "user",
+            content: ContentBlock::Text { text },
+        }],
+    }
+}
+
+// --------------------------------------------------- Flexible enum parsers
+
+/// Parses a wall/opening side (`left`, `right`, `Left`, `Right`).
+pub fn parse_side(raw: &str) -> Result<Side> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "left" => Ok(Side::Left),
+        "right" => Ok(Side::Right),
+        other => Err(CommandError::usage(format!(
+            "unknown side {other:?}; expected \"left\" or \"right\""
+        ))),
+    }
+}
+
+/// Parses a door/window hinge (`near-start`, `nearStart`, `near-end`, `nearEnd`).
+pub fn parse_hinge(raw: &str) -> Result<Hinge> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "near-start" | "nearstart" | "near_start" => Ok(Hinge::NearStart),
+        "near-end" | "nearend" | "near_end" => Ok(Hinge::NearEnd),
+        other => Err(CommandError::usage(format!(
+            "unknown hinge {other:?}; expected \"near-start\" or \"near-end\""
+        ))),
+    }
+}
+
+/// Parses an opening kind (`door` or `window`).
+pub fn parse_opening_kind(raw: &str) -> Result<OpeningKind> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "door" => Ok(OpeningKind::Door),
+        "window" => Ok(OpeningKind::Window),
+        other => Err(CommandError::usage(format!(
+            "unknown opening kind {other:?}; expected \"door\" or \"window\""
+        ))),
+    }
+}
+
+/// Parses an opening mechanism, accepting both CLI spellings (`hinged`, `sliding`,
+/// `side-hung`, `double-swing`, `lift`) and format camelCase spellings
+/// (`doorHinged`, `doorSliding`, `windowSideHung`, `windowDoubleSwing`, `windowLift`).
+pub fn parse_mechanism(raw: &str) -> Result<OpeningMechanism> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "hinged" | "doorhinged" | "door-hinged" | "door_hinged" => Ok(OpeningMechanism::DoorHinged),
+        "sliding" | "doorsliding" | "door-sliding" | "door_sliding" => {
+            Ok(OpeningMechanism::DoorSliding)
+        }
+        "side-hung" | "sidehung" | "windowsidehung" | "window-side-hung" | "window_side_hung" => {
+            Ok(OpeningMechanism::WindowSideHung)
+        }
+        "double-swing" | "doubleswing" | "windowdoubleswing" | "window-double-swing"
+        | "window_double_swing" => Ok(OpeningMechanism::WindowDoubleSwing),
+        "lift" | "windowlift" | "window-lift" | "window_lift" => Ok(OpeningMechanism::WindowLift),
+        other => Err(CommandError::usage(format!(
+            "unknown mechanism {other:?}; expected hinged, sliding, side-hung, double-swing, or lift"
+        ))),
+    }
+}
+
+/// Parses wall endpoint (`start` or `end`) into `is_end: bool`.
+pub fn parse_wall_end(raw: &str) -> Result<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "start" => Ok(false),
+        "end" => Ok(true),
+        other => Err(CommandError::usage(format!(
+            "unknown wall end {other:?}; expected \"start\" or \"end\""
+        ))),
+    }
+}
+
+/// Parses a semantic [`AssetRole`] (accepts camelCase and kebab/snake-case).
+pub fn parse_asset_role(raw: &str) -> Result<AssetRole> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "furniture" => Ok(AssetRole::Furniture),
+        "rug" => Ok(AssetRole::Rug),
+        "switch" => Ok(AssetRole::Switch),
+        "receptacle" | "outlet" => Ok(AssetRole::Receptacle),
+        "lampceiling" | "lamp-ceiling" | "lamp_ceiling" => Ok(AssetRole::LampCeiling),
+        "lampwall" | "lamp-wall" | "lamp_wall" => Ok(AssetRole::LampWall),
+        "lampfloor" | "lamp-floor" | "lamp_floor" => Ok(AssetRole::LampFloor),
+        "lamptable" | "lamp-table" | "lamp_table" => Ok(AssetRole::LampTable),
+        "radiator" => Ok(AssetRole::Radiator),
+        "thermostat" => Ok(AssetRole::Thermostat),
+        "curtain" => Ok(AssetRole::Curtain),
+        "decor" => Ok(AssetRole::Decor),
+        other => Err(CommandError::usage(format!(
+            "unknown asset role {other:?}; expected furniture, rug, switch, receptacle, \
+             lamp-ceiling, lamp-wall, lamp-floor, lamp-table, radiator, thermostat, curtain, or decor"
+        ))),
+    }
+}
+
+// --------------------------------------------------- Shared semantic batch API
+
+/// FORMAT-SPEC §9.3 row L19: display strings are at most 1,024 bytes.
+const MAX_STRING_BYTES: usize = 1024;
+
+/// `null` clears, absent keeps, a value sets.
+fn deserialize_nullable_string<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+fn field_edit(value: Option<Option<String>>) -> FieldEdit<String> {
+    match value {
+        None => FieldEdit::Keep,
+        Some(None) => FieldEdit::Clear,
+        Some(Some(v)) => FieldEdit::Set(v),
+    }
+}
+
+/// Tagged semantic drafting command used by `plan_batch` (and compatible with
+/// the hosted service's command vocabulary).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type", rename_all_fields = "camelCase", deny_unknown_fields)]
+pub enum BatchCommand {
+    #[serde(rename = "level.add")]
+    LevelAdd { name: String, elevation_mm: f64 },
+    #[serde(rename = "level.set")]
+    LevelSet {
+        level: String,
+        name: Option<String>,
+        elevation_mm: Option<f64>,
+        floor_thickness_mm: Option<f64>,
+        wall_height_mm: Option<f64>,
+        ceiling_height_mm: Option<f64>,
+    },
+    #[serde(rename = "level.order")]
+    LevelOrder { levels: Vec<String> },
+    #[serde(rename = "level.remove")]
+    LevelRemove { level: String },
+    #[serde(rename = "wall.add")]
+    WallAdd {
+        start_mm: [f64; 2],
+        end_mm: [f64; 2],
+        thickness_mm: Option<f64>,
+        height_mm: Option<f64>,
+        level: Option<String>,
+    },
+    #[serde(rename = "wall.set")]
+    WallSet {
+        wall: String,
+        start_mm: Option<[f64; 2]>,
+        end_mm: Option<[f64; 2]>,
+        thickness_mm: Option<f64>,
+        height_mm: Option<f64>,
+    },
+    #[serde(rename = "wall.remove")]
+    WallRemove { wall: String },
+    #[serde(rename = "wall.reverse")]
+    WallReverse { wall: String },
+    #[serde(rename = "wall.detach")]
+    WallDetach { wall: String, end: String },
+    #[serde(rename = "opening.add")]
+    OpeningAdd {
+        wall: String,
+        kind: String,
+        offset_mm: Option<f64>,
+        at: Option<f64>,
+        width_mm: Option<f64>,
+        height_mm: Option<f64>,
+        sill_mm: Option<f64>,
+        hinge: Option<String>,
+        opens_toward: Option<String>,
+        swing_deg: Option<f64>,
+        mechanism: Option<String>,
+    },
+    #[serde(rename = "opening.set")]
+    OpeningSet {
+        opening: String,
+        offset_mm: Option<f64>,
+        at: Option<f64>,
+        width_mm: Option<f64>,
+        height_mm: Option<f64>,
+        sill_mm: Option<f64>,
+        hinge: Option<String>,
+        opens_toward: Option<String>,
+        swing_deg: Option<f64>,
+        mechanism: Option<String>,
+    },
+    #[serde(rename = "opening.remove")]
+    OpeningRemove { opening: String },
+    #[serde(rename = "window_sill.set")]
+    WindowSillSet {
+        window: String,
+        #[serde(default)]
+        clear: bool,
+        left_mm: Option<f64>,
+        right_mm: Option<f64>,
+        side_extension_mm: Option<f64>,
+        thickness_mm: Option<f64>,
+        color: Option<String>,
+    },
+    #[serde(rename = "room.add")]
+    RoomAdd {
+        seed_mm: [f64; 2],
+        name: Option<String>,
+        level: Option<String>,
+        floor_style: Option<String>,
+        ceiling_style: Option<String>,
+    },
+    #[serde(rename = "room.set")]
+    RoomSet {
+        room: String,
+        seed_mm: Option<[f64; 2]>,
+        #[serde(default, deserialize_with = "deserialize_nullable_string")]
+        name: Option<Option<String>>,
+        #[serde(default, deserialize_with = "deserialize_nullable_string")]
+        floor_style: Option<Option<String>>,
+        #[serde(default, deserialize_with = "deserialize_nullable_string")]
+        ceiling_style: Option<Option<String>>,
+        level: Option<String>,
+    },
+    #[serde(rename = "room.remove")]
+    RoomRemove { room: String },
+    #[serde(rename = "stair.add")]
+    StairAdd {
+        name: Option<String>,
+        lower_level: String,
+        upper_level: String,
+        lower_mm: [f64; 2],
+        upper_mm: [f64; 2],
+        width_mm: f64,
+        risers: u16,
+        #[serde(default)]
+        guard_height_mm: f64,
+        #[serde(default)]
+        cut_upper_floor: bool,
+    },
+    #[serde(rename = "stair.from_room")]
+    StairFromRoom {
+        room: String,
+        lower_level: String,
+        upper_edge: String,
+        going_mm: f64,
+        risers: u16,
+        #[serde(default)]
+        guard_height_mm: f64,
+    },
+    #[serde(rename = "stair.set")]
+    StairSet {
+        staircase: String,
+        name: Option<String>,
+        width_mm: Option<f64>,
+        risers: Option<u16>,
+        guard_height_mm: Option<f64>,
+        start_elevation_mm: Option<f64>,
+        end_elevation_mm: Option<f64>,
+    },
+    #[serde(rename = "stair.remove")]
+    StairRemove { staircase: String },
+    #[serde(rename = "color.wall")]
+    ColorWall {
+        wall: String,
+        color: Option<String>,
+        side: Option<String>,
+        #[serde(default)]
+        reset: bool,
+    },
+    #[serde(rename = "color.room")]
+    ColorRoom {
+        room: String,
+        color: Option<String>,
+        #[serde(default)]
+        reset: bool,
+    },
+    #[serde(rename = "color.door")]
+    ColorDoor {
+        door: String,
+        color: Option<String>,
+        style: Option<String>,
+        #[serde(default)]
+        reset: bool,
+    },
+    #[serde(rename = "undo")]
+    Undo {},
+    #[serde(rename = "redo")]
+    Redo {},
+}
+
+impl BatchCommand {
+    fn check_string_bounds(&self) -> Result<()> {
+        let mut strings: Vec<&str> = Vec::new();
+        match self {
+            Self::LevelAdd { name, .. } => strings.push(name),
+            Self::LevelSet { level, name, .. } => {
+                strings.push(level);
+                strings.extend(name.as_deref());
+            }
+            Self::LevelOrder { levels } => strings.extend(levels.iter().map(String::as_str)),
+            Self::LevelRemove { level } => strings.push(level),
+            Self::WallAdd { level, .. } => strings.extend(level.as_deref()),
+            Self::WallSet { wall, .. } | Self::WallRemove { wall } | Self::WallReverse { wall } => {
+                strings.push(wall)
+            }
+            Self::WallDetach { wall, end } => {
+                strings.push(wall);
+                strings.push(end);
+            }
+            Self::OpeningAdd {
+                wall,
+                kind,
+                hinge,
+                opens_toward,
+                mechanism,
+                ..
+            } => {
+                strings.push(wall);
+                strings.push(kind);
+                strings.extend(hinge.as_deref());
+                strings.extend(opens_toward.as_deref());
+                strings.extend(mechanism.as_deref());
+            }
+            Self::OpeningSet {
+                opening,
+                hinge,
+                opens_toward,
+                mechanism,
+                ..
+            } => {
+                strings.push(opening);
+                strings.extend(hinge.as_deref());
+                strings.extend(opens_toward.as_deref());
+                strings.extend(mechanism.as_deref());
+            }
+            Self::OpeningRemove { opening } => strings.push(opening),
+            Self::WindowSillSet { window, color, .. } => {
+                strings.push(window);
+                strings.extend(color.as_deref());
+            }
+            Self::RoomAdd {
+                name,
+                level,
+                floor_style,
+                ceiling_style,
+                ..
+            } => {
+                for s in [name, level, floor_style, ceiling_style] {
+                    strings.extend(s.as_deref());
+                }
+            }
+            Self::RoomSet {
+                room,
+                name,
+                floor_style,
+                ceiling_style,
+                level,
+                ..
+            } => {
+                strings.push(room);
+                strings.extend(level.as_deref());
+                for s in [name, floor_style, ceiling_style] {
+                    if let Some(Some(v)) = s {
+                        strings.push(v);
+                    }
+                }
+            }
+            Self::RoomRemove { room } => strings.push(room),
+            Self::StairAdd {
+                name,
+                lower_level,
+                upper_level,
+                ..
+            } => {
+                strings.extend(name.as_deref());
+                strings.push(lower_level);
+                strings.push(upper_level);
+            }
+            Self::StairFromRoom {
+                room,
+                lower_level,
+                upper_edge,
+                ..
+            } => {
+                strings.push(room);
+                strings.push(lower_level);
+                strings.push(upper_edge);
+            }
+            Self::StairSet {
+                staircase, name, ..
+            } => {
+                strings.push(staircase);
+                strings.extend(name.as_deref());
+            }
+            Self::StairRemove { staircase } => strings.push(staircase),
+            Self::ColorWall {
+                wall, color, side, ..
+            } => {
+                strings.push(wall);
+                strings.extend(color.as_deref());
+                strings.extend(side.as_deref());
+            }
+            Self::ColorRoom { room, color, .. } => {
+                strings.push(room);
+                strings.extend(color.as_deref());
+            }
+            Self::ColorDoor {
+                door, color, style, ..
+            } => {
+                strings.push(door);
+                strings.extend(color.as_deref());
+                strings.extend(style.as_deref());
+            }
+            Self::Undo {} | Self::Redo {} => {}
+        }
+        if let Some(too_long) = strings.into_iter().find(|s| s.len() > MAX_STRING_BYTES) {
+            return Err(CommandError::usage(format!(
+                "string argument is {} bytes; maximum is {MAX_STRING_BYTES} bytes",
+                too_long.len()
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn command_type(&self) -> &'static str {
+        match self {
+            Self::LevelAdd { .. } => "level.add",
+            Self::LevelSet { .. } => "level.set",
+            Self::LevelOrder { .. } => "level.order",
+            Self::LevelRemove { .. } => "level.remove",
+            Self::WallAdd { .. } => "wall.add",
+            Self::WallSet { .. } => "wall.set",
+            Self::WallRemove { .. } => "wall.remove",
+            Self::WallReverse { .. } => "wall.reverse",
+            Self::WallDetach { .. } => "wall.detach",
+            Self::OpeningAdd { .. } => "opening.add",
+            Self::OpeningSet { .. } => "opening.set",
+            Self::OpeningRemove { .. } => "opening.remove",
+            Self::WindowSillSet { .. } => "window_sill.set",
+            Self::RoomAdd { .. } => "room.add",
+            Self::RoomSet { .. } => "room.set",
+            Self::RoomRemove { .. } => "room.remove",
+            Self::StairAdd { .. } => "stair.add",
+            Self::StairFromRoom { .. } => "stair.from_room",
+            Self::StairSet { .. } => "stair.set",
+            Self::StairRemove { .. } => "stair.remove",
+            Self::ColorWall { .. } => "color.wall",
+            Self::ColorRoom { .. } => "color.room",
+            Self::ColorDoor { .. } => "color.door",
+            Self::Undo {} => "undo",
+            Self::Redo {} => "redo",
+        }
+    }
+}
+
+fn placement_from(offset_mm: Option<f64>, at: Option<f64>) -> Result<Option<Placement>> {
+    match (offset_mm, at) {
+        (Some(_), Some(_)) => Err(CommandError::usage("pass either offsetMm or at, not both")),
+        (Some(mm), None) => Ok(Some(Placement::OffsetMm(mm))),
+        (None, Some(u)) => Ok(Some(Placement::Fraction(u))),
+        (None, None) => Ok(None),
+    }
+}
+
+fn orientation_from(
+    hinge: Option<&str>,
+    opens_toward: Option<&str>,
+    swing_deg: Option<f64>,
+    mechanism: Option<&str>,
+) -> Result<Orientation> {
+    Ok(Orientation {
+        hinge: hinge.map(parse_hinge).transpose()?,
+        opens_toward: opens_toward.map(parse_side).transpose()?,
+        swing_deg,
+        mechanism: mechanism.map(parse_mechanism).transpose()?,
+    })
+}
+
+/// Executes one [`BatchCommand`] on an open [`Plan`], returning its structured
+/// JSON result. Does not save the plan.
+pub fn execute_batch_command(
+    plan: &mut Plan,
+    cmd: BatchCommand,
+    plan_label: &str,
+) -> Result<Value> {
+    cmd.check_string_bounds()?;
+    let value = match cmd {
+        BatchCommand::LevelAdd { name, elevation_mm } => {
+            serde_json::to_value(edit::add_level(plan, &name, elevation_mm, plan_label)?)
+        }
+        BatchCommand::LevelSet {
+            level,
+            name,
+            elevation_mm,
+            floor_thickness_mm,
+            wall_height_mm,
+            ceiling_height_mm,
+        } => {
+            let fields = LevelFields {
+                name,
+                elevation_mm,
+                floor_thickness_mm,
+                default_wall_height_mm: wall_height_mm,
+                default_ceiling_height_mm: ceiling_height_mm,
+            };
+            serde_json::to_value(edit::set_level(plan, &level, &fields, plan_label)?)
+        }
+        BatchCommand::LevelOrder { levels: names } => {
+            if names.is_empty() {
+                return Err(CommandError::usage(
+                    "give every level name, top of the list first",
+                ));
+            }
+            let ids = {
+                let doc = plan.document();
+                let mut ids = Vec::with_capacity(names.len());
+                for name in &names {
+                    let count = doc.levels.iter().filter(|l| &l.name == name).count();
+                    let id = match count {
+                        1 => doc.levels.iter().find(|l| &l.name == name).unwrap().id,
+                        0 => {
+                            return Err(CommandError::not_found(format!(
+                                "no level named {name:?} in {plan_label}; available: {}",
+                                levels::level_list(doc)
+                            )));
+                        }
+                        _ => {
+                            return Err(CommandError::usage(format!(
+                                "multiple levels are named {name:?}; rename one first"
+                            )));
+                        }
+                    };
+                    if ids.contains(&id) {
+                        return Err(CommandError::usage(format!(
+                            "level {name:?} is listed more than once"
+                        )));
+                    }
+                    ids.push(id);
+                }
+                ids
+            };
+            let ops = domowik_edit::reorder_levels_operations(plan.document(), &ids)?;
+            let batch_id = commit_ops(plan, ops)?;
+            Ok(json!({ "batchId": batch_id, "levels": names }))
+        }
+        BatchCommand::LevelRemove { level } => {
+            serde_json::to_value(edit::remove_level(plan, &level, plan_label)?)
+        }
+        BatchCommand::WallAdd {
+            start_mm,
+            end_mm,
+            thickness_mm,
+            height_mm,
+            level,
+        } => serde_json::to_value(edit::add_wall(
+            plan,
+            Point::new(start_mm[0], start_mm[1]),
+            Point::new(end_mm[0], end_mm[1]),
+            thickness_mm.unwrap_or(edit::DEFAULT_WALL_THICKNESS_MM),
+            height_mm,
+            level.as_deref(),
+            plan_label,
+        )?),
+        BatchCommand::WallSet {
+            wall,
+            start_mm,
+            end_mm,
+            thickness_mm,
+            height_mm,
+        } => serde_json::to_value(edit::set_wall(
+            plan,
+            &wall,
+            start_mm.map(|p| Point::new(p[0], p[1])),
+            end_mm.map(|p| Point::new(p[0], p[1])),
+            thickness_mm,
+            height_mm,
+            plan_label,
+        )?),
+        BatchCommand::WallRemove { wall } => {
+            serde_json::to_value(edit::remove_wall(plan, &wall, plan_label)?)
+        }
+        BatchCommand::WallReverse { wall } => {
+            serde_json::to_value(edit::reverse_wall(plan, &wall, plan_label)?)
+        }
+        BatchCommand::WallDetach { wall, end } => {
+            let is_end = parse_wall_end(&end)?;
+            serde_json::to_value(edit::detach(plan, &wall, is_end, plan_label)?)
+        }
+        BatchCommand::OpeningAdd {
+            wall,
+            kind,
+            offset_mm,
+            at,
+            width_mm,
+            height_mm,
+            sill_mm,
+            hinge,
+            opens_toward,
+            swing_deg,
+            mechanism,
+        } => {
+            let kind = parse_opening_kind(&kind)?;
+            let placement = placement_from(offset_mm, at)?;
+            let orientation = orientation_from(
+                hinge.as_deref(),
+                opens_toward.as_deref(),
+                swing_deg,
+                mechanism.as_deref(),
+            )?;
+            serde_json::to_value(edit::add_opening(
+                plan,
+                &wall,
+                NewOpening {
+                    kind,
+                    placement,
+                    width_mm: width_mm.unwrap_or(edit::DEFAULT_OPENING_WIDTH_MM),
+                    height_mm: height_mm.unwrap_or_else(|| edit::default_opening_height(kind)),
+                    sill_mm: sill_mm.unwrap_or(edit::DEFAULT_SILL_MM),
+                    orientation,
+                },
+                plan_label,
+            )?)
+        }
+        BatchCommand::OpeningSet {
+            opening,
+            offset_mm,
+            at,
+            width_mm,
+            height_mm,
+            sill_mm,
+            hinge,
+            opens_toward,
+            swing_deg,
+            mechanism,
+        } => {
+            let placement = placement_from(offset_mm, at)?;
+            let orientation = orientation_from(
+                hinge.as_deref(),
+                opens_toward.as_deref(),
+                swing_deg,
+                mechanism.as_deref(),
+            )?;
+            serde_json::to_value(edit::set_opening(
+                plan,
+                &opening,
+                OpeningChanges {
+                    placement,
+                    width_mm,
+                    height_mm,
+                    sill_mm,
+                    orientation,
+                },
+                plan_label,
+            )?)
+        }
+        BatchCommand::OpeningRemove { opening } => {
+            serde_json::to_value(edit::remove_opening(plan, &opening, plan_label)?)
+        }
+        BatchCommand::WindowSillSet {
+            window,
+            clear,
+            left_mm,
+            right_mm,
+            side_extension_mm,
+            thickness_mm,
+            color,
+        } => {
+            let opening_id = refs::resolve_opening(plan.document(), &window, plan_label)?.id;
+            let sill = if clear {
+                None
+            } else {
+                let parsed_color = color
+                    .as_deref()
+                    .map(RgbColor::parse)
+                    .transpose()
+                    .map_err(CommandError::usage)?;
+                Some(WindowSill {
+                    left_projection_mm: left_mm.unwrap_or(50.0),
+                    right_projection_mm: right_mm.unwrap_or(50.0),
+                    overhang_mm: side_extension_mm.unwrap_or(30.0),
+                    thickness_mm: thickness_mm.unwrap_or(30.0),
+                    color: parsed_color,
+                })
+            };
+            let ops = domowik_edit::layout::set_window_sill(plan.document(), opening_id, sill)
+                .map_err(CommandError::usage)?;
+            let batch_id = commit_ops(plan, ops)?;
+            Ok(json!({
+                "batchId": batch_id,
+                "openingId": opening_id,
+                "shortId": refs::short_id(opening_id),
+                "cleared": clear,
+            }))
+        }
+        BatchCommand::RoomAdd {
+            seed_mm,
+            name,
+            level,
+            floor_style,
+            ceiling_style,
+        } => serde_json::to_value(edit::room_add(
+            plan,
+            NewRoom {
+                seed: seed_mm,
+                name,
+                id: None,
+                level,
+                floor_style,
+                ceiling_style,
+            },
+            plan_label,
+        )?),
+        BatchCommand::RoomSet {
+            room,
+            seed_mm,
+            name,
+            floor_style,
+            ceiling_style,
+            level,
+        } => serde_json::to_value(edit::room_set(
+            plan,
+            &room,
+            RoomChanges {
+                seed: seed_mm,
+                name: field_edit(name),
+                floor_style: field_edit(floor_style),
+                ceiling_style: field_edit(ceiling_style),
+                level,
+            },
+            plan_label,
+        )?),
+        BatchCommand::RoomRemove { room } => serde_json::to_value(edit::room_remove(plan, &room)?),
+        BatchCommand::StairAdd {
+            name,
+            lower_level,
+            upper_level,
+            lower_mm,
+            upper_mm,
+            width_mm,
+            risers,
+            guard_height_mm,
+            cut_upper_floor,
+        } => {
+            let lower_id = levels::resolve_level(plan.document(), Some(&lower_level), plan_label)?;
+            let upper_id = levels::resolve_level(plan.document(), Some(&upper_level), plan_label)?;
+            let request = StairRequest {
+                name: name.unwrap_or_else(|| "Stairs".to_owned()),
+                from: ConnectionEndpoint {
+                    level_id: lower_id,
+                    position_mm: lower_mm,
+                    offset_mm: 0.0,
+                },
+                to: ConnectionEndpoint {
+                    level_id: upper_id,
+                    position_mm: upper_mm,
+                    offset_mm: 0.0,
+                },
+                width_mm,
+                risers,
+                guard_height_mm,
+                cut_upper_floor,
+            };
+            let ops = arch_edit::add_stair_operations(plan.document(), &request)
+                .map_err(|e| CommandError::refused(e.to_string()))?;
+            let batch_id = commit_ops(plan, ops)?;
+            let stair =
+                plan.document().staircases.last().ok_or_else(|| {
+                    CommandError::refused("created staircase missing from document")
+                })?;
+            Ok(json!({
+                "batchId": batch_id,
+                "staircaseId": stair.id,
+                "shortId": refs::short_id(stair.id),
+                "name": stair.name,
+                "risers": stair.risers,
+                "widthMm": stair.width_mm,
+            }))
+        }
+        BatchCommand::StairFromRoom {
+            room,
+            lower_level,
+            upper_edge,
+            going_mm,
+            risers,
+            guard_height_mm,
+        } => {
+            let room_id = resolve_room_by_name_or_id(plan.document(), &room)?;
+            let lower_id = levels::resolve_level(plan.document(), Some(&lower_level), plan_label)?;
+            let edge = match upper_edge.trim().to_ascii_lowercase().as_str() {
+                "east" => UpperEdge::East,
+                "west" => UpperEdge::West,
+                "north" => UpperEdge::North,
+                "south" => UpperEdge::South,
+                other => {
+                    return Err(CommandError::usage(format!(
+                        "unknown upperEdge {other:?}; expected east, west, north, or south"
+                    )));
+                }
+            };
+            let ops = arch_edit::room_to_stair_operations(
+                plan.document(),
+                room_id,
+                lower_id,
+                edge,
+                going_mm,
+                risers,
+                guard_height_mm,
+            )
+            .map_err(|e| CommandError::refused(e.to_string()))?;
+            let batch_id = commit_ops(plan, ops)?;
+            let stair =
+                plan.document().staircases.last().ok_or_else(|| {
+                    CommandError::refused("created staircase missing from document")
+                })?;
+            Ok(json!({
+                "batchId": batch_id,
+                "staircaseId": stair.id,
+                "shortId": refs::short_id(stair.id),
+                "name": stair.name,
+                "risers": stair.risers,
+                "widthMm": stair.width_mm,
+            }))
+        }
+        BatchCommand::StairSet {
+            staircase,
+            name,
+            width_mm,
+            risers,
+            guard_height_mm,
+            start_elevation_mm,
+            end_elevation_mm,
+        } => {
+            let stair_id = resolve_stair_id(plan.document(), &staircase)?;
+            let fields = StairFields {
+                name,
+                width_mm,
+                risers,
+                guard_height_mm,
+                start_elevation_mm,
+                end_elevation_mm,
+            };
+            let ops = arch_edit::set_stair_fields_operations(plan.document(), stair_id, &fields)
+                .map_err(|e| CommandError::refused(e.to_string()))?;
+            let batch_id = commit_ops(plan, ops)?;
+            Ok(json!({
+                "batchId": batch_id,
+                "staircaseId": stair_id,
+                "shortId": refs::short_id(stair_id),
+            }))
+        }
+        BatchCommand::StairRemove { staircase } => {
+            let stair_id = resolve_stair_id(plan.document(), &staircase)?;
+            let ops = arch_edit::delete_stair_operations(plan.document(), stair_id)
+                .map_err(|e| CommandError::refused(e.to_string()))?;
+            let batch_id = commit_ops(plan, ops)?;
+            Ok(json!({
+                "batchId": batch_id,
+                "staircaseId": stair_id,
+                "shortId": refs::short_id(stair_id),
+            }))
+        }
+        BatchCommand::ColorWall {
+            wall,
+            color,
+            side,
+            reset,
+        } => {
+            let wall_id = refs::resolve_wall(plan.document(), &wall, plan_label)?.id;
+            let parsed_side = side.as_deref().map(parse_side).transpose()?;
+            let parsed_color = if reset {
+                None
+            } else {
+                let raw = color.as_deref().ok_or_else(|| {
+                    CommandError::usage("pass `color` ('#RRGGBB') or `reset: true` for color.wall")
+                })?;
+                Some(RgbColor::parse(raw).map_err(CommandError::usage)?)
+            };
+            let ops = domowik_edit::appearance::walls(
+                plan.document(),
+                &[wall_id],
+                parsed_side,
+                parsed_color,
+            )
+            .map_err(CommandError::usage)?;
+            let batch_id = commit_ops(plan, ops)?;
+            Ok(json!({
+                "batchId": batch_id,
+                "wallId": wall_id,
+                "shortId": refs::short_id(wall_id),
+            }))
+        }
+        BatchCommand::ColorRoom { room, color, reset } => {
+            let room_id = resolve_room_by_name_or_id(plan.document(), &room)?;
+            let parsed_color = if reset {
+                None
+            } else {
+                let raw = color.as_deref().ok_or_else(|| {
+                    CommandError::usage("pass `color` ('#RRGGBB') or `reset: true` for color.room")
+                })?;
+                Some(RgbColor::parse(raw).map_err(CommandError::usage)?)
+            };
+            let ops = domowik_edit::appearance::room(plan.document(), room_id, parsed_color)
+                .map_err(CommandError::usage)?;
+            let walls_updated = ops.len();
+            let batch_id = commit_ops(plan, ops)?;
+            Ok(json!({
+                "batchId": batch_id,
+                "roomId": room_id,
+                "wallsUpdated": walls_updated,
+            }))
+        }
+        BatchCommand::ColorDoor {
+            door,
+            color,
+            style,
+            reset,
+        } => {
+            if !reset && color.is_none() && style.is_none() {
+                return Err(CommandError::usage(
+                    "pass `color`, `style`, or `reset: true` for color.door",
+                ));
+            }
+            let opening = refs::resolve_opening(plan.document(), &door, plan_label)?;
+            let opening_id = opening.id;
+            let resolved_color = if reset || color.as_deref() == Some("original") {
+                None
+            } else {
+                color
+                    .as_deref()
+                    .map(RgbColor::parse)
+                    .transpose()
+                    .map_err(CommandError::usage)?
+                    .or(fmt_appearance::door_color(opening).map_err(CommandError::usage)?)
+            };
+            let resolved_style = if reset {
+                DoorStyle::Solid
+            } else {
+                match style.as_deref() {
+                    None => fmt_appearance::door_style(opening).map_err(CommandError::usage)?,
+                    Some("solid") => DoorStyle::Solid,
+                    Some("glass") => DoorStyle::Glass,
+                    Some(other) => {
+                        return Err(CommandError::usage(format!(
+                            "unknown door style {other:?}; expected solid or glass"
+                        )));
+                    }
+                }
+            };
+            let ops = domowik_edit::appearance::door(
+                plan.document(),
+                opening_id,
+                resolved_color,
+                resolved_style,
+            )
+            .map_err(CommandError::usage)?;
+            let batch_id = commit_ops(plan, ops)?;
+            Ok(json!({
+                "batchId": batch_id,
+                "openingId": opening_id,
+                "shortId": refs::short_id(opening_id),
+            }))
+        }
+        BatchCommand::Undo {} => serde_json::to_value(edit::undo(plan)?),
+        BatchCommand::Redo {} => serde_json::to_value(edit::redo(plan)?),
+    };
+    value.map_err(|e| CommandError::refused(format!("failed to serialize command result: {e}")))
+}
+
+fn commit_ops(
+    plan: &mut Plan,
+    ops: Vec<domowik_document::operation::Operation>,
+) -> Result<Option<Uuid>> {
+    if ops.is_empty() {
+        return Ok(None);
+    }
+    let id = plan
+        .session()
+        .map_err(|e| CommandError::refused(e.to_string()))?
+        .commit(ops)
+        .map_err(|e| CommandError::refused(e.to_string()))?;
+    Ok(Some(id))
+}
+
+fn resolve_stair_id(doc: &domowik_format::Document, reference: &str) -> Result<Uuid> {
+    let matches: Vec<_> = doc
+        .staircases
+        .iter()
+        .filter(|s| {
+            s.name == reference
+                || s.id.to_string() == reference
+                || refs::short_id(s.id) == reference
+        })
+        .collect();
+    match matches.as_slice() {
+        [s] => Ok(s.id),
+        [] => Err(CommandError::not_found(format!(
+            "staircase {reference:?} not found"
+        ))),
+        many => Err(CommandError::ambiguous(
+            format!("staircase {reference:?} is ambiguous; use its short ID or UUID"),
+            many.iter()
+                .map(|s| crate::error::Candidate {
+                    id: s.id,
+                    label: s.name.clone(),
+                    level: None,
+                })
+                .collect(),
+        )),
+    }
+}
+
+fn resolve_room_by_name_or_id(doc: &domowik_format::Document, reference: &str) -> Result<Uuid> {
+    let matches: Vec<_> = doc
+        .room_records
+        .iter()
+        .filter(|r| {
+            r.name.as_deref() == Some(reference)
+                || r.id.to_string() == reference
+                || refs::short_id(r.id) == reference
+        })
+        .collect();
+    match matches.as_slice() {
+        [r] => Ok(r.id),
+        [] => Err(CommandError::not_found(format!(
+            "room {reference:?} not found"
+        ))),
+        many => Err(CommandError::ambiguous(
+            format!("room {reference:?} is ambiguous; use its short ID or UUID"),
+            many.iter()
+                .map(|r| crate::error::Candidate {
+                    id: r.id,
+                    label: r.name.clone().unwrap_or_else(|| refs::short_id(r.id)),
+                    level: doc.level(r.level_id).map(|l| l.name.clone()),
+                })
+                .collect(),
+        )),
+    }
+}
+
+// ------------------------------------------------------ Pure-Rust Base64 (RFC 4648)
+
+const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Encodes `input` using standard RFC 4648 base64 with `=` padding.
+pub fn encode_base64(input: &[u8]) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let out_len = input.len().div_ceil(3) * 4;
+    let mut out = String::with_capacity(out_len);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64_TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(B64_TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(B64_TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(B64_TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_matches_rfc4648_test_vectors() {
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"foob"), "Zm9vYg==");
+        assert_eq!(encode_base64(b"fooba"), "Zm9vYmE=");
+        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+        assert_eq!(encode_base64(&[0x89, b'P', b'N', b'G']), "iVBORw==");
+    }
+
+    #[test]
+    fn protocol_version_negotiation_echoes_supported_or_returns_latest() {
+        assert_eq!(negotiate_protocol_version(Some("2024-11-05")), "2024-11-05");
+        assert_eq!(negotiate_protocol_version(Some("2025-03-26")), "2025-03-26");
+        assert_eq!(negotiate_protocol_version(Some("2025-06-18")), "2025-06-18");
+        assert_eq!(
+            negotiate_protocol_version(Some("2099-01-01")),
+            LATEST_PROTOCOL_VERSION
+        );
+        assert_eq!(negotiate_protocol_version(None), LATEST_PROTOCOL_VERSION);
+    }
+
+    #[test]
+    fn flexible_enum_parsers_accept_cli_and_format_spellings() {
+        assert_eq!(parse_side("left").unwrap(), Side::Left);
+        assert_eq!(parse_side("Right").unwrap(), Side::Right);
+        assert_eq!(parse_hinge("near-start").unwrap(), Hinge::NearStart);
+        assert_eq!(parse_hinge("nearEnd").unwrap(), Hinge::NearEnd);
+        assert_eq!(
+            parse_mechanism("hinged").unwrap(),
+            OpeningMechanism::DoorHinged
+        );
+        assert_eq!(
+            parse_mechanism("doorSliding").unwrap(),
+            OpeningMechanism::DoorSliding
+        );
+        assert_eq!(
+            parse_mechanism("side-hung").unwrap(),
+            OpeningMechanism::WindowSideHung
+        );
+        assert_eq!(
+            parse_mechanism("windowDoubleSwing").unwrap(),
+            OpeningMechanism::WindowDoubleSwing
+        );
+        assert!(parse_side("middle").is_err());
+        assert!(parse_hinge("center").is_err());
+        assert!(parse_mechanism("portal").is_err());
+    }
+}

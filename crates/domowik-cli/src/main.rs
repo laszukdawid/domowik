@@ -537,6 +537,15 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Start a local Model Context Protocol (MCP) server over stdio.
+    Mcp {
+        /// Restrict all file reads and writes to paths inside this directory.
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Optional default .domo plan file used when a tool omits `path`.
+        #[arg(long)]
+        plan: Option<PathBuf>,
+    },
 }
 
 /// Parses an `x,y` millimetre pair.
@@ -903,6 +912,25 @@ enum ColorCommand {
 fn main() -> ExitCode {
     // clap exits 2 on its own for parse errors, which matches the contract.
     let cli = Cli::parse();
+
+    if let Command::Mcp { root, plan } = cli.command {
+        let config = match domowik_cli::mcp::McpConfig::new(root, plan) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("domowik: {}", err.message());
+                return ExitCode::from(err.code() as u8);
+            }
+        };
+        let stdin = std::io::stdin();
+        let stdout = std::io::stdout();
+        return match domowik_cli::mcp::run_stdio(&config, stdin.lock(), stdout.lock()) {
+            Ok(()) => ExitCode::from(exit::OK as u8),
+            Err(err) => {
+                eprintln!("domowik: MCP stdio error: {err}");
+                ExitCode::from(exit::FAILURE as u8)
+            }
+        };
+    }
 
     let result = match &cli.command {
         Command::Color(command) => match command {
@@ -1447,6 +1475,7 @@ fn main() -> ExitCode {
                 },
             )
         }
+        Command::Mcp { .. } => unreachable!("handled before command dispatch"),
     };
 
     match result {

@@ -283,6 +283,7 @@ class PropertyPlannerManagerButton extends StatelessWidget {
     required this.isSessionCurrent,
     required this.sessionChanges,
     required this.onOpen,
+    this.compact = false,
     super.key,
   });
 
@@ -293,11 +294,11 @@ class PropertyPlannerManagerButton extends StatelessWidget {
   final bool Function(AccountSession session) isSessionCurrent;
   final Listenable sessionChanges;
   final Future<bool> Function(HostedPlan plan) onOpen;
+  final bool compact;
 
   @override
-  Widget build(BuildContext context) => TextButton.icon(
-    key: const ValueKey('property-plans-button'),
-    onPressed: () => showPropertyPlannerDialog(
+  Widget build(BuildContext context) {
+    void openDialog() => showPropertyPlannerDialog(
       context,
       client: client,
       planClient: planClient,
@@ -306,10 +307,29 @@ class PropertyPlannerManagerButton extends StatelessWidget {
       isSessionCurrent: isSessionCurrent,
       sessionChanges: sessionChanges,
       onOpen: onOpen,
-    ),
-    icon: const Icon(Icons.home_work_outlined),
-    label: const Text('Property plans'),
-  );
+    );
+    if (compact) {
+      return IconButton(
+        key: const ValueKey('property-plans-button'),
+        onPressed: openDialog,
+        tooltip: 'Property plans',
+        visualDensity: VisualDensity.compact,
+        constraints: const BoxConstraints.tightFor(width: 32, height: 32),
+        padding: EdgeInsets.zero,
+        icon: Icon(
+          Icons.home_work_outlined,
+          size: 19,
+          color: Theme.of(context).colorScheme.onSurfaceVariant,
+        ),
+      );
+    }
+    return TextButton.icon(
+      key: const ValueKey('property-plans-button'),
+      onPressed: openDialog,
+      icon: const Icon(Icons.home_work_outlined),
+      label: const Text('Property plans'),
+    );
+  }
 }
 
 class _PropertyPlannerDialog extends StatefulWidget {

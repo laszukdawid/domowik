@@ -21,6 +21,9 @@ From a checkout: `cargo build --release -p domowik-cli`, then use
 `target/release/domowik`. A downloaded release ships the same binary.
 `domowik <command> --help` documents every command.
 
+MCP-capable clients can also connect directly to the built-in stdio MCP server
+(`domowik mcp [--root DIR] [--plan FILE]`); see [docs/MCP.md](MCP.md).
+
 ## Conventions
 
 - **Millimetres** everywhere. Plan axes: +X to the right (east), +Y up

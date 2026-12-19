@@ -53,12 +53,13 @@
 use crate::label::{self, LabelWarning};
 use crate::refs;
 use crate::{plan_on_level, CliError};
-use domowik_format::{Document, OpeningKind, Point};
+use domowik_format::layout::resolve_asset_pose;
+use domowik_format::{AssetAttachment, AssetInstance, AssetRole, Document, OpeningKind, Point};
 use domowik_geometry::cuts::{level_drawn_region, level_has_openings, Aperture};
 use domowik_geometry::polygon::Polygon;
 use domowik_geometry::rooms;
 use domowik_geometry::walls;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
 use uuid::Uuid;
 
@@ -87,6 +88,9 @@ pub const MAX_PIXELS: u64 = 64 << 20;
 /// machinery than the thing it holds.
 const BACKGROUND: (u8, u8, u8) = (0xf7, 0xf6, 0xf3);
 const ROOM_FILL: (u8, u8, u8) = (0xff, 0xff, 0xff);
+const FURNITURE_FILL: (u8, u8, u8) = (0xe4, 0xdb, 0xcb);
+const FIXTURE_FILL: (u8, u8, u8) = (0xd6, 0xe3, 0xea);
+const FURNITURE_STROKE: (u8, u8, u8) = (0x64, 0x5a, 0x4c);
 const WALL_FILL: (u8, u8, u8) = (0x3c, 0x3a, 0x36);
 const WALL_STROKE: (u8, u8, u8) = (0x1b, 0x1a, 0x18);
 const DOOR_SILL: (u8, u8, u8) = (0x8a, 0x6f, 0x3c);
@@ -177,17 +181,24 @@ fn render(
         )));
     }
 
-    // The extent covers the walls AND any background image placed on this
-    // level. Sizing to the walls alone means exporting a plan with a scan
-    // under it shows no scan — the window simply does not reach it, which
-    // looks exactly like the image failing to load.
-    let (mut min, mut max) = doc
-        .bounds()
-        .unwrap_or((Point::new(0.0, 0.0), Point::new(1000.0, 1000.0)));
-    for (a, b) in background_extents(doc, level_id, assets) {
-        min = Point::new(min.x.min(a.x), min.y.min(a.y));
-        max = Point::new(max.x.max(b.x), max.y.max(b.y));
+    // The extent covers walls, background images, AND placed furniture/appliances
+    // on this level so furniture on an empty plan or outside walls is never clipped.
+    let mut dim_cache: HashMap<String, Option<[f64; 3]>> = HashMap::new();
+    let asset_extents = asset_extents_on_level(doc, level_id, assets, &mut dim_cache);
+    let mut bounds = doc.bounds();
+    for (a, b) in background_extents(doc, level_id, assets)
+        .into_iter()
+        .chain(asset_extents)
+    {
+        bounds = Some(match bounds {
+            Some((cur_min, cur_max)) => (
+                Point::new(cur_min.x.min(a.x), cur_min.y.min(a.y)),
+                Point::new(cur_max.x.max(b.x), cur_max.y.max(b.y)),
+            ),
+            None => (a, b),
+        });
     }
+    let (min, max) = bounds.unwrap_or((Point::new(0.0, 0.0), Point::new(1000.0, 1000.0)));
     // Review labels on an outer wall sit outside it, at a constant size in
     // PIXELS, so the padding they need is fixed in pixels too: about twelve
     // em of text. Converted to millimetres at the scale actually used, which
@@ -314,6 +325,19 @@ fn render(
             );
         }
     }
+
+    // Placed furniture, appliances, and fixtures on top of room floors and
+    // underneath walls/doors/labels so footprint collisions and rotations are
+    // directly visible in PNG exports and MCP visual reviews.
+    paint_assets(
+        &mut pixmap,
+        doc,
+        level_id,
+        assets,
+        &mut dim_cache,
+        scale,
+        &to_px,
+    );
 
     // Aperture tint first, BENEATH the wall mass: the drawn region already has
     // the cuts (R4.2.2), so a tint painted over it would erase join patches
@@ -601,7 +625,17 @@ fn render(
     }
 
     if review {
-        paint_review(&mut pixmap, doc, level_id, scale, &to_px, min, margin)?;
+        paint_review(
+            &mut pixmap,
+            doc,
+            level_id,
+            assets,
+            &mut dim_cache,
+            scale,
+            &to_px,
+            min,
+            margin,
+        )?;
     }
 
     let png = pixmap
@@ -743,6 +777,249 @@ const REVIEW_EM_PX: f64 = 13.0;
 const REVIEW_PAD_PX: f64 = 12.0 * REVIEW_EM_PX;
 const REVIEW_WALL_INK: (u8, u8, u8) = (0x1f, 0x5f, 0xa8);
 const REVIEW_OPENING_INK: (u8, u8, u8) = (0xa8, 0x4f, 0x1f);
+const REVIEW_FURNITURE_INK: (u8, u8, u8) = (0x26, 0x66, 0x44);
+
+/// Resolves an asset instance's effective 2D pose and scaled dimensions
+/// (`translation_mm`, `rotation_deg`, `footprint_mm: [width, depth]`, `height_mm`),
+/// matching `domowik-scene::asset_pose` and `domowik_format::layout::resolve_asset_pose`.
+///
+/// Decodes model meshes lazily and caches results in `dim_cache` by digest so
+/// repeated instances of the same model decode at most once.
+pub(crate) fn resolved_asset_2d_pose_cached(
+    doc: &Document,
+    asset: &AssetInstance,
+    assets: &BTreeMap<String, Vec<u8>>,
+    dim_cache: &mut HashMap<String, Option<[f64; 3]>>,
+) -> ([f64; 2], f64, [f64; 2], f64) {
+    let explicit_footprint = asset
+        .unknown
+        .get("editorFootprintMm")
+        .and_then(|v| serde_json::from_value::<[f64; 2]>(v.clone()).ok())
+        .filter(|p| p.iter().all(|v| v.is_finite() && *v > 0.0));
+
+    let floor_surface_thickness = match asset.attachment {
+        Some(AssetAttachment::FloorSurface { thickness_mm })
+            if thickness_mm.is_finite() && thickness_mm > 0.0 =>
+        {
+            Some(thickness_mm)
+        }
+        _ => None,
+    };
+    let explicit_height = asset
+        .unknown
+        .get("editorHeightMm")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|h| h.is_finite() && *h > 0.0 && *h <= 1_000_000.0);
+
+    // Only decode the triangle mesh if metadata does not already supply both
+    // footprint and height.
+    let decoded = if explicit_footprint.is_some()
+        && (floor_surface_thickness.is_some() || explicit_height.is_some())
+    {
+        None
+    } else {
+        *dim_cache.entry(asset.digest.clone()).or_insert_with(|| {
+            assets
+                .get(&asset.digest)
+                .and_then(|bytes| domowik_models::dimensions(bytes).ok())
+                .map(|d| d.dimensions_mm)
+        })
+    };
+
+    let raw_footprint = explicit_footprint
+        .or_else(|| decoded.map(|d| [d[0], d[1]]))
+        .unwrap_or([1000.0, 1000.0]);
+    let raw_height = floor_surface_thickness
+        .or(explicit_height)
+        .or_else(|| decoded.map(|d| d[2]))
+        .unwrap_or(1000.0);
+
+    let scale = if asset.transform.scale_uniform.is_finite() && asset.transform.scale_uniform > 0.0
+    {
+        asset.transform.scale_uniform
+    } else {
+        1.0
+    };
+    let footprint_mm = [raw_footprint[0] * scale, raw_footprint[1] * scale];
+    let height_mm = raw_height * scale;
+
+    // `resolve_asset_pose` multiplies its unscaled depth/height arguments by
+    // `asset.transform.scale_uniform` internally; pass raw dimensions so scale
+    // is applied once, matching `domowik-scene::asset_pose`.
+    let (translation_mm, rotation_deg) = if asset.attachment.is_some() {
+        let p = resolve_asset_pose(doc, asset, raw_footprint[1], raw_height);
+        (p.translation_mm, p.rotation_deg)
+    } else {
+        (asset.transform.translation_mm, asset.transform.rotation_deg)
+    };
+    (translation_mm, rotation_deg, footprint_mm, height_mm)
+}
+
+/// Convenience wrapper for single-instance callers without an existing cache.
+pub(crate) fn resolved_asset_2d_pose(
+    doc: &Document,
+    asset: &AssetInstance,
+    assets: &BTreeMap<String, Vec<u8>>,
+) -> ([f64; 2], f64, [f64; 2], f64) {
+    let mut cache = HashMap::new();
+    resolved_asset_2d_pose_cached(doc, asset, assets, &mut cache)
+}
+
+fn asset_extents_on_level(
+    doc: &Document,
+    level_id: Uuid,
+    assets: &BTreeMap<String, Vec<u8>>,
+    dim_cache: &mut HashMap<String, Option<[f64; 3]>>,
+) -> Vec<(Point, Point)> {
+    doc.asset_instances
+        .iter()
+        .filter(|a| a.level_id == level_id)
+        .filter_map(|inst| {
+            let (center, rot_deg, [w, d], _) =
+                resolved_asset_2d_pose_cached(doc, inst, assets, dim_cache);
+            if !center[0].is_finite()
+                || !center[1].is_finite()
+                || !rot_deg.is_finite()
+                || !w.is_finite()
+                || !d.is_finite()
+                || w <= 0.0
+                || d <= 0.0
+            {
+                return None;
+            }
+            let (hw, hd) = (w / 2.0, d / 2.0);
+            let corners = [
+                rotate_local(center, -hw, -hd, rot_deg),
+                rotate_local(center, hw, -hd, rot_deg),
+                rotate_local(center, hw, hd, rot_deg),
+                rotate_local(center, -hw, hd, rot_deg),
+            ];
+            let min_x = corners.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+            let max_x = corners
+                .iter()
+                .map(|p| p.x)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let min_y = corners.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+            let max_y = corners
+                .iter()
+                .map(|p| p.y)
+                .fold(f64::NEG_INFINITY, f64::max);
+            Some((Point::new(min_x, min_y), Point::new(max_x, max_y)))
+        })
+        .collect()
+}
+
+fn rotate_local(center: [f64; 2], dx: f64, dy: f64, rotation_deg: f64) -> Point {
+    let rad = rotation_deg.to_radians();
+    let (s, c) = rad.sin_cos();
+    Point::new(center[0] + c * dx - s * dy, center[1] + s * dx + c * dy)
+}
+
+fn is_fixture_role(role: Option<AssetRole>) -> bool {
+    matches!(
+        role,
+        Some(
+            AssetRole::Switch
+                | AssetRole::Receptacle
+                | AssetRole::LampCeiling
+                | AssetRole::LampWall
+                | AssetRole::LampFloor
+                | AssetRole::LampTable
+                | AssetRole::Radiator
+                | AssetRole::Thermostat
+        )
+    )
+}
+
+fn paint_assets(
+    pixmap: &mut Pixmap,
+    doc: &Document,
+    level_id: Uuid,
+    assets: &BTreeMap<String, Vec<u8>>,
+    dim_cache: &mut HashMap<String, Option<[f64; 3]>>,
+    scale: f64,
+    to_px: &impl Fn(Point) -> (f32, f32),
+) {
+    let mut paint = Paint {
+        anti_alias: true,
+        ..Paint::default()
+    };
+    let stroke_w = (1.5_f32).max((18.0 * scale) as f32);
+    for inst in doc
+        .asset_instances
+        .iter()
+        .filter(|a| a.level_id == level_id)
+    {
+        let (center, rot_deg, [w, d], _) =
+            resolved_asset_2d_pose_cached(doc, inst, assets, dim_cache);
+        if !center[0].is_finite()
+            || !center[1].is_finite()
+            || !rot_deg.is_finite()
+            || !w.is_finite()
+            || !d.is_finite()
+            || w <= 0.0
+            || d <= 0.0
+        {
+            continue;
+        }
+        let hw = w / 2.0;
+        let hd = d / 2.0;
+        let ring = [
+            rotate_local(center, -hw, -hd, rot_deg),
+            rotate_local(center, hw, -hd, rot_deg),
+            rotate_local(center, hw, hd, rot_deg),
+            rotate_local(center, -hw, hd, rot_deg),
+        ];
+        if let Some(path) = ring_path(&ring, to_px) {
+            let fill = if is_fixture_role(inst.role) {
+                FIXTURE_FILL
+            } else {
+                FURNITURE_FILL
+            };
+            paint.set_color(rgb(fill));
+            pixmap.fill_path(
+                &path,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+            paint.set_color(rgb(FURNITURE_STROKE));
+            pixmap.stroke_path(
+                &path,
+                &paint,
+                &Stroke {
+                    width: stroke_w,
+                    ..Stroke::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        }
+
+        // Front-edge orientation tick along local +Y so rotation is visible.
+        let front_mid = rotate_local(center, 0.0, hd, rot_deg);
+        let tick_inner = rotate_local(center, 0.0, hd - (d * 0.25).min(150.0), rot_deg);
+        let mut tick = PathBuilder::new();
+        let (x0, y0) = to_px(tick_inner);
+        let (x1, y1) = to_px(front_mid);
+        tick.move_to(x0, y0);
+        tick.line_to(x1, y1);
+        if let Some(line) = tick.finish() {
+            paint.set_color(rgb(FURNITURE_STROKE));
+            pixmap.stroke_path(
+                &line,
+                &paint,
+                &Stroke {
+                    width: stroke_w,
+                    ..Stroke::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+}
 
 fn fill_contours(
     pixmap: &mut Pixmap,
@@ -804,10 +1081,13 @@ fn label_beside(
 /// The review overlay. Labels sit at a constant on-screen size; walls are
 /// labelled on their left (counter-clockwise) side, openings on the right,
 /// so the two never stack on the same spot.
+#[allow(clippy::too_many_arguments)]
 fn paint_review(
     pixmap: &mut Pixmap,
     doc: &Document,
     level_id: Uuid,
+    assets: &BTreeMap<String, Vec<u8>>,
+    dim_cache: &mut HashMap<String, Option<[f64; 3]>>,
     scale: f64,
     to_px: &impl Fn(Point) -> (f32, f32),
     min: Point,
@@ -861,6 +1141,30 @@ fn paint_review(
                 REVIEW_OPENING_INK,
                 to_px,
             );
+        }
+    }
+
+    // Furniture/appliance review labels centered on each placed footprint.
+    let furn_em = em * 0.78;
+    let furn_cap = annotator.cap_height(furn_em);
+    for inst in doc
+        .asset_instances
+        .iter()
+        .filter(|a| a.level_id == level_id)
+    {
+        let (center, _, _, _) = resolved_asset_2d_pose_cached(doc, inst, assets, dim_cache);
+        if !center[0].is_finite() || !center[1].is_finite() {
+            continue;
+        }
+        let short = refs::short_id(inst.id);
+        let text = match inst.display_name.as_deref().map(str::trim) {
+            Some(name) if !name.is_empty() => format!("{name} {short}"),
+            _ => short,
+        };
+        if let Some((contours, _)) =
+            annotator.text(&text, furn_em, center[0], center[1] - furn_cap / 2.0)
+        {
+            fill_contours(pixmap, &contours, REVIEW_FURNITURE_INK, to_px);
         }
     }
 
