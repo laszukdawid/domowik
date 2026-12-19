@@ -20,6 +20,7 @@ pub mod appearance;
 pub mod architecture;
 pub mod check;
 pub mod label;
+pub mod mcp;
 pub mod png;
 pub mod refs;
 pub mod svg;
@@ -2965,7 +2966,7 @@ pub fn rooms_on_level(doc: &Document, level_id: Uuid) -> Vec<Polygon> {
 
 /// The level named `name`, refused when absent or ambiguous; with no name,
 /// the first level in display order.
-fn resolve_level(doc: &Document, name: Option<&str>, path: &Path) -> Result<Uuid> {
+pub(crate) fn resolve_level(doc: &Document, name: Option<&str>, path: &Path) -> Result<Uuid> {
     Ok(domowik_commands::levels::resolve_level(
         doc,
         name,
@@ -2974,7 +2975,7 @@ fn resolve_level(doc: &Document, name: Option<&str>, path: &Path) -> Result<Uuid
 }
 
 /// How a command names its plan in messages: the path as given.
-fn label(path: &Path) -> String {
+pub(crate) fn label(path: &Path) -> String {
     path.display().to_string()
 }
 
@@ -3247,7 +3248,7 @@ pub fn cmd_cache_rebuild(root: &Path) -> Result<String> {
 /// same reason `domowik_assets::time` parses that way: the only thing written
 /// here is a timestamp, and a calendar dependency would arrive with a timezone
 /// database to produce it.
-fn rfc3339_now() -> String {
+pub(crate) fn rfc3339_now() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)

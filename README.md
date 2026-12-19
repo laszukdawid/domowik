@@ -146,7 +146,8 @@ domowik export-png flat.domo review.png --review   # labels, lengths, scale bar
 ```
 
 An AI agent drafting a plan from photos should follow
-[docs/AGENT-GUIDE.md](docs/AGENT-GUIDE.md).
+[docs/AGENT-GUIDE.md](docs/AGENT-GUIDE.md), or connect directly over stdio via
+the built-in MCP server (`domowik mcp`, see [docs/MCP.md](docs/MCP.md)).
 
 Floor areas are measured to the **inner faces** of the walls, not their centre
 lines, so a 6 m x 4 m shell of 200 mm walls reports the 22.04 m² you can

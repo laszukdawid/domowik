@@ -17,6 +17,7 @@ pub mod check;
 pub mod edit;
 pub mod error;
 pub mod levels;
+pub mod mcp;
 pub mod refs;
 pub mod report;
 
