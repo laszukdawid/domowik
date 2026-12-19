@@ -1132,32 +1132,37 @@ void main() {
     expect(core.stairs, isEmpty);
   });
 
-  testWidgets('narrow toolbar scrolls between snap controls and Stairs', (
-    tester,
-  ) async {
-    await start(tester);
-    await tester.binding.setSurfaceSize(const Size(600, 1000));
-    await tester.pumpAndSettle();
-    final toolbar = find.byKey(const ValueKey('drawing-toolbar-scroll'));
-    final before = core.document;
-    final snap = find.byKey(const ValueKey('snap-angle'));
-    await tester.ensureVisible(snap);
-    await tester.pumpAndSettle();
-    expect(tester.getRect(toolbar).contains(tester.getCenter(snap)), isTrue);
-    await tester.tap(snap);
-    await tester.pumpAndSettle();
-    expect(tester.widget<IconButton>(snap).isSelected, isFalse);
-    expect(core.document, before);
-    final stairs = find.byKey(const ValueKey('add-stairs-tool'));
-    await tester.ensureVisible(stairs);
-    await tester.pumpAndSettle();
-    expect(tester.getRect(toolbar).contains(tester.getCenter(stairs)), isTrue);
-    await tester.tap(stairs);
-    await tester.pumpAndSettle();
-    expect(tester.widget<ChoiceChip>(stairs).selected, isTrue);
-    expect(core.stairs, isEmpty);
-    expect(tester.takeException(), isNull);
-  });
+  testWidgets(
+    'compact viewport exposes snap controls and Stairs via mobile dock trays',
+    (tester) async {
+      await start(tester);
+      await tester.binding.setSurfaceSize(const Size(600, 1000));
+      await tester.pumpAndSettle();
+      final before = core.document;
+      await tester.tap(find.byKey(const ValueKey('mobile-dock-view')));
+      await tester.pumpAndSettle();
+      final snap = find.byKey(const ValueKey('snap-angle'));
+      expect(snap, findsOneWidget);
+      await tester.tap(snap);
+      await tester.pumpAndSettle();
+      expect(tester.widget<IconButton>(snap).isSelected, isFalse);
+      expect(core.document, before);
+
+      await tester.tap(find.byKey(const ValueKey('mobile-dock-build')));
+      await tester.pumpAndSettle();
+      final stairs = find.byKey(const ValueKey('add-stairs-tool'));
+      expect(stairs, findsOneWidget);
+      await tester.tap(stairs);
+      await tester.pumpAndSettle();
+      // Selecting Stairs closes the build tray and arms the active-tool pill.
+      expect(
+        find.byKey(const ValueKey('mobile-active-tool-pill')),
+        findsOneWidget,
+      );
+      expect(core.stairs, isEmpty);
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets(
     'switching to the lowest level cancels drawing and disarms stairs',

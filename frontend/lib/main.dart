@@ -43,6 +43,7 @@ import 'planner_theme.dart';
 import 'editor_shell.dart';
 import 'editor_start_card.dart';
 import 'scan_room_controls.dart';
+import 'mobile_studio_dock.dart';
 import 'studio_rail.dart';
 import 'tool_shortcuts.dart';
 import 'editor_workflows.dart';
@@ -501,6 +502,7 @@ class _PlanPageState extends State<PlanPage>
   /// Whether the creation-only Walls chain tool (`wall-chain-tool`) is armed.
   bool _wallChainTool = false;
   bool _catalogDrawerOpen = false;
+  MobileStudioPanel _mobilePanel = MobileStudioPanel.none;
   String _catalogBucketId = 'storage';
   final TextEditingController _catalogSearchController =
       TextEditingController();
@@ -1671,40 +1673,56 @@ class _PlanPageState extends State<PlanPage>
     }
   }
 
+  void _toggleMobilePanel(MobileStudioPanel panel) {
+    final effective = _effectiveMobilePanel;
+    if (effective == panel) {
+      setState(() {
+        _mobilePanel = MobileStudioPanel.none;
+        if (panel == MobileStudioPanel.furnish) {
+          _catalogDrawerOpen = false;
+        }
+      });
+      return;
+    }
+    setState(() {
+      _startCardDismissedForPlan = true;
+      _mobilePanel = panel;
+      _catalogDrawerOpen = panel == MobileStudioPanel.furnish;
+    });
+    if (panel == MobileStudioPanel.furnish) {
+      _ensureDrawerCatalogDiscovered();
+    }
+  }
+
+  MobileStudioPanel get _effectiveMobilePanel =>
+      _mobilePanel != MobileStudioPanel.none
+      ? _mobilePanel
+      : (_catalogDrawerOpen
+            ? MobileStudioPanel.furnish
+            : MobileStudioPanel.none);
+
   void _openCatalogBucket(
     String bucketId, {
     bool toggle = false,
     bool focusSearch = false,
     bool clearSearch = false,
   }) {
-    // Below the 900px desktop breakpoint the left studio rail and docked
-    // catalog drawer are not mounted; fall back to the full modal library while
-    // preserving the requested category filter or search focus.
-    if (MediaQuery.sizeOf(context).width < 900) {
-      final bucket = furnishBucketById(bucketId);
-      final initialSearch = focusSearch
-          ? _catalogSearchController.text
-          : (bucket.categories?.length == 1
-                ? bucket.categories!.first
-                : bucket.id == 'all'
-                ? null
-                : bucket.shortLabel);
-      _openAssetLibrary(
-        initialSearch: initialSearch,
-        autofocusSearch: focusSearch,
-      );
-      return;
-    }
     if (toggle &&
         _catalogDrawerOpen &&
         _catalogBucketId == bucketId &&
         _catalogSearchController.text.isEmpty) {
-      setState(() => _catalogDrawerOpen = false);
+      setState(() {
+        _catalogDrawerOpen = false;
+        if (_mobilePanel == MobileStudioPanel.furnish) {
+          _mobilePanel = MobileStudioPanel.none;
+        }
+      });
       return;
     }
     setState(() {
       _startCardDismissedForPlan = true;
       _catalogDrawerOpen = true;
+      _mobilePanel = MobileStudioPanel.furnish;
       _catalogBucketId = bucketId;
       if (clearSearch && _catalogSearchController.text.isNotEmpty) {
         _catalogSearchController.clear();
@@ -1718,7 +1736,10 @@ class _PlanPageState extends State<PlanPage>
     }
   }
 
-  Future<void> _armLibraryModel(LibraryModel model) async {
+  Future<void> _armLibraryModel(
+    LibraryModel model, {
+    bool closeMobileSheet = false,
+  }) async {
     if (!_acceptAssetPose()) return;
     _cancelDrag();
     final handle = _handle;
@@ -1781,6 +1802,10 @@ class _PlanPageState extends State<PlanPage>
       _assetChoice = selected;
       _placing = 'asset';
       _wallChainTool = false;
+      if (closeMobileSheet) {
+        _mobilePanel = MobileStudioPanel.none;
+        _catalogDrawerOpen = false;
+      }
       _hoverCursor = SystemMouseCursors.basic;
       if (digest != null) {
         _recentAssetDigests.remove(digest);
@@ -1816,6 +1841,7 @@ class _PlanPageState extends State<PlanPage>
       _chain.clear();
       _placing = null;
       _assetChoice = null;
+      _mobilePanel = MobileStudioPanel.none;
       _openingPlacementPreview = null;
       _wallStartPreview = null;
       _snapPreview = null;
@@ -1835,6 +1861,7 @@ class _PlanPageState extends State<PlanPage>
       if (mechanism != null) _doorMechanism = mechanism;
       _placing = 'door';
       _catalogDrawerOpen = false;
+      _mobilePanel = MobileStudioPanel.none;
       _wallStartPreview = null;
       _snapPreview = null;
       _hoverCursor = SystemMouseCursors.basic;
@@ -1857,6 +1884,7 @@ class _PlanPageState extends State<PlanPage>
       if (mechanism != null) _windowMechanism = mechanism;
       _placing = 'window';
       _catalogDrawerOpen = false;
+      _mobilePanel = MobileStudioPanel.none;
       _wallStartPreview = null;
       _snapPreview = null;
       _hoverCursor = SystemMouseCursors.basic;
@@ -1887,6 +1915,7 @@ class _PlanPageState extends State<PlanPage>
       _chain.clear();
       _placing = 'staircase';
       _catalogDrawerOpen = false;
+      _mobilePanel = MobileStudioPanel.none;
       _hoverCursor = SystemMouseCursors.basic;
     });
     _canvasFocus.requestFocus();
@@ -2075,6 +2104,8 @@ class _PlanPageState extends State<PlanPage>
       _assetChoice = selected;
       _placing = 'asset';
       _wallChainTool = false;
+      _mobilePanel = MobileStudioPanel.none;
+      _catalogDrawerOpen = false;
       _hoverCursor = SystemMouseCursors.basic;
     });
     _canvasFocus.requestFocus();
@@ -2288,6 +2319,8 @@ class _PlanPageState extends State<PlanPage>
         _viewMode = '2d';
       }
       _wallChainTool = false;
+      _catalogDrawerOpen = false;
+      _mobilePanel = MobileStudioPanel.none;
       _chain.clear();
       _placing = 'room';
       _roomFragment = fragment;
@@ -6222,6 +6255,8 @@ class _PlanPageState extends State<PlanPage>
     _clearRoomPlacement();
     _placing = null;
     _wallChainTool = false;
+    _catalogDrawerOpen = false;
+    _mobilePanel = MobileStudioPanel.none;
     _dirty = false;
     _fitRequested = true;
     _resetLevelView = true;
@@ -6402,6 +6437,7 @@ class _PlanPageState extends State<PlanPage>
     final saveGoesOnline =
         _hostedPlan != null ||
         (_onlineAvailable && _session?.boundTarget == null);
+    final mobileOverlay = _buildMobileOverlaySheet(context);
 
     return AbsorbPointer(
       absorbing: _fileActionPending && !_hostedSaveInFlight,
@@ -6524,11 +6560,31 @@ class _PlanPageState extends State<PlanPage>
                     ? _assetChoice?.model.digest
                     : null,
                 onSelectModel: _armLibraryModel,
-                onClose: () => setState(() => _catalogDrawerOpen = false),
+                onClose: () => setState(() {
+                  _catalogDrawerOpen = false;
+                  if (_mobilePanel == MobileStudioPanel.furnish) {
+                    _mobilePanel = MobileStudioPanel.none;
+                  }
+                }),
                 onOpenFullLibrary: _openAssetLibrary,
               )
             : null,
         floatingBottomLeft: _viewOptions(context),
+        mobileBottomDock: MobileStudioDock(
+          activeTool: _activeRailTool,
+          openPanel: _effectiveMobilePanel,
+          onSelect: () {
+            setState(() {
+              _mobilePanel = MobileStudioPanel.none;
+              _catalogDrawerOpen = false;
+            });
+            _activateSelectTool();
+          },
+          onToggleBuild: () => _toggleMobilePanel(MobileStudioPanel.build),
+          onToggleFurnish: () => _toggleMobilePanel(MobileStudioPanel.furnish),
+          onToggleView: () => _toggleMobilePanel(MobileStudioPanel.view),
+        ),
+        mobileOverlaySheet: mobileOverlay,
         tools: Row(
           children: [
             _tool('Select', Icons.near_me_outlined, null),
@@ -6606,47 +6662,55 @@ class _PlanPageState extends State<PlanPage>
           Stack(
             children: [
               Positioned.fill(child: _canvas(context)),
-              // The tool hint sits at the bottom right, small and translucent,
-              // so it never covers the drawing near the top-left or collides
-              // with the floating status pill on the bottom-left.
+              // The tool hint sits at the bottom right; on compact viewports,
+              // hide it while a mobile tray or active-tool pill is visible so
+              // the two never overlap.
               if (!_shouldShowStartCard || _drawingWarnings.isNotEmpty)
                 Positioned(
                   left: 44,
                   right: 16,
                   bottom: 10,
-                  child: IgnorePointer(
-                    child: Align(
-                      alignment: Alignment.bottomRight,
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          color: Theme.of(context).colorScheme.surface
-                              .withValues(alpha: 0.85),
-                          borderRadius: BorderRadius.circular(6),
-                        ),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 4,
+                  child: Builder(
+                    builder: (context) {
+                      if (EditorCompactScope.of(context) &&
+                          mobileOverlay != null) {
+                        return const SizedBox.shrink();
+                      }
+                      return IgnorePointer(
+                        child: Align(
+                          alignment: Alignment.bottomRight,
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              color: Theme.of(context).colorScheme.surface
+                                  .withValues(alpha: 0.85),
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 4,
+                              ),
+                              child: Text(
+                                _wallChainTool
+                                    ? (_chain.anchor == null
+                                          ? 'Click or drag to start a wall chain'
+                                          : 'Click or drag to continue the chain · Enter/double-click/right-click to finish · Esc to cancel the preview')
+                                    : _placing == null
+                                    ? 'Drag empty space to select · Shift-click to add · Drag selection to move'
+                                    : _placing == 'asset'
+                                    ? 'Click to place ${_assetChoice?.model.name ?? 'model'} · Esc to cancel'
+                                    : _placing == 'room'
+                                    ? 'Move to snap ${_roomFragment?.name ?? 'room'} · Click to place · R rotate 90° · [/] rotate 15° · Shift free · Esc cancel'
+                                    : _placing == 'staircase'
+                                    ? 'Click or drag from this floor’s upper end toward the lower end · Esc to cancel'
+                                    : 'Click a wall to place a $_placing',
+                                style: Theme.of(context).textTheme.labelSmall,
+                              ),
+                            ),
                           ),
-                          child: Text(
-                            _wallChainTool
-                                ? (_chain.anchor == null
-                                      ? 'Click or drag to start a wall chain'
-                                      : 'Click or drag to continue the chain · Enter/double-click/right-click to finish · Esc to cancel the preview')
-                                : _placing == null
-                                ? 'Drag empty space to select · Shift-click to add · Drag selection to move'
-                                : _placing == 'asset'
-                                ? 'Click to place ${_assetChoice?.model.name ?? 'model'} · Esc to cancel'
-                                : _placing == 'room'
-                                ? 'Move to snap ${_roomFragment?.name ?? 'room'} · Click to place · R rotate 90° · [/] rotate 15° · Shift free · Esc cancel'
-                                : _placing == 'staircase'
-                                ? 'Click or drag from this floor’s upper end toward the lower end · Esc to cancel'
-                                : 'Click a wall to place a $_placing',
-                            style: Theme.of(context).textTheme.labelSmall,
-                          ),
                         ),
-                      ),
-                    ),
+                      );
+                    },
                   ),
                 ),
               if (_drawingWarnings.isNotEmpty)
@@ -6725,6 +6789,125 @@ class _PlanPageState extends State<PlanPage>
         statusIsError: _statusIsError,
       ),
     );
+  }
+
+  Widget? _buildMobileOverlaySheet(BuildContext context) {
+    switch (_effectiveMobilePanel) {
+      case MobileStudioPanel.build:
+        return MobileBuildTray(
+          activeTool: _activeRailTool,
+          canAddStairs: _canAddStairs,
+          doorMechanism: _doorMechanism,
+          windowMechanism: _windowMechanism,
+          onWalls: _activateWallDrawingTool,
+          onDoors: _activateDoorTool,
+          onDoorMechanismChanged: (type) => _activateDoorTool(mechanism: type),
+          onWindows: _activateWindowTool,
+          onWindowMechanismChanged: (type) =>
+              _activateWindowTool(mechanism: type),
+          onStairs: _activateStairsTool,
+          roomAction: _roomImportAction(),
+          propertyPlans: _propertyPlans(),
+          onClose: () => setState(() => _mobilePanel = MobileStudioPanel.none),
+        );
+      case MobileStudioPanel.furnish:
+        return MobileFurnishSheet(
+          activeBucketId: _catalogBucketId,
+          onBucketChanged: (bucketId) =>
+              _openCatalogBucket(bucketId, clearSearch: true),
+          searchController: _catalogSearchController,
+          searchFocusNode: _drawerSearchFocus,
+          onSearchChanged: (value) {
+            setState(() {
+              if (value.trim().isNotEmpty) {
+                _catalogBucketId = 'all';
+              }
+            });
+          },
+          embedded: _embeddedModels,
+          catalogModels: _drawerCatalogModels,
+          catalogLoading: _drawerCatalogLoading,
+          catalogError: _drawerCatalogError,
+          onRetryDiscover: () => _ensureDrawerCatalogDiscovered(force: true),
+          onPreview: _previewLibraryModel,
+          recentDigests: _recentAssetDigests,
+          activeDigest: _placing == 'asset' ? _assetChoice?.model.digest : null,
+          onSelectModel: (model) =>
+              _armLibraryModel(model, closeMobileSheet: true),
+          onClose: () => setState(() {
+            _mobilePanel = MobileStudioPanel.none;
+            _catalogDrawerOpen = false;
+          }),
+          onOpenFullLibrary: () {
+            setState(() {
+              _mobilePanel = MobileStudioPanel.none;
+              _catalogDrawerOpen = false;
+            });
+            _openAssetLibrary();
+          },
+        );
+      case MobileStudioPanel.view:
+        return MobileViewTray(
+          showGrid: _showGrid,
+          snapGrid: _snapGrid,
+          snapObject: _snapObject,
+          snapAngle: _snapAngle,
+          onZoomOut: () => _zoomView(1 / 1.25),
+          onFit: () => setState(() => _fitRequested = true),
+          onZoomIn: () => _zoomView(1.25),
+          onToggleGrid: () => setState(() => _showGrid = !_showGrid),
+          onToggleSnapGrid: () => _toggleSnap('grid'),
+          onToggleSnapObject: () => _toggleSnap('object'),
+          onToggleSnapAngle: () => _toggleSnap('angle'),
+          onClose: () => setState(() => _mobilePanel = MobileStudioPanel.none),
+        );
+      case MobileStudioPanel.none:
+        if (_placing == 'room') return null;
+        if (_wallChainTool) {
+          return MobileActiveToolPill(
+            icon: Icons.polyline_outlined,
+            message: _chain.anchor == null
+                ? 'Tap or drag to draw walls'
+                : 'Continue wall chain or tap Done',
+            onDone: _activateSelectTool,
+          );
+        }
+        if (_placing == 'asset') {
+          return MobileActiveToolPill(
+            icon: Icons.chair_outlined,
+            message: 'Tap plan to place ${_assetChoice?.model.name ?? 'item'}',
+            secondaryLabel: 'Change',
+            onSecondary: () => _toggleMobilePanel(MobileStudioPanel.furnish),
+            onDone: _activateSelectTool,
+          );
+        }
+        if (_placing == 'door') {
+          return MobileActiveToolPill(
+            icon: Icons.door_front_door_outlined,
+            message: 'Tap a wall to place door',
+            secondaryLabel: 'Type',
+            onSecondary: () => _toggleMobilePanel(MobileStudioPanel.build),
+            onDone: _activateSelectTool,
+          );
+        }
+        if (_placing == 'window') {
+          return MobileActiveToolPill(
+            icon: Icons.window_outlined,
+            message: 'Tap a wall to place window',
+            secondaryLabel: 'Type',
+            onSecondary: () => _toggleMobilePanel(MobileStudioPanel.build),
+            onDone: _activateSelectTool,
+          );
+        }
+        if (_placing == 'staircase') {
+          return MobileActiveToolPill(
+            icon: Icons.stairs_outlined,
+            message: 'Drag from upper end to lower end',
+            onDone: _activateSelectTool,
+          );
+        }
+        return null;
+    }
   }
 
   Widget _viewOptions(BuildContext context) {
@@ -7006,6 +7189,8 @@ class _PlanPageState extends State<PlanPage>
       _clearRoomPlacement();
       _placing = null;
       _wallChainTool = true;
+      _catalogDrawerOpen = false;
+      _mobilePanel = MobileStudioPanel.none;
       _hoverCursor = SystemMouseCursors.basic;
       _chain.clear();
     });
