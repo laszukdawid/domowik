@@ -52,22 +52,27 @@ pub(crate) fn place_room(
     let operations = place_room_operations(plan.session().document(), &request)
         .map_err(|e| e.to_string())?
         .operations;
-    let new_models = !prepared.blobs.is_empty();
-    let batch =
-        commit_room_assets(plan.ensure_file(), operations, prepared.blobs).map_err(|e| {
-            let detail = e.message;
-            format!(
-                "command rejected: {}",
-                detail.trim_start_matches("command rejected: ")
-            )
-        })?;
-    if new_models {
-        // As for an imported model: the bytes and descriptors are package
-        // content no batch records, and resolution caches must see them.
-        plan.asset_revision += 1;
-        plan.metadata_dirty = true;
-        plan.metadata_changes += 1;
+    let rejected = |detail: String| {
+        format!(
+            "command rejected: {}",
+            detail.trim_start_matches("command rejected: ")
+        )
+    };
+    if prepared.blobs.is_empty() {
+        // Nothing to store: commit exactly as any other edit does.
+        let session = plan.session_mut().map_err(|e| e.to_string())?;
+        let batch = session
+            .commit(operations)
+            .map_err(|e| rejected(e.to_string()))?;
+        return Ok((batch, prepared.report));
     }
+    let batch = commit_room_assets(plan.ensure_file(), operations, prepared.blobs)
+        .map_err(|e| rejected(e.message))?;
+    // As for an imported model: the bytes and descriptors are package content
+    // no batch records, and resolution caches must see them.
+    plan.asset_revision += 1;
+    plan.metadata_dirty = true;
+    plan.metadata_changes += 1;
     Ok((batch, prepared.report))
 }
 
@@ -295,6 +300,19 @@ mod tests {
         assert!(!digests.contains(&missing.as_str()));
         assert!(!digests.contains(&bad.as_str()));
 
+        // Embedded models resolve; fallbacks are optional boxes.
+        {
+            let (plan, _lease) = crate::resolve(h).unwrap();
+            let mut plan = plan.lock().unwrap();
+            for entry in plan.resolutions() {
+                if entry.digest == digest {
+                    assert!(!entry.state.is_degraded(), "{entry:?}");
+                } else {
+                    assert_eq!(entry.digest, domowik_format::PLACEHOLDER_ASSET_DIGEST);
+                    assert!(!entry.requirement.blocks_editing(), "{entry:?}");
+                }
+            }
+        }
         // Placeholder fallbacks must not lock the plan: the next edit works.
         let (code, _) = edit_json(h, &place(level, 10_000.0, json!([]), json!({})));
         assert_eq!(code, status::OK, "{}", last_error(h));
