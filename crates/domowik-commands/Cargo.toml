@@ -8,6 +8,7 @@ license.workspace = true
 description = "Semantic plan-editing commands shared by the CLI and the hosted service"
 
 [dependencies]
+domowik-assets = { path = "../domowik-assets" }
 domowik-container = { path = "../domowik-container" }
 domowik-document = { path = "../domowik-document" }
 domowik-edit = { path = "../domowik-edit" }
@@ -16,3 +17,7 @@ domowik-geometry = { path = "../domowik-geometry" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }
+
+[dev-dependencies]
+# The GLB checks the CLI and editor inject into room_assets, for its tests.
+domowik-models = { path = "../domowik-models" }

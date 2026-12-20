@@ -12,6 +12,9 @@
 use crate::error::{CommandError, Result};
 use crate::levels::{level_list, resolve_level, resolve_room};
 use crate::refs;
+use crate::room_assets::{
+    commit_room_assets, prepare_room_assets, RoomAssetReport, RoomAssetSource,
+};
 use domowik_container::Plan;
 use domowik_document::operation::{Operation, OperationKind};
 use domowik_edit::room_placement::{
@@ -46,7 +49,7 @@ pub fn default_opening_height(kind: OpeningKind) -> f64 {
     }
 }
 
-fn commit(plan: &mut Plan, ops: Vec<Operation>) -> Result<Uuid> {
+pub(crate) fn commit(plan: &mut Plan, ops: Vec<Operation>) -> Result<Uuid> {
     Ok(plan.session()?.commit(ops)?)
 }
 
@@ -860,10 +863,15 @@ pub struct RoomPlaced {
     pub batch_id: Option<Uuid>,
     pub dry_run: bool,
     pub report: RoomPlacementReport,
+    /// What happened to each item's model.
+    pub assets: RoomAssetReport,
 }
 
 /// Validates, previews, and optionally commits a [`RoomFragment`] into `plan`
 /// as one atomic undoable batch.
+///
+/// Item models the plan does not already embed become placeholders; use
+/// [`place_room_with_assets`] to embed them.
 pub fn place_room(
     plan: &mut Plan,
     fragment: RoomFragment,
@@ -871,6 +879,21 @@ pub fn place_room(
     target: RoomPlacementTarget,
     dry_run: bool,
     label: &str,
+) -> Result<RoomPlaced> {
+    place_room_with_assets(plan, fragment, level, target, dry_run, label, None)
+}
+
+/// [`place_room`], embedding the item models `assets` resolves in the same
+/// batch (see [`crate::room_assets`]). A dry run resolves and checks them
+/// but stores nothing.
+pub fn place_room_with_assets(
+    plan: &mut Plan,
+    fragment: RoomFragment,
+    level: Option<&str>,
+    target: RoomPlacementTarget,
+    dry_run: bool,
+    label: &str,
+    assets: Option<RoomAssetSource<'_>>,
 ) -> Result<RoomPlaced> {
     if level.is_none() && plan.document().levels.len() > 1 {
         let candidates = crate::levels::display_levels(plan.document())
@@ -948,9 +971,10 @@ pub fn place_room(
         }
     };
 
+    let prepared = prepare_room_assets(fragment, &|d| plan.assets.contains_key(d), assets)?;
     let req = RoomPlacementRequest {
         level_id,
-        fragment,
+        fragment: prepared.fragment,
         placement,
     };
     let planned = place_room_operations(plan.document(), &req)?;
@@ -960,12 +984,17 @@ pub fn place_room(
         plan.session()?.validate_commit(&planned.operations)?;
         None
     } else {
-        Some(commit(plan, planned.operations)?)
+        Some(commit_room_assets(
+            plan,
+            planned.operations,
+            prepared.blobs,
+        )?)
     };
     Ok(RoomPlaced {
         batch_id,
         dry_run,
         report: planned.report,
+        assets: prepared.report,
     })
 }
 
