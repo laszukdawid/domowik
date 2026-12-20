@@ -261,6 +261,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "domowik-commands"
+version = "0.1.0"
+dependencies = [
+ "domowik-assets",
+ "domowik-container",
+ "domowik-document",
+ "domowik-edit",
+ "domowik-format",
+ "domowik-geometry",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "domowik-container"
 version = "0.1.0"
 dependencies = [
@@ -314,6 +329,7 @@ name = "domowik-frontend-bridge"
 version = "0.0.0"
 dependencies = [
  "domowik-assets",
+ "domowik-commands",
  "domowik-container",
  "domowik-document",
  "domowik-edit",

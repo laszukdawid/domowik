@@ -1,0 +1,325 @@
+//! `placeRoom` with item models (ABI 27).
+//!
+//! The editor fetches a room's item models and sends them base64-encoded in
+//! the request's `assets` object, keyed by `sha256:<hex>` digest. The shared
+//! `domowik_commands::room_assets` path checks them, falls back to the
+//! placeholder for anything unusable, and commits models and placement
+//! together. Nothing here fetches.
+
+use crate::Plan;
+use domowik_commands::room_assets::{
+    commit_room_assets, prepare_room_assets, RoomAssetReport, RoomAssetSource,
+};
+use domowik_edit::room_placement::{place_room_operations, RoomPlacementRequest};
+use std::collections::BTreeMap;
+use uuid::Uuid;
+
+/// Places `request` with the models in `assets`, or changes nothing.
+///
+/// Errors are the refusal text for `last_error`. On success returns the
+/// committed batch and each item's model outcome.
+pub(crate) fn place_room(
+    plan: &mut Plan,
+    request: RoomPlacementRequest,
+    assets: &BTreeMap<String, String>,
+) -> Result<(Uuid, RoomAssetReport), String> {
+    // The editability gate first, so a read-only plan decodes no models.
+    plan.session_mut().map_err(|e| e.to_string())?;
+    let mut resolve = |digest: &str| match assets.get(digest) {
+        Some(encoded) => {
+            decode_base64(encoded).ok_or_else(|| "the editor sent malformed base64".to_owned())
+        }
+        None => Err("the editor sent no bytes for it".to_owned()),
+    };
+    let embedded = |digest: &str| {
+        plan.file
+            .as_ref()
+            .is_some_and(|f| f.assets.contains_key(digest))
+    };
+    let prepared = prepare_room_assets(
+        request.fragment,
+        &embedded,
+        Some(RoomAssetSource {
+            resolve: &mut resolve,
+            inspect: &domowik_models::inspect_glb,
+        }),
+    )
+    .map_err(|e| e.message)?;
+    let request = RoomPlacementRequest {
+        fragment: prepared.fragment,
+        ..request
+    };
+    let operations = place_room_operations(plan.session().document(), &request)
+        .map_err(|e| e.to_string())?
+        .operations;
+    let new_models = !prepared.blobs.is_empty();
+    let batch =
+        commit_room_assets(plan.ensure_file(), operations, prepared.blobs).map_err(|e| {
+            let detail = e.message;
+            format!(
+                "command rejected: {}",
+                detail.trim_start_matches("command rejected: ")
+            )
+        })?;
+    if new_models {
+        // As for an imported model: the bytes and descriptors are package
+        // content no batch records, and resolution caches must see them.
+        plan.asset_revision += 1;
+        plan.metadata_dirty = true;
+        plan.metadata_changes += 1;
+    }
+    Ok((batch, prepared.report))
+}
+
+/// Standard padded base64 (RFC 4648 §4), as Dart's `base64Encode` writes it.
+/// `None` for anything else, including unpadded or whitespace-broken text.
+fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    fn value(c: u8) -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as u32)
+    }
+    let (quads, rest) = text.as_bytes().as_chunks::<4>();
+    if !rest.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(quads.len() * 3);
+    for (i, quad) in quads.iter().enumerate() {
+        let padding = quad.iter().rev().take_while(|&&c| c == b'=').count();
+        if padding > 2 || (padding > 0 && i + 1 != quads.len()) {
+            return None;
+        }
+        let mut n = 0u32;
+        for &c in &quad[..4 - padding] {
+            n = n << 6 | value(c)?;
+        }
+        n <<= 6 * padding as u32;
+        let decoded = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
+        out.extend_from_slice(&decoded[..3 - padding]);
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        domowik_buffer_free, domowik_plan_assets, domowik_plan_close, domowik_plan_create_default,
+        domowik_plan_edit, status, DomowikBuf,
+    };
+    use serde_json::{json, Value};
+
+    /// Calls one buffer-returning entry point; the body is JSON or absent.
+    fn call(f: impl FnOnce(*mut DomowikBuf) -> i32) -> (i32, Option<Value>) {
+        let mut out = DomowikBuf {
+            data: std::ptr::null_mut(),
+            len: 0,
+            token: 0,
+        };
+        let code = f(&mut out);
+        if code != status::OK {
+            return (code, None);
+        }
+        let body = unsafe { std::slice::from_raw_parts(out.data, out.len as usize) }.to_vec();
+        assert_eq!(domowik_buffer_free(out.token), status::OK);
+        (code, serde_json::from_slice(&body).ok())
+    }
+
+    fn plan_with_a_level() -> (u64, Uuid) {
+        let mut h = 0;
+        assert_eq!(unsafe { domowik_plan_create_default(&mut h) }, status::OK);
+        let (plan, _lease) = crate::resolve(h).unwrap();
+        let level = plan.lock().unwrap().session().document().levels[0].id;
+        (h, level)
+    }
+
+    fn edit_json(h: u64, request: &Value) -> (i32, Option<Value>) {
+        let bytes = serde_json::to_vec(request).unwrap();
+        call(|out| unsafe { domowik_plan_edit(h, bytes.as_ptr(), bytes.len() as u64, out) })
+    }
+
+    fn last_error(h: u64) -> String {
+        let (plan, _lease) = crate::resolve(h).unwrap();
+        let error = plan.lock().unwrap().last_error.clone();
+        error
+    }
+
+    #[test]
+    fn base64_matches_the_rfc_4648_test_vectors() {
+        for (encoded, plain) in [
+            ("", ""),
+            ("Zg==", "f"),
+            ("Zm8=", "fo"),
+            ("Zm9v", "foo"),
+            ("Zm9vYg==", "foob"),
+            ("Zm9vYmE=", "fooba"),
+            ("Zm9vYmFy", "foobar"),
+        ] {
+            assert_eq!(decode_base64(encoded).as_deref(), Some(plain.as_bytes()));
+        }
+        assert_eq!(decode_base64("+/+/").unwrap(), [0xfb, 0xff, 0xbf]);
+        for bad in ["Zg", "Zg=", "Z===", "Zg==Zg==", "Zm9v\n", "Zm9-"] {
+            assert_eq!(decode_base64(bad), None, "{bad:?}");
+        }
+    }
+
+    /// Standard padded base64, for the requests these tests send.
+    fn encode_base64(bytes: &[u8]) -> String {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
+            let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
+            for i in 0..4 {
+                out.push(if i <= chunk.len() {
+                    T[(n >> (18 - 6 * i) & 63) as usize] as char
+                } else {
+                    '='
+                });
+            }
+        }
+        out
+    }
+
+    fn glb() -> Vec<u8> {
+        let bin: Vec<u8> = [[0f32, 0., 0.], [0.8, 0., 0.], [0., 0.9, 0.5]]
+            .iter()
+            .flatten()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let root = json!({"asset": {"version": "2.0", "copyright": "2026 A. Maker",
+                "extras": {"license": "CC-BY-4.0", "credit": "Armchair by A. Maker"}},
+            "buffers":[{"byteLength":bin.len()}],
+            "bufferViews":[{"buffer":0,"byteLength":bin.len()}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+            "nodes":[{"mesh":0}],"scenes":[{"nodes":[0]}],"scene":0});
+        crate::texture_fixture::pack(&root, &bin)
+    }
+
+    fn den(items: Value) -> Value {
+        json!({
+            "schemaVersion": 2,
+            "name": "Den",
+            "verticesMm": [[0.0, 0.0], [4000.0, 0.0], [4000.0, 3000.0], [0.0, 3000.0]],
+            "walls": [
+                {"thicknessMm": 120.0}, {"thicknessMm": 120.0},
+                {"thicknessMm": 120.0}, {"thicknessMm": 120.0}
+            ],
+            "items": items
+        })
+    }
+
+    fn chair(name: &str, digest: &str, x: f64) -> Value {
+        json!({"name": name, "digest": digest, "dimensionsMm": [800.0, 850.0, 900.0],
+            "placement": {"kind": "floor", "positionMm": [x, 1500.0]}})
+    }
+
+    fn place(level: Uuid, x: f64, items: Value, assets: Value) -> Value {
+        json!({
+            "kind": "placeRoom",
+            "request": {
+                "levelId": level,
+                "fragment": den(items),
+                "placement": {"mode": "free", "positionMm": [x, 0.0], "rotationDeg": 0.0}
+            },
+            "assets": assets
+        })
+    }
+
+    fn library(h: u64) -> Value {
+        let bytes = serde_json::to_vec(&json!({"kind": "list"})).unwrap();
+        let (code, body) =
+            call(|out| unsafe { domowik_plan_assets(h, bytes.as_ptr(), bytes.len() as u64, out) });
+        assert_eq!(code, status::OK);
+        body.unwrap()
+    }
+
+    #[test]
+    fn place_room_embeds_supplied_models_and_falls_back_for_the_rest() {
+        let (h, level) = plan_with_a_level();
+        let bytes = glb();
+        let digest = domowik_container::digest_of(&bytes);
+        let missing = domowik_container::digest_of(b"never sent");
+        let bad = domowik_container::digest_of(b"not a model");
+        let (code, body) = edit_json(
+            h,
+            &place(
+                level,
+                0.0,
+                json!([
+                    chair("Armchair", &digest, 1000.0),
+                    chair("Lamp", &missing, 2000.0),
+                    chair("Broken", &bad, 3000.0)
+                ]),
+                json!({ digest.clone(): encode_base64(&bytes), bad.clone(): encode_base64(b"not a model") }),
+            ),
+        );
+        assert_eq!(code, status::OK);
+        let body = body.unwrap();
+        let assets = &body["roomAssets"];
+        assert_eq!(
+            (assets["embedded"].as_u64(), assets["fallback"].as_u64()),
+            (Some(1), Some(2))
+        );
+        assert_eq!(assets["items"][1]["outcome"], "fallback");
+        assert!(assets["items"][2]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("invalid-model"));
+
+        let listed = library(h);
+        let model = listed["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["digest"] == digest.as_str())
+            .expect("model in the library");
+        assert_eq!(model["name"], "Armchair");
+        let digests: Vec<&str> = listed["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["digest"].as_str().unwrap())
+            .collect();
+        assert!(digests.contains(&digest.as_str()));
+        assert!(!digests.contains(&missing.as_str()));
+        assert!(!digests.contains(&bad.as_str()));
+
+        // Placeholder fallbacks must not lock the plan: the next edit works.
+        let (code, _) = edit_json(h, &place(level, 10_000.0, json!([]), json!({})));
+        assert_eq!(code, status::OK, "{}", last_error(h));
+        assert_eq!(domowik_plan_close(h), status::OK);
+    }
+
+    #[test]
+    fn a_refused_placement_stores_no_models() {
+        let (h, level) = plan_with_a_level();
+        let bytes = glb();
+        let digest = domowik_container::digest_of(&bytes);
+        let (code, _) = edit_json(h, &place(level, 0.0, json!([]), json!({})));
+        assert_eq!(code, status::OK);
+        // The same footprint again is already enclosed: refused.
+        let (code, _) = edit_json(
+            h,
+            &place(
+                level,
+                0.0,
+                json!([chair("Armchair", &digest, 1000.0)]),
+                json!({ digest.clone(): encode_base64(&bytes) }),
+            ),
+        );
+        assert_eq!(code, status::REJECTED);
+        assert!(library(h)["models"].as_array().unwrap().is_empty());
+        assert_eq!(domowik_plan_close(h), status::OK);
+    }
+}

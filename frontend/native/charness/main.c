@@ -258,7 +258,7 @@ int main(int argc, char **argv) {
   RESOLVE(outstanding_buffers, "domowik_outstanding_buffers");
   RESOLVE(open_plans, "domowik_open_plans");
 
-  check_eq(abi_version(), 26, "abi version");
+  check_eq(abi_version(), 27, "abi version");
 
   /* ---- a stateful round trip ---- */
   uint64_t h = 0;
@@ -686,6 +686,8 @@ int main(int argc, char **argv) {
              DOMOWIK_OK, "placeRoom succeeds");
     check_contains(&place_out, "\"undo_depth\":1",
                    "placeRoom commits one atomic batch");
+    check_contains(&place_out, "\"roomAssets\"",
+                   "placeRoom reports item models (ABI 27)");
     check_eq(buffer_free(place_out.token), DOMOWIK_OK, "free placeRoom");
     check_eq(plan_close(rh), DOMOWIK_OK, "close room plan");
   }

@@ -70,7 +70,7 @@ typedef struct {
   uint64_t token;
 } domowik_buf;
 
-/* The ABI revision, currently 26. A caller reading a different number must
+/* The ABI revision, currently 27. A caller reading a different number must
  * not proceed.
  *
  * 10 is NOT backward-compatible, unlike every export- or field-only bump
@@ -143,6 +143,19 @@ int32_t domowik_plan_stair_preview(uint64_t handle,const uint8_t *req,
  * panic status on native hosts, WASI trap on browser hosts. */
 int32_t domowik_plan_room_preview(uint64_t handle,const uint8_t *req,
                                 uint64_t req_len,domowik_buf *out);
+
+/* ABI 27: domowik_plan_edit {kind:"placeRoom"} accepts an optional
+ * "assets" object beside "request": item model bytes keyed by
+ * "sha256:<64 lowercase hex>", each standard padded base64. Each model is
+ * checked (at most 2 MiB, 8 MiB per fragment, 256 digests; SHA-256 of the
+ * exact bytes; a GLB the renderer decodes) and embedded with an optional
+ * furniture-model descriptor carrying the GLB's asset.copyright and
+ * asset.extras licence and attribution. Items whose model is absent,
+ * unsupplied or invalid become the placeholder digest. Models, descriptors
+ * and the placement batch are stored together or not at all. The success
+ * response adds "roomAssets": {embedded,reused,fallback,placeholder,
+ * newModels,items:[{itemIndex,name,digest?,outcome,reason?}]}. Preview is
+ * unchanged and stores nothing. */
 
 /* ABI 18 adds architectural editing through domowik_plan_edit:
  * addStaircase {request:{name,from,to,widthMm,risers,guardHeightMm,cutUpperFloor}},
