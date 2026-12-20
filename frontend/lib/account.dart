@@ -436,6 +436,20 @@ abstract interface class HostedRoomDraftClient {
   Future<bool> openSameOriginRoomSource(String relativePath);
 }
 
+/// Optional: the item models a hosted room draft names, fetched with the
+/// same credentials as the draft itself.
+abstract interface class HostedRoomDraftAssetClient {
+  /// The GLB stored for `sha256:[hex]` under [draftId]
+  /// (`GET /api/v1/room-drafts/{draftId}/assets/{hex}`), or null when the
+  /// server has none (404). Throws [AccountException] for any other failure,
+  /// a non-GLB answer or one over 128 KiB.
+  Future<Uint8List?> getRoomDraftAsset(
+    AccountSession session,
+    String draftId,
+    String hex,
+  );
+}
+
 /// Optional capability mixin indicating whether a hosted client can actually
 /// launch same-origin room-source pages (true in browser hosts; false in
 /// native desktop clients where `openSameOriginRoomSource` is a no-op).

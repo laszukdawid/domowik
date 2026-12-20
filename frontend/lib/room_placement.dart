@@ -18,6 +18,7 @@ class RoomFragmentSource {
     required this.vertexCount,
     required this.openingCount,
     this.itemCount = 0,
+    this.models = const {},
   });
 
   final String fileName;
@@ -26,6 +27,42 @@ class RoomFragmentSource {
   final int vertexCount;
   final int openingCount;
   final int itemCount;
+
+  /// Item model bytes by `sha256:<hex>` digest, sent with `placeRoom`. Held
+  /// in memory only: cancelling placement stores nothing.
+  final Map<String, Uint8List> models;
+
+  /// This fragment with [models] attached.
+  RoomFragmentSource withModels(Map<String, Uint8List> models) =>
+      RoomFragmentSource(
+        fileName: fileName,
+        json: json,
+        name: name,
+        vertexCount: vertexCount,
+        openingCount: openingCount,
+        itemCount: itemCount,
+        models: Map.unmodifiable(models),
+      );
+
+  /// The digests of the models this fragment's items name, in first-use
+  /// order, without the placeholder or malformed values.
+  List<String> get modelDigests {
+    final items = json['items'];
+    if (items is! List) return const [];
+    final digests = <String>{};
+    for (final item in items) {
+      if (item is! Map) continue;
+      final digest = item['digest'];
+      if (digest is String &&
+          digest != placeholderModelDigest &&
+          _digestPattern.hasMatch(digest)) {
+        digests.add(digest);
+      }
+    }
+    return digests.toList();
+  }
+
+  static final _digestPattern = RegExp(r'^sha256:[0-9a-f]{64}$');
 
   static RoomFragmentSource parseBytes(String fileName, Uint8List bytes) {
     if (bytes.isEmpty) {
@@ -72,6 +109,53 @@ class RoomFragmentSource {
     }
     return base.isEmpty ? 'Room' : base;
   }
+}
+
+/// The reserved digest of a parametric placeholder box; never fetched.
+const placeholderModelDigest =
+    'sha256:0000000000000000000000000000000000000000000000000000000000000000';
+
+/// Most model bytes fetched for one fragment; the core refuses more.
+const maxRoomModelBytes = 8 * 1024 * 1024;
+
+/// Fetches the item models [digests] name, for `placeRoom`.
+///
+/// Each digest tries [hosted] (given the 64-hex part; null means 404) and,
+/// only on 404 or with no hosted source, [catalog]. A digest neither
+/// supplies, or whose fetch fails, is left out, and the core places that
+/// item as a placeholder. Never throws. Stops adding models once their total
+/// would pass [maxRoomModelBytes]. The core verifies every byte it is sent.
+Future<Map<String, Uint8List>> fetchRoomModels(
+  List<String> digests, {
+  Future<Uint8List?> Function(String hex)? hosted,
+  Future<Uint8List?> Function(String digest)? catalog,
+}) async {
+  Future<Uint8List?> one(String digest) async {
+    try {
+      if (hosted != null) {
+        final bytes = await hosted(digest.substring('sha256:'.length));
+        if (bytes != null) return bytes;
+      }
+      return catalog == null ? null : await catalog(digest);
+    } on Object {
+      return null;
+    }
+  }
+
+  final models = <String, Uint8List>{};
+  var total = 0;
+  // A few requests at a time: browsers queue past ~6 per host anyway.
+  for (var start = 0; start < digests.length; start += 4) {
+    final batch = digests.skip(start).take(4).toList();
+    final fetched = await Future.wait(batch.map(one));
+    for (var i = 0; i < batch.length; i++) {
+      final bytes = fetched[i];
+      if (bytes == null || total + bytes.length > maxRoomModelBytes) continue;
+      total += bytes.length;
+      models[batch[i]] = bytes;
+    }
+  }
+  return models;
 }
 
 enum RoomSnapTarget { none, wall, opening }
