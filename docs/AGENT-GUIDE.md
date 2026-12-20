@@ -207,7 +207,7 @@ domowik place-room PLAN FRAGMENT.domo-room.json [--level NAME] \
         [--x MM --y MM [--rotate DEG] [--anchor bbox-center|origin] | \
          --attach-wall WALL [--fragment-wall IDX] [--align start|center|end] [--slide MM] [--host-side left|right] | \
          --attach-opening OPENING [--fragment-opening IDX] [--host-side left|right]] \
-        [--dry-run] [--json]
+        [--assets DIR] [--dry-run] [--json]
 domowik add-level PLAN NAME --elevation MM      # one level per storey
 domowik set-level PLAN NAME --wall-height MM --ceiling-height MM
 domowik info PLAN [--json]
@@ -250,6 +250,18 @@ atomic undoable batch.
   new solid-band overlaps, opening conflicts, ambiguous opening splits, already
   enclosed target spaces, altered pre-existing rooms, or derived footprint
   mismatches.
+- **Item models (`--assets DIR`):** a v2 fragment's `items` name GLB models by
+  `sha256:<64 lowercase hex>` digest. `--assets` reads each one from
+  `DIR/<64 lowercase hex>.glb` (regular files only; any other name is
+  ignored). A model is embedded only if its bytes hash to the digest, it is
+  a GLB the renderer decodes, it is at most 2 MiB and the fragment's new
+  models total at most 8 MiB (256 digests). Its descriptor keeps the GLB's
+  `asset.copyright` and `asset.extras` `license`, `author`, `credit`,
+  `sourceUrl`, `changes` and `notice`. Any other item, and every item without
+  `--assets`, is placed as a placeholder box; the output counts embedded,
+  reused and fallback items and gives each fallback's reason. Models and
+  placement are written together or not at all; `--dry-run` writes neither.
+  There is no catalog lookup in the CLI.
 
 ## Worked example
 
