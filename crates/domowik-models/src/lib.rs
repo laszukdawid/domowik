@@ -171,6 +171,22 @@ fn decode(bytes: &[u8]) -> Result<Vec<Triangle>, String> {
     Ok(triangles)
 }
 
+/// Checks that `bytes` are a binary glTF 2.0 model the interactive renderer
+/// accepts, and returns its glTF `asset` object verbatim.
+///
+/// The mesh check is the one the editor applies before showing an embedded
+/// model (a 5,000-triangle [`mesh_with_budget`]), so bytes accepted here never
+/// resolve as undecodable later. Callers read provenance (`copyright`,
+/// `extras`) from the returned object; nothing in it is interpreted here.
+/// Same input limits and thread safety as [`mesh`]; no I/O.
+pub fn inspect_glb(bytes: &[u8]) -> Result<serde_json::Value, String> {
+    if !bytes.starts_with(b"glTF") {
+        return Err("Not a binary glTF (GLB) model".into());
+    }
+    mesh_with_budget(bytes, 5000)?;
+    glb::asset(bytes)
+}
+
 /// Shared GPU-ready model geometry, centered in X/Z and grounded at Y=0.
 /// XYZ, normal XYZ, RGBA per vertex. Coordinates are normalized to original
 /// width/depth, with height expressed as a ratio of the original width.
