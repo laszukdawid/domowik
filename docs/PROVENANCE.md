@@ -20,6 +20,14 @@ tests use original synthetic room polygons and opening fixtures; no external
 source, personal plan, photograph, new dependency, distributed content, or
 notice obligation was introduced.
 
+Room item model hydration (`domowik-commands::room_assets`, `place-room
+--assets`, ABI 27 `placeRoom` assets and the editor's room-draft model fetch)
+is original Domowik product behavior. It reads the glTF 2.0 `asset.copyright`
+and `asset.extras` fields the first-party catalog generator already writes.
+Tests use original synthetic one-triangle GLBs and invented attribution
+strings; no external model, source, dependency, distributed content or notice
+obligation was introduced.
+
 ## Browser graphics safety
 
 Safe 2D admission and its page-only overrides are original owner-approved product
