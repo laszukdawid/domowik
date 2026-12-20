@@ -194,7 +194,7 @@ referenced, not restated.
 | encoding / profile | yes | exact-comparison string identifying compression/container profile; required by the accepted strategy requirements |
 | requirement | yes | `required` \| `optional`; behavior per BEHAVIOR-SPEC §9.6 |
 | provenance | yes | structured block: original display name (never functional), source description/URI, author string, acquisition date — attribution metadata only; required by the accepted strategy requirements |
-| license | no | SPDX expression **or** license URI, optional copyright string; absence permitted for user-imported content and surfaced informationally by `validate`; anything the project distributes requires a recorded per-asset entry |
+| license | no | SPDX expression **or** license URI, optional copyright string, and optional attribution text: `credit` (the line a licence such as CC BY asks for), `notice` (licence notice to keep with the model), `changes` (how it was modified); each ≤ 1024 bytes; absence permitted for user-imported content and surfaced informationally by `validate`; anything the project distributes requires a recorded per-asset entry |
 | placeholderDimensions | no | width/height/depth in mm; consumed by the BEHAVIOR-SPEC §9.6 placeholder rule |
 | hints | no | list of `{url, addedAt, lastVerifiedAt?, expiresAt?}`; semantics in §10.8/§10.5; physical placement is issue 0005's decision |
 
@@ -204,6 +204,12 @@ profile, purpose, provenance, and the required/optional flag; license
 metadata remains optional per the same accepted text. `purpose`,
 `placeholderDimensions`, and `hints` are additive v0.1 fields — they do
 not regress any accepted requirement.
+
+`license.credit`, `license.notice` and `license.changes` are additive
+optional fields. Compatibility assessment: no schema label, required field,
+limit or asset-root rule changes. The container keeps descriptors as opaque
+JSON, so an older reader writes the fields back unchanged and only does not
+display them; a descriptor without them means what it meant before.
 
 Asset UUIDs/instance identities and content digests are distinct
 namespaces; interpretation lives in the descriptor, never in the blob.

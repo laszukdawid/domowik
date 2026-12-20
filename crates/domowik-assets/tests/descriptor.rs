@@ -296,6 +296,9 @@ fn insert_and_remove_key_by_the_descriptors_own_digest() {
     optional.license = Some(License {
         expression: "CC-BY-4.0".to_owned(),
         copyright: None,
+        credit: None,
+        notice: None,
+        changes: None,
     });
     table.insert(optional);
     assert_eq!(table.len(), 1, "the same digest replaced rather than added");
@@ -651,4 +654,32 @@ fn the_plan_footprint_is_width_by_depth_with_height_vertical() {
         ..door
     };
     assert_eq!(taller.plan_footprint(), door.plan_footprint());
+}
+
+#[test]
+fn attribution_fields_round_trip_and_are_length_checked() {
+    let mut descriptor = valid();
+    descriptor.license = Some(License {
+        expression: "CC-BY-4.0".to_owned(),
+        copyright: Some("© 2026 A. Maker".to_owned()),
+        credit: Some("Chair by A. Maker".to_owned()),
+        notice: Some("Licensed under CC BY 4.0".to_owned()),
+        changes: Some("Scaled to 450 mm".to_owned()),
+    });
+    let value = serde_json::to_value(&descriptor).expect("serialises");
+    assert_eq!(value["license"]["credit"], "Chair by A. Maker");
+    assert_eq!(value["license"]["notice"], "Licensed under CC BY 4.0");
+    assert_eq!(value["license"]["changes"], "Scaled to 450 mm");
+    let back: AssetDescriptor = serde_json::from_value(value).expect("parses");
+    assert_eq!(back, descriptor);
+    assert!(back.validate().is_empty());
+
+    descriptor.license.as_mut().expect("set").notice = Some("n".repeat(1025));
+    assert!(descriptor.validate().iter().any(|f| matches!(
+        f,
+        DescriptorError::TooLong {
+            field: "license.notice",
+            ..
+        }
+    )));
 }
