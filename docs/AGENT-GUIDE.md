@@ -257,8 +257,9 @@ atomic undoable batch.
   a GLB the renderer decodes, it is at most 2 MiB and the fragment's new
   models total at most 8 MiB (256 digests). Its descriptor keeps the GLB's
   `asset.copyright` and `asset.extras` `license`, `author`, `credit`,
-  `sourceUrl`, `changes` and `notice`. Any other item, and every item without
-  `--assets`, is placed as a placeholder box; the output counts embedded,
+  `sourceUrl`, `changes` and `notice`. A model the plan already embeds is
+  reused; any other item whose model neither the plan nor `--assets` supplies
+  is placed as a placeholder box. The output counts embedded,
   reused and fallback items and gives each fallback's reason. Models and
   placement are written together or not at all; `--dry-run` writes neither.
   There is no catalog lookup in the CLI.
