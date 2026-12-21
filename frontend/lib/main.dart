@@ -4977,9 +4977,11 @@ class _PlanPageState extends State<PlanPage>
         ModalRoute.of(context)?.isCurrent != true) {
       return false;
     }
+    final gen = ++_roomPlacementGen;
     try {
       final detail = await roomClient.getRoomDraft(session, draftId);
       if (!mounted ||
+          gen != _roomPlacementGen ||
           _handle != handle ||
           _levelId != levelId ||
           _accountSession?.token != session.token ||
@@ -5001,6 +5003,7 @@ class _PlanPageState extends State<PlanPage>
         draft: (roomClient, session, draftId),
       );
       if (!mounted ||
+          gen != _roomPlacementGen ||
           _handle != handle ||
           _levelId != levelId ||
           _accountSession?.token != session.token ||
@@ -5016,7 +5019,7 @@ class _PlanPageState extends State<PlanPage>
         statusMessage: 'Click anywhere to place ${detail.summary.name}',
       );
     } on Object catch (error) {
-      if (!mounted) return false;
+      if (!mounted || gen != _roomPlacementGen) return false;
       final detail = error is AccountException
           ? error.message
           : error is FormatException

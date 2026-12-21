@@ -118,17 +118,22 @@ const placeholderModelDigest =
 /// Most model bytes fetched for one fragment; the core refuses more.
 const maxRoomModelBytes = 8 * 1024 * 1024;
 
+/// How long placement waits for item models; any still missing are boxes.
+const roomModelFetchBudget = Duration(seconds: 30);
+
 /// Fetches the item models [digests] name, for `placeRoom`.
 ///
 /// Each digest tries [hosted] (given the 64-hex part; null means 404) and,
 /// only on 404 or with no hosted source, [catalog]. A digest neither
 /// supplies, or whose fetch fails, is left out, and the core places that
 /// item as a placeholder. Never throws. Stops adding models once their total
-/// would pass [maxRoomModelBytes]. The core verifies every byte it is sent.
+/// would pass [maxRoomModelBytes], and waits at most [budget] for them all.
+/// The core verifies every byte it is sent.
 Future<Map<String, Uint8List>> fetchRoomModels(
   List<String> digests, {
   Future<Uint8List?> Function(String hex)? hosted,
   Future<Uint8List?> Function(String digest)? catalog,
+  Duration budget = roomModelFetchBudget,
 }) async {
   Future<Uint8List?> one(String digest) async {
     try {
@@ -144,10 +149,15 @@ Future<Map<String, Uint8List>> fetchRoomModels(
 
   final models = <String, Uint8List>{};
   var total = 0;
+  final clock = Stopwatch()..start();
   // A few requests at a time: browsers queue past ~6 per host anyway.
   for (var start = 0; start < digests.length; start += 4) {
+    final left = budget - clock.elapsed;
+    if (left <= Duration.zero) break;
     final batch = digests.skip(start).take(4).toList();
-    final fetched = await Future.wait(batch.map(one));
+    final fetched = await Future.wait(
+      batch.map((d) => one(d).timeout(left, onTimeout: () => null)),
+    );
     for (var i = 0; i < batch.length; i++) {
       final bytes = fetched[i];
       if (bytes == null || total + bytes.length > maxRoomModelBytes) continue;

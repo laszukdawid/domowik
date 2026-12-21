@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -119,6 +120,17 @@ void main() {
       expect(hostedAsked, ['aa' * 32, 'bb' * 32, 'cc' * 32]);
       expect(catalogAsked, [b], reason: 'a failed fetch is not a 404');
       expect(models.keys, [a, b]);
+    });
+
+    test('gives up on models that do not arrive in time', () async {
+      final models = await fetchRoomModels(
+        [a, b],
+        hosted: (hex) => hex == 'aa' * 32
+            ? Future.value(Uint8List.fromList([1]))
+            : Completer<Uint8List?>().future,
+        budget: const Duration(milliseconds: 50),
+      );
+      expect(models.keys, [a], reason: 'a stalled fetch leaves a box');
     });
 
     test('stops adding models past the fragment total', () async {
