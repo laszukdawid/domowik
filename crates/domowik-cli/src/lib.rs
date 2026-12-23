@@ -2669,13 +2669,27 @@ pub struct PlaceRoomArgs {
     pub target: edit::RoomPlacementTarget,
     pub dry_run: bool,
     pub json: bool,
+    /// Directory of item models named `<64 lowercase hex>.glb`.
+    pub assets: Option<std::path::PathBuf>,
 }
 
 /// Places a `.domo-room.json` [`domowik_edit::room_placement::RoomFragment`]
 /// into an existing `.domo` plan as one atomic undoable batch (or prints a
 /// dry-run diagnostic report without modifying the file).
+///
+/// Item models come from `args.assets` and are embedded in the same batch;
+/// any the plan cannot hold becomes a placeholder box. There is no catalog
+/// lookup here.
 pub fn cmd_place_room(path: &Path, fragment_path: &Path, args: &PlaceRoomArgs) -> Result<String> {
     use std::io::Read;
+    if let Some(dir) = &args.assets {
+        if !dir.is_dir() {
+            return Err(CliError::Usage(format!(
+                "--assets {} is not a directory",
+                dir.display()
+            )));
+        }
+    }
     let file = std::fs::File::open(fragment_path).map_err(|e| {
         CliError::Failure(format!(
             "cannot read room fragment {}: {e}",
@@ -2695,13 +2709,21 @@ pub fn cmd_place_room(path: &Path, fragment_path: &Path, args: &PlaceRoomArgs) -
         CliError::from(cmd_err)
     })?;
     let mut plan = Plan::open(path)?;
-    let placed = edit::place_room(
+    let mut resolve = |digest: &str| match &args.assets {
+        Some(dir) => read_room_asset(dir, digest),
+        None => Err("no --assets directory was given".to_owned()),
+    };
+    let placed = edit::place_room_with_assets(
         &mut plan,
         fragment,
         args.level.as_deref(),
         args.target.clone(),
         args.dry_run,
         &label(path),
+        Some(domowik_commands::room_assets::RoomAssetSource {
+            resolve: &mut resolve,
+            inspect: &domowik_models::inspect_glb,
+        }),
     )?;
     if !args.dry_run {
         plan.save()?;
@@ -2757,6 +2779,24 @@ pub fn cmd_place_room(path: &Path, fragment_path: &Path, args: &PlaceRoomArgs) -
             ));
         }
     }
+    let a = &placed.assets;
+    if !a.items.is_empty() {
+        msg.push_str(&format!(
+            "\nItem models: {} embedded ({} new), {} reused, {} placeholder fallback(s), \
+             {} without a model.",
+            a.embedded, a.new_models, a.reused, a.fallback, a.placeholder
+        ));
+        for item in &a.items {
+            if let domowik_commands::room_assets::ItemAssetOutcome::Fallback { reason } =
+                &item.outcome
+            {
+                msg.push_str(&format!(
+                    "\n  item #{} {:?}: placeholder ({reason})",
+                    item.item_index, item.name
+                ));
+            }
+        }
+    }
     for w in &r.warnings {
         msg.push_str(&format!("\nwarning: {w}"));
     }
@@ -2764,6 +2804,35 @@ pub fn cmd_place_room(path: &Path, fragment_path: &Path, args: &PlaceRoomArgs) -
         append_warnings(&mut msg, plan.document());
     }
     Ok(msg)
+}
+
+/// Reads the model for `digest` from `<dir>/<64 lowercase hex>.glb`.
+///
+/// No other name is looked up. The hex comes from a well-formed digest, so
+/// the path cannot leave `dir`; a symbolic link is refused rather than
+/// followed. Reads at most one byte past the per-model limit, which the
+/// caller then refuses.
+fn read_room_asset(dir: &Path, digest: &str) -> std::result::Result<Vec<u8>, String> {
+    use std::io::Read;
+    let hex = digest
+        .strip_prefix("sha256:")
+        .filter(|_| domowik_format::is_well_formed_digest(digest))
+        .ok_or_else(|| format!("{digest:?} is not a sha256 digest"))?;
+    let name = format!("{hex}.glb");
+    let path = dir.join(&name);
+    let meta = std::fs::symlink_metadata(&path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => format!("{name} is not in the assets directory"),
+        _ => format!("cannot read {name}: {e}"),
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(format!("{name} is not a regular file"));
+    }
+    let limit = domowik_commands::room_assets::MAX_ROOM_ASSET_BYTES as u64 + 1;
+    let mut bytes = Vec::new();
+    std::fs::File::open(&path)
+        .and_then(|f| f.take(limit).read_to_end(&mut bytes))
+        .map_err(|e| format!("cannot read {name}: {e}"))?;
+    Ok(bytes)
 }
 
 /// An explicit warning line for a record that labels no room. The record is

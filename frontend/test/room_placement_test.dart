@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi' hide Size;
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:domowik_bridge_plugin/domowik_bridge_plugin.dart';
 import 'package:flutter/gestures.dart';
@@ -10,9 +11,11 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:domowik_editor/account.dart';
+import 'package:domowik_editor/core/domowik_core.dart' show CoreReply;
 import 'package:domowik_editor/core/ffi_core.dart';
 import 'package:domowik_editor/main.dart';
 import 'package:domowik_editor/room_placement.dart';
+import 'package:domowik_editor/sha256.dart';
 
 Uint8List _encodeFragment(Map<String, Object?> frag) =>
     Uint8List.fromList(utf8.encode(jsonEncode(frag)));
@@ -41,6 +44,98 @@ Map<String, Object?> _rectFragment({
   ],
   'openings': openings,
 };
+
+/// A one-triangle GLB, 0.8 x 0.9 x 0.5 m, with CC BY provenance.
+Uint8List _glb() {
+  final positions = Float32List.fromList([0, 0, 0, 0.8, 0, 0, 0, 0.9, 0.5]);
+  final bin = positions.buffer.asUint8List();
+  final json = jsonEncode({
+    'asset': {
+      'version': '2.0',
+      'copyright': '2026 A. Maker',
+      'extras': {'license': 'CC-BY-4.0', 'credit': 'Armchair by A. Maker'},
+    },
+    'buffers': [
+      {'byteLength': bin.length},
+    ],
+    'bufferViews': [
+      {'buffer': 0, 'byteLength': bin.length},
+    ],
+    'accessors': [
+      {'bufferView': 0, 'componentType': 5126, 'count': 3, 'type': 'VEC3'},
+    ],
+    'meshes': [
+      {
+        'primitives': [
+          {
+            'attributes': {'POSITION': 0},
+          },
+        ],
+      },
+    ],
+    'nodes': [
+      {'mesh': 0},
+    ],
+    'scenes': [
+      {
+        'nodes': [0],
+      },
+    ],
+    'scene': 0,
+  });
+  final text = utf8.encode(json);
+  final jsonLength = (text.length + 3) & ~3;
+  final total = 12 + 8 + jsonLength + 8 + bin.length;
+  final out = ByteData(total);
+  var at = 0;
+  void u32(int v) {
+    out.setUint32(at, v, Endian.little);
+    at += 4;
+  }
+
+  u32(0x46546C67);
+  u32(2);
+  u32(total);
+  u32(jsonLength);
+  u32(0x4E4F534A);
+  final bytes = out.buffer.asUint8List();
+  bytes.setRange(at, at + text.length, text);
+  bytes.fillRange(at + text.length, at + jsonLength, 0x20);
+  at += jsonLength;
+  u32(bin.length);
+  u32(0x004E4942);
+  bytes.setRange(at, at + bin.length, bin);
+  return bytes;
+}
+
+String _digestOf(Uint8List bytes) =>
+    'sha256:${sha256(bytes).map((b) => b.toRadixString(16).padLeft(2, '0')).join()}';
+
+Map<String, Object?> _item(String name, String digest, double x) => {
+  'name': name,
+  'digest': digest,
+  'dimensionsMm': [800.0, 500.0, 900.0],
+  'placement': {
+    'kind': 'floor',
+    'positionMm': [x, 1500.0],
+  },
+};
+
+/// The real core, remembering the plan it edits and every request.
+class _RecordingCore extends FfiCore {
+  _RecordingCore(super.bridge);
+  int? handle;
+  final List<Map> edits = [];
+
+  @override
+  CoreReply edit(int handle, String request) {
+    this.handle = handle;
+    edits.add(jsonDecode(request) as Map);
+    return super.edit(handle, request);
+  }
+
+  Map library() => jsonDecode(assets(handle!, '{"kind":"list"}').text!) as Map;
+}
 
 void main() {
   group('RoomFragmentSource & RoomPreviewState', () {
@@ -798,6 +893,112 @@ void main() {
     );
 
     testWidgets(
+      'a hosted draft embeds its item models on Place and stores nothing on Cancel',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(1440, 960));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final chair = _glb();
+        final chairDigest = _digestOf(chair);
+        final lampDigest = 'sha256:${'ab' * 32}';
+        final client = _FakeRoomDraftClient(
+          {
+            'd-1': (
+              const HostedRoomDraftSummary(
+                id: 'd-1',
+                name: 'Hosted Den',
+                vertexCount: 4,
+                openingCount: 0,
+                clearAreaM2: 12.0,
+                createdAt: '2026-12-04T00:00:00Z',
+                expiresAt: '2026-12-11T00:00:00Z',
+              ),
+              {
+                ..._rectFragment(
+                  name: 'Hosted Den',
+                  widthMm: 4000,
+                  heightMm: 3000,
+                ),
+                'schemaVersion': 2,
+                'items': [
+                  _item('Armchair', chairDigest, 1000),
+                  _item('Lamp', lampDigest, 2000),
+                  _item('Second armchair', chairDigest, 3000),
+                ],
+              },
+            ),
+          },
+          models: {chairDigest.substring('sha256:'.length): chair},
+        );
+        final core = _RecordingCore(bridge);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: PlanPage(bridgeLoader: () => core, accountClient: client),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        Future<void> startPlacing() async {
+          await tester.tap(find.byKey(const ValueKey('tool-ready-rooms')));
+          await tester.pumpAndSettle();
+          await tester.tap(find.byKey(const ValueKey('room-draft-place-d-1')));
+          await tester.pumpAndSettle();
+          expect(
+            find.byKey(const ValueKey('room-placement-hud')),
+            findsOneWidget,
+          );
+        }
+
+        // Each digest is asked for once, with the draft's id.
+        await startPlacing();
+        expect(client.assetRequests, [
+          ('d-1', chairDigest.substring(7)),
+          ('d-1', lampDigest.substring(7)),
+        ]);
+        await tester.tap(find.byKey(const ValueKey('room-placement-cancel')));
+        await tester.pumpAndSettle();
+        expect(core.edits.where((e) => e['kind'] == 'placeRoom'), isEmpty);
+
+        await startPlacing();
+        await tester.tap(find.byKey(const ValueKey('room-placement-confirm')));
+        await tester.pumpAndSettle();
+        final placed = core.edits.singleWhere((e) => e['kind'] == 'placeRoom');
+        expect((placed['assets'] as Map).keys, [chairDigest]);
+        expect(find.textContaining('Placed Hosted Den'), findsOneWidget);
+        expect(
+          find.textContaining('1 item model unavailable, shown as boxes'),
+          findsOneWidget,
+        );
+
+        final library = core.library();
+        final model = (library['models'] as List).singleWhere(
+          (m) => m['digest'] == chairDigest,
+        );
+        expect(model['name'], 'Armchair');
+        final digests = [
+          for (final i in library['instances'] as List) i['digest'] as String,
+        ];
+        expect(digests.where((d) => d == chairDigest), hasLength(2));
+        expect(digests.where((d) => d == placeholderModelDigest), hasLength(1));
+        expect(digests, isNot(contains(lampDigest)));
+
+        // A hosted save writes the same package, models included.
+        final encoded = core.encode(core.handle!);
+        final reopened = core.openBytes(encoded.bytes!);
+        expect(reopened.handle, isNonZero);
+        final again = jsonDecode(
+          core.assets(reopened.handle, '{"kind":"list"}').text!,
+        ) as Map;
+        expect(
+          (again['models'] as List).map((m) => m['digest']),
+          contains(chairDigest),
+        );
+        core.close(reopened.handle);
+      },
+    );
+
+    testWidgets(
       'Room chip lazily restores a session signed in from another tab before falling back to local file picker',
       (tester) async {
         await tester.binding.setSurfaceSize(const Size(1440, 960));
@@ -856,11 +1057,22 @@ void main() {
 }
 
 class _FakeRoomDraftClient
-    implements AccountClient, HostedRoomDraftClient, RoomDraftChangeSource {
-  _FakeRoomDraftClient(this.drafts, {bool initiallySignedIn = true})
-    : signedIn = initiallySignedIn;
+    implements
+        AccountClient,
+        HostedRoomDraftClient,
+        HostedRoomDraftAssetClient,
+        RoomDraftChangeSource {
+  _FakeRoomDraftClient(
+    this.drafts, {
+    bool initiallySignedIn = true,
+    this.models = const {},
+  }) : signedIn = initiallySignedIn;
 
   final Map<String, (HostedRoomDraftSummary, Map<String, Object?>)> drafts;
+
+  /// Item models the server holds, by 64-hex digest.
+  final Map<String, Uint8List> models;
+  final List<(String, String)> assetRequests = [];
   final List<String> openedSources = [];
   final List<void Function()> _listeners = [];
   bool signedIn;
@@ -918,6 +1130,16 @@ class _FakeRoomDraftClient
     if (found == null)
       throw const AccountException('not found', statusCode: 404);
     return HostedRoomDraftDetail(summary: found.$1, fragment: found.$2);
+  }
+
+  @override
+  Future<Uint8List?> getRoomDraftAsset(
+    AccountSession session,
+    String draftId,
+    String hex,
+  ) async {
+    assetRequests.add((draftId, hex));
+    return models[hex];
   }
 
   @override

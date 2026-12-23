@@ -20,5 +20,6 @@ pub mod levels;
 pub mod mcp;
 pub mod refs;
 pub mod report;
+pub mod room_assets;
 
 pub use error::{Candidate, CommandError, ErrorKind, Result};

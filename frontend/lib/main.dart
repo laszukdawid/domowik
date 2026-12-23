@@ -102,7 +102,7 @@ bool get _firstFrameProbeRequested =>
 /// A mismatch is fatal on purpose. The header says a caller reading a
 /// different number must not proceed, and an app that proceeded anyway would
 /// be interpreting one struct layout as another.
-const int expectedAbi = 26;
+const int expectedAbi = 27;
 
 void main(List<String> arguments) {
   // Native builds may be launched as a headless probe; see platform/entry.dart.
@@ -2268,7 +2268,15 @@ class _PlanPageState extends State<PlanPage>
         return;
       }
       final (fileName, bytes) = picked;
-      final fragment = RoomFragmentSource.parseBytes(fileName, bytes);
+      final fragment = await _withRoomModels(
+        RoomFragmentSource.parseBytes(fileName, bytes),
+      );
+      if (!mounted ||
+          gen != _roomPlacementGen ||
+          _handle != handle ||
+          _levelId != levelId) {
+        return;
+      }
       _beginRoomPlacement(fragment);
     } on FormatException catch (e) {
       if (mounted &&
@@ -2290,6 +2298,42 @@ class _PlanPageState extends State<PlanPage>
         );
       }
     }
+  }
+
+  /// [fragment] with the item models it names: from the hosted [draft]
+  /// first, then from the catalog on a 404 (local files: catalog only).
+  /// Models nobody supplies are placed as boxes by the core.
+  Future<RoomFragmentSource> _withRoomModels(
+    RoomFragmentSource fragment, {
+    (HostedRoomDraftClient, AccountSession, String)? draft,
+  }) async {
+    final digests = fragment.modelDigests;
+    if (digests.isEmpty) return fragment;
+    Future<Uint8List?> Function(String hex)? hosted;
+    if (draft case (
+      final HostedRoomDraftAssetClient client,
+      final session,
+      final draftId,
+    )) {
+      hosted = (hex) => client.getRoomDraftAsset(session, draftId, hex);
+    }
+    final models = await fetchRoomModels(
+      digests,
+      hosted: hosted,
+      catalog: _catalogClient == null ? null : _catalogModel,
+    );
+    return fragment.withModels(models);
+  }
+
+  /// The catalog model whose digest is [digest], downloaded and checked the
+  /// way the Furniture picker does; null when the catalog has none.
+  Future<Uint8List?> _catalogModel(String digest) async {
+    final client = _catalogClient;
+    if (client == null) return null;
+    for (final entry in await client.discover()) {
+      if (entry.digest == digest) return client.download(entry);
+    }
+    return null;
   }
 
   bool _beginRoomPlacement(
@@ -2443,6 +2487,11 @@ class _PlanPageState extends State<PlanPage>
           'fragment': fragment.json,
           'placement': preview.resolvedPlacement,
         },
+        if (fragment.models.isNotEmpty)
+          'assets': {
+            for (final model in fragment.models.entries)
+              model.key: base64Encode(model.value),
+          },
       }),
     );
     if (!reply.succeeded) {
@@ -2459,11 +2508,21 @@ class _PlanPageState extends State<PlanPage>
         .where((r) => !existingRoomIds.contains(r.id))
         .firstOrNull
         ?.id;
+    final assets = (jsonDecode(reply.text ?? '{}') as Map)['roomAssets'];
+    final boxes = assets is Map && assets['fallback'] is int
+        ? assets['fallback'] as int
+        : 0;
     setState(() {
       if (newRecordId != null) {
         _selection.selectForDrag(newRecordId);
       }
-      _setStatus(preview.commitStatusSummary, isError: false);
+      _setStatus(
+        boxes == 0
+            ? preview.commitStatusSummary
+            : '${preview.commitStatusSummary} · $boxes item '
+                  '${boxes == 1 ? 'model' : 'models'} unavailable, shown as boxes',
+        isError: false,
+      );
     });
   }
 
@@ -2675,10 +2734,14 @@ class _PlanPageState extends State<PlanPage>
                   final bytes = Uint8List.fromList(
                     utf8.encode(jsonEncode(detail.fragment)),
                   );
-                  final fragment = RoomFragmentSource.parseBytes(
-                    '${detail.summary.name}.domo-room.json',
-                    bytes,
+                  final fragment = await _withRoomModels(
+                    RoomFragmentSource.parseBytes(
+                      '${detail.summary.name}.domo-room.json',
+                      bytes,
+                    ),
+                    draft: (client, session, room.id),
                   );
+                  if (!dialogContext.mounted) return;
                   if (ModalRoute.of(dialogContext)?.isCurrent == true) {
                     Navigator.of(dialogContext).pop(fragment);
                   }
@@ -4914,9 +4977,11 @@ class _PlanPageState extends State<PlanPage>
         ModalRoute.of(context)?.isCurrent != true) {
       return false;
     }
+    final gen = ++_roomPlacementGen;
     try {
       final detail = await roomClient.getRoomDraft(session, draftId);
       if (!mounted ||
+          gen != _roomPlacementGen ||
           _handle != handle ||
           _levelId != levelId ||
           _accountSession?.token != session.token ||
@@ -4930,16 +4995,31 @@ class _PlanPageState extends State<PlanPage>
       final bytes = Uint8List.fromList(
         utf8.encode(jsonEncode(detail.fragment)),
       );
-      final fragment = RoomFragmentSource.parseBytes(
-        '${detail.summary.name}.domo-room.json',
-        bytes,
+      final fragment = await _withRoomModels(
+        RoomFragmentSource.parseBytes(
+          '${detail.summary.name}.domo-room.json',
+          bytes,
+        ),
+        draft: (roomClient, session, draftId),
       );
+      if (!mounted ||
+          gen != _roomPlacementGen ||
+          _handle != handle ||
+          _levelId != levelId ||
+          _accountSession?.token != session.token ||
+          _accountSession?.tokenId != session.tokenId ||
+          _fileActionPending ||
+          _activePointer != null ||
+          _mode != _DragMode.none ||
+          ModalRoute.of(context)?.isCurrent != true) {
+        return false;
+      }
       return _beginRoomPlacement(
         fragment,
         statusMessage: 'Click anywhere to place ${detail.summary.name}',
       );
     } on Object catch (error) {
-      if (!mounted) return false;
+      if (!mounted || gen != _roomPlacementGen) return false;
       final detail = error is AccountException
           ? error.message
           : error is FormatException

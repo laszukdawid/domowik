@@ -2,8 +2,9 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 /// Configured catalog discovery, not a resolver for URLs in user plans.
-/// No request is made by construction. Network work starts on explicit browse;
-/// models are downloaded only on an explicit import action. All sizes are bytes.
+/// No request is made by construction. Network work starts on explicit browse
+/// or room placement; models are downloaded only on an explicit import or for
+/// the items of a room the user chose to place. All sizes are bytes.
 abstract interface class CatalogTransport {
   Future<Uint8List> fetch(String path, int maxBytes);
   Future<String> sha256(Uint8List bytes);

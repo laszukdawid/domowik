@@ -536,6 +536,10 @@ enum Command {
         /// Emit a machine-readable JSON placement report.
         #[arg(long)]
         json: bool,
+        /// Directory of item models named <64 lowercase hex>.glb, embedded
+        /// in the plan; items without a usable model become placeholders.
+        #[arg(long, value_name = "DIR")]
+        assets: Option<PathBuf>,
     },
     /// Start a local Model Context Protocol (MCP) server over stdio.
     Mcp {
@@ -1426,6 +1430,7 @@ fn main() -> ExitCode {
             slide,
             dry_run,
             json,
+            assets,
         } => {
             let parsed_side = match host_side.as_deref() {
                 Some("left") => Some(domowik_format::Side::Left),
@@ -1472,6 +1477,7 @@ fn main() -> ExitCode {
                     target,
                     dry_run: *dry_run,
                     json: *json,
+                    assets: assets.clone(),
                 },
             )
         }
