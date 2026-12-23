@@ -1,10 +1,17 @@
 import 'dart:convert';
+import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui';
+
+import 'package:flutter/foundation.dart' show immutable, listEquals;
 
 /// Maximum byte size accepted for a RoomFragment JSON payload (512 KiB).
 /// Mirrors `MAX_FRAGMENT_JSON_BYTES` in `domowik-edit`.
 const int maxRoomFragmentBytes = 512 * 1024;
+
+/// Duration of the transient post-commit fusion highlight pulse rendered on
+/// the 2D canvas around a newly snapped doorway or shared wall.
+const Duration roomCommitPulseDuration = Duration(milliseconds: 650);
 
 /// A loaded `.domo-room.json` fragment ready for Rust preview and placement.
 ///
@@ -76,6 +83,145 @@ class RoomFragmentSource {
 
 enum RoomSnapTarget { none, wall, opening }
 
+/// Visual classification of a live room-placement preview for high-contrast
+/// canvas styling, alignment indicators, and status pill badges.
+enum RoomSnapVisualState {
+  doorwaySnap,
+  wallFaceSnap,
+  freeWithWarning,
+  free,
+  invalid,
+}
+
+/// Kind of architectural fusion highlighted during live snapping and in the
+/// post-commit highlight pulse.
+enum RoomFusionKind { doorway, sharedWall }
+
+/// A world-space (plan mm) join segment highlighted for live snapping or a
+/// commit-time fusion pulse.
+@immutable
+class RoomJoinSegment {
+  const RoomJoinSegment({
+    required this.startMm,
+    required this.endMm,
+    this.thicknessMm = 140.0,
+    this.inwardNormalMm,
+  });
+
+  final Offset startMm;
+  final Offset endMm;
+  final double thicknessMm;
+
+  /// Unit normal pointing from this join segment into the placed room's
+  /// interior (in plan Y-up mm), or `null` when undetermined.
+  final Offset? inwardNormalMm;
+
+  Offset get midpointMm =>
+      Offset((startMm.dx + endMm.dx) * 0.5, (startMm.dy + endMm.dy) * 0.5);
+
+  double get lengthMm => (endMm - startMm).distance;
+
+  @override
+  bool operator ==(Object other) =>
+      other is RoomJoinSegment &&
+      other.startMm == startMm &&
+      other.endMm == endMm &&
+      other.thicknessMm == thicknessMm &&
+      other.inwardNormalMm == inwardNormalMm;
+
+  @override
+  int get hashCode => Object.hash(startMm, endMm, thicknessMm, inwardNormalMm);
+}
+
+/// Presentation-only join overlay geometry derived directly from a snapped
+/// [RoomPreviewState].
+@immutable
+class RoomSnapJoinVisual {
+  const RoomSnapJoinVisual({
+    required this.kind,
+    required this.primarySegment,
+    this.sharedWallSegments = const [],
+  });
+
+  final RoomFusionKind kind;
+
+  /// Primary matched doorway opening span (for [RoomFusionKind.doorway]) or
+  /// primary shared-wall attachment span (for [RoomFusionKind.sharedWall]).
+  final RoomJoinSegment primarySegment;
+
+  /// Highlighted reused host wall segment(s) involved in this join.
+  final List<RoomJoinSegment> sharedWallSegments;
+
+  @override
+  bool operator ==(Object other) =>
+      other is RoomSnapJoinVisual &&
+      other.kind == kind &&
+      other.primarySegment == primarySegment &&
+      listEquals(other.sharedWallSegments, sharedWallSegments);
+
+  @override
+  int get hashCode =>
+      Object.hash(kind, primarySegment, Object.hashAll(sharedWallSegments));
+}
+
+/// Transient, plan-space highlight pulse rendered immediately after committing
+/// a snapped room placement so viewers see exactly where the rooms fused.
+@immutable
+class RoomCommitPulse {
+  const RoomCommitPulse({
+    required this.kind,
+    required this.primarySegment,
+    this.sharedWallSegments = const [],
+    required this.progress,
+  });
+
+  final RoomFusionKind kind;
+  final RoomJoinSegment primarySegment;
+  final List<RoomJoinSegment> sharedWallSegments;
+
+  /// Normalized animation progress in `[0.0, 1.0]`.
+  final double progress;
+
+  /// Builds an initial commit pulse from [preview], or `null` when [preview]
+  /// was not snapped (free placement or invalid).
+  static RoomCommitPulse? fromCommittedPreview(
+    RoomPreviewState preview, {
+    double progress = 0.0,
+  }) {
+    final join = preview.resolveSnapJoinVisual();
+    if (join == null) return null;
+    return RoomCommitPulse(
+      kind: join.kind,
+      primarySegment: join.primarySegment,
+      sharedWallSegments: join.sharedWallSegments,
+      progress: progress.clamp(0.0, 1.0),
+    );
+  }
+
+  RoomCommitPulse copyWithProgress(double nextProgress) => RoomCommitPulse(
+    kind: kind,
+    primarySegment: primarySegment,
+    sharedWallSegments: sharedWallSegments,
+    progress: nextProgress.clamp(0.0, 1.0),
+  );
+
+  @override
+  bool operator ==(Object other) =>
+      other is RoomCommitPulse &&
+      other.kind == kind &&
+      other.primarySegment == primarySegment &&
+      other.progress == progress &&
+      listEquals(other.sharedWallSegments, sharedWallSegments);
+
+  @override
+  int get hashCode => Object.hash(
+    kind,
+    primarySegment,
+    progress,
+    Object.hashAll(sharedWallSegments),
+  );
+}
+
 class GhostWallSegment {
   const GhostWallSegment({
     required this.id,
@@ -83,6 +229,8 @@ class GhostWallSegment {
     required this.endMm,
     required this.thicknessMm,
     required this.isNew,
+    this.originWallId,
+    this.fragmentWallIndex,
   });
 
   final String id;
@@ -90,6 +238,8 @@ class GhostWallSegment {
   final Offset endMm;
   final double thicknessMm;
   final bool isNew;
+  final String? originWallId;
+  final int? fragmentWallIndex;
 }
 
 class GhostOpeningSegment {
@@ -177,6 +327,384 @@ class RoomPreviewState {
     RoomSnapTarget.wall => 'Snapped to wall',
     RoomSnapTarget.none => 'Free placement',
   };
+
+  bool get isSnapped => valid && snappedTo != RoomSnapTarget.none;
+
+  /// Concise, user-facing version of [snapWarning] suitable for a compact
+  /// floating canvas badge, or `null` when no snap warning is present.
+  String? get conciseSnapWarning {
+    final raw = snapWarning?.trim();
+    if (raw == null || raw.isEmpty) return null;
+    final colon = raw.indexOf(':');
+    var clean = (colon > 0 && colon + 1 < raw.length)
+        ? raw.substring(colon + 1).trim()
+        : raw;
+    if (clean.isEmpty) clean = raw;
+    clean = clean.replaceAll(RegExp(r'\s+'), ' ');
+    clean = clean[0].toUpperCase() + clean.substring(1);
+    const maxChars = 44;
+    if (clean.length > maxChars) {
+      clean = '${clean.substring(0, maxChars - 1).trimRight()}…';
+    }
+    return clean;
+  }
+
+  /// High-level visual state for rendering snapped vs free/warning/invalid
+  /// ghost styling and indicators on the 2D canvas.
+  RoomSnapVisualState get snapVisualState {
+    if (!valid) return RoomSnapVisualState.invalid;
+    return switch (snappedTo) {
+      RoomSnapTarget.opening => RoomSnapVisualState.doorwaySnap,
+      RoomSnapTarget.wall => RoomSnapVisualState.wallFaceSnap,
+      RoomSnapTarget.none =>
+        conciseSnapWarning != null
+            ? RoomSnapVisualState.freeWithWarning
+            : RoomSnapVisualState.free,
+    };
+  }
+
+  /// Floating canvas pill badge text for the current preview state.
+  ///
+  /// The paired checkmark/warning/error glyph is drawn as a crisp vector icon
+  /// inside the pill so it never relies on missing web font glyphs.
+  String get canvasSnapBadgeLabel {
+    switch (snapVisualState) {
+      case RoomSnapVisualState.doorwaySnap:
+        final matched = ghostOpenings
+            .where((o) => o.matchedExisting)
+            .toList(growable: false);
+        if (matched.isNotEmpty && matched.every((o) => o.kind == 'window')) {
+          return 'Openings aligned';
+        }
+        return 'Doorways aligned';
+      case RoomSnapVisualState.wallFaceSnap:
+        return 'Shared wall aligned';
+      case RoomSnapVisualState.freeWithWarning:
+        return conciseSnapWarning!;
+      case RoomSnapVisualState.free:
+        return 'Free placement';
+      case RoomSnapVisualState.invalid:
+        return shortError;
+    }
+  }
+
+  /// Resolves the presentation-only doorway or shared-wall join indicator
+  /// geometry from the core-supplied preview payload, or `null` when the
+  /// preview is not snapped.
+  RoomSnapJoinVisual? resolveSnapJoinVisual() {
+    if (!isSnapped) return null;
+    final interior = labelAnchorMm;
+    final reusedWalls = _reusedHostWallSegments();
+
+    if (snappedTo == RoomSnapTarget.opening) {
+      final targetIdx = (resolvedPlacement['fragmentOpeningIndex'] as num?)
+          ?.toInt();
+      GhostOpeningSegment? primaryOpening;
+      for (final op in ghostOpenings) {
+        if (op.matchedExisting &&
+            (targetIdx == null || op.fragmentOpeningIndex == targetIdx)) {
+          primaryOpening = op;
+          break;
+        }
+      }
+      primaryOpening ??= ghostOpenings
+          .where((op) => op.matchedExisting)
+          .firstOrNull;
+      if (primaryOpening == null && targetIdx != null) {
+        primaryOpening = ghostOpenings
+            .where((op) => op.fragmentOpeningIndex == targetIdx)
+            .firstOrNull;
+      }
+      primaryOpening ??= ghostOpenings.firstOrNull;
+
+      final sharedSegments = <RoomJoinSegment>[
+        for (final w in reusedWalls)
+          if (_segmentLength(w.startMm, w.endMm) > 1e-3)
+            RoomJoinSegment(
+              startMm: w.startMm,
+              endMm: w.endMm,
+              thicknessMm: w.thicknessMm,
+              inwardNormalMm: _inwardNormalFor(w.startMm, w.endMm, interior),
+            ),
+      ];
+
+      if (primaryOpening != null &&
+          _segmentLength(primaryOpening.startMm, primaryOpening.endMm) > 1e-3) {
+        final nearestWall = _nearestParallelWall(
+          primaryOpening.startMm,
+          primaryOpening.endMm,
+          reusedWalls,
+        );
+        final (segA, segB, thickness) = nearestWall != null
+            ? (
+                _projectPointOntoLine(
+                  primaryOpening.startMm,
+                  nearestWall.startMm,
+                  nearestWall.endMm,
+                ),
+                _projectPointOntoLine(
+                  primaryOpening.endMm,
+                  nearestWall.startMm,
+                  nearestWall.endMm,
+                ),
+                nearestWall.thicknessMm,
+              )
+            : (primaryOpening.startMm, primaryOpening.endMm, 160.0);
+        return RoomSnapJoinVisual(
+          kind: RoomFusionKind.doorway,
+          primarySegment: RoomJoinSegment(
+            startMm: segA,
+            endMm: segB,
+            thicknessMm: thickness,
+            inwardNormalMm: _inwardNormalFor(segA, segB, interior),
+          ),
+          sharedWallSegments: sharedSegments,
+        );
+      }
+
+      if (sharedSegments.isNotEmpty) {
+        return RoomSnapJoinVisual(
+          kind: RoomFusionKind.doorway,
+          primarySegment: sharedSegments.first,
+          sharedWallSegments: sharedSegments,
+        );
+      }
+      return null;
+    }
+
+    // Wall-face snap: highlight the exact shared wall attachment overlap.
+    final wallIdx = (resolvedPlacement['fragmentWallIndex'] as num?)?.toInt();
+    final hostWallId = resolvedPlacement['hostWallId'] as String?;
+    final ring = clearRingMm.length >= 2 ? clearRingMm : displayRingMm;
+    Offset? edgeA;
+    Offset? edgeB;
+    if (wallIdx != null && wallIdx >= 0 && wallIdx < ring.length) {
+      edgeA = ring[wallIdx];
+      edgeB = ring[(wallIdx + 1) % ring.length];
+    }
+
+    var hostCandidates = reusedWalls;
+    if (hostWallId != null && hostWallId.isNotEmpty) {
+      final matching = reusedWalls
+          .where((w) => w.originWallId == hostWallId || w.id == hostWallId)
+          .toList(growable: false);
+      if (matching.isNotEmpty) hostCandidates = matching;
+    }
+
+    if (edgeA != null && edgeB != null && _segmentLength(edgeA, edgeB) > 1e-3) {
+      final clipped = <RoomJoinSegment>[];
+      for (final w in hostCandidates) {
+        final seg = _clipWallToReferenceSpan(w, edgeA, edgeB, interior);
+        if (seg != null) clipped.add(seg);
+      }
+      if (clipped.isNotEmpty) {
+        final merged = _mergeCollinearSpan(clipped, interior);
+        return RoomSnapJoinVisual(
+          kind: RoomFusionKind.sharedWall,
+          primarySegment: merged,
+          sharedWallSegments: clipped,
+        );
+      }
+      final fallback = RoomJoinSegment(
+        startMm: edgeA,
+        endMm: edgeB,
+        thicknessMm: hostCandidates.firstOrNull?.thicknessMm ?? 150.0,
+        inwardNormalMm: _inwardNormalFor(edgeA, edgeB, interior),
+      );
+      return RoomSnapJoinVisual(
+        kind: RoomFusionKind.sharedWall,
+        primarySegment: fallback,
+        sharedWallSegments: [fallback],
+      );
+    }
+
+    final wallSegments = <RoomJoinSegment>[
+      for (final w in hostCandidates)
+        if (_segmentLength(w.startMm, w.endMm) > 1e-3)
+          RoomJoinSegment(
+            startMm: w.startMm,
+            endMm: w.endMm,
+            thicknessMm: w.thicknessMm,
+            inwardNormalMm: _inwardNormalFor(w.startMm, w.endMm, interior),
+          ),
+    ];
+    if (wallSegments.isNotEmpty) {
+      final longest = wallSegments.reduce(
+        (best, cur) => cur.lengthMm > best.lengthMm ? cur : best,
+      );
+      return RoomSnapJoinVisual(
+        kind: RoomFusionKind.sharedWall,
+        primarySegment: longest,
+        sharedWallSegments: wallSegments,
+      );
+    }
+
+    if (ring.length >= 2 && _segmentLength(ring[0], ring[1]) > 1e-3) {
+      final fallback = RoomJoinSegment(
+        startMm: ring[0],
+        endMm: ring[1],
+        thicknessMm: 150.0,
+        inwardNormalMm: _inwardNormalFor(ring[0], ring[1], interior),
+      );
+      return RoomSnapJoinVisual(
+        kind: RoomFusionKind.sharedWall,
+        primarySegment: fallback,
+        sharedWallSegments: [fallback],
+      );
+    }
+    return null;
+  }
+
+  List<GhostWallSegment> _reusedHostWallSegments() {
+    final nonNew = finalWalls.where((w) => !w.isNew).toList(growable: false);
+    if (reusedHostWallIds.isEmpty) return nonNew;
+    final matchedOrigin = nonNew
+        .where(
+          (w) =>
+              (w.originWallId != null &&
+                  reusedHostWallIds.contains(w.originWallId)) ||
+              reusedHostWallIds.contains(w.id),
+        )
+        .toList(growable: false);
+    return matchedOrigin.isNotEmpty ? matchedOrigin : nonNew;
+  }
+
+  static double _segmentLength(Offset a, Offset b) {
+    final dx = b.dx - a.dx;
+    final dy = b.dy - a.dy;
+    if (!dx.isFinite || !dy.isFinite) return 0.0;
+    return math.sqrt(dx * dx + dy * dy);
+  }
+
+  static Offset? _inwardNormalFor(Offset a, Offset b, Offset? interiorAnchor) {
+    final len = _segmentLength(a, b);
+    if (len < 1e-3) return null;
+    final tx = (b.dx - a.dx) / len;
+    final ty = (b.dy - a.dy) / len;
+    var nx = -ty;
+    var ny = tx;
+    if (interiorAnchor != null) {
+      final mx = (a.dx + b.dx) * 0.5;
+      final my = (a.dy + b.dy) * 0.5;
+      final dot = (interiorAnchor.dx - mx) * nx + (interiorAnchor.dy - my) * ny;
+      if (dot < 0) {
+        nx = -nx;
+        ny = -ny;
+      }
+    }
+    return Offset(nx, ny);
+  }
+
+  static GhostWallSegment? _nearestParallelWall(
+    Offset segA,
+    Offset segB,
+    List<GhostWallSegment> walls,
+  ) {
+    final segLen = _segmentLength(segA, segB);
+    if (segLen < 1e-3 || walls.isEmpty) return null;
+    final stx = (segB.dx - segA.dx) / segLen;
+    final sty = (segB.dy - segA.dy) / segLen;
+    final mid = Offset((segA.dx + segB.dx) * 0.5, (segA.dy + segB.dy) * 0.5);
+
+    GhostWallSegment? best;
+    double bestDist = double.infinity;
+    for (final w in walls) {
+      final wLen = _segmentLength(w.startMm, w.endMm);
+      if (wLen < 1e-3) continue;
+      final wtx = (w.endMm.dx - w.startMm.dx) / wLen;
+      final wty = (w.endMm.dy - w.startMm.dy) / wLen;
+      if ((stx * wtx + sty * wty).abs() < 0.85) continue;
+      final relX = mid.dx - w.startMm.dx;
+      final relY = mid.dy - w.startMm.dy;
+      final along = relX * wtx + relY * wty;
+      if (along < -w.thicknessMm || along > wLen + w.thicknessMm) continue;
+      final perp = (relX * (-wty) + relY * wtx).abs();
+      if (perp <= w.thicknessMm + 60.0 && perp < bestDist) {
+        bestDist = perp;
+        best = w;
+      }
+    }
+    return best;
+  }
+
+  static Offset _projectPointOntoLine(Offset p, Offset lineA, Offset lineB) {
+    final len = _segmentLength(lineA, lineB);
+    if (len < 1e-3) return p;
+    final ux = (lineB.dx - lineA.dx) / len;
+    final uy = (lineB.dy - lineA.dy) / len;
+    final t = (p.dx - lineA.dx) * ux + (p.dy - lineA.dy) * uy;
+    return Offset(lineA.dx + ux * t, lineA.dy + uy * t);
+  }
+
+  static RoomJoinSegment? _clipWallToReferenceSpan(
+    GhostWallSegment wall,
+    Offset refA,
+    Offset refB,
+    Offset? interior,
+  ) {
+    final wLen = _segmentLength(wall.startMm, wall.endMm);
+    final rLen = _segmentLength(refA, refB);
+    if (wLen < 1e-3 || rLen < 1e-3) return null;
+    final ux = (wall.endMm.dx - wall.startMm.dx) / wLen;
+    final uy = (wall.endMm.dy - wall.startMm.dy) / wLen;
+    final rx = (refB.dx - refA.dx) / rLen;
+    final ry = (refB.dy - refA.dy) / rLen;
+    if ((ux * rx + uy * ry).abs() < 0.85) return null;
+
+    final refMid = Offset((refA.dx + refB.dx) * 0.5, (refA.dy + refB.dy) * 0.5);
+    final perp =
+        ((refMid.dx - wall.startMm.dx) * (-uy) +
+                (refMid.dy - wall.startMm.dy) * ux)
+            .abs();
+    if (perp > wall.thicknessMm + 80.0) return null;
+
+    final tA =
+        (refA.dx - wall.startMm.dx) * ux + (refA.dy - wall.startMm.dy) * uy;
+    final tB =
+        (refB.dx - wall.startMm.dx) * ux + (refB.dy - wall.startMm.dy) * uy;
+    final lo = math.max(0.0, math.min(tA, tB));
+    final hi = math.min(wLen, math.max(tA, tB));
+    if (hi - lo <= 1.0) return null;
+    final a = Offset(wall.startMm.dx + ux * lo, wall.startMm.dy + uy * lo);
+    final b = Offset(wall.startMm.dx + ux * hi, wall.startMm.dy + uy * hi);
+    return RoomJoinSegment(
+      startMm: a,
+      endMm: b,
+      thicknessMm: wall.thicknessMm,
+      inwardNormalMm: _inwardNormalFor(a, b, interior),
+    );
+  }
+
+  static RoomJoinSegment _mergeCollinearSpan(
+    List<RoomJoinSegment> segments,
+    Offset? interior,
+  ) {
+    if (segments.length == 1) return segments.first;
+    final base = segments.first;
+    final len = _segmentLength(base.startMm, base.endMm);
+    if (len < 1e-3) return base;
+    final ux = (base.endMm.dx - base.startMm.dx) / len;
+    final uy = (base.endMm.dy - base.startMm.dy) / len;
+    var minT = 0.0;
+    var maxT = len;
+    var maxThickness = base.thicknessMm;
+    for (final s in segments.skip(1)) {
+      maxThickness = math.max(maxThickness, s.thicknessMm);
+      for (final p in [s.startMm, s.endMm]) {
+        final t = (p.dx - base.startMm.dx) * ux + (p.dy - base.startMm.dy) * uy;
+        minT = math.min(minT, t);
+        maxT = math.max(maxT, t);
+      }
+    }
+    final a = Offset(base.startMm.dx + ux * minT, base.startMm.dy + uy * minT);
+    final b = Offset(base.startMm.dx + ux * maxT, base.startMm.dy + uy * maxT);
+    return RoomJoinSegment(
+      startMm: a,
+      endMm: b,
+      thicknessMm: maxThickness,
+      inwardNormalMm: _inwardNormalFor(a, b, interior),
+    );
+  }
 
   String get shortError {
     final msg = error;
@@ -324,6 +852,8 @@ class RoomPreviewState {
             endMm: end,
             thicknessMm: (item['thicknessMm'] as num?)?.toDouble() ?? 120.0,
             isNew: item['isNew'] == true,
+            originWallId: item['originWallId'] as String?,
+            fragmentWallIndex: (item['fragmentWallIndex'] as num?)?.toInt(),
           ),
         );
       }

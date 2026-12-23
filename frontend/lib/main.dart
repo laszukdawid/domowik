@@ -242,7 +242,7 @@ class PlanPage extends StatefulWidget {
 }
 
 class _PlanPageState extends State<PlanPage>
-    with WidgetsBindingObserver, SingleTickerProviderStateMixin {
+    with WidgetsBindingObserver, TickerProviderStateMixin {
   late final TabController _inspectorTabs;
   final ScrollController _selectionScroll = ScrollController();
   final LivePropertyEdits _livePropertyEdits = LivePropertyEdits();
@@ -363,6 +363,8 @@ class _PlanPageState extends State<PlanPage>
   Offset? _roomPendingHoverMm;
   bool _roomPreviewScheduled = false;
   int _roomPlacementGen = 0;
+  late final AnimationController _roomCommitPulseController;
+  RoomCommitPulse? _roomCommitPulse;
 
   double get _roomSnapRadiusMm {
     final zoom = _view.zoom;
@@ -555,6 +557,10 @@ class _PlanPageState extends State<PlanPage>
     super.initState();
     _inspectorTabs = TabController(length: 2, vsync: this)
       ..addListener(_inspectorTabChanged);
+    _roomCommitPulseController =
+        AnimationController(vsync: this, duration: roomCommitPulseDuration)
+          ..addListener(_onRoomCommitPulseTick)
+          ..addStatusListener(_onRoomCommitPulseStatus);
     _syncRoomDraftChangeSubscription();
     if (_accountClient != null) {
       unawaited(_refreshHostedCapabilities());
@@ -1180,6 +1186,7 @@ class _PlanPageState extends State<PlanPage>
     _hostedWorkflow?.dispose().ignore();
     _livePropertyEdits.cancel();
     _inspectorTabs.dispose();
+    _roomCommitPulseController.dispose();
     _selectionScroll.dispose();
     for (final image in _modelPreviews.values) {
       image.dispose();
@@ -2208,8 +2215,46 @@ class _PlanPageState extends State<PlanPage>
     return true;
   }
 
+  void _onRoomCommitPulseTick() {
+    final pulse = _roomCommitPulse;
+    if (!mounted || pulse == null) return;
+    setState(() {
+      _roomCommitPulse = pulse.copyWithProgress(
+        _roomCommitPulseController.value,
+      );
+    });
+  }
+
+  void _onRoomCommitPulseStatus(AnimationStatus status) {
+    if (status == AnimationStatus.completed ||
+        status == AnimationStatus.dismissed) {
+      if (mounted && _roomCommitPulse != null) {
+        setState(() => _roomCommitPulse = null);
+      }
+    }
+  }
+
+  void _clearRoomCommitPulse() {
+    if (_roomCommitPulseController.isAnimating) {
+      _roomCommitPulseController.stop(canceled: true);
+    }
+    _roomCommitPulse = null;
+  }
+
+  void _startRoomCommitPulse(RoomPreviewState preview) {
+    _clearRoomCommitPulse();
+    if (!mounted || (MediaQuery.maybeDisableAnimationsOf(context) ?? false)) {
+      return;
+    }
+    final pulse = RoomCommitPulse.fromCommittedPreview(preview);
+    if (pulse == null) return;
+    _roomCommitPulse = pulse;
+    _roomCommitPulseController.forward(from: 0.0);
+  }
+
   void _clearRoomPlacement() {
     _roomPlacementGen++;
+    _clearRoomCommitPulse();
     _roomFragment = null;
     _roomPreview = null;
     _paintedRoomPreview = null;
@@ -2463,6 +2508,7 @@ class _PlanPageState extends State<PlanPage>
       if (newRecordId != null) {
         _selection.selectForDrag(newRecordId);
       }
+      _startRoomCommitPulse(preview);
       _setStatus(preview.commitStatusSummary, isError: false);
     });
   }
@@ -2773,7 +2819,7 @@ class _PlanPageState extends State<PlanPage>
         ? const Color(0xFFDC2626)
         : preview!.snappedTo != RoomSnapTarget.none
         ? const Color(0xFF059669)
-        : const Color(0xFF0F766E);
+        : const Color(0xFFB45309);
     final String badgeText = preview == null
         ? fragment.name
         : valid
@@ -3753,6 +3799,7 @@ class _PlanPageState extends State<PlanPage>
 
   /// Re-reads the document from the core and repaints.
   void _refresh() {
+    _clearRoomCommitPulse();
     final bridge = _bridge;
     if (bridge == null || _handle == 0) {
       return;
@@ -8115,6 +8162,7 @@ class _PlanPageState extends State<PlanPage>
                     modelPreviews: _modelPreviews,
                     constructionPreview: _stairPreview,
                     roomPreview: _roomPreview,
+                    roomCommitPulse: _roomCommitPulse,
                     resizingStairId: _resizingStairId,
                     visibleLayers: Set<String>.of(_visibleLayers),
                     showStairResizeHandles:
