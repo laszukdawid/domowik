@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:domowik_bridge_plugin/domowik_bridge_plugin.dart';
 import 'package:domowik_editor/account.dart';
+import 'package:domowik_editor/camera_3d.dart';
 import 'package:domowik_editor/core/domowik_core.dart' show DomowikCore;
 import 'package:domowik_editor/core/ffi_core.dart';
 import 'package:domowik_editor/editor_shell.dart';
@@ -864,8 +865,8 @@ void main() {
       // camera must auto-fit the new plan.
       await tester.pumpWidget(buildView(3, 1));
       await tester.pumpAndSettle();
-      expect(cam.yaw, closeTo(0.65, 1e-6));
-      expect(cam.pitch, closeTo(0.9, 1e-6));
+      expect(cam.yaw, closeTo(Camera3D.defaultYaw, 1e-6));
+      expect(cam.pitch, closeTo(Camera3D.defaultPitch, 1e-6));
       expect(cam.target[0], closeTo(1.0, 1e-6));
 
       await tester.pumpWidget(const SizedBox.shrink());
