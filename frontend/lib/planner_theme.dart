@@ -13,6 +13,11 @@ abstract final class PlannerColors {
   /// Subtle recessed fill for pills and quiet containers.
   static const Color surfaceMuted = Color(0xFFF3EFE8);
 
+  /// Warm architectural limestone backdrop for the 3D miniature stage.
+  /// Matches the clear color in `frontend/renderer/src/lib.rs` and
+  /// `frontend/linux/runner/scene_texture.cc` (`234, 229, 220`).
+  static const Color stage3d = Color(0xFFEAE5DC);
+
   /// Primary charcoal ink for headings and body text.
   static const Color ink = Color(0xFF1C1917);
 

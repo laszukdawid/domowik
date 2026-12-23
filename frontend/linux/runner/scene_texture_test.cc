@@ -48,9 +48,15 @@ int main(int argc,char** argv) {
       g_assert_true(populate(FL_TEXTURE_GL(texture),&target,&name,&width,&height,&error));g_assert_no_error(error);
       glBindFramebuffer(GL_FRAMEBUFFER,r->framebuffer);uint8_t pixel[4];glReadPixels(16,16,1,1,GL_RGBA,GL_UNSIGNED_BYTE,pixel);
       const double base[3]={232,220,196};
-      const double background[3]={0.84,0.9,0.94};
+      const double background[3]={234./255.,229./255.,220./255.};
+      const double fillLen=std::sqrt(0.32*0.32+0.34*0.34+0.88*0.88);
+      const double fillNdotL=0.88/fillLen;
+      const double hemi[3]={0.305,0.31,0.325};
+      const double fillColor[3]={0.84,0.91,1.0};
+      const double groundAo=0.86;
       for(int i=0;i<3;i++){
-        const double lit=encode(decode(base[i]/255)*(textured?decode(128./255):1)*0.38);
+        const double irr=(hemi[i]+fillColor[i]*(0.18*fillNdotL))*groundAo;
+        const double lit=encode(std::clamp(decode(base[i]/255)*(textured?decode(128./255):1)*irr,0.0,1.0));
         const double expected=(lit*alpha+background[i]*(1-alpha))*255;
         g_assert_cmpfloat(std::abs(pixel[i]-expected),<=,2.0);
       }
