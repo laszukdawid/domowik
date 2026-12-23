@@ -63,6 +63,7 @@ class ThreeDView extends StatefulWidget {
     super.key,
     required this.core,
     required this.handle,
+    this.handleReloadRevision = 0,
     required this.revision,
     this.assetRevision = 0,
     this.poseRevision = 0,
@@ -78,6 +79,11 @@ class ThreeDView extends StatefulWidget {
   });
   final DomowikCore core;
   final int handle, revision;
+
+  /// Incremented alongside a [handle] replacement during a live hot-reload of
+  /// the same plan so the scene reloads from the new handle while preserving
+  /// the current [Camera3D] pose and origin rebase.
+  final int handleReloadRevision;
 
   /// The core's embedded-content revision; a change (an uploaded model
   /// restoring missing bytes) reloads the scene like a document change.
@@ -247,10 +253,14 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
       if (old.handle != widget.handle) {
         _interrupt();
         _uploadedModels.clear();
-        _fitNext = true;
-        _origin = [0, 0];
         _resetSurface = true;
         _hasScene = false;
+        _sceneToken = null;
+        _poseVersion = null;
+        if (old.handleReloadRevision == widget.handleReloadRevision) {
+          _fitNext = true;
+          _origin = [0, 0];
+        }
       }
     } else if (old.poseRevision != widget.poseRevision ||
         old.selectedIds.join(',') != widget.selectedIds.join(',')) {

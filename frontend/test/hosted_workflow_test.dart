@@ -137,6 +137,10 @@ class _Client implements HostedPlanClient, UnloadLeaseReleaser {
   @override
   Future<List<HostedPlan>> listPlans(AccountSession session) =>
       throw UnimplementedError();
+
+  @override
+  Future<HostedPlan> getPlan(AccountSession session, String planId) =>
+      throw UnimplementedError();
 }
 
 class _Document implements HostedPlanDocument {

@@ -36,6 +36,7 @@ import 'platform/account_host.dart';
 import 'account.dart';
 import 'account_button.dart';
 import 'hosted_library.dart';
+import 'hosted_live_sync.dart';
 import 'hosted_workflow.dart';
 import 'property_planner.dart';
 import 'catalog.dart';
@@ -183,6 +184,7 @@ class PlanPage extends StatefulWidget {
     this.accountClients,
     this.propertyHint,
     this.startupUri,
+    this.liveSyncPollInterval,
   });
 
   /// Tests load the real native library directly; bundles use
@@ -236,6 +238,10 @@ class PlanPage extends StatefulWidget {
   /// Optional override for the page's startup URL (e.g. `?local=1` or
   /// `?auth_error=<code>` in widget tests). Defaults to [Uri.base].
   final Uri? startupUri;
+
+  /// Optional override for the AI live sync polling interval (defaults to
+  /// 1.3 seconds). Primarily for deterministic widget tests.
+  final Duration? liveSyncPollInterval;
 
   @override
   State<PlanPage> createState() => _PlanPageState();
@@ -292,9 +298,20 @@ class _PlanPageState extends State<PlanPage>
   HostedPlan? _hostedPlan;
   String? _customPlanTitle;
   HostedWorkflowCoordinator? _hostedWorkflow;
+  late final HostedLiveSyncController _liveSync = HostedLiveSyncController(
+    pollInterval:
+        widget.liveSyncPollInterval ?? const Duration(milliseconds: 1300),
+    onChanged: () {
+      if (mounted) setState(() {});
+    },
+  );
+  int _hotReloadGeneration = 0;
+  bool _hostedLeaseReloadSuggested = false;
+  bool _hostedReloadInFlight = false;
   String? _hostedLibraryActionError;
   bool _hostedSaveBlocked = false;
   bool _hostedSaveInFlight = false;
+  bool get _isLiveSyncActive => _liveSync.isActive;
   String? _loadError;
   int _abi = 0;
   PlanSession? _session;
@@ -1178,6 +1195,7 @@ class _PlanPageState extends State<PlanPage>
     _unsubscribeRoomDraftChanges = null;
     _roomDraftsDialogRefresh = null;
     _hostedWorkflow?.dispose().ignore();
+    _liveSync.dispose();
     _livePropertyEdits.cancel();
     _inspectorTabs.dispose();
     _selectionScroll.dispose();
@@ -1494,6 +1512,7 @@ class _PlanPageState extends State<PlanPage>
 
   /// Sends one batch and returns the status code, refreshing the view.
   int _execute(Map<String, Object?> request, String what) {
+    if (_blockEditWhileLiveSyncing()) return rejected;
     final bridge = _bridge;
     if (bridge == null || _handle == 0) {
       return invalidArgument;
@@ -1535,6 +1554,7 @@ class _PlanPageState extends State<PlanPage>
   }
 
   Object? _assetMutation(Map<String, Object?> request, String what) {
+    if (_blockEditWhileLiveSyncing()) return null;
     if (!_acceptAssetPose()) return null;
     final result = _assetRequest(request);
     if (result != null) _setStatus('$what accepted', isError: false);
@@ -1740,6 +1760,7 @@ class _PlanPageState extends State<PlanPage>
     LibraryModel model, {
     bool closeMobileSheet = false,
   }) async {
+    if (_blockEditWhileLiveSyncing()) return;
     if (!_acceptAssetPose()) return;
     _cancelDrag();
     final handle = _handle;
@@ -1851,6 +1872,9 @@ class _PlanPageState extends State<PlanPage>
   }
 
   void _activateDoorTool({String? mechanism}) {
+    if (_isLiveSyncActive) {
+      unawaited(_resumeFromLiveSync(triggeredByEdit: true));
+    }
     if (!_acceptAssetPose()) return;
     _cancelDrag();
     setState(() {
@@ -1874,6 +1898,9 @@ class _PlanPageState extends State<PlanPage>
   }
 
   void _activateWindowTool({String? mechanism}) {
+    if (_isLiveSyncActive) {
+      unawaited(_resumeFromLiveSync(triggeredByEdit: true));
+    }
     if (!_acceptAssetPose()) return;
     _cancelDrag();
     setState(() {
@@ -1905,6 +1932,9 @@ class _PlanPageState extends State<PlanPage>
         ),
       );
       return;
+    }
+    if (_isLiveSyncActive) {
+      unawaited(_resumeFromLiveSync(triggeredByEdit: true));
     }
     if (!_acceptAssetPose()) return;
     _cancelDrag();
@@ -2430,6 +2460,7 @@ class _PlanPageState extends State<PlanPage>
     RoomFragmentSource fragment,
     RoomPreviewState preview,
   ) {
+    if (_blockEditWhileLiveSyncing()) return;
     final core = _bridge;
     final levelId = _levelId;
     if (core == null || levelId == null || !preview.valid) return;
@@ -2916,6 +2947,7 @@ class _PlanPageState extends State<PlanPage>
   }
 
   Future<void> _placeChosenAsset(AssetChoice choice, Offset at) async {
+    if (_blockEditWhileLiveSyncing()) return;
     final core = _bridge;
     if (core == null) return;
     final catalog = choice.model.catalog;
@@ -3478,6 +3510,7 @@ class _PlanPageState extends State<PlanPage>
   }
 
   void _applyAssetPose(List<double> values) {
+    if (_blockEditWhileLiveSyncing()) return;
     _pendingPose = null;
     final id = _poseAssetId, initial = _poseInitial;
     if (id == null || initial == null) return;
@@ -3752,7 +3785,7 @@ class _PlanPageState extends State<PlanPage>
   ];
 
   /// Re-reads the document from the core and repaints.
-  void _refresh() {
+  void _refresh({String? hotReloadFallbackLevelName}) {
     final bridge = _bridge;
     if (bridge == null || _handle == 0) {
       return;
@@ -3975,6 +4008,18 @@ class _PlanPageState extends State<PlanPage>
           _resetLevelView = false;
         } else {
           _levelView.reconcile(levels);
+          if (hotReloadFallbackLevelName != null &&
+              previousLevel != null &&
+              !levels.any((l) => l.id == previousLevel)) {
+            final fallbackId = resolveHotReloadActiveLevelId(
+              _levelView.levels,
+              previousLevelId: previousLevel,
+              previousLevelName: hotReloadFallbackLevelName,
+            );
+            if (fallbackId != null && fallbackId != _levelView.activeId) {
+              _levelView.activate(fallbackId);
+            }
+          }
         }
         if (_levelId != previousLevel) _selection.clear();
         _wallsByLevel = wallsByLevel;
@@ -4461,12 +4506,14 @@ class _PlanPageState extends State<PlanPage>
 
   Future<void> _handleHostedPlanDeleted(HostedPlan deleted) async {
     if (_hostedPlan?.id != deleted.id) return;
+    _liveSync.stop();
     final previous = _hostedWorkflow;
     final previousPropertyId = _activePlanPropertyId;
     setState(() {
       _hostedWorkflow = null;
       _hostedPlan = null;
       _hostedSaveBlocked = false;
+      _hostedLeaseReloadSuggested = false;
       _activePlanPropertyId = null;
       _activePlanPropertyLookupFailed = false;
       _pendingPropertyDiscovery = false;
@@ -5297,6 +5344,7 @@ class _PlanPageState extends State<PlanPage>
     if (title.isEmpty) return;
     final hosted = _hostedPlan;
     if (hosted != null) {
+      if (_blockEditWhileLiveSyncing()) return;
       if (title == hosted.title) return;
       final client = _hostedPlanClient;
       final accountSession = _accountSession;
@@ -5576,6 +5624,7 @@ class _PlanPageState extends State<PlanPage>
       return false;
     }
     final previous = _hostedWorkflow;
+    _liveSync.stop();
     session.detachFile(plan.title);
     final marked = session.markSaved(snapshot);
     final clean = marked.succeeded && !session.isDirty;
@@ -5584,6 +5633,7 @@ class _PlanPageState extends State<PlanPage>
       _customPlanTitle = null;
       _hostedWorkflow = candidate;
       _hostedSaveBlocked = false;
+      _hostedLeaseReloadSuggested = false;
       _activePlanPropertyLookupFailed = false;
       if (linkedProperty) {
         _activePlanPropertyId = propertyIdToLink;
@@ -5637,6 +5687,7 @@ class _PlanPageState extends State<PlanPage>
     final previousPendingPropertyId = _pendingPropertyId;
     final previousPendingDiscovery = _pendingPropertyDiscovery;
     final reopeningSamePlan = previous != null && previousPlan?.id == plan.id;
+    _liveSync.stop();
     if (reopeningSamePlan) {
       final released = await previous.release(bestEffort: false);
       if (!released) {
@@ -5707,6 +5758,7 @@ class _PlanPageState extends State<PlanPage>
         _hostedPlan = plan;
         _hostedWorkflow = candidate;
         _hostedSaveBlocked = false;
+        _hostedLeaseReloadSuggested = false;
         _pendingPropertyId = reopeningSamePlan
             ? (pendingPropertyId ?? previousPendingPropertyId)
             : pendingPropertyId;
@@ -5785,8 +5837,8 @@ class _PlanPageState extends State<PlanPage>
       'The online version changed since your last confirmed save. Your edits '
       'are still open. Use Save as to keep them separately.';
 
-  /// One writer checkout. Only a conflict is reported as it happens: a lost
-  /// lease is recovered by the next Save.
+  /// One writer checkout. Conflicts and lease losses surface a 1-click
+  /// reload action while preserving local edits and normal Save recovery.
   HostedWorkflowCoordinator _hostedWorkflowFor(
     HostedPlanClient client,
     AccountSession accountSession,
@@ -5797,16 +5849,396 @@ class _PlanPageState extends State<PlanPage>
       session: accountSession,
       onStateChanged: (state) {
         if (!mounted || !identical(_hostedWorkflow, workflow)) return;
+        if (state == HostedWorkflowState.leaseLost) {
+          setState(() {
+            _hostedLeaseReloadSuggested = true;
+            if (!_statusIsError) {
+              _setStatus(
+                'Editing lock expired or was taken by another session. '
+                'Save to reconnect, or reload the latest online plan.',
+                isError: false,
+              );
+            }
+          });
+          return;
+        }
         if (state != HostedWorkflowState.conflict) return;
         setState(() {
           _hostedSaveBlocked = true;
+          _hostedLeaseReloadSuggested = true;
           _setStatus(_onlineConflictMessage, isError: true);
         });
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text(_status)));
+        ScaffoldMessenger.of(context).hideCurrentSnackBar();
       },
     );
     return workflow;
+  }
+
+  bool _blockEditWhileLiveSyncing() {
+    if (!_isLiveSyncActive) return false;
+    if (_liveSync.isObserving) {
+      unawaited(_resumeFromLiveSync(triggeredByEdit: true));
+    }
+    return true;
+  }
+
+  /// Replaces the open core document handle in place with [download] while
+  /// preserving the active floor (by ID, name fallback, or first level), the
+  /// 2D pan/zoom viewport transform, and the 3D camera pose.
+  bool _hotReloadHostedPlanBytes(
+    HostedPlan plan,
+    HostedPlanDownload download, {
+    required String statusMessage,
+  }) {
+    final session = _session;
+    if (session == null || !mounted) return false;
+    final previousLevelName = _levels
+        .where((level) => level.id == _levelId)
+        .firstOrNull
+        ?.name;
+    _livePropertyEdits.cancel();
+    _cancelAssetPose();
+    _cancelDrag();
+    _clearRoomPlacement();
+    final result = session.open(PlanBytes(plan.title, download.bytes));
+    if (!result.succeeded) {
+      setState(
+        () => _setStatus(
+          'Could not load updated online plan: ${_describe(result.code)}',
+          isError: true,
+        ),
+      );
+      return false;
+    }
+    session.detachFile(plan.title);
+    final effectiveRevision = download.revision.isNotEmpty
+        ? download.revision
+        : plan.revision;
+    setState(() {
+      _hotReloadGeneration++;
+      _clipboardCount = 0;
+      _modelPreviewErrors = const {};
+      _hostedPlan = HostedPlan(
+        id: plan.id,
+        title: plan.title,
+        revision: effectiveRevision,
+        updatedAt: plan.updatedAt,
+      );
+      _setStatus(statusMessage, isError: false);
+    });
+    _refresh(hotReloadFallbackLevelName: previousLevelName);
+    return true;
+  }
+
+  Future<bool> _enterLiveSync() async {
+    final hosted = _hostedPlan;
+    final client = _hostedPlanClient;
+    final accountSession = _accountSession;
+    final session = _session;
+    if (hosted == null ||
+        client == null ||
+        accountSession == null ||
+        session == null ||
+        _isLiveSyncActive) {
+      return false;
+    }
+    _livePropertyEdits.flush();
+    if (!_acceptAssetPose()) return false;
+    _cancelDrag();
+    _clearRoomPlacement();
+    final workflow = _hostedWorkflow;
+    final hadLostOrConflict =
+        workflow == null ||
+        workflow.state == HostedWorkflowState.leaseLost ||
+        workflow.state == HostedWorkflowState.conflict;
+    final needsSave = session.isDirty || (_dirty && _hostedSaveBlocked);
+
+    final entered = await _liveSync.enter(
+      client: client,
+      session: accountSession,
+      plan: hosted,
+      readCurrentRevision: () =>
+          _hostedWorkflow?.expectedRevision ??
+          _hostedPlan?.revision ??
+          hosted.revision,
+      isDirty: needsSave,
+      saveBeforeObserve: _saveHostedPlan,
+      releaseLease: () async {
+        final activeWorkflow = _hostedWorkflow;
+        if (activeWorkflow == null) return true;
+        final released = await activeWorkflow.release(
+          bestEffort: hadLostOrConflict,
+        );
+        if (!released) {
+          if (mounted) {
+            setState(
+              () => _setStatus(
+                'Could not release the editing lock to enter AI live sync. '
+                'Try again after the connection recovers.',
+                isError: true,
+              ),
+            );
+          }
+          return false;
+        }
+        await activeWorkflow.dispose(releaseRemote: false);
+        if (mounted && identical(_hostedWorkflow, activeWorkflow)) {
+          _hostedWorkflow = null;
+          _hostedSaveBlocked = false;
+          _hostedLeaseReloadSuggested = false;
+        }
+        return true;
+      },
+      onRemoteRevision: (update) async {
+        if (!mounted || _hostedPlan?.id != update.plan.id) return false;
+        return _hotReloadHostedPlanBytes(
+          update.plan,
+          update.download,
+          statusMessage: 'Updated by assistant (rev ${update.revision})',
+        );
+      },
+      onPollError: (error) {
+        if (!mounted || !_liveSync.isObserving) return;
+        final detail = error is AccountException ? error.message : '$error';
+        setState(
+          () => _setStatus(
+            'AI live sync could not reach the server ($detail); retrying…',
+            isError: true,
+          ),
+        );
+      },
+      pollImmediately: hadLostOrConflict,
+    );
+    if (entered && mounted) {
+      _activateSelectTool();
+      final rev = _liveSync.currentRevision;
+      setState(() {
+        _hostedSaveBlocked = false;
+        _hostedLeaseReloadSuggested = false;
+        _setStatus(
+          rev.isEmpty
+              ? 'AI live sync active — watching for external edits'
+              : 'AI live sync active (rev $rev) — watching for external edits',
+          isError: false,
+        );
+      });
+    }
+    return entered;
+  }
+
+  Future<bool> _resumeFromLiveSync({bool triggeredByEdit = false}) async {
+    if (!_liveSync.isObserving) return false;
+    try {
+      final outcome = await _liveSync.resume(
+        createWorkflow: _hostedWorkflowFor,
+        applyLatestRevision: (update) async {
+          if (!mounted || _hostedPlan?.id != update.plan.id) return false;
+          return _hotReloadHostedPlanBytes(
+            update.plan,
+            update.download,
+            statusMessage:
+                'Resumed editing (updated to rev ${update.revision})',
+          );
+        },
+      );
+      if (outcome == null) return false;
+      if (!mounted) {
+        await outcome.workflow.dispose();
+        return false;
+      }
+      setState(() {
+        _hostedWorkflow = outcome.workflow;
+        _hostedPlan = outcome.plan;
+        _hostedSaveBlocked = false;
+        _hostedLeaseReloadSuggested = false;
+        if (!outcome.revisionAdvanced) {
+          _setStatus(
+            triggeredByEdit
+                ? 'Resumed editing — ready for your changes'
+                : 'Resumed editing',
+            isError: false,
+          );
+        }
+      });
+      return true;
+    } on Object catch (error) {
+      if (mounted) {
+        final message = error is AccountException && error.code == 'lease-held'
+            ? 'Another session or assistant is currently editing this plan. '
+                  'Staying in AI live sync — try Resume editing again shortly.'
+            : 'Could not resume editing '
+                  '(${error is AccountException ? error.message : error}). '
+                  'Still in AI live sync.';
+        setState(() => _setStatus(message, isError: true));
+      }
+      return false;
+    }
+  }
+
+  /// 1-click passive recovery after `lease-not-held` or `revision-conflict`:
+  /// downloads the latest remote revision, re-acquires the writer lease (or
+  /// enters AI live sync if another writer still holds the lock), and
+  /// preserves the active floor and 2D/3D camera framing.
+  Future<bool> _reloadLatestHostedPlan() async {
+    final hosted = _hostedPlan;
+    final client = _hostedPlanClient;
+    final accountSession = _accountSession;
+    final session = _session;
+    if (hosted == null ||
+        client == null ||
+        accountSession == null ||
+        session == null ||
+        _hostedReloadInFlight) {
+      return false;
+    }
+    _hostedReloadInFlight = true;
+    setState(() {});
+    final previous = _hostedWorkflow;
+    _liveSync.stop();
+    try {
+      if (previous != null) {
+        await previous.release(bestEffort: true);
+        await previous.dispose(releaseRemote: false);
+        if (mounted && identical(_hostedWorkflow, previous)) {
+          _hostedWorkflow = null;
+        }
+      }
+      if (!mounted || _hostedPlan?.id != hosted.id) return false;
+      final candidate = _hostedWorkflowFor(client, accountSession);
+      try {
+        final checkout = await candidate.checkout(hosted);
+        if (!mounted || _hostedPlan?.id != hosted.id) {
+          await candidate.dispose();
+          return false;
+        }
+        final updatedPlan = HostedPlan(
+          id: hosted.id,
+          title: checkout.plan.title,
+          revision: checkout.download.revision,
+          updatedAt: DateTime.now(),
+        );
+        final applied = _hotReloadHostedPlanBytes(
+          updatedPlan,
+          checkout.download,
+          statusMessage:
+              'Reloaded latest online plan (rev ${checkout.download.revision})',
+        );
+        if (!applied) {
+          await candidate.dispose();
+          return false;
+        }
+        setState(() {
+          _hostedWorkflow = candidate;
+          _hostedSaveBlocked = false;
+          _hostedLeaseReloadSuggested = false;
+        });
+        return true;
+      } on AccountException catch (error) {
+        await candidate.dispose();
+        if (error.code != 'lease-held') rethrow;
+        final remote = await client.getPlan(accountSession, hosted.id);
+        final download = await client.downloadPlan(accountSession, hosted.id);
+        if (!mounted || _hostedPlan?.id != hosted.id) return false;
+        final rev = download.revision.isNotEmpty
+            ? download.revision
+            : remote.revision;
+        final updatedPlan = HostedPlan(
+          id: remote.id.isNotEmpty ? remote.id : hosted.id,
+          title: remote.title.isNotEmpty ? remote.title : hosted.title,
+          revision: rev,
+          updatedAt: remote.updatedAt,
+        );
+        final applied = _hotReloadHostedPlanBytes(
+          updatedPlan,
+          download,
+          statusMessage:
+              'Reloaded latest online plan (rev $rev); switched to AI live '
+              'sync while another session holds the editing lock',
+        );
+        if (!applied) return false;
+        _activateSelectTool();
+        setState(() {
+          _hostedWorkflow = null;
+          _hostedSaveBlocked = false;
+          _hostedLeaseReloadSuggested = false;
+        });
+        _liveSync.startObservingDetached(
+          client: client,
+          session: accountSession,
+          plan: updatedPlan,
+          currentRevision: rev,
+          onRemoteRevision: (update) async {
+            if (!mounted || _hostedPlan?.id != update.plan.id) return false;
+            return _hotReloadHostedPlanBytes(
+              update.plan,
+              update.download,
+              statusMessage: 'Updated by assistant (rev ${update.revision})',
+            );
+          },
+        );
+        return true;
+      }
+    } on Object catch (error) {
+      if (mounted) {
+        final detail = error is AccountException ? error.message : '$error';
+        setState(
+          () => _setStatus(
+            'Could not reload latest online plan ($detail).',
+            isError: true,
+          ),
+        );
+      }
+      return false;
+    } finally {
+      _hostedReloadInFlight = false;
+      if (mounted) setState(() {});
+    }
+  }
+
+  Widget? _hostedLiveSyncControl() {
+    final hosted = _hostedPlan;
+    if (hosted == null ||
+        _hostedPlanClient == null ||
+        _accountSession == null) {
+      return null;
+    }
+    final revision = _isLiveSyncActive
+        ? _liveSync.currentRevision
+        : (_hostedWorkflow?.expectedRevision ?? hosted.revision);
+    return Builder(
+      builder: (context) => HostedLiveSyncPill(
+        phase: _liveSync.phase,
+        revision: revision,
+        compact: EditorCompactScope.of(context),
+        onEnterLiveSync:
+            _fileActionPending || _hostedSaveInFlight || _hostedReloadInFlight
+            ? null
+            : () => unawaited(_enterLiveSync()),
+        onResumeEditing: _fileActionPending || _hostedReloadInFlight
+            ? null
+            : () => unawaited(_resumeFromLiveSync()),
+      ),
+    );
+  }
+
+  Widget? _hostedStatusAction() {
+    if (_hostedPlan == null ||
+        _isLiveSyncActive ||
+        _hostedReloadInFlight ||
+        !_hostedLeaseReloadSuggested) {
+      return null;
+    }
+    return FilledButton.tonal(
+      key: const ValueKey('reload-latest-online-plan'),
+      onPressed: () => unawaited(_reloadLatestHostedPlan()),
+      style: FilledButton.styleFrom(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+        minimumSize: const Size(0, 28),
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        textStyle: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+      ),
+      child: const Text('Reload latest online plan'),
+    );
   }
 
   String _onlineRecoveryMessage(Object error) {
@@ -5824,11 +6256,13 @@ class _PlanPageState extends State<PlanPage>
   }
 
   Future<void> _detachHosted() async {
+    _liveSync.stop();
     final previous = _hostedWorkflow;
     final hadHostedPlan = _hostedPlan != null;
     _hostedWorkflow = null;
     _hostedPlan = null;
     _hostedSaveBlocked = false;
+    _hostedLeaseReloadSuggested = false;
     _activePlanPropertyId = null;
     _activePlanPropertyLookupFailed = false;
     _pendingPropertyDiscovery = false;
@@ -5885,6 +6319,18 @@ class _PlanPageState extends State<PlanPage>
     final session = _session;
     final hosted = _hostedPlan;
     if (session == null || hosted == null) return false;
+    if (_liveSync.isObserving) {
+      final rev = _liveSync.currentRevision;
+      setState(
+        () => _setStatus(
+          rev.isEmpty
+              ? 'AI live sync is active — plan is synced online'
+              : 'AI live sync is active (rev $rev) — plan is synced online',
+          isError: false,
+        ),
+      );
+      return true;
+    }
     if (workflow == null) {
       setState(
         () => _setStatus(
@@ -5926,21 +6372,41 @@ class _PlanPageState extends State<PlanPage>
           await workflow.recover();
         } on Object catch (error) {
           if (mounted) {
+            final reloadable =
+                workflow.state == HostedWorkflowState.conflict ||
+                workflow.state == HostedWorkflowState.leaseLost ||
+                (error is AccountException &&
+                    (error.code == 'revision-conflict' ||
+                        error.code == 'lease-not-held' ||
+                        error.code == 'lease-held'));
             setState(() {
               _hostedSaveBlocked = true;
+              if (reloadable) _hostedLeaseReloadSuggested = true;
               _setStatus(_onlineRecoveryMessage(error), isError: true);
             });
-            ScaffoldMessenger.of(context)
-                .showSnackBar(SnackBar(content: Text(_status)));
+            if (reloadable) {
+              ScaffoldMessenger.of(context).hideCurrentSnackBar();
+            } else {
+              ScaffoldMessenger.of(context)
+                  .showSnackBar(SnackBar(content: Text(_status)));
+            }
           }
           return false;
         }
         if (!mounted) return false;
         _hostedSaveBlocked = false;
+        _hostedLeaseReloadSuggested = false;
       }
       final result = await workflow.save(PlanSessionHostedDocument(session));
       if (!mounted) return false;
       _hostedSaveBlocked = false;
+      _hostedLeaseReloadSuggested = false;
+      _hostedPlan = HostedPlan(
+        id: hosted.id,
+        title: hosted.title,
+        revision: result.revision,
+        updatedAt: DateTime.now(),
+      );
       String? linkError;
       var linkedNow = false;
       if (hasPendingPropertyRetry) {
@@ -5966,19 +6432,34 @@ class _PlanPageState extends State<PlanPage>
       return result.localDocumentClean && linkError == null;
     } on Object catch (error) {
       if (mounted) {
+        final reloadable =
+            workflow.state == HostedWorkflowState.conflict ||
+            workflow.state == HostedWorkflowState.leaseLost ||
+            (error is AccountException &&
+                (error.code == 'revision-conflict' ||
+                    error.code == 'lease-not-held'));
         setState(() {
           _hostedSaveBlocked = true;
+          if (reloadable) _hostedLeaseReloadSuggested = true;
           _setStatus(
             workflow.state == HostedWorkflowState.conflict
                 ? _onlineConflictMessage
+                : workflow.state == HostedWorkflowState.leaseLost
+                ? 'The editing lock was lost (another session may have edited '
+                      'this plan). Save again to reconnect, or reload the '
+                      'latest online plan.'
                 : 'could not confirm the online save '
                       '(${error is AccountException ? error.message : error}). '
                       'Your edits are still open; Save again to retry',
             isError: true,
           );
         });
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text(_status)));
+        if (reloadable) {
+          ScaffoldMessenger.of(context).hideCurrentSnackBar();
+        } else {
+          ScaffoldMessenger.of(context)
+              .showSnackBar(SnackBar(content: Text(_status)));
+        }
         _refresh();
       }
       return false;
@@ -6339,6 +6820,7 @@ class _PlanPageState extends State<PlanPage>
 
   void _changeHistory({bool redo = false}) {
     if (_fileActionPending) return;
+    if (_blockEditWhileLiveSyncing()) return;
     _livePropertyEdits.flush();
     if (!_acceptAssetPose()) return;
     _cancelDrag();
@@ -6443,6 +6925,7 @@ class _PlanPageState extends State<PlanPage>
       absorbing: _fileActionPending && !_hostedSaveInFlight,
       child: EditorShell(
         isOnline: _hostedPlan != null,
+        liveSyncControl: _hostedLiveSyncControl(),
         fileName: _hostedPlan == null
             ? '${_customPlanTitle ?? _filePath?.split('/').last ?? 'Untitled plan'}${_dirty ? ' • Unsaved' : ''}'
             : '${_hostedPlan!.title}${_hostedSaveBlocked
@@ -6451,7 +6934,7 @@ class _PlanPageState extends State<PlanPage>
                   ? ' • Unsaved'
                   : ''}',
         editableTitle: _currentPlanTitle,
-        onRenamePlan: _renamePlan,
+        onRenamePlan: _isLiveSyncActive ? null : _renamePlan,
         onNew: _requestNewPlan,
         onOpen: _requestOpenFile,
         onNewOnline: _onlineAvailable ? _requestNewOnlinePlan : null,
@@ -6490,8 +6973,12 @@ class _PlanPageState extends State<PlanPage>
         propertyPlans: _propertyPlans(),
         viewMode: _effectiveViewMode,
         onViewModeChanged: _changeViewMode,
-        onUndo: _undoDepth > 0 || _poseHasChanges ? _changeHistory : null,
-        onRedo: _redoDepth > 0 ? () => _changeHistory(redo: true) : null,
+        onUndo: !_isLiveSyncActive && (_undoDepth > 0 || _poseHasChanges)
+            ? _changeHistory
+            : null,
+        onRedo: !_isLiveSyncActive && _redoDepth > 0
+            ? () => _changeHistory(redo: true)
+            : null,
         topCenter: TopCatalogSearchBox(
           controller: _catalogSearchController,
           focusNode: _catalogSearchFocus,
@@ -6783,8 +7270,11 @@ class _PlanPageState extends State<PlanPage>
               )
             : null,
         showStatusBar: false,
-        onDismissStatus: () =>
-            setState(() => _setStatus('Ready', isError: false)),
+        onDismissStatus: () => setState(() {
+          _hostedLeaseReloadSuggested = false;
+          _setStatus('Ready', isError: false);
+        }),
+        statusAction: _hostedStatusAction(),
         status: _status.isEmpty ? 'Ready' : _status,
         statusIsError: _statusIsError,
       ),
@@ -7120,6 +7610,7 @@ class _PlanPageState extends State<PlanPage>
                   key: _threeDKey,
                   core: _bridge!,
                   handle: _handle,
+                  handleReloadRevision: _hotReloadGeneration,
                   revision: _documentRevision,
                   poseRevision: _posePreviewRevision,
                   assetRevision: _assetRevision,
@@ -7135,10 +7626,11 @@ class _PlanPageState extends State<PlanPage>
                   selectedIds: _selection.ids.toList()..sort(),
                   onPick: _pickIn3d,
                   onUnavailable: _on3dUnavailable,
-                  onUndo: _undoDepth > 0 || _poseHasChanges
+                  onUndo:
+                      !_isLiveSyncActive && (_undoDepth > 0 || _poseHasChanges)
                       ? _changeHistory
                       : null,
-                  onRedo: _redoDepth > 0
+                  onRedo: !_isLiveSyncActive && _redoDepth > 0
                       ? () => _changeHistory(redo: true)
                       : null,
                 ),
@@ -7182,6 +7674,9 @@ class _PlanPageState extends State<PlanPage>
   }
 
   void _activateWallDrawingTool() {
+    if (_isLiveSyncActive) {
+      unawaited(_resumeFromLiveSync(triggeredByEdit: true));
+    }
     if (!_acceptAssetPose()) return;
     _cancelDrag();
     setState(() {
@@ -9995,6 +10490,7 @@ class _PlanPageState extends State<PlanPage>
   }
 
   int _gesture(Map<String, Object?> request, String what) {
+    if (_blockEditWhileLiveSyncing()) return rejected;
     if (!_acceptAssetPose()) return invalidArgument;
     final bridge = _bridge;
     if (bridge == null || _handle == 0) return invalidArgument;

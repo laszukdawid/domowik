@@ -85,6 +85,16 @@ class _HostedClient implements AccountClient, HostedPlanClient {
   }
 
   @override
+  Future<HostedPlan> getPlan(AccountSession session, String planId) async {
+    calls.add('get:$planId');
+    final plan = plans[planId];
+    if (plan == null) {
+      throw const AccountException('missing plan', code: 'plan-not-found');
+    }
+    return plan;
+  }
+
+  @override
   Future<HostedPlan> createPlan(AccountSession session, String title) async {
     calls.add('create:$title');
     return _newPlan(title, packageBytes);

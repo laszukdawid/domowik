@@ -255,6 +255,12 @@ class _WebPropertyAccountClient
   }
 
   @override
+  Future<HostedPlan> getPlan(AccountSession session, String planId) async {
+    calls.add('get:$planId');
+    return plans[planId]!;
+  }
+
+  @override
   Future<HostedPlan> createPlan(AccountSession session, String title) async {
     calls.add('create:$title');
     final id = 'plan-${_nextId++}';
