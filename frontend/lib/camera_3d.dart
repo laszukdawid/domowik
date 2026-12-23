@@ -16,9 +16,18 @@ class Camera3D {
       radius = other.radius,
       walking = other.walking;
 
+  /// Default elevated 3/4 architectural dollhouse azimuth (radians).
+  static const double defaultYaw = 0.62;
+
+  /// Default elevated 3/4 architectural dollhouse elevation (radians, ~35.5°).
+  static const double defaultPitch = 0.62;
+
+  /// Margin multiplier for default/Fit dollhouse framing (`1.10 / sin(30°) = 2.2`).
+  static const double fitMargin = 1.10;
+
   List<double> target = [0, 1, 0];
   List<double> walkEye = [0, 1.65, 10];
-  double yaw = 0.65, pitch = 0.9, distance = 15, radius = 5;
+  double yaw = defaultYaw, pitch = defaultPitch, distance = 15, radius = 5;
   bool walking = false;
   List<double> get eye => walking
       ? List.of(walkEye)
@@ -28,12 +37,23 @@ class Camera3D {
           target[2] + distance * math.cos(pitch) * math.cos(yaw),
         ];
 
-  void fit(List<double> center, double extent) {
+  /// Orbit distance for default/Fit dollhouse framing of a sphere of [extent]
+  /// metres in a viewport of [aspect] (width / height), keeping balanced
+  /// margins across both wide and split/portrait panes.
+  double fitDistance(double extent, double aspect) {
+    const half = math.pi / 6;
+    final narrow = aspect.isFinite && aspect > 0 && aspect < 1
+        ? math.atan(math.tan(half) * aspect)
+        : half;
+    return math.max(0.15, math.max(1, extent) * fitMargin / math.sin(narrow));
+  }
+
+  void fit(List<double> center, double extent, {double aspect = 1}) {
     target = List.of(center);
     radius = math.max(1, extent);
-    distance = radius * 2.3;
-    yaw = 0.65;
-    pitch = 0.9;
+    distance = fitDistance(radius, aspect);
+    yaw = defaultYaw;
+    pitch = defaultPitch;
     walking = false;
   }
 

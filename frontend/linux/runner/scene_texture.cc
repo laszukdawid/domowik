@@ -72,14 +72,15 @@ in vec3 aPosition; in vec3 aNormal; in vec4 aColor;
 in vec3 aUvLayer; in vec2 aWrap; out vec2 vUv; flat out int vLayer; flat out vec2 vWrap;
 in vec4 iM0; in vec4 iM1; in vec4 iM2; in vec4 iM3;
 in vec3 iN0; in vec3 iN1; in vec3 iN2; in vec4 iColor;
-uniform mat4 uCamera; out vec3 vNormal; out vec4 vColor;
+uniform mat4 uCamera; out vec3 vNormal; out vec4 vColor; out float vWorldY;
 // OpenGL framebuffer rows are bottom-origin; Flutter samples this external
 // texture with top-origin presentation. Reflect clip Y, not world/camera data.
-void main(){mat4 m=mat4(iM0,iM1,iM2,iM3);gl_Position=uCamera*m*vec4(aPosition,1.0);gl_Position.y=-gl_Position.y;
-vNormal=mat3(iN0,iN1,iN2)*aNormal;vColor=aColor*iColor;vUv=aUvLayer.xy;vLayer=int(aUvLayer.z);vWrap=aWrap;}
+void main(){mat4 m=mat4(iM0,iM1,iM2,iM3);vec4 world=m*vec4(aPosition,1.0);
+gl_Position=uCamera*world;gl_Position.y=-gl_Position.y;
+vNormal=mat3(iN0,iN1,iN2)*aNormal;vColor=aColor*iColor;vUv=aUvLayer.xy;vLayer=int(aUvLayer.z);vWrap=aWrap;vWorldY=world.y;}
 )",r->error);
   GLuint fragment=shader(GL_FRAGMENT_SHADER,prelude+R"(
-in vec3 vNormal; in vec4 vColor; out vec4 color;
+in vec3 vNormal; in vec4 vColor; in float vWorldY; out vec4 color;
 in vec2 vUv; flat in int vLayer; flat in vec2 vWrap;
 uniform highp sampler2DArray uBaseColor;
 void main(){vec2 uv=vUv;vec2 halfTexel=0.5/vec2(textureSize(uBaseColor,0).xy);
@@ -89,8 +90,16 @@ vec4 texel=texture(uBaseColor,vec3(uv,float(max(vLayer,0))));vec4 base=vColor;
 vec3 linear=mix(pow((base.rgb+0.055)/1.055,vec3(2.4)),base.rgb/12.92,lessThanEqual(base.rgb,vec3(0.04045)));
 if(vLayer>=0){linear*=texel.rgb;base.a*=texel.a;}
 if(base.a<0.01)discard;vec3 n=normalize(vNormal);if(!gl_FrontFacing)n=-n;
-float light=0.38+0.62*max(dot(n,normalize(vec3(0.35,0.85,0.4))),0.0);
-linear*=light;
+// Architectural miniature lighting in linear RGB (+Y up), matching scene.wgsl.
+vec3 keyDir=normalize(vec3(0.58,0.72,0.38));
+vec3 fillDir=normalize(vec3(-0.32,0.34,-0.88));
+float hemiT=n.y*0.5+0.5;
+vec3 hemi=mix(vec3(0.24,0.21,0.18),vec3(0.37,0.41,0.47),hemiT);
+vec3 key=vec3(1.0,0.95,0.86)*(0.68*max(dot(n,keyDir),0.0));
+vec3 fill=vec3(0.84,0.91,1.0)*(0.18*max(dot(n,fillDir),0.0));
+float groundProx=1.0-smoothstep(0.0,0.55,abs(vWorldY));
+float groundAo=1.0-0.14*groundProx*(1.0-max(n.y,0.0));
+linear=clamp(linear*((hemi+key+fill)*groundAo),vec3(0.0),vec3(1.0));
 color=vec4(mix(1.055*pow(linear,vec3(1.0/2.4))-0.055,linear*12.92,lessThanEqual(linear,vec3(0.0031308))),base.a);}
 )",r->error);
   if(!vertex||!fragment){if(vertex)glDeleteShader(vertex);if(fragment)glDeleteShader(fragment);return false;}
@@ -174,7 +183,7 @@ static gboolean populate(FlTextureGL* base,uint32_t* target,uint32_t* name,uint3
     if(glCheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE){r->error="Incomplete 3D framebuffer";g_set_error_literal(error,g_quark_from_static_string("domowik-3d"),2,r->error.c_str());return FALSE;}
     r->allocated_width=r->width;r->allocated_height=r->height;
   }
-  glBindFramebuffer(GL_FRAMEBUFFER,r->framebuffer);glViewport(0,0,r->width,r->height);glDisable(GL_SCISSOR_TEST);glDisable(GL_STENCIL_TEST);glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);glDisable(GL_CULL_FACE);glEnable(GL_DEPTH_TEST);glDepthFunc(GL_LEQUAL);glDepthMask(GL_TRUE);glClearDepthf(1.f);glDepthRangef(0.f,1.f);glDisable(GL_BLEND);glClearColor(0.84f,0.9f,0.94f,1.f);glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
+  glBindFramebuffer(GL_FRAMEBUFFER,r->framebuffer);glViewport(0,0,r->width,r->height);glDisable(GL_SCISSOR_TEST);glDisable(GL_STENCIL_TEST);glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);glDisable(GL_CULL_FACE);glEnable(GL_DEPTH_TEST);glDepthFunc(GL_LEQUAL);glDepthMask(GL_TRUE);glClearDepthf(1.f);glDepthRangef(0.f,1.f);glDisable(GL_BLEND);glClearColor(234.f/255.f,229.f/255.f,220.f/255.f,1.f);glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
   upload(r);glUseProgram(r->program);glUniformMatrix4fv(glGetUniformLocation(r->program,"uCamera"),1,GL_FALSE,camera.data());glUniform1i(glGetUniformLocation(r->program,"uBaseColor"),0);
   r->draw_calls=0;r->triangles=0;
   for(bool transparent:{false,true}) {
@@ -184,7 +193,7 @@ static gboolean populate(FlTextureGL* base,uint32_t* target,uint32_t* name,uint3
     }
   }
   // Readback exists only for an explicit diagnostic probe, never normal frames.
-  if(r->diagnostic_readback){std::vector<uint8_t> pixels(r->width*r->height*4);glReadPixels(0,0,r->width,r->height,GL_RGBA,GL_UNSIGNED_BYTE,pixels.data());r->diagnostic_pixels=0;r->orientation_top_red=0;r->orientation_bottom_blue=0;for(size_t i=0;i<pixels.size();i+=4){if(std::abs(int(pixels[i])-214)+std::abs(int(pixels[i+1])-230)+std::abs(int(pixels[i+2])-240)>20)r->diagnostic_pixels++;const size_t row=i/4/r->width;const bool red=pixels[i]>80&&pixels[i]>2*pixels[i+2]&&pixels[i]>2*pixels[i+1];const bool blue=pixels[i+2]>80&&pixels[i+2]>2*pixels[i]&&pixels[i+2]>2*pixels[i+1];if(row<static_cast<size_t>(r->height/2)&&red)r->orientation_top_red++;if(row>=static_cast<size_t>(r->height/2)&&blue)r->orientation_bottom_blue++;}r->diagnostic_readback=false;}
+  if(r->diagnostic_readback){std::vector<uint8_t> pixels(r->width*r->height*4);glReadPixels(0,0,r->width,r->height,GL_RGBA,GL_UNSIGNED_BYTE,pixels.data());r->diagnostic_pixels=0;r->orientation_top_red=0;r->orientation_bottom_blue=0;for(size_t i=0;i<pixels.size();i+=4){if(std::abs(int(pixels[i])-234)+std::abs(int(pixels[i+1])-229)+std::abs(int(pixels[i+2])-220)>20)r->diagnostic_pixels++;const size_t row=i/4/r->width;const bool red=pixels[i]>80&&pixels[i]>2*pixels[i+2]&&pixels[i]>2*pixels[i+1];const bool blue=pixels[i+2]>80&&pixels[i+2]>2*pixels[i]&&pixels[i+2]>2*pixels[i+1];if(row<static_cast<size_t>(r->height/2)&&red)r->orientation_top_red++;if(row>=static_cast<size_t>(r->height/2)&&blue)r->orientation_bottom_blue++;}r->diagnostic_readback=false;}
   r->frames++;r->render_us=std::chrono::duration<double,std::micro>(Clock::now()-start).count();
   *target=GL_TEXTURE_2D;*name=r->texture;*width=r->width;*height=r->height;return TRUE;
 }

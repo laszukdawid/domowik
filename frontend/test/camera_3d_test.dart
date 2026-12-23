@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+
 import 'package:domowik_editor/camera_3d.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -20,9 +21,38 @@ void main() {
       expect(clip[0] / clip[3], closeTo(0, 1e-12));
       expect(clip[1] / clip[3], closeTo(0, 1e-12));
       expect(clip[2] / clip[3], inExclusiveRange(-1, 1));
-      expect(c.distance, 11.5);
+      expect(c.yaw, Camera3D.defaultYaw);
+      expect(c.pitch, Camera3D.defaultPitch);
+      expect(c.distance, closeTo(11.0, 1e-9));
     },
   );
+  test('default and fit framing use an elevated 3/4 dollhouse angle with balanced margins', () {
+    final fresh = Camera3D();
+    expect(fresh.pitch, inInclusiveRange(0.55, 0.72));
+    expect(fresh.yaw, inInclusiveRange(0.50, 0.75));
+    // Typical 8 m × 6 m × 2.5 m room fits with balanced margins on wide,
+    // standard, and split/portrait viewports.
+    const low = [-4.0, 0.0, -3.0], high = [4.0, 2.5, 3.0];
+    final center = [0.0, 1.25, 0.0];
+    final radius = math.sqrt(4.0 * 4.0 + 1.25 * 1.25 + 3.0 * 3.0);
+    for (final (w, h) in [(1280.0, 720.0), (800.0, 600.0), (420.0, 700.0)]) {
+      final c = Camera3D()..fit(center, radius, aspect: w / h);
+      for (var corner = 0; corner < 8; corner++) {
+        final p = [
+          corner & 1 == 0 ? low[0] : high[0],
+          corner & 2 == 0 ? low[1] : high[1],
+          corner & 4 == 0 ? low[2] : high[2],
+        ];
+        final (x, y) = _pixel(c, p, w, h);
+        expect(x, inInclusiveRange(w * 0.05, w * 0.95), reason: '$w×$h');
+        expect(y, inInclusiveRange(h * 0.05, h * 0.95), reason: '$w×$h');
+      }
+    }
+    // Narrow split/portrait viewports pull back farther than landscape ones.
+    final wide = Camera3D()..fit(center, radius, aspect: 16 / 9);
+    final narrow = Camera3D()..fit(center, radius, aspect: 0.6);
+    expect(narrow.distance, greaterThan(wide.distance));
+  });
   test(
     'walk navigation is eye-level and follows yaw; orbit and zoom stay bounded',
     () {
@@ -139,9 +169,8 @@ void _cursorTests() {
     const low = [-2.0, 0.0, -0.1], high = [2.0, 2.5, 0.1];
     final centre = [for (var i = 0; i < 3; i++) (low[i] + high[i]) / 2];
     final extent = math.sqrt(
-      [
-        for (var i = 0; i < 3; i++) (high[i] - low[i]) / 2,
-      ].fold<double>(0, (s, v) => s + v * v),
+      [for (var i = 0; i < 3; i++) (high[i] - low[i]) / 2]
+          .fold<double>(0, (s, v) => s + v * v),
     );
     for (final (w, h) in [(300.0, 600.0), (800.0, 600.0), (1200.0, 300.0)]) {
       for (final yaw in [0.0, 0.65, 1.57, 3.0]) {

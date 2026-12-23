@@ -9,6 +9,7 @@ import 'package:domowik_bridge_plugin/domowik_bridge_plugin.dart';
 import 'package:domowik_editor/core/ffi_core.dart';
 import 'package:domowik_editor/core/domowik_core.dart' show DomowikCore;
 import 'package:domowik_editor/editor_shell.dart';
+import 'package:domowik_editor/planner_theme.dart';
 import 'package:domowik_editor/three_d_view.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -1217,6 +1218,105 @@ void main() {
       expect(core.poseOnly, [false, true]);
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets(
+    'clean view hides 3D HUD overlays and restores via button or Escape',
+    (tester) async {
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        ThreeDViewState.channel,
+        (call) async =>
+            call.method == 'create' ? {'textureId': 81, 'session': 3} : null,
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          ThreeDViewState.channel,
+          null,
+        ),
+      );
+      final key = GlobalKey<ThreeDViewState>();
+      var picks = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ThreeDView(
+              key: key,
+              core: _SceneCore({
+                'originMm': [0, 0],
+                'center': [0, 1, 0],
+                'radius': 5,
+                'meshes': <String, Object?>{},
+                'requiredModels': <String>[],
+                'nodes': <Object?>[],
+                'diagnostics': <String>['missing model'],
+              }),
+              handle: 1,
+              revision: 1,
+              levelIds: const ['level'],
+              ghostedIds: const [],
+              floorElevationMm: 0,
+              active: true,
+              onPick: (_) => picks++,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Backdrop uses warm architectural stage color; HUD chrome is visible.
+      final backdrop = tester.widget<ColoredBox>(
+        find
+            .ancestor(
+              of: find.byType(Texture),
+              matching: find.byType(ColoredBox),
+            )
+            .first,
+      );
+      expect(backdrop.color, PlannerColors.stage3d);
+      expect(key.currentState!.cleanView, isFalse);
+      expect(find.byKey(const ValueKey('3d-orbit')), findsOneWidget);
+      expect(find.byKey(const ValueKey('3d-clean-view')), findsOneWidget);
+      expect(find.byKey(const ValueKey('3d-clean-view-restore')), findsNothing);
+      expect(find.textContaining('Click to select'), findsOneWidget);
+      expect(find.text('1 model warning(s)'), findsOneWidget);
+
+      // Enter Clean view: toolbar, hints, and diagnostics hide; restore appears.
+      await tester.tap(find.byKey(const ValueKey('3d-clean-view')));
+      await tester.pumpAndSettle();
+      expect(key.currentState!.cleanView, isTrue);
+      expect(find.byKey(const ValueKey('3d-orbit')), findsNothing);
+      expect(find.byKey(const ValueKey('3d-clean-view')), findsNothing);
+      expect(find.textContaining('Click to select'), findsNothing);
+      expect(find.text('1 model warning(s)'), findsNothing);
+      expect(
+        find.byKey(const ValueKey('3d-clean-view-restore')),
+        findsOneWidget,
+      );
+
+      // Escape immediately restores the HUD.
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(key.currentState!.cleanView, isFalse);
+      expect(find.byKey(const ValueKey('3d-orbit')), findsOneWidget);
+      expect(find.textContaining('Click to select'), findsOneWidget);
+      expect(find.text('1 model warning(s)'), findsOneWidget);
+      expect(find.byKey(const ValueKey('3d-clean-view-restore')), findsNothing);
+
+      // Enter Clean view again and restore via the floating Show HUD button;
+      // clicking it must not fall through as a 3D pick.
+      await tester.tap(find.byKey(const ValueKey('3d-clean-view')));
+      await tester.pumpAndSettle();
+      expect(key.currentState!.cleanView, isTrue);
+      await tester.tap(find.byKey(const ValueKey('3d-clean-view-restore')));
+      await tester.pumpAndSettle();
+      expect(key.currentState!.cleanView, isFalse);
+      expect(find.byKey(const ValueKey('3d-clean-view')), findsOneWidget);
+      expect(picks, 0);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
     },
   );
 }
