@@ -148,21 +148,40 @@ void main() {
       );
       PlanPainter scene() =>
           tester.widget<CustomPaint>(canvas()).painter! as PlanPainter;
-      Future<void> tap(Finder f) async {
+      Future<void> waitForIdle({
+        bool Function()? ready,
+        Duration timeout = const Duration(seconds: 5),
+      }) async {
+        final deadline = DateTime.now().add(timeout);
+        while (DateTime.now().isBefore(deadline)) {
+          await tester.runAsync(
+            () async => Future<void>.delayed(const Duration(milliseconds: 50)),
+          );
+          await tester.pump();
+          final busy = find
+              .byType(CircularProgressIndicator)
+              .evaluate()
+              .isNotEmpty;
+          if (!busy && (ready == null || ready())) {
+            break;
+          }
+        }
+        await tester.pumpAndSettle();
+      }
+
+      Future<void> tap(Finder f, {bool Function()? waitUntil}) async {
         await tester.pump();
         await tester.runAsync(() async {
           await tester.tap(f);
           await tester.pump();
-          await Future<void>.delayed(const Duration(milliseconds: 150));
+          await Future<void>.delayed(const Duration(milliseconds: 50));
         });
-        await tester.pumpAndSettle();
+        await tester.pump();
+        await waitForIdle(ready: waitUntil);
       }
 
       Future<void> io() async {
-        await tester.runAsync(
-          () async => Future<void>.delayed(const Duration(milliseconds: 150)),
-        );
-        await tester.pumpAndSettle();
+        await waitForIdle();
       }
 
       Future<void> click(Offset at) async {
@@ -199,7 +218,18 @@ void main() {
       await io();
       expect(find.text('original sofa'), findsOneWidget);
       expect(find.bySemanticsLabel('Preview of original sofa'), findsOneWidget);
-      await tap(find.byTooltip('Grid view'));
+      await tap(
+        find.byTooltip('Grid view'),
+        waitUntil: () {
+          if (!configFile.existsSync()) return false;
+          try {
+            final parsed = jsonDecode(configFile.readAsStringSync());
+            return parsed is Map && parsed['assetLibraryView'] == 'grid';
+          } catch (_) {
+            return false;
+          }
+        },
+      );
       expect(find.byKey(const ValueKey('asset-grid')), findsOneWidget);
       expect(
         jsonDecode(configFile.readAsStringSync())['assetLibraryView'],
