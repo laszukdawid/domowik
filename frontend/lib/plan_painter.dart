@@ -1835,31 +1835,34 @@ class PlanPainter extends CustomPainter {
     const deepEmerald = Color(0xFF047857);
     const haloWhite = Color(0xF2FFFFFF);
 
-    // Subtle emerald sheen on every reused host wall segment involved in the join.
-    for (final seg in join.sharedWallSegments) {
-      final sa = toScreen(seg.startMm);
-      final sb = toScreen(seg.endMm);
-      final wPx = math.max(7.0, seg.thicknessMm * view.zoom);
-      canvas.drawLine(
-        sa,
-        sb,
-        Paint()
-          ..color = brightEmerald.withValues(alpha: 0.28)
-          ..strokeWidth = wPx + 8.0
-          ..strokeCap = StrokeCap.square,
-      );
-    }
-
-    final a = toScreen(join.primarySegment.startMm);
-    final b = toScreen(join.primarySegment.endMm);
-    final delta = b - a;
-    final spanPx = delta.distance;
-    final mid = Offset((a.dx + b.dx) * 0.5, (a.dy + b.dy) * 0.5);
-    final thickPx = math.max(8.0, join.primarySegment.thicknessMm * view.zoom);
-    final tangent = spanPx > 1e-3 ? delta / spanPx : const Offset(1, 0);
-    final normal = Offset(-tangent.dy, tangent.dx);
-
     if (join.kind == RoomFusionKind.doorway) {
+      // Subtle emerald sheen on every reused host wall segment involved in the join.
+      for (final seg in join.sharedWallSegments) {
+        final sa = toScreen(seg.startMm);
+        final sb = toScreen(seg.endMm);
+        final wPx = math.max(7.0, seg.thicknessMm * view.zoom);
+        canvas.drawLine(
+          sa,
+          sb,
+          Paint()
+            ..color = brightEmerald.withValues(alpha: 0.28)
+            ..strokeWidth = wPx + 8.0
+            ..strokeCap = StrokeCap.square,
+        );
+      }
+
+      final a = toScreen(join.primarySegment.startMm);
+      final b = toScreen(join.primarySegment.endMm);
+      final delta = b - a;
+      final spanPx = delta.distance;
+      final mid = Offset((a.dx + b.dx) * 0.5, (a.dy + b.dy) * 0.5);
+      final thickPx = math.max(
+        8.0,
+        join.primarySegment.thicknessMm * view.zoom,
+      );
+      final tangent = spanPx > 1e-3 ? delta / spanPx : const Offset(1, 0);
+      final normal = Offset(-tangent.dy, tangent.dx);
+
       // Highlighted doorway threshold bar (glow + emerald bar + crisp white core).
       canvas.drawLine(
         a,
@@ -1946,79 +1949,92 @@ class PlanPainter extends CustomPainter {
       return;
     }
 
-    // Wall-face snap: bold shared-wall alignment bar + dashed centerline +
-    // perpendicular end-cap ticks + opposing alignment chevrons.
-    canvas.drawLine(
-      a,
-      b,
-      Paint()
-        ..color = brightEmerald.withValues(alpha: 0.34)
-        ..strokeWidth = thickPx + 12.0
-        ..strokeCap = StrokeCap.square,
-    );
-    canvas.drawLine(
-      a,
-      b,
-      Paint()
-        ..color = brightEmerald.withValues(alpha: 0.88)
-        ..strokeWidth = math.max(6.0, thickPx * 0.65)
-        ..strokeCap = StrokeCap.square,
-    );
-    if (spanPx > 4.0) {
-      final centerPath = Path()
-        ..moveTo(a.dx, a.dy)
-        ..lineTo(b.dx, b.dy);
-      _drawDashedPath(
-        canvas,
-        centerPath,
-        Paint()
-          ..color = haloWhite
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 2.1
-          ..strokeCap = StrokeCap.round,
-        dash: 7.0,
-        gap: 5.0,
-      );
-    }
+    // Wall-face snap: render each clipped shared-wall attachment interval
+    // separately so disjoint spans never visually bridge missing gaps.
+    final segments = join.sharedWallSegments.isNotEmpty
+        ? join.sharedWallSegments
+        : [join.primarySegment];
+    for (final seg in segments) {
+      final a = toScreen(seg.startMm);
+      final b = toScreen(seg.endMm);
+      final delta = b - a;
+      final spanPx = delta.distance;
+      final thickPx = math.max(8.0, seg.thicknessMm * view.zoom);
+      final tangent = spanPx > 1e-3 ? delta / spanPx : const Offset(1, 0);
+      final normal = Offset(-tangent.dy, tangent.dx);
 
-    // Perpendicular end-cap ticks at both ends of the shared wall overlap.
-    final tickHalf = math.max(9.0, thickPx * 0.6 + 4.5);
-    for (final endPt in [a, b]) {
       canvas.drawLine(
-        endPt - normal * tickHalf,
-        endPt + normal * tickHalf,
+        a,
+        b,
         Paint()
-          ..color = haloWhite
-          ..strokeWidth = 5.0
-          ..strokeCap = StrokeCap.round,
+          ..color = brightEmerald.withValues(alpha: 0.34)
+          ..strokeWidth = thickPx + 12.0
+          ..strokeCap = StrokeCap.square,
       );
       canvas.drawLine(
-        endPt - normal * tickHalf,
-        endPt + normal * tickHalf,
+        a,
+        b,
         Paint()
-          ..color = deepEmerald
-          ..strokeWidth = 2.6
-          ..strokeCap = StrokeCap.round,
+          ..color = brightEmerald.withValues(alpha: 0.88)
+          ..strokeWidth = math.max(6.0, thickPx * 0.65)
+          ..strokeCap = StrokeCap.square,
       );
-    }
+      if (spanPx > 4.0) {
+        final centerPath = Path()
+          ..moveTo(a.dx, a.dy)
+          ..lineTo(b.dx, b.dy);
+        _drawDashedPath(
+          canvas,
+          centerPath,
+          Paint()
+            ..color = haloWhite
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 2.1
+            ..strokeCap = StrokeCap.round,
+          dash: 7.0,
+          gap: 5.0,
+        );
+      }
 
-    // Opposing alignment chevrons along the shared wall span.
-    final chevronDist = math.max(15.0, thickPx * 0.5 + 10.0);
-    final fractions = spanPx >= 150.0 ? const [0.25, 0.5, 0.75] : const [0.5];
-    for (final f in fractions) {
-      final pt = Offset(a.dx + delta.dx * f, a.dy + delta.dy * f);
-      _drawAlignmentChevron(
-        canvas,
-        tip: pt + normal * chevronDist,
-        direction: -normal,
-        color: deepEmerald,
-      );
-      _drawAlignmentChevron(
-        canvas,
-        tip: pt - normal * chevronDist,
-        direction: normal,
-        color: deepEmerald,
-      );
+      // Perpendicular end-cap ticks at both ends of this attachment interval.
+      final tickHalf = math.max(9.0, thickPx * 0.6 + 4.5);
+      for (final endPt in [a, b]) {
+        canvas.drawLine(
+          endPt - normal * tickHalf,
+          endPt + normal * tickHalf,
+          Paint()
+            ..color = haloWhite
+            ..strokeWidth = 5.0
+            ..strokeCap = StrokeCap.round,
+        );
+        canvas.drawLine(
+          endPt - normal * tickHalf,
+          endPt + normal * tickHalf,
+          Paint()
+            ..color = deepEmerald
+            ..strokeWidth = 2.6
+            ..strokeCap = StrokeCap.round,
+        );
+      }
+
+      // Opposing alignment chevrons along this attachment interval.
+      final chevronDist = math.max(15.0, thickPx * 0.5 + 10.0);
+      final fractions = spanPx >= 150.0 ? const [0.25, 0.5, 0.75] : const [0.5];
+      for (final f in fractions) {
+        final pt = Offset(a.dx + delta.dx * f, a.dy + delta.dy * f);
+        _drawAlignmentChevron(
+          canvas,
+          tip: pt + normal * chevronDist,
+          direction: -normal,
+          color: deepEmerald,
+        );
+        _drawAlignmentChevron(
+          canvas,
+          tip: pt - normal * chevronDist,
+          direction: normal,
+          color: deepEmerald,
+        );
+      }
     }
   }
 
@@ -2032,31 +2048,30 @@ class PlanPainter extends CustomPainter {
     const brightEmerald = Color(0xFF10B981);
     const deepEmerald = Color(0xFF047857);
 
-    // Subtle fading sheen along every shared wall segment that locked in.
-    for (final seg in pulse.sharedWallSegments) {
-      final sa = toScreen(seg.startMm);
-      final sb = toScreen(seg.endMm);
-      final wPx = math.max(7.0, seg.thicknessMm * view.zoom);
-      canvas.drawLine(
-        sa,
-        sb,
-        Paint()
-          ..color = brightEmerald.withValues(alpha: 0.34 * fade)
-          ..strokeWidth = wPx + 5.0 + 12.0 * eased
-          ..strokeCap = StrokeCap.square,
-      );
-    }
-
-    final a = toScreen(pulse.primarySegment.startMm);
-    final b = toScreen(pulse.primarySegment.endMm);
-    final delta = b - a;
-    final spanPx = delta.distance;
-    final mid = Offset((a.dx + b.dx) * 0.5, (a.dy + b.dy) * 0.5);
-    final thickPx = math.max(7.5, pulse.primarySegment.thicknessMm * view.zoom);
-    final tangent = spanPx > 1e-3 ? delta / spanPx : const Offset(1, 0);
-    final normal = Offset(-tangent.dy, tangent.dx);
-
     if (pulse.kind == RoomFusionKind.doorway) {
+      // Subtle fading sheen along every shared wall segment that locked in.
+      for (final seg in pulse.sharedWallSegments) {
+        final sa = toScreen(seg.startMm);
+        final sb = toScreen(seg.endMm);
+        final wPx = math.max(7.0, seg.thicknessMm * view.zoom);
+        canvas.drawLine(
+          sa,
+          sb,
+          Paint()
+            ..color = brightEmerald.withValues(alpha: 0.34 * fade)
+            ..strokeWidth = wPx + 5.0 + 12.0 * eased
+            ..strokeCap = StrokeCap.square,
+        );
+      }
+
+      final a = toScreen(pulse.primarySegment.startMm);
+      final b = toScreen(pulse.primarySegment.endMm);
+      final mid = Offset((a.dx + b.dx) * 0.5, (a.dy + b.dy) * 0.5);
+      final thickPx = math.max(
+        7.5,
+        pulse.primarySegment.thicknessMm * view.zoom,
+      );
+
       // Expanding concentric ripple right at the fused doorway.
       canvas.drawCircle(
         mid,
@@ -2108,42 +2123,56 @@ class PlanPainter extends CustomPainter {
       return;
     }
 
-    // Shared-wall fusion pulse: expanding glow wave + crisp decaying bar + ticks.
-    canvas.drawLine(
-      a,
-      b,
-      Paint()
-        ..color = brightEmerald.withValues(alpha: 0.40 * fade)
-        ..strokeWidth = thickPx + 8.0 + 24.0 * eased
-        ..strokeCap = StrokeCap.square,
-    );
-    canvas.drawLine(
-      a,
-      b,
-      Paint()
-        ..color = brightEmerald.withValues(alpha: 0.78 * fade)
-        ..strokeWidth = math.max(5.5, thickPx * 0.65)
-        ..strokeCap = StrokeCap.square,
-    );
-    canvas.drawLine(
-      a,
-      b,
-      Paint()
-        ..color = const Color(0xFFFFFFFF).withValues(alpha: 0.88 * fade)
-        ..strokeWidth = 2.3
-        ..strokeCap = StrokeCap.round,
-    );
+    // Shared-wall fusion pulse: render each clipped attachment interval
+    // separately with an expanding glow wave, crisp decaying bar, and ticks.
+    final segments = pulse.sharedWallSegments.isNotEmpty
+        ? pulse.sharedWallSegments
+        : [pulse.primarySegment];
+    for (final seg in segments) {
+      final a = toScreen(seg.startMm);
+      final b = toScreen(seg.endMm);
+      final delta = b - a;
+      final spanPx = delta.distance;
+      final thickPx = math.max(7.5, seg.thicknessMm * view.zoom);
+      final tangent = spanPx > 1e-3 ? delta / spanPx : const Offset(1, 0);
+      final normal = Offset(-tangent.dy, tangent.dx);
 
-    final tickHalf = math.max(9.0, thickPx * 0.6 + 4.0) + 6.0 * eased;
-    for (final endPt in [a, b]) {
       canvas.drawLine(
-        endPt - normal * tickHalf,
-        endPt + normal * tickHalf,
+        a,
+        b,
         Paint()
-          ..color = deepEmerald.withValues(alpha: 0.85 * fade)
-          ..strokeWidth = 2.6
+          ..color = brightEmerald.withValues(alpha: 0.40 * fade)
+          ..strokeWidth = thickPx + 8.0 + 24.0 * eased
+          ..strokeCap = StrokeCap.square,
+      );
+      canvas.drawLine(
+        a,
+        b,
+        Paint()
+          ..color = brightEmerald.withValues(alpha: 0.78 * fade)
+          ..strokeWidth = math.max(5.5, thickPx * 0.65)
+          ..strokeCap = StrokeCap.square,
+      );
+      canvas.drawLine(
+        a,
+        b,
+        Paint()
+          ..color = const Color(0xFFFFFFFF).withValues(alpha: 0.88 * fade)
+          ..strokeWidth = 2.3
           ..strokeCap = StrokeCap.round,
       );
+
+      final tickHalf = math.max(9.0, thickPx * 0.6 + 4.0) + 6.0 * eased;
+      for (final endPt in [a, b]) {
+        canvas.drawLine(
+          endPt - normal * tickHalf,
+          endPt + normal * tickHalf,
+          Paint()
+            ..color = deepEmerald.withValues(alpha: 0.85 * fade)
+            ..strokeWidth = 2.6
+            ..strokeCap = StrokeCap.round,
+        );
+      }
     }
   }
 

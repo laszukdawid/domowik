@@ -497,24 +497,15 @@ class RoomPreviewState {
         final seg = _clipWallToReferenceSpan(w, edgeA, edgeB, interior);
         if (seg != null) clipped.add(seg);
       }
-      if (clipped.isNotEmpty) {
-        final merged = _mergeCollinearSpan(clipped, interior);
-        return RoomSnapJoinVisual(
-          kind: RoomFusionKind.sharedWall,
-          primarySegment: merged,
-          sharedWallSegments: clipped,
-        );
-      }
-      final fallback = RoomJoinSegment(
-        startMm: edgeA,
-        endMm: edgeB,
-        thicknessMm: hostCandidates.firstOrNull?.thicknessMm ?? 150.0,
-        inwardNormalMm: _inwardNormalFor(edgeA, edgeB, interior),
+      if (clipped.isEmpty) return null;
+      final intervals = _mergeTouchingCollinearIntervals(clipped, interior);
+      final primary = intervals.reduce(
+        (best, cur) => cur.lengthMm > best.lengthMm ? cur : best,
       );
       return RoomSnapJoinVisual(
         kind: RoomFusionKind.sharedWall,
-        primarySegment: fallback,
-        sharedWallSegments: [fallback],
+        primarySegment: primary,
+        sharedWallSegments: intervals,
       );
     }
 
@@ -529,29 +520,20 @@ class RoomPreviewState {
           ),
     ];
     if (wallSegments.isNotEmpty) {
-      final longest = wallSegments.reduce(
+      final intervals = _mergeTouchingCollinearIntervals(
+        wallSegments,
+        interior,
+      );
+      final longest = intervals.reduce(
         (best, cur) => cur.lengthMm > best.lengthMm ? cur : best,
       );
       return RoomSnapJoinVisual(
         kind: RoomFusionKind.sharedWall,
         primarySegment: longest,
-        sharedWallSegments: wallSegments,
+        sharedWallSegments: intervals,
       );
     }
 
-    if (ring.length >= 2 && _segmentLength(ring[0], ring[1]) > 1e-3) {
-      final fallback = RoomJoinSegment(
-        startMm: ring[0],
-        endMm: ring[1],
-        thicknessMm: 150.0,
-        inwardNormalMm: _inwardNormalFor(ring[0], ring[1], interior),
-      );
-      return RoomSnapJoinVisual(
-        kind: RoomFusionKind.sharedWall,
-        primarySegment: fallback,
-        sharedWallSegments: [fallback],
-      );
-    }
     return null;
   }
 
@@ -675,35 +657,131 @@ class RoomPreviewState {
     );
   }
 
-  static RoomJoinSegment _mergeCollinearSpan(
+  /// Maximum gap (mm) between two collinear clipped wall intervals that still
+  /// merges them into one continuous attachment bar. Larger gaps stay disjoint.
+  static const double _collinearMergeGapToleranceMm = 2.0;
+
+  /// Maximum perpendicular offset (mm) for two parallel clipped wall intervals
+  /// to be considered collinear for interval merging.
+  static const double _collinearPerpToleranceMm = 2.0;
+
+  /// Merges only overlapping or touching collinear intervals within
+  /// [_collinearMergeGapToleranceMm] / [_collinearPerpToleranceMm], preserving
+  /// disjoint attachment spans as separate segments.
+  static List<RoomJoinSegment> _mergeTouchingCollinearIntervals(
     List<RoomJoinSegment> segments,
     Offset? interior,
   ) {
-    if (segments.length == 1) return segments.first;
-    final base = segments.first;
-    final len = _segmentLength(base.startMm, base.endMm);
-    if (len < 1e-3) return base;
-    final ux = (base.endMm.dx - base.startMm.dx) / len;
-    final uy = (base.endMm.dy - base.startMm.dy) / len;
-    var minT = 0.0;
-    var maxT = len;
-    var maxThickness = base.thicknessMm;
-    for (final s in segments.skip(1)) {
-      maxThickness = math.max(maxThickness, s.thicknessMm);
-      for (final p in [s.startMm, s.endMm]) {
-        final t = (p.dx - base.startMm.dx) * ux + (p.dy - base.startMm.dy) * uy;
-        minT = math.min(minT, t);
-        maxT = math.max(maxT, t);
+    if (segments.length <= 1)
+      return List<RoomJoinSegment>.unmodifiable(segments);
+
+    final groups = <List<RoomJoinSegment>>[];
+    for (final seg in segments) {
+      final segLen = _segmentLength(seg.startMm, seg.endMm);
+      if (segLen < 1e-3) continue;
+      final sx = (seg.endMm.dx - seg.startMm.dx) / segLen;
+      final sy = (seg.endMm.dy - seg.startMm.dy) / segLen;
+      var placed = false;
+      for (final group in groups) {
+        final ref = group.first;
+        final refLen = _segmentLength(ref.startMm, ref.endMm);
+        if (refLen < 1e-3) continue;
+        final rx = (ref.endMm.dx - ref.startMm.dx) / refLen;
+        final ry = (ref.endMm.dy - ref.startMm.dy) / refLen;
+        if ((sx * rx + sy * ry).abs() < 0.999) continue;
+        final perpA =
+            ((seg.startMm.dx - ref.startMm.dx) * (-ry) +
+                    (seg.startMm.dy - ref.startMm.dy) * rx)
+                .abs();
+        final perpB =
+            ((seg.endMm.dx - ref.startMm.dx) * (-ry) +
+                    (seg.endMm.dy - ref.startMm.dy) * rx)
+                .abs();
+        if (perpA <= _collinearPerpToleranceMm &&
+            perpB <= _collinearPerpToleranceMm) {
+          group.add(seg);
+          placed = true;
+          break;
+        }
       }
+      if (!placed) groups.add([seg]);
     }
-    final a = Offset(base.startMm.dx + ux * minT, base.startMm.dy + uy * minT);
-    final b = Offset(base.startMm.dx + ux * maxT, base.startMm.dy + uy * maxT);
-    return RoomJoinSegment(
-      startMm: a,
-      endMm: b,
-      thicknessMm: maxThickness,
-      inwardNormalMm: _inwardNormalFor(a, b, interior),
-    );
+
+    final mergedAll = <RoomJoinSegment>[];
+    for (final group in groups) {
+      if (group.length == 1) {
+        mergedAll.add(group.first);
+        continue;
+      }
+      final base = group.first;
+      final len = _segmentLength(base.startMm, base.endMm);
+      final ux = (base.endMm.dx - base.startMm.dx) / len;
+      final uy = (base.endMm.dy - base.startMm.dy) / len;
+      final intervals = <({double lo, double hi, double thickness})>[];
+      for (final s in group) {
+        final tA =
+            (s.startMm.dx - base.startMm.dx) * ux +
+            (s.startMm.dy - base.startMm.dy) * uy;
+        final tB =
+            (s.endMm.dx - base.startMm.dx) * ux +
+            (s.endMm.dy - base.startMm.dy) * uy;
+        intervals.add((
+          lo: math.min(tA, tB),
+          hi: math.max(tA, tB),
+          thickness: s.thicknessMm,
+        ));
+      }
+      intervals.sort((a, b) {
+        final c = a.lo.compareTo(b.lo);
+        return c != 0 ? c : a.hi.compareTo(b.hi);
+      });
+      var curLo = intervals.first.lo;
+      var curHi = intervals.first.hi;
+      var curThick = intervals.first.thickness;
+      for (final next in intervals.skip(1)) {
+        if (next.lo <= curHi + _collinearMergeGapToleranceMm) {
+          curHi = math.max(curHi, next.hi);
+          curThick = math.max(curThick, next.thickness);
+        } else {
+          final a = Offset(
+            base.startMm.dx + ux * curLo,
+            base.startMm.dy + uy * curLo,
+          );
+          final b = Offset(
+            base.startMm.dx + ux * curHi,
+            base.startMm.dy + uy * curHi,
+          );
+          mergedAll.add(
+            RoomJoinSegment(
+              startMm: a,
+              endMm: b,
+              thicknessMm: curThick,
+              inwardNormalMm: _inwardNormalFor(a, b, interior),
+            ),
+          );
+          curLo = next.lo;
+          curHi = next.hi;
+          curThick = next.thickness;
+        }
+      }
+      final a = Offset(
+        base.startMm.dx + ux * curLo,
+        base.startMm.dy + uy * curLo,
+      );
+      final b = Offset(
+        base.startMm.dx + ux * curHi,
+        base.startMm.dy + uy * curHi,
+      );
+      mergedAll.add(
+        RoomJoinSegment(
+          startMm: a,
+          endMm: b,
+          thicknessMm: curThick,
+          inwardNormalMm: _inwardNormalFor(a, b, interior),
+        ),
+      );
+    }
+    return List<RoomJoinSegment>.unmodifiable(mergedAll);
   }
 
   String get shortError {

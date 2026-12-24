@@ -332,6 +332,134 @@ void main() {
       },
     );
 
+    test('keeps disjoint shared-wall spans [0, 1000] and [2000, 3000] separate and merges only touching intervals', () {
+      final disjoint = RoomPreviewState.fromJson({
+        'valid': true,
+        'snappedTo': 'wall',
+        'resolvedPlacement': {
+          'mode': 'attachWall',
+          'fragmentWallIndex': 3,
+          'hostWallId': 'host-split',
+        },
+        'clearRingMm': [
+          [4200, 0],
+          [7200, 0],
+          [7200, 3000],
+          [4200, 3000],
+        ],
+        'report': {
+          'finalWalls': [
+            {
+              'id': 'host-part-1',
+              'originWallId': 'host-split',
+              'startMm': [4100, 0],
+              'endMm': [4100, 1000],
+              'thicknessMm': 200.0,
+              'isNew': false,
+            },
+            {
+              'id': 'host-part-2',
+              'originWallId': 'host-split',
+              'startMm': [4100, 2000],
+              'endMm': [4100, 3000],
+              'thicknessMm': 200.0,
+              'isNew': false,
+            },
+          ],
+          'reusedHostWallIds': ['host-split'],
+          'roomSeedMm': [5700, 1500],
+        },
+      }, roomName: 'SplitRoom');
+
+      final join = disjoint.resolveSnapJoinVisual();
+      expect(join, isNotNull);
+      expect(join!.kind, RoomFusionKind.sharedWall);
+      expect(join.sharedWallSegments, hasLength(2));
+      expect(join.sharedWallSegments[0].startMm, const Offset(4100, 0));
+      expect(join.sharedWallSegments[0].endMm, const Offset(4100, 1000));
+      expect(join.sharedWallSegments[1].startMm, const Offset(4100, 2000));
+      expect(join.sharedWallSegments[1].endMm, const Offset(4100, 3000));
+      expect(join.primarySegment.lengthMm, closeTo(1000, 1e-3));
+
+      // Touching intervals within the 2 mm tolerance merge into one span.
+      final touching = RoomPreviewState.fromJson({
+        'valid': true,
+        'snappedTo': 'wall',
+        'resolvedPlacement': {
+          'mode': 'attachWall',
+          'fragmentWallIndex': 3,
+          'hostWallId': 'host-touching',
+        },
+        'clearRingMm': [
+          [4200, 0],
+          [7200, 0],
+          [7200, 3000],
+          [4200, 3000],
+        ],
+        'report': {
+          'finalWalls': [
+            {
+              'id': 'touch-1',
+              'originWallId': 'host-touching',
+              'startMm': [4100, 0],
+              'endMm': [4100, 1000],
+              'thicknessMm': 200.0,
+              'isNew': false,
+            },
+            {
+              'id': 'touch-2',
+              'originWallId': 'host-touching',
+              'startMm': [4100, 1001.5],
+              'endMm': [4100, 2500],
+              'thicknessMm': 200.0,
+              'isNew': false,
+            },
+          ],
+          'reusedHostWallIds': ['host-touching'],
+          'roomSeedMm': [5700, 1500],
+        },
+      }, roomName: 'TouchingRoom');
+
+      final touchingJoin = touching.resolveSnapJoinVisual();
+      expect(touchingJoin, isNotNull);
+      expect(touchingJoin!.sharedWallSegments, hasLength(1));
+      expect(touchingJoin.primarySegment.startMm, const Offset(4100, 0));
+      expect(touchingJoin.primarySegment.endMm, const Offset(4100, 2500));
+
+      // When no reused host wall survives clipping, do not fabricate a
+      // full-edge exact attachment highlight.
+      final unclipped = RoomPreviewState.fromJson({
+        'valid': true,
+        'snappedTo': 'wall',
+        'resolvedPlacement': {
+          'mode': 'attachWall',
+          'fragmentWallIndex': 3,
+          'hostWallId': 'host-far',
+        },
+        'clearRingMm': [
+          [4200, 0],
+          [7200, 0],
+          [7200, 3000],
+          [4200, 3000],
+        ],
+        'report': {
+          'finalWalls': [
+            {
+              'id': 'far-wall',
+              'originWallId': 'host-far',
+              'startMm': [0, 0],
+              'endMm': [0, 3000],
+              'thicknessMm': 200.0,
+              'isNew': false,
+            },
+          ],
+          'reusedHostWallIds': ['host-far'],
+          'roomSeedMm': [5700, 1500],
+        },
+      }, roomName: 'UnclippedRoom');
+      expect(unclipped.resolveSnapJoinVisual(), isNull);
+    });
+
     test('classifies free placement, snapWarning badge formatting, and invalid states', () {
       final free = _freePreview();
       expect(free.isSnapped, isFalse);
@@ -397,6 +525,83 @@ void main() {
           ),
         );
         expect(_hasEmeraldPixel(wallBytes!), isTrue);
+
+        // Disjoint shared-wall spans [0, 1000] and [2000, 3000] must paint
+        // two separate attachment bars without bridging the [1000, 2000] gap.
+        final disjointPreview = RoomPreviewState.fromJson({
+          'valid': true,
+          'snappedTo': 'wall',
+          'resolvedPlacement': {
+            'mode': 'attachWall',
+            'fragmentWallIndex': 3,
+            'hostWallId': 'host-split',
+          },
+          'clearRingMm': [
+            [4200, 0],
+            [7200, 0],
+            [7200, 3000],
+            [4200, 3000],
+          ],
+          'report': {
+            'finalWalls': [
+              {
+                'id': 'host-part-1',
+                'originWallId': 'host-split',
+                'startMm': [4100, 0],
+                'endMm': [4100, 1000],
+                'thicknessMm': 200.0,
+                'isNew': false,
+              },
+              {
+                'id': 'host-part-2',
+                'originWallId': 'host-split',
+                'startMm': [4100, 2000],
+                'endMm': [4100, 3000],
+                'thicknessMm': 200.0,
+                'isNew': false,
+              },
+            ],
+            'reusedHostWallIds': ['host-split'],
+            'roomSeedMm': [5700, 1500],
+          },
+        }, roomName: 'SplitRoom');
+        final disjointView = PlanViewport(
+          zoom: 0.08,
+          origin: const Offset(20, 320),
+        );
+        final disjointPainter = PlanPainter(
+          const [],
+          Derived.empty,
+          null,
+          null,
+          view: disjointView,
+          showGrid: false,
+          roomPreview: disjointPreview,
+        );
+        final disjointBytes = await tester.runAsync(
+          () => _rasterize(disjointPainter, size: const Size(700, 400)),
+        );
+        bool emeraldAtMm(Offset mm) {
+          final pt = disjointPainter.toScreen(mm);
+          final px = pt.dx.round().clamp(0, 699);
+          final py = pt.dy.round().clamp(0, 399);
+          final off = (py * 700 + px) * 4;
+          final r = disjointBytes!.getUint8(off);
+          final g = disjointBytes.getUint8(off + 1);
+          final b = disjointBytes.getUint8(off + 2);
+          return g >= 110 && g - r >= 45 && g >= b;
+        }
+
+        // Sample slightly outside the room clear face (x=4050) so only the
+        // host-wall attachment bars (centered at x=4100) paint there.
+        expect(emeraldAtMm(const Offset(4050, 500)), isTrue);
+        expect(emeraldAtMm(const Offset(4050, 2500)), isTrue);
+        expect(
+          emeraldAtMm(const Offset(4050, 1500)),
+          isFalse,
+          reason:
+              'missing [1000, 2000] gap must not be bridged by attachment bar',
+        );
 
         final freeBytes = await tester.runAsync(
           () => _rasterize(

@@ -57,6 +57,28 @@ class HostedLiveSyncResumeOutcome {
   bool get revisionAdvanced => download != null;
 }
 
+/// Captured observer configuration returned by
+/// [HostedLiveSyncController.suspend] so a failed or cancelled transition
+/// (such as a failed plan switch or Save as online) can cleanly restore live
+/// observation of the original plan.
+class HostedLiveSyncSuspension {
+  const HostedLiveSyncSuspension._({
+    required this.client,
+    required this.session,
+    required this.plan,
+    required this.currentRevision,
+    required this.onRemoteRevision,
+    required this.onPollError,
+  });
+
+  final HostedPlanClient client;
+  final AccountSession session;
+  final HostedPlan plan;
+  final String currentRevision;
+  final Future<bool> Function(HostedLiveSyncUpdate update) onRemoteRevision;
+  final void Function(Object error)? onPollError;
+}
+
 /// Chooses the active floor after a live hot-reload of a hosted plan:
 /// 1. Exact matching [previousLevelId], if still present.
 /// 2. Matching [previousLevelName] (exact match first, then trimmed
@@ -428,6 +450,52 @@ class HostedLiveSyncController {
     }
   }
 
+  /// Suspends active observation (stopping polling and invalidating any
+  /// in-flight poll) and returns a snapshot that can be passed to [restore]
+  /// if the caller's transition fails or is cancelled.
+  ///
+  /// Returns `null` when the controller is not currently observing.
+  HostedLiveSyncSuspension? suspend() {
+    final client = _client;
+    final session = _session;
+    final plan = _plan;
+    final onRemoteRevision = _onRemoteRevision;
+    final onPollError = _onPollError;
+    final currentRevision = _currentRevision;
+    final wasObserving =
+        isObserving &&
+        client != null &&
+        session != null &&
+        plan != null &&
+        onRemoteRevision != null;
+    stop();
+    if (!wasObserving) return null;
+    return HostedLiveSyncSuspension._(
+      client: client,
+      session: session,
+      plan: plan,
+      currentRevision: currentRevision,
+      onRemoteRevision: onRemoteRevision,
+      onPollError: onPollError,
+    );
+  }
+
+  /// Restores a previously suspended observer session.
+  void restore(
+    HostedLiveSyncSuspension suspension, {
+    bool pollImmediately = false,
+  }) {
+    startObservingDetached(
+      client: suspension.client,
+      session: suspension.session,
+      plan: suspension.plan,
+      currentRevision: suspension.currentRevision,
+      onRemoteRevision: suspension.onRemoteRevision,
+      onPollError: suspension.onPollError,
+      pollImmediately: pollImmediately,
+    );
+  }
+
   /// Stops polling immediately and resets to [HostedLiveSyncPhase.idle].
   void stop() {
     _pollTimer?.cancel();
@@ -475,6 +543,7 @@ class HostedLiveSyncPill extends StatelessWidget {
     required this.onEnterLiveSync,
     required this.onResumeEditing,
     this.compact = false,
+    this.hasError = false,
   });
 
   final HostedLiveSyncPhase phase;
@@ -482,6 +551,10 @@ class HostedLiveSyncPill extends StatelessWidget {
   final VoidCallback? onEnterLiveSync;
   final VoidCallback? onResumeEditing;
   final bool compact;
+  final bool hasError;
+
+  /// Minimum interactive hit-target height for accessible tap controls.
+  static const double minHitTargetHeight = 40.0;
 
   @override
   Widget build(BuildContext context) {
@@ -494,45 +567,67 @@ class HostedLiveSyncPill extends StatelessWidget {
     final liveForeground = dark
         ? const Color(0xFFD1FAE5)
         : const Color(0xFF115E59);
+    final errorAccent = colors.error;
 
     switch (phase) {
       case HostedLiveSyncPhase.idle:
         return Tooltip(
           message: 'Release the editing lock and watch live edits from an external assistant',
           child: Material(
-            color: colors.surfaceContainerHighest.withValues(alpha: 0.65),
-            shape: StadiumBorder(
-              side: BorderSide(
-                color: colors.outlineVariant.withValues(alpha: 0.8),
-              ),
-            ),
-            clipBehavior: Clip.antiAlias,
+            color: Colors.transparent,
             child: InkWell(
               key: const ValueKey('ai-live-sync-toggle'),
               onTap: onEnterLiveSync,
-              child: Padding(
-                padding: EdgeInsets.symmetric(
-                  horizontal: compact ? 7 : 9,
-                  vertical: compact ? 2.5 : 3.5,
+              customBorder: const StadiumBorder(),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(
+                  minWidth: 44,
+                  minHeight: minHitTargetHeight,
                 ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(
-                      Icons.sync_rounded,
-                      size: compact ? 12.5 : 13.5,
-                      color: colors.primary,
-                    ),
-                    const SizedBox(width: 4),
-                    Text(
-                      compact ? 'AI sync' : 'AI live sync',
-                      style: TextStyle(
-                        fontSize: compact ? 10.5 : 11,
-                        fontWeight: FontWeight.w600,
-                        color: colors.onSurface,
+                child: Center(
+                  widthFactor: 1,
+                  child: DecoratedBox(
+                    decoration: ShapeDecoration(
+                      color: colors.surfaceContainerHighest.withValues(
+                        alpha: 0.65,
+                      ),
+                      shape: StadiumBorder(
+                        side: BorderSide(
+                          color: colors.outlineVariant.withValues(alpha: 0.8),
+                        ),
                       ),
                     ),
-                  ],
+                    child: Padding(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: compact ? 8 : 10,
+                        vertical: compact ? 4 : 5,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.sync_rounded,
+                            size: compact ? 13 : 14,
+                            color: colors.primary,
+                          ),
+                          const SizedBox(width: 4),
+                          Flexible(
+                            child: Text(
+                              compact ? 'AI sync' : 'AI live sync',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              softWrap: false,
+                              style: TextStyle(
+                                fontSize: compact ? 10.5 : 11,
+                                fontWeight: FontWeight.w600,
+                                color: colors.onSurface,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
                 ),
               ),
             ),
@@ -547,8 +642,8 @@ class HostedLiveSyncPill extends StatelessWidget {
         return Container(
           key: const ValueKey('ai-live-sync-busy-pill'),
           padding: EdgeInsets.symmetric(
-            horizontal: compact ? 7 : 9,
-            vertical: compact ? 2.5 : 3.5,
+            horizontal: compact ? 8 : 10,
+            vertical: compact ? 4 : 5,
           ),
           decoration: BoxDecoration(
             color: liveBackground,
@@ -567,16 +662,21 @@ class HostedLiveSyncPill extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 6),
-              Text(
-                compact
-                    ? (phase == HostedLiveSyncPhase.entering
-                          ? 'Syncing…'
-                          : 'Resuming…')
-                    : label,
-                style: TextStyle(
-                  fontSize: compact ? 10.5 : 11,
-                  fontWeight: FontWeight.w600,
-                  color: liveForeground,
+              Flexible(
+                child: Text(
+                  compact
+                      ? (phase == HostedLiveSyncPhase.entering
+                            ? 'Syncing…'
+                            : 'Resuming…')
+                      : label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  softWrap: false,
+                  style: TextStyle(
+                    fontSize: compact ? 10.5 : 11,
+                    fontWeight: FontWeight.w600,
+                    color: liveForeground,
+                  ),
                 ),
               ),
             ],
@@ -590,81 +690,119 @@ class HostedLiveSyncPill extends StatelessWidget {
         final label = compact
             ? 'Live$compactRevSuffix'
             : 'AI live sync$revSuffix';
+        final dotAccent = hasError ? errorAccent : liveAccent;
         return Container(
           key: const ValueKey('ai-live-sync-active-pill'),
-          padding: EdgeInsets.fromLTRB(
-            compact ? 6 : 7,
-            compact ? 1.5 : 2,
-            compact ? 2 : 2.5,
-            compact ? 1.5 : 2,
-          ),
-          decoration: BoxDecoration(
-            color: liveBackground,
-            borderRadius: BorderRadius.circular(999),
-            border: Border.all(color: liveAccent.withValues(alpha: 0.45)),
-          ),
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Tooltip(
-                message: phase == HostedLiveSyncPhase.syncing
-                    ? 'Applying live assistant update…'
-                    : 'Observing live assistant edits without holding the writer lock',
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Container(
-                      key: const ValueKey('ai-live-sync-indicator'),
-                      width: 10,
-                      height: 10,
-                      decoration: BoxDecoration(
-                        color: liveAccent.withValues(alpha: 0.25),
-                        shape: BoxShape.circle,
-                      ),
-                      alignment: Alignment.center,
-                      child: Container(
-                        width: 5.5,
-                        height: 5.5,
-                        decoration: BoxDecoration(
-                          color: liveAccent,
-                          shape: BoxShape.circle,
-                        ),
+              Flexible(
+                child: Tooltip(
+                  message: hasError
+                      ? 'AI live sync could not reach the server; retrying…'
+                      : phase == HostedLiveSyncPhase.syncing
+                      ? 'Applying live assistant update…'
+                      : 'Observing live assistant edits without holding the writer lock',
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: hasError
+                          ? colors.errorContainer.withValues(alpha: 0.85)
+                          : liveBackground,
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(
+                        color: dotAccent.withValues(alpha: 0.45),
                       ),
                     ),
-                    const SizedBox(width: 5),
-                    Text(
-                      label,
-                      key: const ValueKey('ai-live-sync-label'),
-                      style: TextStyle(
-                        fontSize: compact ? 10.5 : 11,
-                        fontWeight: FontWeight.w600,
-                        color: liveForeground,
+                    child: Padding(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: compact ? 7 : 8,
+                        vertical: compact ? 4 : 5,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            key: const ValueKey('ai-live-sync-indicator'),
+                            width: 10,
+                            height: 10,
+                            decoration: BoxDecoration(
+                              color: dotAccent.withValues(alpha: 0.25),
+                              shape: BoxShape.circle,
+                            ),
+                            alignment: Alignment.center,
+                            child: Container(
+                              width: 5.5,
+                              height: 5.5,
+                              decoration: BoxDecoration(
+                                color: dotAccent,
+                                shape: BoxShape.circle,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 5),
+                          Flexible(
+                            child: Text(
+                              label,
+                              key: const ValueKey('ai-live-sync-label'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              softWrap: false,
+                              style: TextStyle(
+                                fontSize: compact ? 10.5 : 11,
+                                fontWeight: FontWeight.w600,
+                                color: hasError
+                                    ? colors.onErrorContainer
+                                    : liveForeground,
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                     ),
-                  ],
+                  ),
                 ),
               ),
-              SizedBox(width: compact ? 5 : 7),
+              SizedBox(width: compact ? 4 : 6),
               Tooltip(
                 message: 'Re-acquire the editing lock and resume editing',
                 child: Material(
-                  color: liveAccent,
-                  shape: const StadiumBorder(),
-                  clipBehavior: Clip.antiAlias,
+                  color: Colors.transparent,
                   child: InkWell(
                     key: const ValueKey('ai-live-sync-resume'),
                     onTap: onResumeEditing,
-                    child: Padding(
-                      padding: EdgeInsets.symmetric(
-                        horizontal: compact ? 6 : 8,
-                        vertical: compact ? 2 : 2.5,
+                    customBorder: const StadiumBorder(),
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(
+                        minWidth: 44,
+                        minHeight: minHitTargetHeight,
                       ),
-                      child: Text(
-                        compact ? 'Resume' : 'Resume editing',
-                        style: TextStyle(
-                          fontSize: compact ? 10 : 10.5,
-                          fontWeight: FontWeight.w600,
-                          color: dark ? const Color(0xFF042F2E) : Colors.white,
+                      child: Center(
+                        widthFactor: 1,
+                        child: DecoratedBox(
+                          decoration: ShapeDecoration(
+                            color: onResumeEditing == null
+                                ? liveAccent.withValues(alpha: 0.45)
+                                : liveAccent,
+                            shape: const StadiumBorder(),
+                          ),
+                          child: Padding(
+                            padding: EdgeInsets.symmetric(
+                              horizontal: compact ? 8 : 10,
+                              vertical: compact ? 4.5 : 5.5,
+                            ),
+                            child: Text(
+                              compact ? 'Resume' : 'Resume editing',
+                              maxLines: 1,
+                              softWrap: false,
+                              style: TextStyle(
+                                fontSize: compact ? 10.5 : 11,
+                                fontWeight: FontWeight.w600,
+                                color: dark
+                                    ? const Color(0xFF042F2E)
+                                    : Colors.white,
+                              ),
+                            ),
+                          ),
                         ),
                       ),
                     ),

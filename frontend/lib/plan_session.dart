@@ -102,6 +102,36 @@ class PlanSession {
   int _generation = 0;
   int get handle => _handle;
 
+  /// Monotonic session-handle generation incremented on each document replacement.
+  int get generation => _generation;
+
+  /// Current core document revision state, or null when no document is open or
+  /// the state cannot be read.
+  ({int documentRevision, int assetRevision, bool dirty})? readDocumentState() {
+    _checkLive();
+    if (_handle == 0) return null;
+    final reply = core.state(_handle);
+    if (!reply.succeeded || reply.text == null) return null;
+    try {
+      final state = jsonDecode(reply.text!) as Map<String, Object?>;
+      return (
+        documentRevision: (state['document_revision'] as num).toInt(),
+        assetRevision: (state['asset_revision'] as num?)?.toInt() ?? 0,
+        dirty: state['dirty'] != false,
+      );
+    } on Object {
+      return null;
+    }
+  }
+
+  /// Whether [snapshot] was captured from the exact document handle and
+  /// generation currently open in this session.
+  bool isSameDocument(PlanSessionSnapshot snapshot) =>
+      !_disposed &&
+      _handle != 0 &&
+      _handle == snapshot._handle &&
+      _generation == snapshot._generation;
+
   /// Rust's current saved-state decision. Fail closed when the state cannot
   /// be read so callers never mistake an unreadable document for a clean one.
   bool get isDirty {

@@ -618,6 +618,117 @@ void main() {
         expect(controller.currentRevision, '2');
       },
     );
+
+    test('resume does not hang when download fails and releaseLease cleanup stalls', () async {
+      final stalledRelease = Completer<void>();
+      final client = _FakeHostedClient()
+        ..acquireResult = const HostedPlanLease(
+          leaseId: 'lease-stalled',
+          revision: '5',
+          expiresInSeconds: 90,
+        );
+      client.onDownload = () => Future.error(
+        const AccountException('download failed', code: 'network-error'),
+      );
+      client.onRelease = () => stalledRelease.future;
+      final controller = HostedLiveSyncController(
+        pollInterval: const Duration(days: 1),
+      );
+      addTearDown(controller.dispose);
+
+      await controller.enter(
+        client: client,
+        session: _session,
+        plan: _plan(revision: '2'),
+        readCurrentRevision: () => '2',
+        isDirty: false,
+        saveBeforeObserve: () async => true,
+        releaseLease: () async => true,
+        onRemoteRevision: (_) async => true,
+      );
+
+      await expectLater(
+        controller
+            .resume(
+              createWorkflow: (c, s) => HostedWorkflowCoordinator(
+                client: c,
+                session: s,
+                requestTimeout: const Duration(milliseconds: 40),
+                saveTimeout: const Duration(milliseconds: 80),
+                releaseTimeout: const Duration(milliseconds: 40),
+                renewalInterval: const Duration(days: 1),
+              ),
+              applyLatestRevision: (_) async => true,
+            )
+            .timeout(const Duration(seconds: 2)),
+        throwsA(
+          isA<AccountException>().having(
+            (e) => e.code,
+            'code',
+            'network-error',
+          ),
+        ),
+      );
+      expect(controller.phase, HostedLiveSyncPhase.observing);
+      expect(controller.currentRevision, '2');
+    });
+
+    test('suspend cancels in-flight polls and restore resumes observation with callbacks intact', () async {
+      final client = _FakeHostedClient();
+      final controller = HostedLiveSyncController(
+        pollInterval: const Duration(days: 1),
+      );
+      addTearDown(controller.dispose);
+
+      final updates = <HostedLiveSyncUpdate>[];
+      final errors = <Object>[];
+      await controller.enter(
+        client: client,
+        session: _session,
+        plan: _plan(revision: '1'),
+        readCurrentRevision: () => '1',
+        isDirty: false,
+        saveBeforeObserve: () async => true,
+        releaseLease: () async => true,
+        onRemoteRevision: (u) async {
+          updates.add(u);
+          return true;
+        },
+        onPollError: errors.add,
+      );
+
+      final pendingGet = Completer<HostedPlan>();
+      client.onGetPlan = () => pendingGet.future;
+      final inFlight = controller.pollOnce();
+
+      final suspension = controller.suspend();
+      expect(suspension, isNotNull);
+      expect(controller.phase, HostedLiveSyncPhase.idle);
+
+      // Late poll completion must be ignored while suspended.
+      pendingGet.complete(_plan(revision: '2'));
+      expect(await inFlight, isFalse);
+      expect(updates, isEmpty);
+
+      // Restore observation and verify both error callback and updates work.
+      controller.restore(suspension!);
+      expect(controller.phase, HostedLiveSyncPhase.observing);
+      expect(controller.currentRevision, '1');
+
+      client.onGetPlan = () => Future.error(const AccountException('offline'));
+      expect(await controller.pollOnce(), isFalse);
+      expect(errors, hasLength(1));
+
+      client.onGetPlan = null;
+      client.remotePlan = _plan(revision: '2');
+      client.downloadResult = HostedPlanDownload(
+        bytes: _bytes([7, 8]),
+        revision: '2',
+      );
+      expect(await controller.pollOnce(), isTrue);
+      expect(updates, hasLength(1));
+      expect(updates.single.revision, '2');
+    });
   });
 
   group('HostedLiveSyncPill widget', () {
@@ -640,6 +751,12 @@ void main() {
       );
       expect(find.byKey(const ValueKey('ai-live-sync-toggle')), findsOneWidget);
       expect(find.text('AI live sync'), findsOneWidget);
+      expect(
+        tester
+            .getSize(find.byKey(const ValueKey('ai-live-sync-toggle')))
+            .height,
+        greaterThanOrEqualTo(HostedLiveSyncPill.minHitTargetHeight),
+      );
       await tester.tap(find.byKey(const ValueKey('ai-live-sync-toggle')));
       expect(entered, 1);
 
@@ -665,8 +782,52 @@ void main() {
       );
       expect(find.text('AI live sync · rev 5'), findsOneWidget);
       expect(find.text('Resume editing'), findsOneWidget);
+      expect(
+        tester
+            .getSize(find.byKey(const ValueKey('ai-live-sync-resume')))
+            .height,
+        greaterThanOrEqualTo(HostedLiveSyncPill.minHitTargetHeight),
+      );
       await tester.tap(find.byKey(const ValueKey('ai-live-sync-resume')));
       expect(resumed, 1);
     });
+
+    testWidgets(
+      'preserves >= 40px Resume hit target and truncates long revision cleanly at 200% text scale',
+      (tester) async {
+        var resumed = 0;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: MediaQuery(
+              data: const MediaQueryData(textScaler: TextScaler.linear(2.0)),
+              child: Scaffold(
+                body: Center(
+                  child: SizedBox(
+                    width: 260,
+                    child: HostedLiveSyncPill(
+                      phase: HostedLiveSyncPhase.observing,
+                      revision: '2026-12-24-very-long-revision-identifier-9999',
+                      compact: true,
+                      hasError: true,
+                      onEnterLiveSync: () {},
+                      onResumeEditing: () => resumed++,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        final resumeSize = tester.getSize(
+          find.byKey(const ValueKey('ai-live-sync-resume')),
+        );
+        expect(resumeSize.height, greaterThanOrEqualTo(40.0));
+        expect(resumeSize.width, greaterThanOrEqualTo(44.0));
+        await tester.tap(find.byKey(const ValueKey('ai-live-sync-resume')));
+        expect(resumed, 1);
+      },
+    );
   });
 }

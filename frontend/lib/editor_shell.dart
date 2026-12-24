@@ -449,12 +449,14 @@ class EditorShell extends StatelessWidget {
   ) {
     final colors = Theme.of(context).colorScheme;
     final hasLiveSync = liveSyncControl != null;
+    final highTextScale = MediaQuery.textScalerOf(context).scale(14) > 18;
+    final inlineLiveSync = hasLiveSync && (!highTextScale || maxWidth >= 1260);
     final showTopCenter =
-        topCenter != null && maxWidth >= (hasLiveSync ? 1380 : 1220);
+        topCenter != null && maxWidth >= (inlineLiveSync ? 1380 : 1220);
     final tight = maxWidth < 1080;
     final veryTight = maxWidth < 980;
     final gap = tight ? 4.0 : 6.0;
-    return Padding(
+    final topRow = Padding(
       key: const ValueKey('header-top-row'),
       padding: EdgeInsets.symmetric(horizontal: tight ? 10 : 14, vertical: 7),
       child: Row(
@@ -494,21 +496,20 @@ class EditorShell extends StatelessWidget {
                 else
                   _PlanStorageBadge(
                     isOnline: isOnline,
-                    compact: tight || hasLiveSync,
+                    compact: tight || inlineLiveSync,
                   ),
-                if (liveSyncControl != null) ...[
+                if (inlineLiveSync) ...[
                   const SizedBox(width: 5),
-                  ConstrainedBox(
-                    constraints: BoxConstraints(
-                      maxWidth: veryTight
-                          ? 175
-                          : tight
-                          ? 205
-                          : 260,
-                    ),
-                    child: FittedBox(
-                      fit: BoxFit.scaleDown,
-                      alignment: Alignment.centerLeft,
+                  Flexible(
+                    flex: 2,
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxWidth: veryTight
+                            ? 220
+                            : tight
+                            ? 260
+                            : 320,
+                      ),
                       child: liveSyncControl!,
                     ),
                   ),
@@ -548,7 +549,7 @@ class EditorShell extends StatelessWidget {
                 maxWidth: math.max(
                   300.0,
                   maxWidth *
-                      (hasLiveSync
+                      (inlineLiveSync
                           ? (veryTight ? 0.46 : 0.48)
                           : (veryTight ? 0.68 : 0.66)),
                 ),
@@ -621,12 +622,28 @@ class EditorShell extends StatelessWidget {
         ],
       ),
     );
+    if (!hasLiveSync || inlineLiveSync) return topRow;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        topRow,
+        Padding(
+          padding: EdgeInsets.fromLTRB(tight ? 10 : 14, 0, tight ? 10 : 14, 6),
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: liveSyncControl!,
+          ),
+        ),
+      ],
+    );
   }
 
   Widget _buildMobileStudioTopRow(BuildContext context, double maxWidth) {
     final colors = Theme.of(context).colorScheme;
     final showStoragePill = maxWidth >= 540;
-    final inlineLiveSync = liveSyncControl != null && maxWidth >= 660;
+    final highTextScale = MediaQuery.textScalerOf(context).scale(14) > 18;
+    final inlineLiveSync =
+        liveSyncControl != null && maxWidth >= 660 && !highTextScale;
     final iconOnlySave = maxWidth < 460;
     final tight = maxWidth < 420;
     return Column(
@@ -675,11 +692,10 @@ class EditorShell extends StatelessWidget {
                       ),
                     if (inlineLiveSync) ...[
                       const SizedBox(width: 4),
-                      ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 200),
-                        child: FittedBox(
-                          fit: BoxFit.scaleDown,
-                          alignment: Alignment.centerLeft,
+                      Flexible(
+                        flex: 2,
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 260),
                           child: liveSyncControl!,
                         ),
                       ),
@@ -756,11 +772,7 @@ class EditorShell extends StatelessWidget {
             padding: EdgeInsets.fromLTRB(tight ? 8 : 10, 0, tight ? 8 : 10, 6),
             child: Align(
               alignment: Alignment.centerLeft,
-              child: FittedBox(
-                fit: BoxFit.scaleDown,
-                alignment: Alignment.centerLeft,
-                child: liveSyncControl!,
-              ),
+              child: liveSyncControl!,
             ),
           ),
       ],

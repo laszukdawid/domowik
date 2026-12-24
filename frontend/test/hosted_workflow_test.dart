@@ -704,4 +704,88 @@ void main() {
     expect(client.unloadLeases, isEmpty);
     expect(client.calls, ['acquire:false', 'download']);
   });
+
+  test('releaseWithOutcome distinguishes confirmed, detachedLocally, and failedLeasePreserved', () async {
+    // 1. Confirmed release on success.
+    final client = _Client();
+    final confirmed = _coordinator(client);
+    await confirmed.checkout(_plan);
+    expect(
+      await confirmed.releaseWithOutcome(bestEffort: false),
+      HostedLeaseReleaseOutcome.confirmed,
+    );
+    expect(confirmed.lease, isNull);
+    await confirmed.dispose();
+
+    // 2. Transient failure with bestEffort: false preserves lease & saveability.
+    final preservedClient = _Client()
+      ..release = () => Future.error(const AccountException('offline'));
+    final preserved = _coordinator(preservedClient);
+    await preserved.checkout(_plan);
+    expect(
+      await preserved.releaseWithOutcome(bestEffort: false),
+      HostedLeaseReleaseOutcome.failedLeasePreserved,
+    );
+    expect(preserved.lease?.leaseId, 'lease-1');
+    expect(preserved.expectedRevision, '1');
+    expect(preserved.state, HostedWorkflowState.ready);
+    final saved = await preserved.save(_Document());
+    expect(saved.revision, '2');
+    await preserved.dispose(releaseRemote: false);
+
+    // 3. Transient failure with bestEffort: true returns detachedLocally and
+    // clears local lease state so callers know to dispose/clear the workflow.
+    final detachedClient = _Client()
+      ..release = () => Future.error(const AccountException('offline'));
+    final detached = _coordinator(detachedClient);
+    await detached.checkout(_plan);
+    expect(
+      await detached.releaseWithOutcome(bestEffort: true),
+      HostedLeaseReleaseOutcome.detachedLocally,
+    );
+    expect(detached.lease, isNull);
+    expect(detached.expectedRevision, isNull);
+    expect(detached.state, HostedWorkflowState.idle);
+    await detached.dispose(releaseRemote: false);
+  });
+
+  test(
+    'checkout bounds acquire, download, and cleanup release timeouts',
+    () async {
+      // Stalled acquireLease times out and releases a late-arriving lease.
+      final lateAcquire = Completer<HostedPlanLease>();
+      final client1 = _Client()..acquire = () => lateAcquire.future;
+      final wf1 = HostedWorkflowCoordinator(
+        client: client1,
+        session: _session,
+        requestTimeout: const Duration(milliseconds: 30),
+        saveTimeout: const Duration(milliseconds: 50),
+        renewalInterval: const Duration(days: 1),
+      );
+      await expectLater(wf1.checkout(_plan), throwsA(isA<TimeoutException>()));
+      lateAcquire.complete(_lease);
+      await Future<void>.delayed(Duration.zero);
+      expect(client1.calls, ['acquire:false', 'release']);
+      await wf1.dispose();
+
+      // Stalled downloadPlan + stalled cleanup releaseLease both time out cleanly.
+      final stalledDownload = Completer<HostedPlanDownload>();
+      final stalledRelease = Completer<void>();
+      final client2 = _Client();
+      client2.download = () => stalledDownload.future;
+      client2.release = () => stalledRelease.future;
+      final wf2 = HostedWorkflowCoordinator(
+        client: client2,
+        session: _session,
+        requestTimeout: const Duration(milliseconds: 30),
+        saveTimeout: const Duration(milliseconds: 40),
+        releaseTimeout: const Duration(milliseconds: 30),
+        renewalInterval: const Duration(days: 1),
+      );
+      await expectLater(wf2.checkout(_plan), throwsA(isA<TimeoutException>()));
+      expect(wf2.lease, isNull);
+      expect(wf2.state, HostedWorkflowState.recoveryRequired);
+      await wf2.dispose(releaseRemote: false);
+    },
+  );
 }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi' hide Size;
 import 'dart:io';
@@ -31,6 +32,12 @@ class _LiveSyncHostedClient implements AccountClient, HostedPlanClient {
   String? failSaveCode;
   String? failAcquireCode;
   String? failRenewCode;
+  String? failReleaseCode;
+  String? failGetCode;
+  Future<HostedPlan> Function(String planId)? onGetPlan;
+  Future<HostedPlanDownload> Function(String planId)? onDownload;
+  Future<HostedPlanLease> Function(String planId)? onAcquire;
+  Future<HostedPlan> Function(String title, Uint8List bytes)? onImport;
   int _nextId = 1;
 
   @override
@@ -93,6 +100,12 @@ class _LiveSyncHostedClient implements AccountClient, HostedPlanClient {
   @override
   Future<HostedPlan> getPlan(AccountSession session, String planId) async {
     calls.add('get:$planId');
+    final hook = onGetPlan;
+    if (hook != null) return hook(planId);
+    final code = failGetCode;
+    if (code != null) {
+      throw AccountException('offline', code: code);
+    }
     return plans[planId]!;
   }
 
@@ -134,6 +147,8 @@ class _LiveSyncHostedClient implements AccountClient, HostedPlanClient {
     Uint8List bytes,
   ) async {
     calls.add('import:$title');
+    final hook = onImport;
+    if (hook != null) return hook(title, bytes);
     return addPlan(title, bytes);
   }
 
@@ -144,6 +159,8 @@ class _LiveSyncHostedClient implements AccountClient, HostedPlanClient {
     bool force = false,
   }) async {
     calls.add('acquire:$planId:$force');
+    final hook = onAcquire;
+    if (hook != null) return hook(planId);
     final code = failAcquireCode;
     failAcquireCode = null;
     if (code != null) {
@@ -179,6 +196,11 @@ class _LiveSyncHostedClient implements AccountClient, HostedPlanClient {
     String leaseId,
   ) async {
     calls.add('release:$planId');
+    final code = failReleaseCode;
+    failReleaseCode = null;
+    if (code != null) {
+      throw AccountException('release failed', code: code);
+    }
   }
 
   @override
@@ -187,6 +209,8 @@ class _LiveSyncHostedClient implements AccountClient, HostedPlanClient {
     String planId,
   ) async {
     calls.add('download:$planId');
+    final hook = onDownload;
+    if (hook != null) return hook(planId);
     final plan = plans[planId]!;
     return HostedPlanDownload(
       bytes: Uint8List.fromList(packages[planId]!),
@@ -221,12 +245,18 @@ class _LiveSyncHostedClient implements AccountClient, HostedPlanClient {
   }
 }
 
-class _NoopDialogs implements FileDialogs {
+class _TestDialogs implements FileDialogs {
+  PlanTarget? nextSave;
+  int saveCalls = 0;
+
   @override
   Future<PlanSource?> openPlan() async => null;
 
   @override
-  Future<PlanTarget?> savePlan(String suggestedName) async => null;
+  Future<PlanTarget?> savePlan(String suggestedName) async {
+    saveCalls++;
+    return nextSave;
+  }
 
   @override
   void setCloseHandler(Future<bool> Function()? handler) {}
@@ -306,6 +336,7 @@ void main() {
   late Bridge bridge;
   late FfiCore core;
   late _LiveSyncHostedClient client;
+  late _TestDialogs dialogs;
   late Uint8List seedBytes;
 
   setUp(() {
@@ -320,6 +351,7 @@ void main() {
     seedBytes = core.encode(opened.handle).bytes!;
     core.close(opened.handle);
     client = _LiveSyncHostedClient(seedBytes);
+    dialogs = _TestDialogs();
   });
 
   Future<void> start(
@@ -334,7 +366,7 @@ void main() {
         home: PlanPage(
           bridgeLoader: () => FfiCore(bridge),
           accountClient: client,
-          fileDialogs: _NoopDialogs(),
+          fileDialogs: dialogs,
           liveSyncPollInterval: pollInterval,
         ),
       ),
@@ -769,10 +801,419 @@ void main() {
       expect(reloadButton, findsOneWidget);
       client.failAcquireCode = 'lease-held';
       await tap(tester, reloadButton);
+      // Dirty document must confirm before discarding local edits.
+      expect(find.text('Reload latest online plan?'), findsOneWidget);
+      await tap(tester, find.byKey(const ValueKey('reload-dirty-discard')));
 
       expect(readPainter(tester).walls, hasLength(2));
       expect(readPainter(tester).view, savedView);
       expect(find.text('AI live sync · rev 3'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'dirty conflict recovery prompts with Cancel, Save as, and Discard without silently losing edits',
+    (tester) async {
+      const wallRemote2 = '01950000-0000-7000-8000-000000000401';
+      const wallRemote3 = '01950000-0000-7000-8000-000000000402';
+      final remoteRev2 = _buildPackage(
+        core,
+        extraLevels: const [],
+        walls: const [
+          (
+            id: wallRemote2,
+            levelId: 'GROUND',
+            startMm: Offset(0, 0),
+            endMm: Offset(3200, 0),
+          ),
+        ],
+      );
+      final remoteRev3 = _buildPackage(
+        core,
+        extraLevels: const [],
+        walls: const [
+          (
+            id: wallRemote2,
+            levelId: 'GROUND',
+            startMm: Offset(0, 0),
+            endMm: Offset(3200, 0),
+          ),
+          (
+            id: wallRemote3,
+            levelId: 'GROUND',
+            startMm: Offset(3200, 0),
+            endMm: Offset(3200, 2600),
+          ),
+        ],
+      );
+
+      await start(tester);
+      final plan = client.addPlan('Conflict Guard', seedBytes);
+      await openHosted(tester, plan);
+      await drawWall(tester);
+      expect(readPainter(tester).walls, hasLength(1));
+      final localWallId = readPainter(tester).walls.single.id;
+
+      client.pushRemoteRevision(plan.id, remoteRev2, revision: '2');
+      client.failSaveCode = 'revision-conflict';
+      await tap(tester, find.byKey(const ValueKey('save-action')));
+
+      final reloadButton = find.byKey(
+        const ValueKey('reload-latest-online-plan'),
+      );
+      expect(reloadButton, findsOneWidget);
+
+      // 1. Cancel keeps local unsaved wall intact and does not reload.
+      await tap(tester, reloadButton);
+      expect(find.text('Reload latest online plan?'), findsOneWidget);
+      await tap(tester, find.byKey(const ValueKey('reload-dirty-cancel')));
+      expect(readPainter(tester).walls.single.id, localWallId);
+      expect(reloadButton, findsOneWidget);
+
+      // 2. Save as with unconfirmed download aborts reload and keeps local edits.
+      dialogs.nextSave = PlanByteTarget('recovery.domo', (_) async => false);
+      await tap(tester, reloadButton);
+      await tap(tester, find.byKey(const ValueKey('reload-dirty-save-as')));
+      expect(readPainter(tester).walls.single.id, localWallId);
+      expect(reloadButton, findsOneWidget);
+
+      // 3. Save as with confirmed copy writes local bytes then reloads rev 2.
+      Uint8List? savedCopyBytes;
+      dialogs.nextSave = PlanByteTarget('recovery.domo', (bytes) async {
+        savedCopyBytes = Uint8List.fromList(bytes);
+        return true;
+      });
+      await tap(tester, reloadButton);
+      await tap(tester, find.byKey(const ValueKey('reload-dirty-save-as')));
+      expect(savedCopyBytes, isNotNull);
+      expect(readPainter(tester).walls.single.id, wallRemote2);
+      expect(reloadButton, findsNothing);
+
+      // 4. Discard on dirty conflict replaces local edits with remote rev 3.
+      await drawWall(tester, y: 260);
+      expect(readPainter(tester).walls, hasLength(2));
+      client.pushRemoteRevision(plan.id, remoteRev3, revision: '3');
+      client.failSaveCode = 'revision-conflict';
+      await tap(tester, find.byKey(const ValueKey('save-action')));
+      expect(reloadButton, findsOneWidget);
+
+      await tap(tester, reloadButton);
+      await tap(tester, find.byKey(const ValueKey('reload-dirty-discard')));
+      expect(readPainter(tester).walls.map((w) => w.id).toSet(), {
+        wallRemote2,
+        wallRemote3,
+      });
+    },
+  );
+
+  testWidgets(
+    'edits attempted during delayed recovery download are blocked and cannot be lost',
+    (tester) async {
+      const wallRemote = '01950000-0000-7000-8000-000000000501';
+      final remoteRev2 = _buildPackage(
+        core,
+        extraLevels: const [],
+        walls: const [
+          (
+            id: wallRemote,
+            levelId: 'GROUND',
+            startMm: Offset(0, 0),
+            endMm: Offset(4000, 0),
+          ),
+        ],
+      );
+
+      await start(tester);
+      final plan = client.addPlan('Exclusive Reload', seedBytes);
+      await openHosted(tester, plan);
+
+      // Trigger clean lease-loss so 1-click reload starts immediately.
+      client.pushRemoteRevision(plan.id, remoteRev2, revision: '2');
+      client.failRenewCode = 'lease-not-held';
+      await tester.pump(const Duration(seconds: 50));
+      await tester.pumpAndSettle();
+      client.failRenewCode = null;
+
+      final pendingDownload = Completer<HostedPlanDownload>();
+      client.onDownload = (_) => pendingDownload.future;
+
+      await tester.tap(find.byKey(const ValueKey('reload-latest-online-plan')));
+      await tester.pump();
+      await tester.pump();
+
+      // While checkout download is in flight, attempting to draw a wall must be
+      // blocked (warnIfMissed: false because AbsorbPointer blocks hits).
+      await tester.tap(
+        find.byKey(const ValueKey('wall-chain-tool')),
+        warnIfMissed: false,
+      );
+      await tester.pump();
+      final canvas = find.byWidgetPredicate(
+        (w) => w is CustomPaint && w.painter is PlanPainter,
+      );
+      await tester.dragFrom(
+        tester.getTopLeft(canvas) + const Offset(120, 180),
+        const Offset(220, 0),
+      );
+      await tester.pump();
+      expect(
+        readPainter(tester).walls,
+        isEmpty,
+        reason:
+            'document mutations must be blocked while recovery is in flight',
+      );
+
+      // Finish the delayed download -> rev 2 loads cleanly.
+      client.onDownload = null;
+      pendingDownload.complete(
+        HostedPlanDownload(bytes: remoteRev2, revision: '2'),
+      );
+      await tester.pumpAndSettle();
+      expect(readPainter(tester).walls, hasLength(1));
+      expect(readPainter(tester).walls.single.id, wallRemote);
+    },
+  );
+
+  testWidgets(
+    'Save as online suspends observer polls during upload and restores observation on failure',
+    (tester) async {
+      const wallA1 = '01950000-0000-7000-8000-000000000601';
+      const wallA2 = '01950000-0000-7000-8000-000000000602';
+      final rev1Bytes = _buildPackage(
+        core,
+        extraLevels: const [],
+        walls: const [
+          (
+            id: wallA1,
+            levelId: 'GROUND',
+            startMm: Offset(0, 0),
+            endMm: Offset(3000, 0),
+          ),
+        ],
+      );
+      final rev2Bytes = _buildPackage(
+        core,
+        extraLevels: const [],
+        walls: const [
+          (
+            id: wallA1,
+            levelId: 'GROUND',
+            startMm: Offset(0, 0),
+            endMm: Offset(3000, 0),
+          ),
+          (
+            id: wallA2,
+            levelId: 'GROUND',
+            startMm: Offset(3000, 0),
+            endMm: Offset(3000, 3000),
+          ),
+        ],
+      );
+
+      await start(tester, pollInterval: const Duration(milliseconds: 200));
+      final planA = client.addPlan('Plan A', rev1Bytes);
+      await openHosted(tester, planA);
+      await tap(tester, find.byKey(const ValueKey('ai-live-sync-toggle')));
+      expect(find.text('AI live sync · rev 1'), findsOneWidget);
+
+      // 1. Failure path: importPlan throws -> observation of Plan A is restored.
+      client.onImport = (_, _) => Future.error(
+        const AccountException('import unavailable', code: 'service-busy'),
+      );
+      await tap(tester, find.byKey(const ValueKey('save-menu')));
+      await tap(tester, find.byKey(const ValueKey('save-as-online')));
+      await tester.enterText(find.byType(TextField).last, 'Failed Copy');
+      await tap(tester, find.widgetWithText(FilledButton, 'Save').last);
+      expect(find.text('AI live sync · rev 1'), findsOneWidget);
+
+      // 2. Race path: an observer poll for rev 2 is in flight when Save as
+      // online starts, and completes while importPlan is still pending.
+      final pendingPoll = Completer<HostedPlan>();
+      client.onGetPlan = (_) => pendingPoll.future;
+      await tester.pump(const Duration(milliseconds: 220));
+
+      final pendingImport = Completer<HostedPlan>();
+      Uint8List? importedBytes;
+      client.onImport = (title, bytes) {
+        importedBytes = Uint8List.fromList(bytes);
+        return pendingImport.future;
+      };
+
+      await tap(tester, find.byKey(const ValueKey('save-menu')));
+      await tap(tester, find.byKey(const ValueKey('save-as-online')));
+      await tester.enterText(find.byType(TextField).last, 'Copy B');
+      await tester.tap(find.widgetWithText(FilledButton, 'Save').last);
+      await tester.pump();
+      await tester.pump();
+
+      // Advance Plan A to rev 2 and complete the in-flight poll during upload.
+      client.pushRemoteRevision(planA.id, rev2Bytes, revision: '2');
+      client.onGetPlan = null;
+      pendingPoll.complete(client.plans[planA.id]!);
+      await tester.pump(const Duration(milliseconds: 300));
+
+      // Complete importPlan -> Copy B is adopted cleanly with ONLY rev 1's wall.
+      final planB = client.addPlan('Copy B', importedBytes!);
+      client.onImport = null;
+      pendingImport.complete(planB);
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const ValueKey('ai-live-sync-active-pill')),
+        findsNothing,
+      );
+      expect(find.text('Copy B'), findsOneWidget);
+      expect(readPainter(tester).walls, hasLength(1));
+      expect(readPainter(tester).walls.single.id, wallA1);
+    },
+  );
+
+  testWidgets(
+    'failed plan switch while observing restores original observer polling',
+    (tester) async {
+      const wallA2 = '01950000-0000-7000-8000-000000000701';
+      final rev2Bytes = _buildPackage(
+        core,
+        extraLevels: const [],
+        walls: const [
+          (
+            id: wallA2,
+            levelId: 'GROUND',
+            startMm: Offset(0, 0),
+            endMm: Offset(2800, 0),
+          ),
+        ],
+      );
+
+      await start(tester, pollInterval: const Duration(milliseconds: 200));
+      final planA = client.addPlan('Observed A', seedBytes);
+      final planB = client.addPlan('Locked B', seedBytes);
+      await openHosted(tester, planA);
+      await tap(tester, find.byKey(const ValueKey('ai-live-sync-toggle')));
+      expect(find.text('AI live sync · rev 1'), findsOneWidget);
+
+      // Switching to Plan B fails with lease-held.
+      client.failAcquireCode = 'lease-held';
+      await openHosted(tester, planB);
+      if (find.text('Close').evaluate().isNotEmpty) {
+        await tap(tester, find.text('Close'));
+      }
+
+      // Plan A must still be observing and polling must still pick up rev 2.
+      expect(find.text('AI live sync · rev 1'), findsOneWidget);
+      client.pushRemoteRevision(planA.id, rev2Bytes, revision: '2');
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pumpAndSettle();
+      expect(find.text('AI live sync · rev 2'), findsOneWidget);
+      expect(readPainter(tester).walls.single.id, wallA2);
+    },
+  );
+
+  testWidgets(
+    'entering AI live sync uses post-save lease state and never leaves a detached workflow installed',
+    (tester) async {
+      await start(tester, pollInterval: const Duration(milliseconds: 200));
+      final plan = client.addPlan('Lease Semantics', seedBytes);
+      await openHosted(tester, plan);
+
+      // Part A: Lease lost on dirty plan -> Save recovers fresh writer lease,
+      // then releaseLease fails transiently -> bestEffort is false so the
+      // fresh lease is preserved and a subsequent Save succeeds!
+      await drawWall(tester, y: 150);
+      client.failRenewCode = 'lease-not-held';
+      await tester.pump(const Duration(seconds: 50));
+      await tester.pumpAndSettle();
+      client.failRenewCode = null;
+
+      client.failReleaseCode = 'network-error';
+      await tap(tester, find.byKey(const ValueKey('ai-live-sync-toggle')));
+      expect(
+        find.byKey(const ValueKey('ai-live-sync-active-pill')),
+        findsNothing,
+      );
+      expect(find.byKey(const ValueKey('ai-live-sync-toggle')), findsOneWidget);
+
+      // The recovered writer lease must still be valid for another edit + Save.
+      await drawWall(tester, y: 260);
+      await tap(tester, find.byKey(const ValueKey('save-action')));
+      expect(client.plans[plan.id]!.revision, '3');
+
+      // Part B: Lease lost on clean plan -> releaseLease fails transiently ->
+      // bestEffort: true detaches locally and cleanly enters AI live sync
+      // (never leaving a cleared workflow installed).
+      client.failRenewCode = 'lease-not-held';
+      await tester.pump(const Duration(seconds: 50));
+      await tester.pumpAndSettle();
+      client.failRenewCode = null;
+
+      client.failReleaseCode = 'network-error';
+      await tap(tester, find.byKey(const ValueKey('ai-live-sync-toggle')));
+      expect(
+        find.byKey(const ValueKey('ai-live-sync-active-pill')),
+        findsOneWidget,
+      );
+      expect(find.text('AI live sync · rev 3'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'detached observer after lease-held reload surfaces polling errors consistently',
+    (tester) async {
+      const wallRemote2 = '01950000-0000-7000-8000-000000000801';
+      final remoteRev2 = _buildPackage(
+        core,
+        extraLevels: const [],
+        walls: const [
+          (
+            id: wallRemote2,
+            levelId: 'GROUND',
+            startMm: Offset(0, 0),
+            endMm: Offset(3600, 0),
+          ),
+        ],
+      );
+
+      await start(tester, pollInterval: const Duration(milliseconds: 200));
+      final plan = client.addPlan('Detached Errors', seedBytes);
+      await openHosted(tester, plan);
+
+      // Clean lease loss -> reload while another session holds the lease ->
+      // enters detached observer mode.
+      client.pushRemoteRevision(plan.id, remoteRev2, revision: '2');
+      client.failRenewCode = 'lease-not-held';
+      await tester.pump(const Duration(seconds: 50));
+      await tester.pumpAndSettle();
+      client.failRenewCode = null;
+      client.failAcquireCode = 'lease-held';
+
+      await tap(
+        tester,
+        find.byKey(const ValueKey('reload-latest-online-plan')),
+      );
+      expect(find.text('AI live sync · rev 2'), findsOneWidget);
+
+      // Now simulate polling connectivity failure -> error surfaces in status
+      // bar and pill!
+      client.failGetCode = 'network-error';
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining('AI live sync could not reach the server'),
+        findsOneWidget,
+      );
+      final pill = tester.widget<HostedLiveSyncPill>(
+        find.byType(HostedLiveSyncPill),
+      );
+      expect(pill.hasError, isTrue);
+
+      // Connectivity recovers -> error flag clears.
+      client.failGetCode = null;
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pumpAndSettle();
+      final recoveredPill = tester.widget<HostedLiveSyncPill>(
+        find.byType(HostedLiveSyncPill),
+      );
+      expect(recoveredPill.hasError, isFalse);
     },
   );
 
@@ -923,4 +1364,69 @@ void main() {
     }
     await tester.binding.setSurfaceSize(null);
   });
+
+  testWidgets(
+    'EditorShell preserves accessible Resume hit target (>= 40px) at narrow widths and 200% text scale',
+    (tester) async {
+      for (final size in const [Size(390, 844), Size(920, 800)]) {
+        var resumed = 0;
+        await tester.binding.setSurfaceSize(size);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: MediaQuery(
+              data: MediaQueryData(
+                size: size,
+                textScaler: const TextScaler.linear(2.0),
+              ),
+              child: EditorShell(
+                fileName: 'Very Long Apartment Floor Plan Name',
+                isOnline: true,
+                liveSyncControl: Builder(
+                  builder: (context) => HostedLiveSyncPill(
+                    phase: HostedLiveSyncPhase.observing,
+                    revision: '2026-12-24-very-long-revision-identifier-9999',
+                    compact: EditorCompactScope.of(context),
+                    onEnterLiveSync: () {},
+                    onResumeEditing: () => resumed++,
+                  ),
+                ),
+                onNew: () {},
+                onOpen: () {},
+                onSave: () {},
+                onSaveAs: () {},
+                onUndo: null,
+                onRedo: null,
+                leftRail: const SizedBox(width: 56),
+                mobileBottomDock: const SizedBox(height: 56),
+                tools: const SizedBox(),
+                inspector: const SizedBox(),
+                canvas: const SizedBox(),
+                status: 'Updated by assistant',
+                statusIsError: false,
+                showStatusBar: false,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          tester.takeException(),
+          isNull,
+          reason: 'No overflow at $size with 200% text scale',
+        );
+        final resumeFinder = find.byKey(const ValueKey('ai-live-sync-resume'));
+        expect(resumeFinder, findsOneWidget);
+        final resumeSize = tester.getSize(resumeFinder);
+        expect(
+          resumeSize.height,
+          greaterThanOrEqualTo(40.0),
+          reason: 'Resume button hit target must stay >= 40px at $size',
+        );
+        expect(resumeSize.width, greaterThanOrEqualTo(44.0));
+        await tester.tap(resumeFinder);
+        expect(resumed, 1);
+      }
+      await tester.binding.setSurfaceSize(null);
+    },
+  );
 }
