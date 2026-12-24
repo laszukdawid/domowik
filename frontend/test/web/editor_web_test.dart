@@ -283,7 +283,9 @@ void main() {
     expect(find.textContaining('Unsaved'), findsNothing);
 
     // Replace the plan, then open the saved bytes back.
-    await tester.tap(find.text('New'));
+    await tester.tap(find.byKey(const ValueKey('plan-file-menu')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('plan-menu-new')));
     await tester.pumpAndSettle();
     expect(scene(tester).walls, isEmpty);
     dialogs.opening = PlanBytes('reopened.domo', dialogs.saved.single);
@@ -352,7 +354,9 @@ void main() {
     expect(find.textContaining('Unsaved'), findsOneWidget);
 
     // Choosing Save while leaving must not let New replace the plan.
-    await tester.tap(find.text('New'));
+    await tester.tap(find.byKey(const ValueKey('plan-file-menu')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('plan-menu-new')));
     await tester.pumpAndSettle();
     await tester.tap(find.widgetWithText(FilledButton, 'Save'));
     await tester.pumpAndSettle();
@@ -360,7 +364,9 @@ void main() {
     expect(scene(tester).walls, hasLength(1), reason: 'the plan survives');
 
     // Discard, after the user has checked the download, does replace it.
-    await tester.tap(find.text('New'));
+    await tester.tap(find.byKey(const ValueKey('plan-file-menu')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('plan-menu-new')));
     await tester.pumpAndSettle();
     await tester.tap(find.text("Don't save"));
     await tester.pumpAndSettle();
@@ -511,13 +517,17 @@ void main() {
       expect(dialogs.saved, hasLength(1));
       final requests = transport.paths.length;
       transport.offline = true;
-      await tester.tap(find.text('New'));
+      await tester.tap(find.byKey(const ValueKey('plan-file-menu')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('plan-menu-new')));
       await tester.pumpAndSettle();
       dialogs.opening = PlanBytes(
         'offline-furniture.domo',
         dialogs.saved.single,
       );
-      await tester.tap(find.text('Open'));
+      await tester.tap(find.byKey(const ValueKey('plan-file-menu')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('plan-menu-open')));
       await tester.pumpAndSettle();
       expect(scene(tester).assets.single.name, 'Synthetic catalog chair');
       expect(scene(tester).assets.single.widthMm, closeTo(450, .01));
