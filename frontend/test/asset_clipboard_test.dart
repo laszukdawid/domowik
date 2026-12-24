@@ -29,19 +29,35 @@ class _Harness {
 
   Offset get topLeft => tester.getTopLeft(canvas());
 
-  Future<void> io() async {
-    await tester.runAsync(
-      () async => Future<void>.delayed(const Duration(milliseconds: 150)),
-    );
+  Future<void> waitForIdle({
+    bool Function()? ready,
+    Duration timeout = const Duration(seconds: 5),
+  }) async {
+    final deadline = DateTime.now().add(timeout);
+    while (DateTime.now().isBefore(deadline)) {
+      await tester.runAsync(
+        () async => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pump();
+      final busy = find.byType(CircularProgressIndicator).evaluate().isNotEmpty;
+      if (!busy && (ready == null || ready())) {
+        break;
+      }
+    }
     await tester.pumpAndSettle();
   }
 
-  Future<void> tap(Finder finder) async {
+  Future<void> io() async {
+    await waitForIdle();
+  }
+
+  Future<void> tap(Finder finder, {bool Function()? waitUntil}) async {
     await tester.runAsync(() async {
       await tester.tap(finder);
-      await Future<void>.delayed(const Duration(milliseconds: 150));
+      await Future<void>.delayed(const Duration(milliseconds: 50));
     });
-    await tester.pumpAndSettle();
+    await tester.pump();
+    await waitForIdle(ready: waitUntil);
   }
 
   Future<void> click(Offset local) async {
