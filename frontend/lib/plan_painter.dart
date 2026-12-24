@@ -558,6 +558,7 @@ class PlanPainter extends CustomPainter {
     this.modelPreviews = const {},
     this.constructionPreview = const [],
     this.roomPreview,
+    this.roomCommitPulse,
     this.resizingStairId,
     this.showStairResizeHandles = true,
     this.visibleLayers = const {'furniture', 'lighting', 'electrical'},
@@ -582,6 +583,7 @@ class PlanPainter extends CustomPainter {
   final Map<String, ui.Image> modelPreviews;
   final List<PlanConstruction> constructionPreview;
   final RoomPreviewState? roomPreview;
+  final RoomCommitPulse? roomCommitPulse;
   final String? resizingStairId;
   final bool showStairResizeHandles;
   final Set<String> visibleLayers;
@@ -792,8 +794,11 @@ class PlanPainter extends CustomPainter {
         countWalls: false,
       );
     }
+    if (roomCommitPulse != null) {
+      _paintRoomCommitPulse(canvas, roomCommitPulse!);
+    }
     if (roomPreview != null) {
-      _paintRoomPreview(canvas, roomPreview!);
+      _paintRoomPreview(canvas, size, roomPreview!);
     }
 
     _paintSelectionAndDraft(canvas);
@@ -1664,62 +1669,97 @@ class PlanPainter extends CustomPainter {
     tp.dispose();
   }
 
-  void _paintRoomPreview(Canvas canvas, RoomPreviewState preview) {
+  void _paintRoomPreview(Canvas canvas, Size size, RoomPreviewState preview) {
     final ring = preview.displayRingMm;
     if (ring.length < 3) return;
 
+    final visualState = preview.snapVisualState;
+    final snapped = preview.isSnapped;
+    final invalid = visualState == RoomSnapVisualState.invalid;
+    final join = preview.resolveSnapJoinVisual();
+
     final Color accent;
     final Color fill;
-    if (!preview.valid) {
+    final Color labelFg;
+    if (invalid) {
       accent = const Color(0xFFDC2626);
-      fill = const Color(0x28DC2626);
-    } else if (preview.snappedTo != RoomSnapTarget.none) {
-      accent = const Color(0xFF059669);
+      fill = const Color(0x2ADC2626);
+      labelFg = const Color(0xFFB91C1C);
+    } else if (snapped) {
+      accent = const Color(0xFF047857);
       fill = const Color(0x2E10B981);
+      labelFg = const Color(0xFF065F46);
     } else {
-      accent = const Color(0xFF0F766E);
-      fill = const Color(0x240D9488);
+      accent = const Color(0xFFD97706);
+      fill = const Color(0x1FF59E0B);
+      labelFg = const Color(0xFF92400E);
     }
 
-    // 1. Clear room interior polygon fill & outline.
-    final path = Path()
-      ..addPolygon(ring.map(toScreen).toList(growable: false), true);
+    final screenRing = ring.map(toScreen).toList(growable: false);
+    final path = Path()..addPolygon(screenRing, true);
+
+    // 1. Clear room interior polygon fill.
     canvas.drawPath(path, Paint()..color = fill);
 
     // 2. Final wall segments (when valid): highlight reused shared hosts in
-    //    bright emerald and newly constructed walls in translucent accent.
+    //    bright emerald and newly constructed walls in state-appropriate tint.
     for (final w in preview.finalWalls) {
       final a = toScreen(w.startMm);
       final b = toScreen(w.endMm);
       final strokePx = math.max(3.0, w.thicknessMm * view.zoom);
       final paint = Paint()
         ..color = w.isNew
-            ? accent.withValues(alpha: 0.42)
-            : const Color(0xFF10B981).withValues(alpha: 0.68)
+            ? accent.withValues(alpha: snapped ? 0.44 : 0.30)
+            : const Color(0xFF10B981).withValues(alpha: 0.78)
         ..strokeWidth = strokePx
         ..strokeCap = StrokeCap.square
         ..style = PaintingStyle.stroke;
       canvas.drawLine(a, b, paint);
     }
 
-    canvas.drawPath(
-      path,
-      Paint()
-        ..color = accent
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = preview.snappedTo != RoomSnapTarget.none ? 2.5 : 2.0,
-    );
+    // 3. Ghost perimeter outline: crisp solid architectural emerald + soft
+    //    halo when snapped vs unmistakable dashed amber/red when unsnapped/invalid.
+    if (snapped) {
+      canvas.drawPath(
+        path,
+        Paint()
+          ..color = const Color(0x3810B981)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 7.5
+          ..strokeJoin = StrokeJoin.round,
+      );
+      canvas.drawPath(
+        path,
+        Paint()
+          ..color = accent
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 3.0
+          ..strokeJoin = StrokeJoin.round,
+      );
+    } else {
+      _drawDashedPath(
+        canvas,
+        path,
+        Paint()
+          ..color = accent
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = invalid ? 2.6 : 2.3
+          ..strokeCap = StrokeCap.round,
+        dash: invalid ? 7.0 : 9.0,
+        gap: invalid ? 5.0 : 6.0,
+      );
+    }
 
-    // 3. Opening indicators along ghost edges (amber for matched existing doors/windows).
+    // 4. Opening indicators along ghost edges.
     for (final op in preview.ghostOpenings) {
       final a = toScreen(op.startMm);
       final b = toScreen(op.endMm);
-      final opColor = !preview.valid
+      final opColor = invalid
           ? const Color(0xFFB91C1C)
           : op.matchedExisting
-          ? const Color(0xFFF59E0B)
+          ? const Color(0xFF10B981)
           : (op.kind == 'door'
-                ? const Color(0xFF047857)
+                ? (snapped ? const Color(0xFF047857) : const Color(0xFFB45309))
                 : const Color(0xFF0284C7));
       canvas.drawLine(
         a,
@@ -1731,7 +1771,14 @@ class PlanPainter extends CustomPainter {
       );
     }
 
-    // 4. Centered ghost room label + area.
+    // 5. High-contrast join alignment indicator at the matched doorway or
+    //    shared wall attachment zone.
+    if (join != null) {
+      _paintSnapJoinIndicator(canvas, join);
+    }
+
+    // 6. Centered ghost room label + area.
+    Rect? roomLabelRect;
     final anchor = preview.labelAnchorMm;
     if (anchor != null) {
       final screenAt = toScreen(anchor);
@@ -1744,7 +1791,7 @@ class PlanPainter extends CustomPainter {
           style: TextStyle(
             fontFamily: editorFontFamily,
             fontFamilyFallback: editorFontFallback,
-            color: accent,
+            color: labelFg,
             fontSize: 12.5,
             fontWeight: FontWeight.w600,
           ),
@@ -1752,25 +1799,745 @@ class PlanPainter extends CustomPainter {
         textAlign: TextAlign.center,
         textDirection: TextDirection.ltr,
       )..layout();
-      final bg = RRect.fromRectAndRadius(
-        Rect.fromCenter(
-          center: screenAt,
-          width: tp.width + 12,
-          height: tp.height + 6,
-        ),
-        const Radius.circular(6),
+      final labelRect = Rect.fromCenter(
+        center: screenAt,
+        width: tp.width + 12,
+        height: tp.height + 6,
       );
+      roomLabelRect = labelRect;
+      final bg = RRect.fromRectAndRadius(labelRect, const Radius.circular(6));
       canvas.drawRRect(bg, Paint()..color = const Color(0xE8FFFFFF));
       canvas.drawRRect(
         bg,
         Paint()
-          ..color = accent.withValues(alpha: 0.5)
+          ..color = accent.withValues(alpha: 0.55)
           ..style = PaintingStyle.stroke
-          ..strokeWidth = 1.0,
+          ..strokeWidth = 1.1,
       );
       tp.paint(canvas, screenAt - Offset(tp.width / 2, tp.height / 2));
       tp.dispose();
     }
+
+    // 7. Constant screen-space floating snap status pill badge.
+    _paintRoomSnapPillBadge(
+      canvas,
+      size,
+      preview: preview,
+      visualState: visualState,
+      join: join,
+      screenRing: screenRing,
+      roomLabelRect: roomLabelRect,
+    );
+  }
+
+  void _paintSnapJoinIndicator(Canvas canvas, RoomSnapJoinVisual join) {
+    const brightEmerald = Color(0xFF10B981);
+    const deepEmerald = Color(0xFF047857);
+    const haloWhite = Color(0xF2FFFFFF);
+
+    if (join.kind == RoomFusionKind.doorway) {
+      // Subtle emerald sheen on every reused host wall segment involved in the join.
+      for (final seg in join.sharedWallSegments) {
+        final sa = toScreen(seg.startMm);
+        final sb = toScreen(seg.endMm);
+        final wPx = math.max(7.0, seg.thicknessMm * view.zoom);
+        canvas.drawLine(
+          sa,
+          sb,
+          Paint()
+            ..color = brightEmerald.withValues(alpha: 0.28)
+            ..strokeWidth = wPx + 8.0
+            ..strokeCap = StrokeCap.square,
+        );
+      }
+
+      final a = toScreen(join.primarySegment.startMm);
+      final b = toScreen(join.primarySegment.endMm);
+      final delta = b - a;
+      final spanPx = delta.distance;
+      final mid = Offset((a.dx + b.dx) * 0.5, (a.dy + b.dy) * 0.5);
+      final thickPx = math.max(
+        8.0,
+        join.primarySegment.thicknessMm * view.zoom,
+      );
+      final tangent = spanPx > 1e-3 ? delta / spanPx : const Offset(1, 0);
+      final normal = Offset(-tangent.dy, tangent.dx);
+
+      // Highlighted doorway threshold bar (glow + emerald bar + crisp white core).
+      canvas.drawLine(
+        a,
+        b,
+        Paint()
+          ..color = brightEmerald.withValues(alpha: 0.36)
+          ..strokeWidth = thickPx + 12.0
+          ..strokeCap = StrokeCap.round,
+      );
+      canvas.drawLine(
+        a,
+        b,
+        Paint()
+          ..color = brightEmerald
+          ..strokeWidth = math.max(6.5, thickPx * 0.62)
+          ..strokeCap = StrokeCap.round,
+      );
+      canvas.drawLine(
+        a,
+        b,
+        Paint()
+          ..color = haloWhite
+          ..strokeWidth = 2.4
+          ..strokeCap = StrokeCap.round,
+      );
+
+      // Doorway jamb brackets `[ ]` at both opening ends.
+      if (spanPx >= 6.0) {
+        final halfBracket = math.max(7.5, thickPx * 0.55 + 2.0);
+        final hookLen = math.min(6.0, spanPx * 0.28);
+        _drawJambBracket(
+          canvas,
+          point: a,
+          inwardTangent: tangent,
+          normal: normal,
+          halfDepth: halfBracket,
+          hookLength: hookLen,
+          color: deepEmerald,
+        );
+        _drawJambBracket(
+          canvas,
+          point: b,
+          inwardTangent: -tangent,
+          normal: normal,
+          halfDepth: halfBracket,
+          hookLength: hookLen,
+          color: deepEmerald,
+        );
+      }
+
+      // High-contrast center target ring + opposing alignment chevrons.
+      const ringRadius = 11.5;
+      canvas.drawCircle(
+        mid,
+        ringRadius,
+        Paint()
+          ..color = haloWhite
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 5.0,
+      );
+      canvas.drawCircle(
+        mid,
+        ringRadius,
+        Paint()
+          ..color = deepEmerald
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2.6,
+      );
+      canvas.drawCircle(mid, 3.2, Paint()..color = brightEmerald);
+
+      final chevronDist = math.max(19.0, thickPx * 0.5 + 12.0);
+      _drawAlignmentChevron(
+        canvas,
+        tip: mid + normal * chevronDist,
+        direction: -normal,
+        color: deepEmerald,
+      );
+      _drawAlignmentChevron(
+        canvas,
+        tip: mid - normal * chevronDist,
+        direction: normal,
+        color: deepEmerald,
+      );
+      return;
+    }
+
+    // Wall-face snap: render each clipped shared-wall attachment interval
+    // separately so disjoint spans never visually bridge missing gaps.
+    final segments = join.sharedWallSegments.isNotEmpty
+        ? join.sharedWallSegments
+        : [join.primarySegment];
+    for (final seg in segments) {
+      final a = toScreen(seg.startMm);
+      final b = toScreen(seg.endMm);
+      final delta = b - a;
+      final spanPx = delta.distance;
+      final thickPx = math.max(8.0, seg.thicknessMm * view.zoom);
+      final tangent = spanPx > 1e-3 ? delta / spanPx : const Offset(1, 0);
+      final normal = Offset(-tangent.dy, tangent.dx);
+
+      canvas.drawLine(
+        a,
+        b,
+        Paint()
+          ..color = brightEmerald.withValues(alpha: 0.34)
+          ..strokeWidth = thickPx + 12.0
+          ..strokeCap = StrokeCap.square,
+      );
+      canvas.drawLine(
+        a,
+        b,
+        Paint()
+          ..color = brightEmerald.withValues(alpha: 0.88)
+          ..strokeWidth = math.max(6.0, thickPx * 0.65)
+          ..strokeCap = StrokeCap.square,
+      );
+      if (spanPx > 4.0) {
+        final centerPath = Path()
+          ..moveTo(a.dx, a.dy)
+          ..lineTo(b.dx, b.dy);
+        _drawDashedPath(
+          canvas,
+          centerPath,
+          Paint()
+            ..color = haloWhite
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 2.1
+            ..strokeCap = StrokeCap.round,
+          dash: 7.0,
+          gap: 5.0,
+        );
+      }
+
+      // Perpendicular end-cap ticks at both ends of this attachment interval.
+      final tickHalf = math.max(9.0, thickPx * 0.6 + 4.5);
+      for (final endPt in [a, b]) {
+        canvas.drawLine(
+          endPt - normal * tickHalf,
+          endPt + normal * tickHalf,
+          Paint()
+            ..color = haloWhite
+            ..strokeWidth = 5.0
+            ..strokeCap = StrokeCap.round,
+        );
+        canvas.drawLine(
+          endPt - normal * tickHalf,
+          endPt + normal * tickHalf,
+          Paint()
+            ..color = deepEmerald
+            ..strokeWidth = 2.6
+            ..strokeCap = StrokeCap.round,
+        );
+      }
+
+      // Opposing alignment chevrons along this attachment interval.
+      final chevronDist = math.max(15.0, thickPx * 0.5 + 10.0);
+      final fractions = spanPx >= 150.0 ? const [0.25, 0.5, 0.75] : const [0.5];
+      for (final f in fractions) {
+        final pt = Offset(a.dx + delta.dx * f, a.dy + delta.dy * f);
+        _drawAlignmentChevron(
+          canvas,
+          tip: pt + normal * chevronDist,
+          direction: -normal,
+          color: deepEmerald,
+        );
+        _drawAlignmentChevron(
+          canvas,
+          tip: pt - normal * chevronDist,
+          direction: normal,
+          color: deepEmerald,
+        );
+      }
+    }
+  }
+
+  void _paintRoomCommitPulse(Canvas canvas, RoomCommitPulse pulse) {
+    final t = pulse.progress.clamp(0.0, 1.0);
+    if (t >= 1.0) return;
+    final eased = Curves.easeOutCubic.transform(t);
+    final fade = (1.0 - eased).clamp(0.0, 1.0);
+    if (fade <= 0.005) return;
+
+    const brightEmerald = Color(0xFF10B981);
+    const deepEmerald = Color(0xFF047857);
+
+    if (pulse.kind == RoomFusionKind.doorway) {
+      // Subtle fading sheen along every shared wall segment that locked in.
+      for (final seg in pulse.sharedWallSegments) {
+        final sa = toScreen(seg.startMm);
+        final sb = toScreen(seg.endMm);
+        final wPx = math.max(7.0, seg.thicknessMm * view.zoom);
+        canvas.drawLine(
+          sa,
+          sb,
+          Paint()
+            ..color = brightEmerald.withValues(alpha: 0.34 * fade)
+            ..strokeWidth = wPx + 5.0 + 12.0 * eased
+            ..strokeCap = StrokeCap.square,
+        );
+      }
+
+      final a = toScreen(pulse.primarySegment.startMm);
+      final b = toScreen(pulse.primarySegment.endMm);
+      final mid = Offset((a.dx + b.dx) * 0.5, (a.dy + b.dy) * 0.5);
+      final thickPx = math.max(
+        7.5,
+        pulse.primarySegment.thicknessMm * view.zoom,
+      );
+
+      // Expanding concentric ripple right at the fused doorway.
+      canvas.drawCircle(
+        mid,
+        10.0 + 22.0 * eased,
+        Paint()..color = brightEmerald.withValues(alpha: 0.24 * fade),
+      );
+      canvas.drawCircle(
+        mid,
+        14.0 + 38.0 * eased,
+        Paint()
+          ..color = brightEmerald.withValues(alpha: 0.80 * fade)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 3.6 * (1.0 - 0.45 * eased),
+      );
+      canvas.drawCircle(
+        mid,
+        9.0 + 20.0 * eased,
+        Paint()
+          ..color = const Color(0xFFFFFFFF).withValues(alpha: 0.78 * fade)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2.0,
+      );
+
+      // Glowing doorway threshold highlight bar decaying cleanly.
+      canvas.drawLine(
+        a,
+        b,
+        Paint()
+          ..color = brightEmerald.withValues(alpha: 0.46 * fade)
+          ..strokeWidth = thickPx + 8.0 + 16.0 * eased
+          ..strokeCap = StrokeCap.round,
+      );
+      canvas.drawLine(
+        a,
+        b,
+        Paint()
+          ..color = deepEmerald.withValues(alpha: 0.86 * fade)
+          ..strokeWidth = math.max(5.0, thickPx * 0.5)
+          ..strokeCap = StrokeCap.round,
+      );
+      canvas.drawLine(
+        a,
+        b,
+        Paint()
+          ..color = const Color(0xFFFFFFFF).withValues(alpha: 0.90 * fade)
+          ..strokeWidth = 2.4
+          ..strokeCap = StrokeCap.round,
+      );
+      return;
+    }
+
+    // Shared-wall fusion pulse: render each clipped attachment interval
+    // separately with an expanding glow wave, crisp decaying bar, and ticks.
+    final segments = pulse.sharedWallSegments.isNotEmpty
+        ? pulse.sharedWallSegments
+        : [pulse.primarySegment];
+    for (final seg in segments) {
+      final a = toScreen(seg.startMm);
+      final b = toScreen(seg.endMm);
+      final delta = b - a;
+      final spanPx = delta.distance;
+      final thickPx = math.max(7.5, seg.thicknessMm * view.zoom);
+      final tangent = spanPx > 1e-3 ? delta / spanPx : const Offset(1, 0);
+      final normal = Offset(-tangent.dy, tangent.dx);
+
+      canvas.drawLine(
+        a,
+        b,
+        Paint()
+          ..color = brightEmerald.withValues(alpha: 0.40 * fade)
+          ..strokeWidth = thickPx + 8.0 + 24.0 * eased
+          ..strokeCap = StrokeCap.square,
+      );
+      canvas.drawLine(
+        a,
+        b,
+        Paint()
+          ..color = brightEmerald.withValues(alpha: 0.78 * fade)
+          ..strokeWidth = math.max(5.5, thickPx * 0.65)
+          ..strokeCap = StrokeCap.square,
+      );
+      canvas.drawLine(
+        a,
+        b,
+        Paint()
+          ..color = const Color(0xFFFFFFFF).withValues(alpha: 0.88 * fade)
+          ..strokeWidth = 2.3
+          ..strokeCap = StrokeCap.round,
+      );
+
+      final tickHalf = math.max(9.0, thickPx * 0.6 + 4.0) + 6.0 * eased;
+      for (final endPt in [a, b]) {
+        canvas.drawLine(
+          endPt - normal * tickHalf,
+          endPt + normal * tickHalf,
+          Paint()
+            ..color = deepEmerald.withValues(alpha: 0.85 * fade)
+            ..strokeWidth = 2.6
+            ..strokeCap = StrokeCap.round,
+        );
+      }
+    }
+  }
+
+  void _paintRoomSnapPillBadge(
+    Canvas canvas,
+    Size size, {
+    required RoomPreviewState preview,
+    required RoomSnapVisualState visualState,
+    required RoomSnapJoinVisual? join,
+    required List<Offset> screenRing,
+    required Rect? roomLabelRect,
+  }) {
+    final text = preview.canvasSnapBadgeLabel;
+    if (text.isEmpty) return;
+
+    final Color bgColor;
+    final Color borderColor;
+    final Color fgColor;
+    switch (visualState) {
+      case RoomSnapVisualState.doorwaySnap:
+      case RoomSnapVisualState.wallFaceSnap:
+        bgColor = const Color(0xFF065F46);
+        borderColor = const Color(0xFF34D399);
+        fgColor = const Color(0xFFFFFFFF);
+      case RoomSnapVisualState.free:
+        bgColor = const Color(0xFFFEF3C7);
+        borderColor = const Color(0xFFD97706);
+        fgColor = const Color(0xFF92400E);
+      case RoomSnapVisualState.freeWithWarning:
+        bgColor = const Color(0xFFB45309);
+        borderColor = const Color(0xFFFCD34D);
+        fgColor = const Color(0xFFFFFFFF);
+      case RoomSnapVisualState.invalid:
+        bgColor = const Color(0xFFB91C1C);
+        borderColor = const Color(0xFFFCA5A5);
+        fgColor = const Color(0xFFFFFFFF);
+    }
+
+    final tp = TextPainter(
+      text: TextSpan(
+        text: text,
+        style: TextStyle(
+          fontFamily: editorFontFamily,
+          fontFamilyFallback: editorFontFallback,
+          color: fgColor,
+          fontSize: 12.0,
+          fontWeight: FontWeight.w700,
+          letterSpacing: 0.15,
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+
+    const padLeft = 10.0;
+    const padRight = 12.0;
+    const iconDiameter = 14.0;
+    const iconGap = 6.0;
+    final pillW = padLeft + iconDiameter + iconGap + tp.width + padRight;
+    final pillH = math.max(26.0, tp.height + 11.0);
+
+    Offset center;
+    if (join != null) {
+      final joinMid = toScreen(join.primarySegment.midpointMm);
+      Offset outwardScreen;
+      if (join.primarySegment.inwardNormalMm != null) {
+        final inMm = join.primarySegment.inwardNormalMm!;
+        final rawOut =
+            toScreen(join.primarySegment.midpointMm - inMm * 100.0) - joinMid;
+        final len = rawOut.distance;
+        outwardScreen = len > 1e-3 ? rawOut / len : const Offset(0, -1);
+      } else {
+        final a = toScreen(join.primarySegment.startMm);
+        final b = toScreen(join.primarySegment.endMm);
+        final d = b - a;
+        final len = d.distance;
+        outwardScreen = len > 1e-3
+            ? Offset(d.dy / len, -d.dx / len)
+            : const Offset(0, -1);
+      }
+      final projectedHalf =
+          outwardScreen.dx.abs() * (pillW * 0.5) +
+          outwardScreen.dy.abs() * (pillH * 0.5);
+      final clearance = 30.0 + projectedHalf;
+      center = joinMid + outwardScreen * clearance;
+    } else {
+      var minX = double.infinity;
+      var minY = double.infinity;
+      var maxX = -double.infinity;
+      var maxY = -double.infinity;
+      for (final p in screenRing) {
+        minX = math.min(minX, p.dx);
+        minY = math.min(minY, p.dy);
+        maxX = math.max(maxX, p.dx);
+        maxY = math.max(maxY, p.dy);
+      }
+      center = Offset((minX + maxX) * 0.5, minY - pillH * 0.5 - 14.0);
+    }
+
+    // Clamp cleanly inside the canvas viewport so the pill is always readable.
+    const margin = 12.0;
+    Offset clampCenter(Offset c) {
+      final minCx = math.min(size.width * 0.5, margin + pillW * 0.5);
+      final maxCx = math.max(
+        size.width * 0.5,
+        size.width - margin - pillW * 0.5,
+      );
+      final minCy = math.min(size.height * 0.5, margin + pillH * 0.5);
+      final maxCy = math.max(
+        size.height * 0.5,
+        size.height - margin - pillH * 0.5,
+      );
+      return Offset(c.dx.clamp(minCx, maxCx), c.dy.clamp(minCy, maxCy));
+    }
+
+    center = clampCenter(center);
+
+    // Avoid overlapping the centered ghost room name/area label.
+    if (roomLabelRect != null) {
+      final pillRect = Rect.fromCenter(
+        center: center,
+        width: pillW,
+        height: pillH,
+      );
+      final paddedLabel = roomLabelRect.inflate(6.0);
+      if (pillRect.overlaps(paddedLabel)) {
+        final above = clampCenter(
+          Offset(center.dx, paddedLabel.top - pillH * 0.5 - 4.0),
+        );
+        final below = clampCenter(
+          Offset(center.dx, paddedLabel.bottom + pillH * 0.5 + 4.0),
+        );
+        final aboveRect = Rect.fromCenter(
+          center: above,
+          width: pillW,
+          height: pillH,
+        );
+        center = !aboveRect.overlaps(paddedLabel) ? above : below;
+      }
+    }
+
+    final pillRect = Rect.fromCenter(
+      center: center,
+      width: pillW,
+      height: pillH,
+    );
+    final radius = Radius.circular(pillH * 0.5);
+    final rrect = RRect.fromRectAndRadius(pillRect, radius);
+
+    // Subtle elevation shadow for legibility on video/projector screens.
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(pillRect.shift(const Offset(0, 2.5)), radius),
+      Paint()
+        ..color = const Color(0x33000000)
+        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 4.0),
+    );
+    canvas.drawRRect(rrect, Paint()..color = bgColor);
+    canvas.drawRRect(
+      rrect,
+      Paint()
+        ..color = borderColor
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.4,
+    );
+    final iconCenter = Offset(
+      pillRect.left + padLeft + iconDiameter * 0.5,
+      center.dy,
+    );
+    _drawSnapPillIcon(
+      canvas,
+      center: iconCenter,
+      radius: iconDiameter * 0.5,
+      visualState: visualState,
+      fgColor: fgColor,
+    );
+    tp.paint(
+      canvas,
+      Offset(
+        pillRect.left + padLeft + iconDiameter + iconGap,
+        center.dy - tp.height * 0.5,
+      ),
+    );
+    tp.dispose();
+  }
+
+  static void _drawSnapPillIcon(
+    Canvas canvas, {
+    required Offset center,
+    required double radius,
+    required RoomSnapVisualState visualState,
+    required Color fgColor,
+  }) {
+    switch (visualState) {
+      case RoomSnapVisualState.doorwaySnap:
+      case RoomSnapVisualState.wallFaceSnap:
+        canvas.drawCircle(
+          center,
+          radius,
+          Paint()..color = const Color(0xFF10B981),
+        );
+        final check = Path()
+          ..moveTo(center.dx - radius * 0.48, center.dy + radius * 0.04)
+          ..lineTo(center.dx - radius * 0.12, center.dy + radius * 0.40)
+          ..lineTo(center.dx + radius * 0.50, center.dy - radius * 0.34);
+        canvas.drawPath(
+          check,
+          Paint()
+            ..color = fgColor
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 2.0
+            ..strokeCap = StrokeCap.round
+            ..strokeJoin = StrokeJoin.round,
+        );
+      case RoomSnapVisualState.free:
+        canvas.drawCircle(
+          center,
+          radius * 0.62,
+          Paint()
+            ..color = const Color(0xFFD97706)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1.8,
+        );
+        canvas.drawCircle(
+          center,
+          radius * 0.24,
+          Paint()..color = const Color(0xFFD97706),
+        );
+      case RoomSnapVisualState.freeWithWarning:
+        final tri = Path()
+          ..moveTo(center.dx, center.dy - radius * 0.85)
+          ..lineTo(center.dx + radius * 0.88, center.dy + radius * 0.72)
+          ..lineTo(center.dx - radius * 0.88, center.dy + radius * 0.72)
+          ..close();
+        canvas.drawPath(
+          tri,
+          Paint()
+            ..color = const Color(0xFFFDE68A)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1.6
+            ..strokeJoin = StrokeJoin.round,
+        );
+        canvas.drawLine(
+          Offset(center.dx, center.dy - radius * 0.25),
+          Offset(center.dx, center.dy + radius * 0.22),
+          Paint()
+            ..color = fgColor
+            ..strokeWidth = 1.7
+            ..strokeCap = StrokeCap.round,
+        );
+        canvas.drawCircle(
+          Offset(center.dx, center.dy + radius * 0.46),
+          1.0,
+          Paint()..color = fgColor,
+        );
+      case RoomSnapVisualState.invalid:
+        final r = radius * 0.48;
+        final paint = Paint()
+          ..color = fgColor
+          ..strokeWidth = 2.0
+          ..strokeCap = StrokeCap.round;
+        canvas.drawLine(
+          Offset(center.dx - r, center.dy - r),
+          Offset(center.dx + r, center.dy + r),
+          paint,
+        );
+        canvas.drawLine(
+          Offset(center.dx + r, center.dy - r),
+          Offset(center.dx - r, center.dy + r),
+          paint,
+        );
+    }
+  }
+
+  static void _drawDashedPath(
+    Canvas canvas,
+    Path path,
+    Paint paint, {
+    double dash = 9.0,
+    double gap = 6.0,
+  }) {
+    final step = dash + gap;
+    if (step <= 0) {
+      canvas.drawPath(path, paint);
+      return;
+    }
+    for (final metric in path.computeMetrics()) {
+      double distance = 0.0;
+      while (distance < metric.length) {
+        final end = math.min(distance + dash, metric.length);
+        canvas.drawPath(metric.extractPath(distance, end), paint);
+        distance += step;
+      }
+    }
+  }
+
+  static void _drawJambBracket(
+    Canvas canvas, {
+    required Offset point,
+    required Offset inwardTangent,
+    required Offset normal,
+    required double halfDepth,
+    required double hookLength,
+    required Color color,
+  }) {
+    final p1 = point - normal * halfDepth + inwardTangent * hookLength;
+    final p2 = point - normal * halfDepth;
+    final p3 = point + normal * halfDepth;
+    final p4 = point + normal * halfDepth + inwardTangent * hookLength;
+    final bracket = Path()
+      ..moveTo(p1.dx, p1.dy)
+      ..lineTo(p2.dx, p2.dy)
+      ..lineTo(p3.dx, p3.dy)
+      ..lineTo(p4.dx, p4.dy);
+    canvas.drawPath(
+      bracket,
+      Paint()
+        ..color = const Color(0xF2FFFFFF)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 5.0
+        ..strokeCap = StrokeCap.round
+        ..strokeJoin = StrokeJoin.round,
+    );
+    canvas.drawPath(
+      bracket,
+      Paint()
+        ..color = color
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2.6
+        ..strokeCap = StrokeCap.round
+        ..strokeJoin = StrokeJoin.round,
+    );
+  }
+
+  static void _drawAlignmentChevron(
+    Canvas canvas, {
+    required Offset tip,
+    required Offset direction,
+    required Color color,
+    double size = 6.5,
+  }) {
+    final perp = Offset(-direction.dy, direction.dx);
+    final back = tip - direction * size;
+    final leftWing = back + perp * (size * 0.85);
+    final rightWing = back - perp * (size * 0.85);
+    final chevron = Path()
+      ..moveTo(leftWing.dx, leftWing.dy)
+      ..lineTo(tip.dx, tip.dy)
+      ..lineTo(rightWing.dx, rightWing.dy);
+    canvas.drawPath(
+      chevron,
+      Paint()
+        ..color = const Color(0xF2FFFFFF)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 4.8
+        ..strokeCap = StrokeCap.round
+        ..strokeJoin = StrokeJoin.round,
+    );
+    canvas.drawPath(
+      chevron,
+      Paint()
+        ..color = color
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2.5
+        ..strokeCap = StrokeCap.round
+        ..strokeJoin = StrokeJoin.round,
+    );
   }
 
   void _paintPreviewPill(
@@ -2045,6 +2812,7 @@ class PlanPainter extends CustomPainter {
   bool shouldRepaint(PlanPainter old) =>
       old.constructionPreview != constructionPreview ||
       old.roomPreview != roomPreview ||
+      old.roomCommitPulse != roomCommitPulse ||
       old.resizingStairId != resizingStairId ||
       old.showStairResizeHandles != showStairResizeHandles ||
       old.units != units ||

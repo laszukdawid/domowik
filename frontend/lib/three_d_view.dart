@@ -12,6 +12,7 @@ import 'package:flutter/services.dart';
 import 'camera_3d.dart';
 import 'core/domowik_core.dart';
 import 'editor_workflows.dart';
+import 'planner_theme.dart';
 import 'platform/scene_presenter_host.dart';
 import 'scene_presenter.dart';
 import 'scene_packet.dart';
@@ -63,6 +64,7 @@ class ThreeDView extends StatefulWidget {
     super.key,
     required this.core,
     required this.handle,
+    this.handleReloadRevision = 0,
     required this.revision,
     this.assetRevision = 0,
     this.poseRevision = 0,
@@ -78,6 +80,11 @@ class ThreeDView extends StatefulWidget {
   });
   final DomowikCore core;
   final int handle, revision;
+
+  /// Incremented alongside a [handle] replacement during a live hot-reload of
+  /// the same plan so the scene reloads from the new handle while preserving
+  /// the current [Camera3D] pose and origin rebase.
+  final int handleReloadRevision;
 
   /// The core's embedded-content revision; a change (an uploaded model
   /// restoring missing bytes) reloads the scene like a document change.
@@ -134,6 +141,7 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
       _cameraInFlight = false;
   bool _resetSurface = true;
   bool _surfaceUnavailable = false;
+  bool _cleanView = false;
   bool _mouseDragging = false, _pan = false;
   // Click detection and the orbit pivot picked under the press.
   Offset? _pressAt;
@@ -166,8 +174,12 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
 
   /// The 3D viewport's logical size, as picks address it.
   Size get viewportSize => _size;
+  double get _viewportAspect => _size.width / math.max(1, _size.height);
   String? get diagnosticError => _shownError;
   bool get loading => _loading;
+
+  /// Whether secondary 3D overlays and toolbar chrome are hidden for clean viewing.
+  bool get cleanView => _cleanView;
 
   @override
   void initState() {
@@ -247,10 +259,14 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
       if (old.handle != widget.handle) {
         _interrupt();
         _uploadedModels.clear();
-        _fitNext = true;
-        _origin = [0, 0];
         _resetSurface = true;
         _hasScene = false;
+        _sceneToken = null;
+        _poseVersion = null;
+        if (old.handleReloadRevision == widget.handleReloadRevision) {
+          _fitNext = true;
+          _origin = [0, 0];
+        }
       }
     } else if (old.poseRevision != widget.poseRevision ||
         old.selectedIds.join(',') != widget.selectedIds.join(',')) {
@@ -438,6 +454,7 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
               .map((v) => v.toDouble())
               .toList(),
           (scene['radius'] as num).toDouble(),
+          aspect: _viewportAspect,
         );
       }
       _installingScene = true;
@@ -523,7 +540,7 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
     _sceneToken = (scene['sceneToken'] as num?)?.toInt();
     _poseVersion = (scene['poseVersion'] as num?)?.toInt();
     if (_fitNext) {
-      camera.fit(_center, _radius);
+      camera.fit(_center, _radius, aspect: _viewportAspect);
       _fitNext = false;
     }
     setState(
@@ -813,81 +830,107 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Material(
-          color: Theme.of(context).colorScheme.surfaceContainerLow,
-          child: SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Row(
-              children: [
-                const Padding(
-                  padding: EdgeInsets.symmetric(horizontal: 12),
-                  child: Text('3D view'),
-                ),
-                ChoiceChip(
-                  key: const ValueKey('3d-orbit'),
-                  label: const Text('Orbit'),
-                  selected: !camera.walking,
-                  onSelected: (_) {
-                    _interrupt();
-                    setState(() => camera.fit(_center, _radius));
-                    _sendCamera();
-                    _focus.requestFocus();
-                  },
-                ),
-                const SizedBox(width: 8),
-                ChoiceChip(
-                  key: const ValueKey('3d-walk'),
-                  label: const Text('Walk through'),
-                  selected: camera.walking,
-                  onSelected: (_) {
-                    _interrupt();
-                    setState(
-                      () => camera.enterWalk(widget.floorElevationMm / 1000),
-                    );
-                    _sendCamera();
-                    _focus.requestFocus();
-                  },
-                ),
-                IconButton(
-                  key: const ValueKey('3d-fit'),
-                  tooltip: 'Fit 3D scene',
-                  onPressed: () {
-                    _interrupt();
-                    setState(() => camera.fit(_center, _radius));
-                    _sendCamera();
-                    _focus.requestFocus();
-                  },
-                  icon: const Icon(Icons.fit_screen),
-                ),
-                IconButton(
-                  tooltip: '3D renderer statistics',
-                  onPressed: () async {
-                    final data = await stats();
-                    if (!context.mounted) return;
-                    showDialog<void>(
-                      context: context,
-                      builder: (_) => AlertDialog(
-                        title: const Text('3D renderer'),
-                        content: SelectableText(
-                          data.entries
-                              .map((e) => '${e.key}: ${e.value}')
-                              .join('\n'),
+        if (!_cleanView)
+          Material(
+            color: Theme.of(context).colorScheme.surfaceContainerLow,
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  const Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 12),
+                    child: Text('3D view'),
+                  ),
+                  ChoiceChip(
+                    key: const ValueKey('3d-orbit'),
+                    label: const Text('Orbit'),
+                    selected: !camera.walking,
+                    onSelected: (_) {
+                      _interrupt();
+                      setState(
+                        () => camera.fit(
+                          _center,
+                          _radius,
+                          aspect: _viewportAspect,
                         ),
-                        actions: [
-                          TextButton(
-                            onPressed: () => Navigator.pop(context),
-                            child: const Text('Close'),
+                      );
+                      _sendCamera();
+                      _focus.requestFocus();
+                    },
+                  ),
+                  const SizedBox(width: 8),
+                  ChoiceChip(
+                    key: const ValueKey('3d-walk'),
+                    label: const Text('Walk through'),
+                    selected: camera.walking,
+                    onSelected: (_) {
+                      _interrupt();
+                      setState(
+                        () => camera.enterWalk(widget.floorElevationMm / 1000),
+                      );
+                      _sendCamera();
+                      _focus.requestFocus();
+                    },
+                  ),
+                  IconButton(
+                    key: const ValueKey('3d-fit'),
+                    tooltip: 'Fit 3D scene',
+                    onPressed: () {
+                      _interrupt();
+                      setState(
+                        () => camera.fit(
+                          _center,
+                          _radius,
+                          aspect: _viewportAspect,
+                        ),
+                      );
+                      _sendCamera();
+                      _focus.requestFocus();
+                    },
+                    icon: const Icon(Icons.fit_screen),
+                  ),
+                  const SizedBox(width: 4),
+                  ActionChip(
+                    key: const ValueKey('3d-clean-view'),
+                    avatar: const Icon(Icons.visibility_off_outlined, size: 16),
+                    label: const Text('Clean view'),
+                    tooltip:
+                        'Hide 3D overlays for clean viewing (Esc to restore)',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () {
+                      setState(() => _cleanView = true);
+                      _focus.requestFocus();
+                    },
+                  ),
+                  IconButton(
+                    tooltip: '3D renderer statistics',
+                    onPressed: () async {
+                      final data = await stats();
+                      if (!context.mounted) return;
+                      showDialog<void>(
+                        context: context,
+                        builder: (_) => AlertDialog(
+                          title: const Text('3D renderer'),
+                          content: SelectableText(
+                            data.entries
+                                .map((e) => '${e.key}: ${e.value}')
+                                .join('\n'),
                           ),
-                        ],
-                      ),
-                    );
-                  },
-                  icon: const Icon(Icons.speed),
-                ),
-              ],
+                          actions: [
+                            TextButton(
+                              onPressed: () => Navigator.pop(context),
+                              child: const Text('Close'),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
+                    icon: const Icon(Icons.speed),
+                  ),
+                ],
+              ),
             ),
           ),
-        ),
         Expanded(
           child: LayoutBuilder(
             builder: (context, constraints) {
@@ -931,13 +974,17 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
                             ?.call();
                         return KeyEventResult.handled;
                       }
+                      if (key == LogicalKeyboardKey.escape && _cleanView) {
+                        setState(() => _cleanView = false);
+                        return KeyEventResult.handled;
+                      }
                       if (key == LogicalKeyboardKey.keyF) {
                         frameSelection();
                         return KeyEventResult.handled;
                       }
                       if (key == LogicalKeyboardKey.home) {
                         _interrupt();
-                        camera.fit(_center, _radius);
+                        camera.fit(_center, _radius, aspect: _viewportAspect);
                         _sendCamera();
                         return KeyEventResult.handled;
                       }
@@ -1084,7 +1131,7 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
                           fit: StackFit.expand,
                           children: [
                             ColoredBox(
-                              color: const Color(0xFFD6E6F0),
+                              color: PlannerColors.stage3d,
                               child: textureId == null
                                   ? const SizedBox()
                                   : RepaintBoundary(
@@ -1092,7 +1139,7 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
                                       child: _presenter.surface(textureId!),
                                     ),
                             ),
-                            if (_loading)
+                            if (_loading && !_cleanView)
                               const Positioned(
                                 top: 8,
                                 right: 8,
@@ -1103,20 +1150,24 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
                                   ),
                                 ),
                               ),
-                            Positioned(
-                              left: 8,
-                              bottom: 8,
-                              right: 8,
-                              child: IgnorePointer(
-                                child: Text(
-                                  camera.walking
-                                      ? 'Drag to look · WASD to move · Q/E height · Shift faster'
-                                      : 'Click to select · drag to orbit · right/Shift-drag to pan · scroll to zoom · F to frame',
-                                  style: const TextStyle(fontSize: 12),
+                            if (!_cleanView)
+                              Positioned(
+                                left: 8,
+                                bottom: 8,
+                                right: 8,
+                                child: IgnorePointer(
+                                  child: Text(
+                                    camera.walking
+                                        ? 'Drag to look · WASD to move · Q/E height · Shift faster'
+                                        : 'Click to select · drag to orbit · right/Shift-drag to pan · scroll to zoom · F to frame',
+                                    style: const TextStyle(
+                                      fontSize: 12,
+                                      color: PlannerColors.inkSecondary,
+                                    ),
+                                  ),
                                 ),
                               ),
-                            ),
-                            if (_diagnostics.isNotEmpty)
+                            if (_diagnostics.isNotEmpty && !_cleanView)
                               Positioned(
                                 left: 8,
                                 top: 8,
@@ -1124,6 +1175,9 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
                                   message: _diagnostics.join('\n'),
                                   child: Text(
                                     '${_diagnostics.length} model warning(s)',
+                                    style: const TextStyle(
+                                      color: PlannerColors.inkSecondary,
+                                    ),
                                   ),
                                 ),
                               ),
@@ -1132,6 +1186,53 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
                       ),
                     ),
                   ),
+                  if (_cleanView)
+                    Positioned(
+                      top: 10,
+                      right: 10,
+                      child: Tooltip(
+                        message: 'Show 3D controls (Esc)',
+                        child: Material(
+                          color: PlannerColors.surface.withValues(alpha: 0.82),
+                          shape: const StadiumBorder(
+                            side: BorderSide(color: PlannerColors.hairline),
+                          ),
+                          child: InkWell(
+                            key: const ValueKey('3d-clean-view-restore'),
+                            customBorder: const StadiumBorder(),
+                            onTap: () {
+                              setState(() => _cleanView = false);
+                              _focus.requestFocus();
+                            },
+                            child: const Padding(
+                              padding: EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 6,
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    Icons.visibility_outlined,
+                                    size: 16,
+                                    color: PlannerColors.inkSecondary,
+                                  ),
+                                  SizedBox(width: 6),
+                                  Text(
+                                    'Show HUD',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w500,
+                                      color: PlannerColors.ink,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
                   // A sibling of the navigation handlers: selecting diagnostic
                   // text must not focus the camera or orbit/pan the scene.
                   if (_shownError case final error?)

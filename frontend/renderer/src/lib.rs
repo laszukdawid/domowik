@@ -44,11 +44,13 @@ pub const INSTANCE_FLOATS: usize = 29;
 /// The colour target format every presenter must supply.
 pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-/// Same background as the legacy GL renderer (0.84, 0.90, 0.94).
+/// Warm architectural studio backdrop (`#EAE5DC`), matching the Linux GL
+/// presenter and `PlannerColors.stage3d`.
+pub const CLEAR_SRGB_U8: [u8; 3] = [234, 229, 220];
 const CLEAR: wgpu::Color = wgpu::Color {
-    r: 0.84,
-    g: 0.9,
-    b: 0.94,
+    r: CLEAR_SRGB_U8[0] as f64 / 255.0,
+    g: CLEAR_SRGB_U8[1] as f64 / 255.0,
+    b: CLEAR_SRGB_U8[2] as f64 / 255.0,
     a: 1.0,
 };
 /// Largest accepted target edge, matching the Dart camera clamp.
@@ -932,6 +934,40 @@ pub fn orientation_counts(bgra: &[u8], width: u32) -> (u64, u64) {
     (top_red, bottom_blue)
 }
 
+/// Reference CPU evaluation of the architectural miniature linear-RGB
+/// irradiance shared by `scene.wgsl` and the Linux GL presenter (`+Y` up).
+pub fn architectural_irradiance(normal: [f32; 3], world_y: f32) -> [f32; 3] {
+    let norm = |v: [f32; 3]| -> [f32; 3] {
+        let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        if len > 0.0 {
+            [v[0] / len, v[1] / len, v[2] / len]
+        } else {
+            [0.0, 1.0, 0.0]
+        }
+    };
+    let n = norm(normal);
+    let key_dir = norm([0.58, 0.72, 0.38]);
+    let fill_dir = norm([-0.32, 0.34, -0.88]);
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let hemi_t = n[1] * 0.5 + 0.5;
+    let ground = [0.24_f32, 0.21, 0.18];
+    let sky = [0.37_f32, 0.41, 0.47];
+    let key_ndotl = dot(n, key_dir).max(0.0);
+    let fill_ndotl = dot(n, fill_dir).max(0.0);
+    let key_color = [1.0_f32, 0.95, 0.86];
+    let fill_color = [0.84_f32, 0.91, 1.0];
+    let t = (world_y.abs() / 0.55).clamp(0.0, 1.0);
+    let smooth = t * t * (3.0 - 2.0 * t);
+    let ground_prox = 1.0 - smooth;
+    let ground_ao = 1.0 - 0.14 * ground_prox * (1.0 - n[1].max(0.0));
+    std::array::from_fn(|i| {
+        let hemi = ground[i] + (sky[i] - ground[i]) * hemi_t;
+        let key = key_color[i] * (0.68 * key_ndotl);
+        let fill = fill_color[i] * (0.18 * fill_ndotl);
+        (hemi + key + fill) * ground_ao
+    })
+}
+
 /// Pixels that differ from the clear colour by more than the Linux probe's
 /// threshold: evidence that geometry was rasterised.
 pub fn non_background_pixels(bgra: &[u8]) -> u64 {
@@ -939,9 +975,9 @@ pub fn non_background_pixels(bgra: &[u8]) -> u64 {
         .0
         .iter()
         .filter(|px| {
-            (i32::from(px[2]) - 214).abs()
-                + (i32::from(px[1]) - 230).abs()
-                + (i32::from(px[0]) - 240).abs()
+            (i32::from(px[2]) - i32::from(CLEAR_SRGB_U8[0])).abs()
+                + (i32::from(px[1]) - i32::from(CLEAR_SRGB_U8[1])).abs()
+                + (i32::from(px[0]) - i32::from(CLEAR_SRGB_U8[2])).abs()
                 > 20
         })
         .count() as u64
@@ -1009,20 +1045,19 @@ mod tests {
                 r.wait(frame).unwrap();
                 let pixels = r.read_pixels(&target).unwrap();
                 let pixel = &pixels[(16 * 32 + 16) * 4..][..4];
-                for (actual, base) in [pixel[2], pixel[1], pixel[0]]
+                let irradiance = architectural_irradiance([0., 0., -1.], 0.);
+                let clear_rgb = [CLEAR.r, CLEAR.g, CLEAR.b];
+                for ((actual, base), (irr, channel)) in [pixel[2], pixel[1], pixel[0]]
                     .into_iter()
                     .zip([232., 220., 196.])
+                    .zip(irradiance.into_iter().zip(clear_rgb))
                 {
                     let lit = encode(
-                        decode(base / 255.)
+                        (decode(base / 255.)
                             * if textured { decode(128. / 255.) } else { 1. }
-                            * 0.38,
+                            * f64::from(irr))
+                        .clamp(0., 1.),
                     );
-                    let channel = match base as u32 {
-                        232 => CLEAR.r,
-                        220 => CLEAR.g,
-                        _ => CLEAR.b,
-                    };
                     let expected =
                         (lit * f64::from(alpha) + channel * (1. - f64::from(alpha))) * 255.;
                     assert!(
@@ -1032,6 +1067,68 @@ mod tests {
                 }
                 assert_eq!(pixel[3], 255);
             }
+        }
+    }
+
+    #[test]
+    fn architectural_lighting_separates_orthogonal_walls_and_grounds_floor_bases() {
+        let luma = |rgb: [f32; 3]| 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+        // Upper wall height (y = 1.0 m) isolates directional + hemisphere modeling.
+        let pos_x = architectural_irradiance([1., 0., 0.], 1.0);
+        let pos_z = architectural_irradiance([0., 0., 1.], 1.0);
+        let neg_z = architectural_irradiance([0., 0., -1.], 1.0);
+        let neg_x = architectural_irradiance([-1., 0., 0.], 1.0);
+        let up = architectural_irradiance([0., 1., 0.], 0.0);
+        let down = architectural_irradiance([0., -1., 0.], 2.5);
+
+        // Adjacent sunlit orthogonal walls (+X vs +Z) must separate cleanly.
+        assert!(
+            luma(pos_x) - luma(pos_z) > 0.10,
+            "sunlit orthogonal walls too similar: +X={pos_x:?}, +Z={pos_z:?}"
+        );
+        // Adjacent shadow-side orthogonal walls (-Z vs -X) must also separate
+        // and stay well above pitch black.
+        assert!(
+            luma(neg_z) - luma(neg_x) > 0.06,
+            "shadow orthogonal walls too similar: -Z={neg_z:?}, -X={neg_x:?}"
+        );
+        assert!(luma(neg_x) > 0.30, "deep shadow too dark: {neg_x:?}");
+        // Warm key side tilts warm (R > B); cool opposite fill tilts cool (B > R).
+        assert!(pos_x[0] > pos_x[2], "key side should be warm: {pos_x:?}");
+        assert!(neg_z[2] > neg_z[0], "fill side should be cool: {neg_z:?}");
+        // Upward faces are brightest (without clipping); undersides keep warm bounce.
+        assert!(luma(up) > luma(pos_x) && up.iter().all(|&c| c <= 1.0));
+        assert!(luma(down) > 0.18 && down[0] > down[2]);
+
+        // Floor-proximity contact grounding gently darkens vertical wall bases
+        // near y = 0 without darkening flat floors, upper stories, or ceilings.
+        let wall_base = architectural_irradiance([1., 0., 0.], 0.0);
+        let wall_mid = architectural_irradiance([1., 0., 0.], 1.0);
+        let upper_story_base = architectural_irradiance([1., 0., 0.], 2.6);
+        let floor_at_zero = architectural_irradiance([0., 1., 0.], 0.0);
+        let floor_elevated = architectural_irradiance([0., 1., 0.], 2.6);
+        assert!(
+            luma(wall_base) < luma(wall_mid) * 0.90 && luma(wall_base) > luma(wall_mid) * 0.80,
+            "expected subtle ~14% base grounding: base={wall_base:?}, mid={wall_mid:?}"
+        );
+        assert_eq!(wall_mid, upper_story_base);
+        assert_eq!(floor_at_zero, floor_elevated);
+    }
+
+    #[test]
+    fn non_background_pixels_matches_warm_studio_clear_color() {
+        let [r, g, b] = CLEAR_SRGB_U8;
+        let bg = [b, g, r, 255, b, g, r, 255];
+        assert_eq!(non_background_pixels(&bg), 0);
+        let fg = [140, 170, 200, 255, b, g, r, 255];
+        assert_eq!(non_background_pixels(&fg), 1);
+    }
+
+    #[test]
+    fn wgsl_shader_includes_architectural_lighting_terms() {
+        let wgsl = include_str!("scene.wgsl");
+        for token in ["world_y", "key_dir", "fill_dir", "hemi", "ground_ao"] {
+            assert!(wgsl.contains(token), "missing {token} in scene.wgsl");
         }
     }
 

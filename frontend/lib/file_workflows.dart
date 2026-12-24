@@ -103,10 +103,10 @@ class FileWorkflowController {
     }
   }
 
-  Future<bool> confirmLeaving() async {
+  Future<bool> confirmLeaving({Future<LeaveDecision> Function()? ask}) async {
     if (_disposed) return false;
     if (!isDirty()) return true;
-    final decision = await askToLeave();
+    final decision = await (ask ?? askToLeave)();
     if (_disposed) return false;
     return switch (decision) {
       LeaveDecision.discard => true,

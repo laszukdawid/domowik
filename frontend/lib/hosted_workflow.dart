@@ -58,6 +58,24 @@ enum HostedWorkflowState {
   disposed,
 }
 
+/// Distinguishes the outcomes of releasing a writer lease so callers never
+/// leave a locally detached/cleared workflow installed as an active writer.
+enum HostedLeaseReleaseOutcome {
+  /// The server confirmed release (or confirmed the lease was already gone),
+  /// or no lease was active. Local lease state is cleared.
+  confirmed,
+
+  /// Remote release failed transiently, and `bestEffort: true` detached the
+  /// local lease state (the server lease will expire). The workflow has no
+  /// usable lease or baseline left and must be disposed/cleared by the caller.
+  detachedLocally,
+
+  /// Remote release failed with `bestEffort: false`. The original lease and
+  /// baseline remain intact on the workflow (with renewal restarted unless
+  /// conflicted), so the caller may safely keep editing and saving.
+  failedLeasePreserved,
+}
+
 class HostedPlanCheckout {
   const HostedPlanCheckout({
     required this.plan,
@@ -68,6 +86,21 @@ class HostedPlanCheckout {
   final HostedPlan plan;
   final HostedPlanLease lease;
   final HostedPlanDownload download;
+}
+
+class HostedLeaseResume {
+  const HostedLeaseResume({
+    required this.plan,
+    required this.lease,
+    this.download,
+  });
+
+  final HostedPlan plan;
+  final HostedPlanLease lease;
+
+  /// Non-null when the server's revision advanced since the caller's last
+  /// known revision. Callers must load [download] before allowing edits.
+  final HostedPlanDownload? download;
 }
 
 class HostedSaveResult {
@@ -93,6 +126,7 @@ class HostedWorkflowCoordinator {
     this.renewalInterval,
     this.saveTimeout = const Duration(seconds: 30),
     this.requestTimeout = const Duration(seconds: 10),
+    this.releaseTimeout = const Duration(seconds: 3),
     this.onStateChanged,
   });
 
@@ -103,7 +137,14 @@ class HostedWorkflowCoordinator {
 
   /// Bounds lease requests (attach, renewal and recovery).
   final Duration requestTimeout;
+
+  /// Bounds best-effort/cleanup lease release requests so teardown and resume
+  /// cleanup can never hang indefinitely.
+  final Duration releaseTimeout;
   final void Function(HostedWorkflowState state)? onStateChanged;
+
+  Duration get _effectiveReleaseTimeout =>
+      requestTimeout < releaseTimeout ? requestTimeout : releaseTimeout;
 
   HostedWorkflowState _state = HostedWorkflowState.idle;
   HostedPlan? _plan;
@@ -159,9 +200,11 @@ class HostedWorkflowCoordinator {
     _setState(HostedWorkflowState.checkingOut);
     HostedPlanLease? acquired;
     try {
-      acquired = await client.acquireLease(session, plan.id, force: false);
+      acquired = await _acquire(plan, force: false);
       _checkCheckout(generation);
-      final download = await client.downloadPlan(session, plan.id);
+      final download = await client
+          .downloadPlan(session, plan.id)
+          .timeout(saveTimeout);
       _checkCheckout(generation);
       if (download.revision != acquired.revision) {
         _setState(HostedWorkflowState.conflict);
@@ -185,7 +228,9 @@ class HostedWorkflowCoordinator {
     } on Object {
       if (acquired != null) {
         try {
-          await client.releaseLease(session, plan.id, acquired.leaseId);
+          await client
+              .releaseLease(session, plan.id, acquired.leaseId)
+              .timeout(_effectiveReleaseTimeout);
         } on Object {
           // The server expires leases; preserve the original checkout error.
         }
@@ -236,6 +281,78 @@ class HostedWorkflowCoordinator {
     _setState(HostedWorkflowState.ready);
     _startRenewal(acquired);
     return true;
+  }
+
+  /// Re-acquires the writer lease for [plan] (for example when leaving
+  /// observer mode). If the server's revision differs from [currentRevision],
+  /// downloads the latest package under the new lease and verifies that the
+  /// downloaded revision matches the acquired lease before enabling renewal.
+  Future<HostedLeaseResume> acquireOrSync(
+    HostedPlan plan, {
+    required String currentRevision,
+    bool force = false,
+  }) async {
+    _checkLive();
+    if (_lease != null || _state == HostedWorkflowState.checkingOut) {
+      throw StateError(
+        'Release the current hosted plan before opening another',
+      );
+    }
+    final generation = ++_checkoutGeneration;
+    _setState(HostedWorkflowState.checkingOut);
+    HostedPlanLease? acquired;
+    try {
+      acquired = await _acquire(plan, force: force);
+      _checkCheckout(generation);
+      HostedPlanDownload? download;
+      if (currentRevision.isEmpty || acquired.revision != currentRevision) {
+        download = await client
+            .downloadPlan(session, plan.id)
+            .timeout(saveTimeout);
+        _checkCheckout(generation);
+        if (download.revision != acquired.revision) {
+          _setState(HostedWorkflowState.conflict);
+          throw const AccountException(
+            'The hosted plan changed while resuming editing',
+            code: 'revision-conflict',
+          );
+        }
+      }
+      final updatedPlan = HostedPlan(
+        id: plan.id,
+        title: plan.title,
+        revision: acquired.revision,
+        updatedAt: plan.updatedAt,
+      );
+      _plan = updatedPlan;
+      _lease = acquired;
+      _expectedRevision = acquired.revision;
+      _recoveryBytes = null;
+      _registerUnloadLease(updatedPlan, acquired);
+      _setState(HostedWorkflowState.ready);
+      _startRenewal(acquired);
+      return HostedLeaseResume(
+        plan: updatedPlan,
+        lease: acquired,
+        download: download,
+      );
+    } on Object {
+      if (acquired != null) {
+        try {
+          await client
+              .releaseLease(session, plan.id, acquired.leaseId)
+              .timeout(_effectiveReleaseTimeout);
+        } on Object {
+          // The server expires leases; preserve the original error.
+        }
+      }
+      if (!_disposed &&
+          generation == _checkoutGeneration &&
+          _state != HostedWorkflowState.conflict) {
+        _setState(HostedWorkflowState.recoveryRequired);
+      }
+      rethrow;
+    }
   }
 
   /// Renews the current writer lease. Lease responses can include a revision,
@@ -345,10 +462,10 @@ class HostedWorkflowCoordinator {
     if (plan != null && lease != null) _releaseQuietly(plan, lease);
   }
 
-  /// Acquires without force within [requestTimeout]. A lease granted after
-  /// the timeout is released, so a slow answer cannot lock the plan.
-  Future<HostedPlanLease> _acquire(HostedPlan plan) {
-    final request = client.acquireLease(session, plan.id, force: false);
+  /// Acquires within [requestTimeout]. A lease granted after the timeout is
+  /// released, so a slow answer cannot lock the plan.
+  Future<HostedPlanLease> _acquire(HostedPlan plan, {bool force = false}) {
+    final request = client.acquireLease(session, plan.id, force: force);
     return request.timeout(
       requestTimeout,
       onTimeout: () {
@@ -364,7 +481,7 @@ class HostedWorkflowCoordinator {
   void _releaseQuietly(HostedPlan plan, HostedPlanLease lease) {
     client
         .releaseLease(session, plan.id, lease.leaseId)
-        .timeout(requestTimeout)
+        .timeout(_effectiveReleaseTimeout)
         .ignore();
   }
 
@@ -460,44 +577,65 @@ class HostedWorkflowCoordinator {
   }
 
   /// Releases the lease after the caller has completed its dirty-workflow
-  /// decision. The coordinator deliberately does not decide whether edits may
-  /// be discarded; FileWorkflowController owns that interaction.
-  Future<bool> release({bool bestEffort = true}) async {
+  /// decision, returning a structured [HostedLeaseReleaseOutcome] that
+  /// distinguishes confirmed release, local best-effort detachment, and
+  /// failure with the original lease preserved.
+  Future<HostedLeaseReleaseOutcome> releaseWithOutcome({
+    bool bestEffort = true,
+  }) async {
     _checkLive();
     final plan = _plan;
     final lease = _lease;
-    if (plan == null || lease == null) return true;
+    if (plan == null || lease == null) {
+      return HostedLeaseReleaseOutcome.confirmed;
+    }
     if (_saving) throw StateError('Wait for the hosted save to finish');
     _renewalTimer?.cancel();
     _renewalTimer = null;
     try {
       await client
           .releaseLease(session, plan.id, lease.leaseId)
-          .timeout(const Duration(seconds: 3));
+          .timeout(_effectiveReleaseTimeout);
       _clearReleasedLease();
-      return true;
+      return HostedLeaseReleaseOutcome.confirmed;
     } on AccountException catch (error) {
       if (error.code == 'lease-not-held') {
         _clearReleasedLease();
-        return true;
+        return HostedLeaseReleaseOutcome.confirmed;
       }
       // Detaching after an approved local recovery/discard must not trap the
       // user behind a transient release failure. The server lease will expire.
       if (bestEffort) {
         _clearReleasedLease();
-      } else if (_state != HostedWorkflowState.conflict) {
+        return HostedLeaseReleaseOutcome.detachedLocally;
+      }
+      if (_state != HostedWorkflowState.conflict) {
         _startRenewal(lease);
       }
-      return false;
+      return HostedLeaseReleaseOutcome.failedLeasePreserved;
     } on Object {
       if (bestEffort) {
         _clearReleasedLease();
-      } else if (_state != HostedWorkflowState.conflict) {
+        return HostedLeaseReleaseOutcome.detachedLocally;
+      }
+      if (_state != HostedWorkflowState.conflict) {
         _startRenewal(lease);
       }
-      return false;
+      return HostedLeaseReleaseOutcome.failedLeasePreserved;
     }
   }
+
+  /// Releases the lease after the caller has completed its dirty-workflow
+  /// decision. The coordinator deliberately does not decide whether edits may
+  /// be discarded; FileWorkflowController owns that interaction.
+  ///
+  /// Returns `true` only when the server confirmed release (or confirmed the
+  /// lease was already gone). Callers that need to distinguish local
+  /// best-effort detachment from a preserved lease should use
+  /// [releaseWithOutcome].
+  Future<bool> release({bool bestEffort = true}) async =>
+      await releaseWithOutcome(bestEffort: bestEffort) ==
+      HostedLeaseReleaseOutcome.confirmed;
 
   void _clearReleasedLease() {
     _unregisterUnloadLease(_plan, _lease);
@@ -548,7 +686,7 @@ class HostedWorkflowCoordinator {
       try {
         await client
             .releaseLease(session, plan.id, lease.leaseId)
-            .timeout(const Duration(seconds: 3));
+            .timeout(_effectiveReleaseTimeout);
       } on Object {
         // The bounded lease expiry is the server-side cleanup path.
       }

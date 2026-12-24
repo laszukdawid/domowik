@@ -151,6 +151,10 @@ abstract class HostedPlanProtocol
   }
 
   @override
+  Future<HostedPlan> getPlan(AccountSession session, String planId) async =>
+      _plan(await requestJson(session, 'GET', planPath(planId)));
+
+  @override
   Future<HostedPlan> createPlan(AccountSession session, String title) async =>
       _plan(
         await requestJson(session, 'POST', 'plans', json: {'title': title}),

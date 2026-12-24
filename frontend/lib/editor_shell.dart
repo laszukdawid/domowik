@@ -43,6 +43,7 @@ class EditorShell extends StatelessWidget {
     this.editableTitle,
     this.onRenamePlan,
     this.isOnline = false,
+    this.liveSyncControl,
     required this.onNew,
     required this.onOpen,
     required this.onSave,
@@ -80,6 +81,7 @@ class EditorShell extends StatelessWidget {
     this.showStatusBar = true,
     this.canvasOverlay,
     this.onDismissStatus,
+    this.statusAction,
   });
 
   final String fileName;
@@ -94,6 +96,10 @@ class EditorShell extends StatelessWidget {
 
   /// Whether the open plan is currently stored online (vs offline / local).
   final bool isOnline;
+
+  /// Optional live-sync (observer mode) pill rendered beside the Online badge
+  /// whenever a hosted online plan is open.
+  final Widget? liveSyncControl;
 
   /// The sign-in / avatar control, placed in the top-right corner when a
   /// server is configured.
@@ -192,6 +198,10 @@ class EditorShell extends StatelessWidget {
   /// pill when [showStatusBar] is `false`.
   final VoidCallback? onDismissStatus;
 
+  /// Optional compact action widget rendered inside the status bar or floating
+  /// status pill (for example, a 1-click "Reload latest online plan" button).
+  final Widget? statusAction;
+
   /// Vertical padding on each side of the status bar's content. Read by both
   /// [_statusBarHeight] (sizing) and the bar's own `Container` (layout) —
   /// one constant, so the two can never drift apart.
@@ -255,7 +265,8 @@ class EditorShell extends StatelessWidget {
   }
 
   bool get _shouldShowFloatingStatus =>
-      status.trim().isNotEmpty && (statusIsError || !_isIdleStatus(status));
+      statusAction != null ||
+      (status.trim().isNotEmpty && (statusIsError || !_isIdleStatus(status)));
 
   /// A quiet header action; icon-only when the window is narrow.
   static Widget _headerButton({
@@ -437,17 +448,21 @@ class EditorShell extends StatelessWidget {
     double maxWidth,
   ) {
     final colors = Theme.of(context).colorScheme;
-    final showTopCenter = topCenter != null && maxWidth >= 1220;
+    final hasLiveSync = liveSyncControl != null;
+    final highTextScale = MediaQuery.textScalerOf(context).scale(14) > 18;
+    final inlineLiveSync = hasLiveSync && (!highTextScale || maxWidth >= 1260);
+    final showTopCenter =
+        topCenter != null && maxWidth >= (inlineLiveSync ? 1380 : 1220);
     final tight = maxWidth < 1080;
     final veryTight = maxWidth < 980;
     final gap = tight ? 4.0 : 6.0;
-    return Padding(
+    final topRow = Padding(
       key: const ValueKey('header-top-row'),
       padding: EdgeInsets.symmetric(horizontal: tight ? 10 : 14, vertical: 7),
       child: Row(
         children: [
           // Left: Brand icon, inline-editable plan title, quiet online/local
-          // status, single Plan/File menu (New, Open, Save as, Export), and
+          // status, optional live-sync pill, single Plan/File menu, and
           // Undo/Redo history controls.
           Expanded(
             child: Row(
@@ -479,7 +494,26 @@ class EditorShell extends StatelessWidget {
                     ),
                   )
                 else
-                  _PlanStorageBadge(isOnline: isOnline, compact: tight),
+                  _PlanStorageBadge(
+                    isOnline: isOnline,
+                    compact: tight || inlineLiveSync,
+                  ),
+                if (inlineLiveSync) ...[
+                  const SizedBox(width: 5),
+                  Flexible(
+                    flex: 2,
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxWidth: veryTight
+                            ? 220
+                            : tight
+                            ? 260
+                            : 320,
+                      ),
+                      child: liveSyncControl!,
+                    ),
+                  ),
+                ],
                 const SizedBox(width: 2),
                 _buildPlanFileMenu(compact: tight),
                 SizedBox(width: tight ? 3 : 6),
@@ -512,7 +546,13 @@ class EditorShell extends StatelessWidget {
             flex: 0,
             child: ConstrainedBox(
               constraints: BoxConstraints(
-                maxWidth: math.max(320.0, maxWidth * (veryTight ? 0.68 : 0.66)),
+                maxWidth: math.max(
+                  300.0,
+                  maxWidth *
+                      (inlineLiveSync
+                          ? (veryTight ? 0.46 : 0.48)
+                          : (veryTight ? 0.68 : 0.66)),
+                ),
               ),
               child: FittedBox(
                 fit: BoxFit.scaleDown,
@@ -582,112 +622,160 @@ class EditorShell extends StatelessWidget {
         ],
       ),
     );
+    if (!hasLiveSync || inlineLiveSync) return topRow;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        topRow,
+        Padding(
+          padding: EdgeInsets.fromLTRB(tight ? 10 : 14, 0, tight ? 10 : 14, 6),
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: liveSyncControl!,
+          ),
+        ),
+      ],
+    );
   }
 
   Widget _buildMobileStudioTopRow(BuildContext context, double maxWidth) {
     final colors = Theme.of(context).colorScheme;
     final showStoragePill = maxWidth >= 540;
+    final highTextScale = MediaQuery.textScalerOf(context).scale(14) > 18;
+    final inlineLiveSync =
+        liveSyncControl != null && maxWidth >= 660 && !highTextScale;
     final iconOnlySave = maxWidth < 460;
     final tight = maxWidth < 420;
-    return Padding(
-      key: const ValueKey('header-top-row'),
-      padding: EdgeInsets.symmetric(horizontal: tight ? 8 : 10, vertical: 6),
-      child: Row(
-        children: [
-          Expanded(
-            child: Row(
-              children: [
-                _buildBrandMark(colors, compact: true),
-                SizedBox(width: tight ? 6 : 8),
-                Flexible(
-                  child: _EditablePlanTitle(
-                    displayText: fileName,
-                    editableTitle: editableTitle ?? fileName,
-                    onRename: onRenamePlan,
-                    compact: true,
-                  ),
-                ),
-                const SizedBox(width: 4),
-                if (showStoragePill)
-                  _PlanStorageBadge(isOnline: isOnline, compact: true)
-                else
-                  Tooltip(
-                    message: isOnline ? 'Online plan' : 'Offline plan',
-                    child: Container(
-                      key: const ValueKey('plan-storage-badge'),
-                      width: 8,
-                      height: 8,
-                      decoration: BoxDecoration(
-                        color: isOnline
-                            ? colors.primary
-                            : colors.onSurfaceVariant.withValues(alpha: 0.5),
-                        shape: BoxShape.circle,
-                      ),
-                    ),
-                  ),
-                const SizedBox(width: 2),
-                _buildPlanFileMenu(compact: true),
-              ],
-            ),
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Padding(
+          key: const ValueKey('header-top-row'),
+          padding: EdgeInsets.symmetric(
+            horizontal: tight ? 8 : 10,
+            vertical: 6,
           ),
-          SizedBox(width: tight ? 4 : 6),
-          Flexible(
-            flex: 0,
-            child: ConstrainedBox(
-              constraints: BoxConstraints(
-                maxWidth: math.max(210.0, maxWidth * 0.64),
-              ),
-              child: FittedBox(
-                fit: BoxFit.scaleDown,
-                alignment: Alignment.centerRight,
+          child: Row(
+            children: [
+              Expanded(
                 child: Row(
-                  mainAxisSize: MainAxisSize.min,
                   children: [
-                    _buildUndoButton(context),
-                    _buildRedoButton(context),
-                    if (onViewModeChanged != null)
-                      _buildViewModeMenu(context, compact: true),
-                    const SizedBox(width: 2),
-                    _SaveSplitButton(
-                      compact: true,
-                      iconOnly: iconOnlySave,
-                      onSave: onSave,
-                      saveTooltip: saveTooltip,
-                      onSaveAs: onSaveAs,
-                      saveAsLabel: saveAsLabel,
-                      onSaveAsOnline: onSaveAsOnline,
-                      onExportUsdz: onExportUsdz,
+                    _buildBrandMark(colors, compact: true),
+                    SizedBox(width: tight ? 6 : 8),
+                    Flexible(
+                      child: _EditablePlanTitle(
+                        displayText: fileName,
+                        editableTitle: editableTitle ?? fileName,
+                        onRename: onRenamePlan,
+                        compact: true,
+                      ),
                     ),
-                    if (onPreferences != null) ...[
-                      const SizedBox(width: 2),
-                      IconButton(
-                        key: const ValueKey('preferences'),
-                        onPressed: onPreferences,
-                        tooltip: 'Preferences',
-                        visualDensity: VisualDensity.compact,
-                        constraints: const BoxConstraints.tightFor(
-                          width: 32,
-                          height: 32,
+                    const SizedBox(width: 4),
+                    if (showStoragePill)
+                      _PlanStorageBadge(isOnline: isOnline, compact: true)
+                    else
+                      Tooltip(
+                        message: isOnline ? 'Online plan' : 'Offline plan',
+                        child: Container(
+                          key: const ValueKey('plan-storage-badge'),
+                          width: 8,
+                          height: 8,
+                          decoration: BoxDecoration(
+                            color: isOnline
+                                ? colors.primary
+                                : colors.onSurfaceVariant.withValues(
+                                    alpha: 0.5,
+                                  ),
+                            shape: BoxShape.circle,
+                          ),
                         ),
-                        padding: EdgeInsets.zero,
-                        icon: Icon(
-                          Icons.settings_outlined,
-                          size: 19,
-                          color: colors.onSurfaceVariant,
+                      ),
+                    if (inlineLiveSync) ...[
+                      const SizedBox(width: 4),
+                      Flexible(
+                        flex: 2,
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 260),
+                          child: liveSyncControl!,
                         ),
                       ),
                     ],
-                    if (account != null) ...[
-                      const SizedBox(width: 2),
-                      account!,
-                    ],
+                    const SizedBox(width: 2),
+                    _buildPlanFileMenu(compact: true),
                   ],
                 ),
               ),
+              SizedBox(width: tight ? 4 : 6),
+              Flexible(
+                flex: 0,
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxWidth: math.max(
+                      210.0,
+                      maxWidth * (inlineLiveSync ? 0.52 : 0.64),
+                    ),
+                  ),
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerRight,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _buildUndoButton(context),
+                        _buildRedoButton(context),
+                        if (onViewModeChanged != null)
+                          _buildViewModeMenu(context, compact: true),
+                        const SizedBox(width: 2),
+                        _SaveSplitButton(
+                          compact: true,
+                          iconOnly: iconOnlySave,
+                          onSave: onSave,
+                          saveTooltip: saveTooltip,
+                          onSaveAs: onSaveAs,
+                          saveAsLabel: saveAsLabel,
+                          onSaveAsOnline: onSaveAsOnline,
+                          onExportUsdz: onExportUsdz,
+                        ),
+                        if (onPreferences != null) ...[
+                          const SizedBox(width: 2),
+                          IconButton(
+                            key: const ValueKey('preferences'),
+                            onPressed: onPreferences,
+                            tooltip: 'Preferences',
+                            visualDensity: VisualDensity.compact,
+                            constraints: const BoxConstraints.tightFor(
+                              width: 32,
+                              height: 32,
+                            ),
+                            padding: EdgeInsets.zero,
+                            icon: Icon(
+                              Icons.settings_outlined,
+                              size: 19,
+                              color: colors.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                        if (account != null) ...[
+                          const SizedBox(width: 2),
+                          account!,
+                        ],
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        if (liveSyncControl != null && !inlineLiveSync)
+          Padding(
+            padding: EdgeInsets.fromLTRB(tight ? 8 : 10, 0, tight ? 8 : 10, 6),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: liveSyncControl!,
             ),
           ),
-        ],
-      ),
+      ],
     );
   }
 
@@ -718,6 +806,10 @@ class EditorShell extends StatelessWidget {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       _PlanStorageBadge(isOnline: isOnline, compact: true),
+                      if (liveSyncControl != null) ...[
+                        const SizedBox(width: 4),
+                        liveSyncControl!,
+                      ],
                       const SizedBox(width: 2),
                       _buildPlanFileMenu(compact: true),
                     ],
@@ -926,6 +1018,10 @@ class EditorShell extends StatelessWidget {
                         ),
                       ),
                     ),
+                    if (statusAction != null) ...[
+                      const SizedBox(width: 8),
+                      statusAction!,
+                    ],
                     IconButton(
                       tooltip: 'Copy status message',
                       constraints: const BoxConstraints.tightFor(
@@ -1058,6 +1154,7 @@ class EditorShell extends StatelessWidget {
                                       displayText: _sentence(status),
                                       isError: statusIsError,
                                       onDismiss: onDismissStatus,
+                                      action: statusAction,
                                     ),
                                   ),
                                 ),
@@ -1154,12 +1251,14 @@ class _FloatingStatusPill extends StatelessWidget {
     required this.displayText,
     required this.isError,
     this.onDismiss,
+    this.action,
   });
 
   final String rawStatus;
   final String displayText;
   final bool isError;
   final VoidCallback? onDismiss;
+  final Widget? action;
 
   @override
   Widget build(BuildContext context) {
@@ -1175,7 +1274,7 @@ class _FloatingStatusPill extends StatelessWidget {
         : colors.outlineVariant;
 
     return ConstrainedBox(
-      constraints: const BoxConstraints(maxWidth: 480),
+      constraints: BoxConstraints(maxWidth: action != null ? 640 : 480),
       child: Material(
         key: const ValueKey('floating-status-pill'),
         color: background,
@@ -1211,6 +1310,7 @@ class _FloatingStatusPill extends StatelessWidget {
                   ),
                 ),
               ),
+              if (action != null) ...[const SizedBox(width: 8), action!],
               if (isError) ...[
                 const SizedBox(width: 4),
                 IconButton(

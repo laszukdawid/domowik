@@ -163,6 +163,7 @@ class HostedPlanDownload {
 /// account-only integrations remain compatible.
 abstract interface class HostedPlanClient {
   Future<List<HostedPlan>> listPlans(AccountSession session);
+  Future<HostedPlan> getPlan(AccountSession session, String planId);
   Future<HostedPlan> createPlan(AccountSession session, String title);
   Future<HostedPlan> renamePlan(
     AccountSession session,
