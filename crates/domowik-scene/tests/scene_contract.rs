@@ -216,18 +216,37 @@ fn furniture_is_instanced_grounded_and_rebased_at_real_level_elevation() {
         scene.required_models.as_slice(),
         std::slice::from_ref(&digest)
     );
-    assert_eq!(scene.nodes.len(), 25);
-    assert_eq!(
-        scene.meshes.len(),
-        1,
-        "furniture vertices are not resent in scene snapshots"
+    let asset_nodes: Vec<_> = scene
+        .nodes
+        .iter()
+        .filter(|n| !n.id.starts_with("shadow:"))
+        .collect();
+    let shadow_nodes: Vec<_> = scene
+        .nodes
+        .iter()
+        .filter(|n| n.id.starts_with("shadow:"))
+        .collect();
+    assert_eq!(asset_nodes.len(), 25);
+    assert_eq!(shadow_nodes.len(), 25);
+    assert!(
+        scene
+            .meshes
+            .keys()
+            .all(|k| k == "builtin:cube" || k == domowik_scene::CONTACT_SHADOW_MESH),
+        "furniture vertices are not resent in scene snapshots: {:?}",
+        scene.meshes.keys().collect::<Vec<_>>()
     );
-    for node in &scene.nodes {
+    for node in &asset_nodes {
         assert_eq!(node.mesh, digest);
         assert_eq!(node.matrix[13], 3.);
         assert!(node.matrix[12].abs() < 10.);
         assert!(node.matrix[0].abs() < 1e-6);
         assert!((node.matrix[2] + 1.2).abs() < 1e-6);
+    }
+    for shadow in &shadow_nodes {
+        assert_eq!(shadow.mesh, domowik_scene::CONTACT_SHADOW_MESH);
+        assert!(shadow.transparent);
+        assert!((f64::from(shadow.matrix[13]) - 3.0015).abs() < 1e-5);
     }
     assert!(scene.center.iter().all(|v| v.is_finite()));
 }
@@ -702,4 +721,207 @@ fn window_sill_floor_finish_ceilings_and_attachments_derive_in_3d_scene() {
         .find(|n| n.id == lamp_id.to_string())
         .expect("ceiling lamp node");
     assert!((lamp_node.matrix[13] - 2.1).abs() < 1e-4);
+}
+
+#[test]
+fn contact_shadow_mesh_has_valid_winding_bounds_and_radial_alpha_falloff() {
+    let vertices = domowik_scene::contact_shadow();
+    assert_eq!(vertices.len() % (domowik_scene::VERTEX_FLOATS * 3), 0);
+    assert!(vertices.iter().all(|v| v.is_finite()));
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_z = f32::INFINITY;
+    let mut max_z = f32::NEG_INFINITY;
+    let mut max_alpha = 0.0_f32;
+    let mut min_alpha = 1.0_f32;
+    for tri in vertices
+        .as_chunks::<{ domowik_scene::VERTEX_FLOATS * 3 }>()
+        .0
+    {
+        let p = |i: usize| [tri[i * 10], tri[i * 10 + 1], tri[i * 10 + 2]];
+        let n = |i: usize| [tri[i * 10 + 3], tri[i * 10 + 4], tri[i * 10 + 5]];
+        let a = |i: usize| tri[i * 10 + 9];
+        for i in 0..3 {
+            let pt = p(i);
+            assert_eq!(pt[1], 0.0, "shadow vertices lie on y = 0 plane");
+            assert_eq!(n(i), [0.0, 1.0, 0.0], "shadow normals point +Y");
+            min_x = min_x.min(pt[0]);
+            max_x = max_x.max(pt[0]);
+            min_z = min_z.min(pt[2]);
+            max_z = max_z.max(pt[2]);
+            let alpha = a(i);
+            assert!((0.0..=1.0).contains(&alpha));
+            max_alpha = max_alpha.max(alpha);
+            min_alpha = min_alpha.min(alpha);
+            if pt[0].abs() >= 0.499 || pt[2].abs() >= 0.499 {
+                assert_eq!(alpha, 0.0, "outer feather perimeter must fade to 0 alpha");
+            }
+        }
+        let (p0, p1, p2) = (p(0), p(1), p(2));
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let cross_y = e1[2] * e2[0] - e1[0] * e2[2];
+        assert!(
+            cross_y > 0.0,
+            "triangle must wind CCW viewed from +Y, got cross_y={cross_y}"
+        );
+    }
+    assert!((min_x + 0.5).abs() < 1e-6 && (max_x - 0.5).abs() < 1e-6);
+    assert!((min_z + 0.5).abs() < 1e-6 && (max_z - 0.5).abs() < 1e-6);
+    assert!((max_alpha - 1.0).abs() < 1e-6);
+    assert_eq!(min_alpha, 0.0);
+}
+
+#[test]
+fn contact_shadows_ground_floor_assets_and_skip_rugs_ceiling_and_elevated_wall_items() {
+    use domowik_format::{AssetAttachment, AssetRole};
+    let mut doc = Document::with_ground_floor();
+    let level = doc.levels[0].id;
+    doc.levels[0].elevation_mm = 1500.0;
+    let wall = Wall::new(
+        level,
+        Point::new(0., 0.),
+        Point::new(5000., 0.),
+        200.,
+        2600.,
+    );
+    let wall_id = wall.id;
+    doc.walls.push(wall);
+    let digest = format!("sha256:{}", "a".repeat(64));
+
+    let make_asset = |x: f64,
+                      y: f64,
+                      footprint: [f64; 2],
+                      height: f64,
+                      attachment: Option<AssetAttachment>,
+                      role: Option<AssetRole>,
+                      extra_elev: Option<f64>| {
+        let mut unknown = serde_json::Map::from_iter([
+            ("editorFootprintMm".into(), serde_json::json!(footprint)),
+            ("editorHeightMm".into(), serde_json::json!(height)),
+        ]);
+        if let Some(e) = extra_elev {
+            unknown.insert("editorElevationMm".into(), serde_json::json!(e));
+        }
+        AssetInstance {
+            id: Uuid::now_v7(),
+            level_id: level,
+            digest: digest.clone(),
+            transform: InstanceTransform {
+                translation_mm: [x, y],
+                rotation_deg: 0.0,
+                ..Default::default()
+            },
+            display_name: None,
+            attachment,
+            role,
+            unknown,
+        }
+    };
+
+    let sofa = make_asset(
+        2000.,
+        2000.,
+        [2200., 900.],
+        850.,
+        Some(AssetAttachment::Floor),
+        Some(AssetRole::Furniture),
+        None,
+    );
+    let sofa_id = sofa.id;
+    let rug = make_asset(
+        2000.,
+        2000.,
+        [2800., 2000.],
+        10.,
+        Some(AssetAttachment::FloorSurface { thickness_mm: 10. }),
+        Some(AssetRole::Rug),
+        None,
+    );
+    let rug_id = rug.id;
+    let pendant = make_asset(
+        2500.,
+        2000.,
+        [360., 360.],
+        620.,
+        Some(AssetAttachment::Ceiling {
+            drop_mm: 0.,
+            ceiling_height_mm: None,
+        }),
+        Some(AssetRole::LampCeiling),
+        None,
+    );
+    let pendant_id = pendant.id;
+    let sconce = make_asset(
+        0.,
+        0.,
+        [140., 160.],
+        260.,
+        Some(AssetAttachment::Wall {
+            host_wall_id: wall_id,
+            side: domowik_format::Side::Left,
+            u: 0.5,
+            elevation_mm: 1800.,
+            inset_mm: 0.,
+        }),
+        Some(AssetRole::LampWall),
+        None,
+    );
+    let sconce_id = sconce.id;
+    let table_lamp = make_asset(
+        3500.,
+        2000.,
+        [240., 240.],
+        420.,
+        Some(AssetAttachment::Floor),
+        Some(AssetRole::LampTable),
+        Some(750.),
+    );
+    let table_lamp_id = table_lamp.id;
+
+    doc.asset_instances
+        .extend([sofa, rug, pendant, sconce, table_lamp]);
+
+    let scene = domowik_scene::build(
+        &doc,
+        &[level],
+        &BTreeSet::new(),
+        &BTreeMap::from([(digest, 0.5)]),
+    )
+    .unwrap();
+
+    // Sofa gets a soft contact shadow at floor_y + 0.0015 m expanded beyond 2.2 x 0.9 m.
+    let shadow = scene
+        .nodes
+        .iter()
+        .find(|n| n.id == format!("shadow:{sofa_id}"))
+        .expect("floor-standing sofa must emit a contact shadow");
+    assert_eq!(shadow.mesh, domowik_scene::CONTACT_SHADOW_MESH);
+    assert!(shadow.transparent);
+    assert!((f64::from(shadow.matrix[13]) - (1.5 + 0.0015)).abs() < 1e-6);
+    assert!(shadow.matrix[0] > 2.2 && shadow.matrix[0] < 2.6);
+    assert!(shadow.matrix[10] > 0.9 && shadow.matrix[10] < 1.3);
+    assert!(shadow.color[3] > 0.0 && shadow.color[3] < 0.5);
+    assert!(scene
+        .meshes
+        .contains_key(domowik_scene::CONTACT_SHADOW_MESH));
+
+    // Rugs, ceiling lamps, wall-mounted items above floor, and tabletop items get no floor shadow.
+    for skipped in [rug_id, pendant_id, sconce_id, table_lamp_id] {
+        assert!(
+            scene
+                .nodes
+                .iter()
+                .all(|n| n.id != format!("shadow:{skipped}")),
+            "expected no contact shadow for {skipped}"
+        );
+    }
+
+    // Wall slab uses builtin:wall for architectural cut-top shading.
+    let wall_node = scene
+        .nodes
+        .iter()
+        .find(|n| n.id.starts_with(&format!("wall:{wall_id}")))
+        .expect("wall node");
+    assert_eq!(wall_node.mesh, domowik_scene::WALL_MESH);
 }

@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 pub mod check;
+pub mod clearance;
 pub mod edit;
 pub mod error;
 pub mod levels;

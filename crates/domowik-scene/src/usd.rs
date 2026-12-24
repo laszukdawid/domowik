@@ -190,7 +190,10 @@ impl Writer {
     ) -> Result<String, String> {
         let mut nodes = String::new();
         for node in &scene.nodes {
-            if !finite(&node.matrix) || !finite(&node.color) {
+            if node.mesh == crate::CONTACT_SHADOW_MESH
+                || !finite(&node.matrix)
+                || !finite(&node.color)
+            {
                 continue;
             }
             let (vertices, texture) = match scene.meshes.get(&node.mesh) {

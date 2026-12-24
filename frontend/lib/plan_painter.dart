@@ -23,6 +23,7 @@ import 'stair_resize.dart';
 import 'measurement_units.dart';
 import 'asset_library.dart';
 import 'asset_rotation.dart';
+import 'clearance_overlay.dart';
 import 'room_placement.dart';
 import 'solid_colors_dialog.dart' show solidColor;
 
@@ -559,6 +560,7 @@ class PlanPainter extends CustomPainter {
     this.constructionPreview = const [],
     this.roomPreview,
     this.roomCommitPulse,
+    this.clearanceOverlay,
     this.resizingStairId,
     this.showStairResizeHandles = true,
     this.visibleLayers = const {'furniture', 'lighting', 'electrical'},
@@ -584,6 +586,7 @@ class PlanPainter extends CustomPainter {
   final List<PlanConstruction> constructionPreview;
   final RoomPreviewState? roomPreview;
   final RoomCommitPulse? roomCommitPulse;
+  final AssetClearanceResult? clearanceOverlay;
   final String? resizingStairId;
   final bool showStairResizeHandles;
   final Set<String> visibleLayers;
@@ -802,6 +805,9 @@ class PlanPainter extends CustomPainter {
     }
 
     _paintSelectionAndDraft(canvas);
+    if (clearanceOverlay != null) {
+      paintClearanceOverlay(canvas, size, clearanceOverlay!, toScreen);
+    }
 
     if (showGrid) _paintGrid(canvas, size, rulers: true);
     for (final handle in stairHandles) {
@@ -2813,6 +2819,7 @@ class PlanPainter extends CustomPainter {
       old.constructionPreview != constructionPreview ||
       old.roomPreview != roomPreview ||
       old.roomCommitPulse != roomCommitPulse ||
+      old.clearanceOverlay != clearanceOverlay ||
       old.resizingStairId != resizingStairId ||
       old.showStairResizeHandles != showStairResizeHandles ||
       old.units != units ||

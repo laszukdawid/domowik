@@ -20,7 +20,7 @@ See [Getting started](../../docs/GETTING-STARTED.md),
 ## ABI summary (internal, not a stable product contract)
 
 ```c
-int32_t domowik_abi_version(void); /* 27 */
+int32_t domowik_abi_version(void); /* 28 */
 int32_t domowik_plan_create(uint64_t* out_handle);
 int32_t domowik_plan_create_default(uint64_t* out_handle);
 int32_t domowik_plan_execute(uint64_t, const uint8_t*, uint64_t, domowik_buf*);
@@ -34,6 +34,7 @@ int32_t domowik_plan_marquee(uint64_t, const uint8_t*, uint64_t, domowik_buf*);
 int32_t domowik_plan_snap(uint64_t, const uint8_t*, uint64_t, domowik_buf*);
 int32_t domowik_plan_stair_preview(uint64_t, const uint8_t*, uint64_t, domowik_buf*);
 int32_t domowik_plan_room_preview(uint64_t, const uint8_t*, uint64_t, domowik_buf*);
+int32_t domowik_plan_clearance(uint64_t, const uint8_t*, uint64_t, domowik_buf*);
 int32_t domowik_plan_edit(uint64_t, const uint8_t*, uint64_t, domowik_buf*);
 int32_t domowik_plan_derived(uint64_t, const char*, domowik_buf*);
 int32_t domowik_plan_open(const char*, uint64_t* out_handle);
@@ -62,7 +63,7 @@ int64_t domowik_debug_snap_index_builds(uint64_t);
 int64_t domowik_debug_warnings_computations(uint64_t);
 ```
 
-All 39 declared exports are checked against the implementation and header by
+All 40 declared exports are checked against the implementation and header by
 `tests/abi_documentation.rs`. The two `domowik_web_*` exports exist only in the
 browser module. Read the header for complete parameter and failure contracts;
 this summary does not replace its pointer-validity preconditions.
@@ -142,6 +143,10 @@ Ownership, errors, threading and hosts are unchanged.
 
 ABI 27 lets `placeRoom` carry item model bytes in an optional `assets` object,
 embedded with the placement batch or not at all; see `include/domowik_bridge.h`.
+
+ABI 28 adds read-only spatial clearance queries (`domowik_plan_clearance`) for
+a placed asset, proposed drag pose, candidate rectangle, or whole level; see
+`include/domowik_bridge.h`.
 
 The plan-local model library embeds placed content by digest. Model decoding,
 texturing and preview limits are described in [Compatibility](../../docs/COMPATIBILITY.md).

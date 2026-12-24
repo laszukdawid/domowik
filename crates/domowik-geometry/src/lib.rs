@@ -59,6 +59,7 @@ pub mod aabb_tree;
 pub mod architecture;
 pub mod arrangement;
 pub mod boolean;
+pub mod clearance;
 pub mod cuts;
 pub mod distance;
 mod enclosure;

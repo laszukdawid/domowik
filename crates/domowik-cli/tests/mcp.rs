@@ -125,13 +125,13 @@ fn protocol_lifecycle_tool_catalog_prompts_and_resources() {
         -32602
     );
 
-    // Compact 9-tool catalog and conservative annotations.
+    // Compact 10-tool catalog and conservative annotations.
     let listed = send(
         &cfg,
         json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/list" }),
     );
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 9, "expected exactly 9 compact tools");
+    assert_eq!(tools.len(), 10, "expected exactly 10 compact tools");
     let find_tool = |name: &str| {
         tools
             .iter()
@@ -141,6 +141,10 @@ fn protocol_lifecycle_tool_catalog_prompts_and_resources() {
 
     assert_eq!(
         find_tool("plan_inspect")["annotations"]["readOnlyHint"],
+        true
+    );
+    assert_eq!(
+        find_tool("plan_clearance")["annotations"]["readOnlyHint"],
         true
     );
     let render_png = find_tool("plan_render_png");
@@ -1423,4 +1427,95 @@ fn exhaustive_furniture_png_rendering_model_import_color_asset_and_all_remaining
         stair_res.get("isError").is_none(),
         "stair.from_room failed: {stair_res}"
     );
+}
+
+#[test]
+fn mcp_plan_clearance_and_cli_clearance_end_to_end() {
+    let dir = tempdir().unwrap();
+    let cfg = McpConfig::new(Some(dir.path().to_path_buf()), None).unwrap();
+
+    call_tool(&cfg, 1, "plan_new", json!({ "path": "room.domo" }));
+    let built = call_tool(
+        &cfg,
+        2,
+        "plan_edit",
+        json!({
+            "path": "room.domo",
+            "commands": [
+                { "type": "wall.add", "startMm": [0, 0], "endMm": [4000, 0], "thicknessMm": 200 },
+                { "type": "wall.add", "startMm": [4000, 0], "endMm": [4000, 3000], "thicknessMm": 200 },
+                { "type": "wall.add", "startMm": [4000, 3000], "endMm": [0, 3000], "thicknessMm": 200 },
+                { "type": "wall.add", "startMm": [0, 3000], "endMm": [0, 0], "thicknessMm": 200 },
+                { "type": "opening.add", "wall": "2000,0", "kind": "door", "widthMm": 900, "opensToward": "left", "hinge": "near-start", "swingDeg": 90 }
+            ]
+        }),
+    );
+    assert!(built.get("isError").is_none(), "room build failed: {built}");
+
+    // Candidate check inside door swing (with explicit height_mm) -> blocked, manual provenance.
+    let cand_blocked = call_tool(
+        &cfg,
+        3,
+        "plan_clearance",
+        json!({
+            "path": "room.domo",
+            "check_placement": {
+                "width_mm": 600,
+                "depth_mm": 400,
+                "height_mm": 750,
+                "x_mm": 1900,
+                "y_mm": 600
+            }
+        }),
+    );
+    assert!(cand_blocked.get("isError").is_none());
+    let cand_json = tool_text_json(&cand_blocked);
+    assert_eq!(cand_json["mode"], "candidate");
+    assert_eq!(cand_json["provenance"], "manual");
+    assert_eq!(cand_json["thresholdMm"], 800.0);
+    assert_eq!(cand_json["summary"]["status"], "blocked");
+    assert_eq!(cand_json["summary"]["doorSwingCollisions"], 1);
+    assert!(!cand_json["witnesses"].as_array().unwrap().is_empty());
+
+    // Candidate check centered in room with omitted height_mm -> pass, catalog-approx provenance.
+    let cand_pass = call_tool(
+        &cfg,
+        4,
+        "plan_clearance",
+        json!({
+            "path": "room.domo",
+            "check_placement": {
+                "width_mm": 800,
+                "depth_mm": 600,
+                "x_mm": 2000,
+                "y_mm": 1800
+            }
+        }),
+    );
+    assert!(cand_pass.get("isError").is_none());
+    let pass_json = tool_text_json(&cand_pass);
+    assert_eq!(pass_json["provenance"], "catalog-approx");
+    assert_eq!(pass_json["summary"]["status"], "pass");
+    assert_eq!(pass_json["summary"]["doorSwingCollisions"], 0);
+
+    // CLI cmd_clearance and cmd_check --clearance work on the saved plan.
+    let plan_path = dir.path().join("room.domo");
+    let cli_json = domowik_cli::check::cmd_clearance(&plan_path, None, None, 800.0, true).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&cli_json).unwrap();
+    assert_eq!(parsed["mode"], "level");
+    assert_eq!(parsed["provenance"], "manual");
+
+    let chk = domowik_cli::check::cmd_check_with_options(
+        &plan_path,
+        None,
+        true,
+        false,
+        domowik_cli::check::CheckOptions {
+            clearance: true,
+            min_walkway_mm: 800.0,
+        },
+    )
+    .unwrap();
+    let chk_val: serde_json::Value = serde_json::from_str(&chk).unwrap();
+    assert_eq!(chk_val["provenance"], "manual");
 }

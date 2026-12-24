@@ -73,6 +73,7 @@ class ThreeDView extends StatefulWidget {
     required this.floorElevationMm,
     required this.active,
     this.selectedIds = const [],
+    this.floatingOverlay,
     this.onPick,
     this.onUndo,
     this.onRedo,
@@ -96,6 +97,10 @@ class ThreeDView extends StatefulWidget {
 
   /// Entities tinted in 3D. A change re-sends transforms only, never meshes.
   final List<String> selectedIds;
+
+  /// Optional floating overlay shown in 3D view and automatically hidden while
+  /// Clean View is active.
+  final Widget? floatingOverlay;
   final ValueChanged<ScenePick>? onPick;
   final VoidCallback? onUndo, onRedo;
 
@@ -1186,6 +1191,12 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
                       ),
                     ),
                   ),
+                  if (!_cleanView && widget.floatingOverlay != null)
+                    Positioned(
+                      left: 12,
+                      bottom: 32,
+                      child: widget.floatingOverlay!,
+                    ),
                   if (_cleanView)
                     Positioned(
                       top: 10,

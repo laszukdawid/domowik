@@ -93,6 +93,17 @@ abstract interface class DomowikCore {
 
   /// Read-only Rust-derived interactive room-fragment placement preview (ABI 26).
   CoreReply roomPreview(int handle, String request);
+
+  /// Read-only Rust-derived deterministic 2D/2.5D spatial clearance query (ABI 28).
+  CoreReply clearance(int handle, String request);
+
+  /// Read-only spatial clearance query for one placed asset on [levelId] (ABI 28).
+  CoreReply queryAssetClearance(
+    int handle,
+    String levelId,
+    String assetId, {
+    double thresholdMm = 800.0,
+  });
   CoreReply undo(int handle);
   CoreReply redo(int handle);
   CoreReply state(int handle);

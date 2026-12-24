@@ -24,10 +24,33 @@
 use crate::error::Result;
 use crate::refs::{self, project, Numbering};
 use domowik_document::warnings::{WallAreaOverlapBlock, Warning};
-use domowik_format::{Document, Point, Role, RoomRecord, ValidationWarning, Wall};
+use domowik_format::{
+    Document, Point, Role, RoomRecord, ValidationWarning, Wall, DIMENSION_CAP_MM,
+};
+use domowik_geometry::clearance::{
+    self, ClearanceStatus, MeasurementProvenance, ObstacleKind, DEFAULT_WALKWAY_THRESHOLD_MM,
+};
 use domowik_geometry::rooms::{self, LevelRooms, RoomStatus};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
+
+/// Options controlling optional diagnostic passes in [`run_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CheckOptions {
+    /// Run walking-height spatial clearance checks across floor-standing assets.
+    pub clearance: bool,
+    /// Minimum walkway gap in millimetres when `clearance` is enabled.
+    pub min_walkway_mm: f64,
+}
+
+impl Default for CheckOptions {
+    fn default() -> Self {
+        Self {
+            clearance: false,
+            min_walkway_mm: DEFAULT_WALKWAY_THRESHOLD_MM,
+        }
+    }
+}
 
 /// A wall end this close to another wall's axis, and not joined, probably
 /// meant to meet it.
@@ -89,6 +112,9 @@ pub struct Report {
     /// Candidate points fully attempted (edit built, admission tried), at
     /// most [`MAX_VERIFIED_CANDIDATES`]: the bound on this run's costly work.
     pub verified_candidates: usize,
+    /// Measurement provenance when spatial clearance checks were requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<String>,
     pub findings: Vec<Finding>,
 }
 
@@ -596,6 +622,27 @@ pub fn run(
     plan: &str,
     level_name: Option<&str>,
 ) -> Result<Report> {
+    run_with_options(doc, session, plan, level_name, CheckOptions::default())
+}
+
+/// Runs drafting checks plus any optional diagnostic passes (such as spatial
+/// clearance checks) on every level or on the named one.
+pub fn run_with_options(
+    doc: &Document,
+    session: Option<&domowik_document::session::Session>,
+    plan: &str,
+    level_name: Option<&str>,
+    options: CheckOptions,
+) -> Result<Report> {
+    if options.clearance
+        && (!options.min_walkway_mm.is_finite()
+            || options.min_walkway_mm <= 0.0
+            || options.min_walkway_mm > DIMENSION_CAP_MM)
+    {
+        return Err(crate::CommandError::usage(format!(
+            "min-walkway-mm must be finite and in (0, {DIMENSION_CAP_MM}]"
+        )));
+    }
     let wanted = match level_name {
         Some(name) => Some(crate::levels::resolve_level(doc, Some(name), plan)?),
         None => None,
@@ -614,6 +661,7 @@ pub fn run(
         records: doc.room_records.iter().map(|r| (r.id, r)).collect(),
     };
     let mut findings = Vec::new();
+    let mut provenance: Option<MeasurementProvenance> = None;
     for level in &doc.levels {
         if wanted.is_some_and(|w| w != level.id) {
             continue;
@@ -641,6 +689,33 @@ pub fn run(
                 candidates: vec![],
             });
         }
+        if options.clearance {
+            let lvl_clearance = clearance::level_clearance_report(
+                doc,
+                &projection,
+                level.id,
+                options.min_walkway_mm,
+                None,
+            );
+            provenance = Some(match provenance {
+                None => lvl_clearance.provenance,
+                Some(MeasurementProvenance::UncalibratedScan) => {
+                    MeasurementProvenance::UncalibratedScan
+                }
+                Some(_) if lvl_clearance.provenance == MeasurementProvenance::UncalibratedScan => {
+                    MeasurementProvenance::UncalibratedScan
+                }
+                Some(MeasurementProvenance::CatalogApprox) => MeasurementProvenance::CatalogApprox,
+                Some(_) if lvl_clearance.provenance == MeasurementProvenance::CatalogApprox => {
+                    MeasurementProvenance::CatalogApprox
+                }
+                Some(MeasurementProvenance::CalibratedScan) => {
+                    MeasurementProvenance::CalibratedScan
+                }
+                Some(other) => other,
+            });
+            clearance_findings(&level.name, &lvl_clearance, &mut findings);
+        }
     }
     contact_findings(&ctx, wanted, &mut findings);
     validation_findings(&ctx, wanted, &mut findings);
@@ -655,14 +730,89 @@ pub fn run(
             .iter()
             .filter(|f| f.severity == Severity::Info)
             .count(),
+        provenance: provenance.map(|p| p.as_str().to_owned()),
         findings,
     })
 }
 
+fn clearance_findings(
+    level_name: &str,
+    report: &clearance::LevelClearanceReport,
+    out: &mut Vec<Finding>,
+) {
+    let prefix = if report.provenance.is_verified() {
+        ""
+    } else {
+        "~"
+    };
+    for asset_rep in &report.assets {
+        let Some(asset_id) = asset_rep.asset_id else {
+            continue;
+        };
+        let label = asset_rep
+            .asset_label
+            .clone()
+            .unwrap_or_else(|| format!("#{}", refs::short_id(asset_id)));
+        for w in &asset_rep.issues {
+            let mut entities = vec![asset_id];
+            if let Some(obs_id) = w.obstacle_kind.entity_id() {
+                entities.push(obs_id);
+            }
+            let obs_name = w
+                .obstacle_label
+                .as_deref()
+                .unwrap_or_else(|| w.obstacle_kind.as_str());
+            let (code, message) = match (w.status, w.obstacle_kind) {
+                (ClearanceStatus::Blocked, ObstacleKind::DoorSwing(door_id)) => (
+                    "clearance-door-swing-blocked",
+                    format!(
+                        "{label} (#{}) blocks door swing #{} (penetration {:.0} mm)",
+                        refs::short_id(asset_id),
+                        refs::short_id(door_id),
+                        w.min_distance_mm.abs()
+                    ),
+                ),
+                (ClearanceStatus::Blocked, _) => (
+                    "clearance-overlap",
+                    format!(
+                        "{label} (#{}) overlaps {obs_name} by {:.0} mm",
+                        refs::short_id(asset_id),
+                        w.min_distance_mm.abs()
+                    ),
+                ),
+                (ClearanceStatus::Tight, _) => (
+                    "clearance-tight",
+                    format!(
+                        "{label} (#{}) has {prefix}{:.0} mm clearance to {obs_name} (minimum {:.0} mm)",
+                        refs::short_id(asset_id),
+                        w.min_distance_mm,
+                        w.threshold_mm
+                    ),
+                ),
+                (ClearanceStatus::Pass, _) => continue,
+            };
+            out.push(Finding {
+                code,
+                severity: Severity::Warning,
+                level: level_name.to_owned(),
+                entities,
+                message,
+                suggestion: None,
+                candidates: vec![],
+            });
+        }
+    }
+}
+
 /// The human rendering: one line per finding, warnings first.
 pub fn render(report: &Report) -> String {
+    let prov = report
+        .provenance
+        .as_deref()
+        .map(|p| format!(" [provenance: {p}]"))
+        .unwrap_or_default();
     let mut out = format!(
-        "{}: {} warning(s), {} note(s)\n",
+        "{}: {} warning(s), {} note(s){prov}\n",
         report.path, report.warnings, report.infos
     );
     for severity in [Severity::Warning, Severity::Info] {
@@ -790,5 +940,87 @@ mod tests {
             );
         }
         assert!(!codes.contains(&"wall-end-touching-unjoined"), "{codes:?}");
+    }
+
+    #[test]
+    fn check_with_clearance_reports_tight_and_door_swing_findings_and_provenance() {
+        use domowik_format::{
+            AssetAttachment, AssetInstance, AssetRole, InstanceTransform, JoinMember, WallJoin,
+        };
+        let mut doc = Document::with_ground_floor();
+        let level_id = doc.levels[0].id;
+        let corners = [
+            (0.0, 0.0),
+            (4000.0, 0.0),
+            (4000.0, 3000.0),
+            (0.0, 3000.0),
+            (0.0, 0.0),
+        ];
+        let mut wall_ids = Vec::new();
+        for pair in corners.windows(2) {
+            let w = Wall::new(
+                level_id,
+                Point::new(pair[0].0, pair[0].1),
+                Point::new(pair[1].0, pair[1].1),
+                200.0,
+                2500.0,
+            );
+            wall_ids.push(w.id);
+            doc.walls.push(w);
+        }
+        for i in 0..4 {
+            doc.joins.push(WallJoin::new(vec![
+                JoinMember::new(wall_ids[i], Role::End),
+                JoinMember::new(wall_ids[(i + 1) % 4], Role::Start),
+            ]));
+        }
+        doc.openings
+            .push(Opening::door(wall_ids[0], 0.5, 900.0, 2100.0, 200.0));
+        let mut unknown = serde_json::Map::new();
+        unknown.insert(
+            "editorFootprintMm".into(),
+            serde_json::json!([600.0, 400.0]),
+        );
+        unknown.insert("editorHeightMm".into(), serde_json::json!(750.0));
+        doc.asset_instances.push(AssetInstance {
+            id: Uuid::now_v7(),
+            level_id,
+            digest: format!("sha256:{}", "a".repeat(64)),
+            transform: InstanceTransform {
+                translation_mm: [1900.0, 600.0],
+                scale_uniform: 1.0,
+                rotation_deg: 0.0,
+                unknown: Default::default(),
+            },
+            display_name: Some("Bench".into()),
+            attachment: Some(AssetAttachment::Floor),
+            role: Some(AssetRole::Furniture),
+            unknown,
+        });
+
+        let plain = run(&doc, None, "t.domo", None).unwrap();
+        assert!(plain.provenance.is_none());
+        assert!(!plain
+            .findings
+            .iter()
+            .any(|f| f.code.starts_with("clearance-")));
+
+        let with_clr = run_with_options(
+            &doc,
+            None,
+            "t.domo",
+            None,
+            CheckOptions {
+                clearance: true,
+                min_walkway_mm: 800.0,
+            },
+        )
+        .unwrap();
+        assert_eq!(with_clr.provenance.as_deref(), Some("manual"));
+        assert!(with_clr
+            .findings
+            .iter()
+            .any(|f| f.code == "clearance-door-swing-blocked"));
+        assert!(render(&with_clr).contains("provenance: manual"));
     }
 }

@@ -163,6 +163,25 @@ class FfiCore implements DomowikCore {
       _request(bridge.planRoomPreview, handle, request);
 
   @override
+  CoreReply clearance(int handle, String request) =>
+      _request(bridge.planClearance, handle, request);
+
+  @override
+  CoreReply queryAssetClearance(
+    int handle,
+    String levelId,
+    String assetId, {
+    double thresholdMm = 800.0,
+  }) => clearance(
+    handle,
+    jsonEncode({
+      'levelId': levelId,
+      'assetId': assetId,
+      'thresholdMm': thresholdMm,
+    }),
+  );
+
+  @override
   CoreReply sceneFrame(int handle, String request) =>
       _request(bridge.planSceneFrame, handle, request, binary: true);
 

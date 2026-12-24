@@ -70,7 +70,7 @@ typedef struct {
   uint64_t token;
 } domowik_buf;
 
-/* The ABI revision, currently 27. A caller reading a different number must
+/* The ABI revision, currently 28. A caller reading a different number must
  * not proceed.
  *
  * 10 is NOT backward-compatible, unlike every export- or field-only bump
@@ -156,6 +156,22 @@ int32_t domowik_plan_room_preview(uint64_t handle,const uint8_t *req,
  * response adds "roomAssets": {embedded,reused,fallback,placeholder,
  * newModels,items:[{itemIndex,name,digest?,outcome,reason?}]}. Preview is
  * unchanged and stores nothing. */
+
+/* ABI 28: read-only deterministic 2D/2.5D spatial clearance query. Request
+ * JSON (capped at 64 KiB):
+ * {levelId, assetId?, thresholdMm?, proposedPose?:{xMm,yMm,rotationDeg?,
+ * elevationMm?}, candidate?:{centerMm,widthMm,depthMm,rotationDeg?,
+ * elevationMm?,heightMm?,ignoreAssetId?}}.
+ * `thresholdMm` defaults to 800. `assetId` and `candidate` are mutually
+ * exclusive (`proposedPose` requires `assetId`); omitting both queries the
+ * whole level. Unknown `levelId` returns DOMOWIK_REJECTED. Returns DOMOWIK_OK
+ * with JSON {levelId, assetId, assetLabel, provenance, thresholdMm, status,
+ * nearestWitness, witnesses, truncated, ...}. Read-only: never mutates the
+ * document, revision, dirty flag, or history. Synchronous, serialized per
+ * plan, native and browser WASI; standard buffer ownership and panic
+ * transport. */
+int32_t domowik_plan_clearance(uint64_t handle, const uint8_t *req,
+                               uint64_t req_len, domowik_buf *out);
 
 /* ABI 18 adds architectural editing through domowik_plan_edit:
  * addStaircase {request:{name,from,to,widthMm,risers,guardHeightMm,cutUpperFloor}},

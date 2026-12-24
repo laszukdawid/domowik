@@ -206,7 +206,13 @@ pub mod status {
 /// embedded with the placement in one step; any item whose model is missing
 /// or invalid becomes a placeholder. The response gains `roomAssets`, each
 /// item's outcome. Symbols, ownership and threading are unchanged.
-const ABI_VERSION: i32 = 27;
+/// **28** adds read-only spatial clearance queries (`domowik_plan_clearance`)
+/// returning deterministic 2D/2.5D walkway clearances, overlaps, door-swing
+/// collisions and measurement provenance for a placed asset, proposed drag
+/// pose, candidate rectangle, or whole level without mutating the plan or
+/// history. Existing ownership, panic transport, threading and platform
+/// support are unchanged.
+const ABI_VERSION: i32 = 28;
 
 /// An owned byte buffer handed to the caller.
 ///
@@ -3221,6 +3227,334 @@ pub unsafe extern "C" fn domowik_plan_room_preview(
             }
         };
         match result.and_then(|v| serde_json::to_vec(&v).map_err(|e| e.to_string())) {
+            Ok(bytes) => release(bytes, out),
+            Err(e) => fail(&plan, status::REJECTED, e),
+        }
+    })
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ClearanceCandidateRequest {
+    center_mm: [f64; 2],
+    width_mm: f64,
+    depth_mm: f64,
+    #[serde(default)]
+    rotation_deg: f64,
+    #[serde(default)]
+    elevation_mm: f64,
+    #[serde(default)]
+    height_mm: Option<f64>,
+    #[serde(default)]
+    ignore_asset_id: Option<Uuid>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ClearanceProposedPose {
+    x_mm: f64,
+    y_mm: f64,
+    #[serde(default)]
+    rotation_deg: Option<f64>,
+    #[serde(default)]
+    elevation_mm: Option<f64>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ClearanceRequest {
+    level_id: Uuid,
+    #[serde(default)]
+    asset_id: Option<Uuid>,
+    #[serde(default)]
+    threshold_mm: Option<f64>,
+    #[serde(default)]
+    candidate: Option<ClearanceCandidateRequest>,
+    #[serde(default)]
+    proposed_pose: Option<ClearanceProposedPose>,
+}
+
+/// Resolves per-asset unscaled physical dimensions on `level_id`, supplying
+/// resident or embedded model `height_ratio` (matching `domowik_scene::asset_pose`)
+/// when `editorHeightMm` is absent so clearance height agrees with the 3D scene.
+fn clearance_dims_for_level(
+    plan: &Plan,
+    level_id: Uuid,
+) -> HashMap<Uuid, domowik_geometry::clearance::AssetDimensions> {
+    let doc = plan.session().document();
+    let mut dims = HashMap::new();
+    let mut ratio_cache: HashMap<&str, Option<f64>> = HashMap::new();
+
+    for asset in doc.asset_instances_on_level(level_id) {
+        let explicit_fp = domowik_format::layout::editor_footprint_mm(asset);
+        let floor_surface_h = match asset.attachment {
+            Some(domowik_format::AssetAttachment::FloorSurface { thickness_mm })
+                if thickness_mm.is_finite() && thickness_mm > 0.0 =>
+            {
+                Some(thickness_mm)
+            }
+            _ => None,
+        };
+        let explicit_h = domowik_format::layout::editor_height_mm(asset);
+
+        if floor_surface_h.is_some() || explicit_h.is_some() {
+            continue;
+        }
+
+        let ratio = *ratio_cache.entry(asset.digest.as_str()).or_insert_with(|| {
+            plan.scene_models
+                .get(&asset.digest)
+                .map(|m| m.height_ratio)
+                .or_else(|| {
+                    plan.file
+                        .as_ref()
+                        .and_then(|f| f.assets.get(&asset.digest))
+                        .and_then(|bytes| domowik_models::dimensions(bytes).ok())
+                        .map(|d| d.height_ratio)
+                })
+                .filter(|r| r.is_finite() && *r > 0.0)
+        });
+
+        if let Some(height_ratio) = ratio {
+            let [w, d] =
+                explicit_fp.unwrap_or(domowik_geometry::clearance::DEFAULT_ASSET_FOOTPRINT_MM);
+            let h = (w * height_ratio).clamp(1.0, domowik_format::DIMENSION_CAP_MM);
+            let resolved = if explicit_fp.is_some() {
+                domowik_geometry::clearance::AssetDimensions::exact(w, d, h)
+            } else {
+                domowik_geometry::clearance::AssetDimensions::approximate(w, d, h)
+            };
+            dims.insert(asset.id, resolved);
+        }
+    }
+
+    dims
+}
+
+fn clearance_witness_json(w: &domowik_geometry::clearance::ClearanceWitness) -> serde_json::Value {
+    serde_json::json!({
+        "targetAssetId": w.target_asset_id,
+        "obstacleKind": w.obstacle_kind.as_str(),
+        "obstacleId": w.obstacle_kind.entity_id(),
+        "obstacleLabel": w.obstacle_label,
+        "minDistanceMm": w.min_distance_mm,
+        "targetPointMm": [w.target_point_mm.x, w.target_point_mm.y],
+        "obstaclePointMm": [w.obstacle_point_mm.x, w.obstacle_point_mm.y],
+        "thresholdMm": w.threshold_mm,
+        "status": w.status.as_str(),
+    })
+}
+
+/// ABI 28: read-only deterministic 2D/2.5D spatial clearance query for one
+/// placed asset, a proposed drag pose, a hypothetical candidate rectangle, or
+/// a whole level.
+///
+/// # Safety
+///
+/// `req` must be readable for `req_len`; `out` must point to a writable buffer.
+/// The request is borrowed only for this call; successful output is caller-owned
+/// and must be released by `domowik_buffer_free`, never by a client allocator.
+#[no_mangle]
+pub unsafe extern "C" fn domowik_plan_clearance(
+    handle: u64,
+    req: *const u8,
+    req_len: u64,
+    out: *mut DomowikBuf,
+) -> i32 {
+    guard(|| {
+        if out.is_null() {
+            return status::INVALID_ARGUMENT;
+        }
+        let Some((plan, _lease)) = resolve(handle) else {
+            return status::UNKNOWN_HANDLE;
+        };
+        const MAX_CLEARANCE_REQ_BYTES: u64 = 64 * 1024;
+        if req_len > MAX_CLEARANCE_REQ_BYTES {
+            return fail(
+                &plan,
+                status::MALFORMED_REQUEST,
+                format!("clearance request exceeds {MAX_CLEARANCE_REQ_BYTES} bytes"),
+            );
+        }
+        let Some(bytes) = borrow(req, req_len) else {
+            return status::INVALID_ARGUMENT;
+        };
+        let request: ClearanceRequest = match serde_json::from_slice(bytes) {
+            Ok(r) => r,
+            Err(e) => return fail(&plan, status::MALFORMED_REQUEST, e.to_string()),
+        };
+        if request.asset_id.is_some() && request.candidate.is_some() {
+            return fail(
+                &plan,
+                status::MALFORMED_REQUEST,
+                "specify either assetId or candidate, not both",
+            );
+        }
+        if request.proposed_pose.is_some()
+            && (request.asset_id.is_none() || request.candidate.is_some())
+        {
+            return fail(
+                &plan,
+                status::MALFORMED_REQUEST,
+                "proposedPose requires assetId and cannot be combined with candidate",
+            );
+        }
+        let threshold_mm = request
+            .threshold_mm
+            .unwrap_or(domowik_geometry::clearance::DEFAULT_WALKWAY_THRESHOLD_MM);
+        if !threshold_mm.is_finite()
+            || threshold_mm <= 0.0
+            || threshold_mm > domowik_format::DIMENSION_CAP_MM
+        {
+            return fail(
+                &plan,
+                status::MALFORMED_REQUEST,
+                "thresholdMm must be finite and within dimension bounds",
+            );
+        }
+
+        let payload: Result<serde_json::Value, String> = {
+            let locked = plan.lock().unwrap_or_else(|e| e.into_inner());
+            let doc = locked.session().document();
+            if doc.level(request.level_id).is_none() {
+                Err(format!("level {} not found", request.level_id))
+            } else {
+                let dims = clearance_dims_for_level(&locked, request.level_id);
+                let dims_opt = (!dims.is_empty()).then_some(&dims);
+                let level_rooms = domowik_geometry::rooms::project_level(doc, request.level_id);
+                if let Some(cand) = request.candidate {
+                    let candidate_approximate = cand.height_mm.is_none();
+                    let placement = domowik_geometry::clearance::CandidatePlacement {
+                        center_mm: domowik_format::Point::from(cand.center_mm),
+                        width_mm: cand.width_mm,
+                        depth_mm: cand.depth_mm,
+                        rotation_deg: cand.rotation_deg,
+                        elevation_mm: cand.elevation_mm,
+                        height_mm: cand
+                            .height_mm
+                            .unwrap_or(domowik_geometry::clearance::DEFAULT_ASSET_HEIGHT_MM),
+                        threshold_mm,
+                        ignore_asset_id: cand.ignore_asset_id,
+                    };
+                    match domowik_geometry::clearance::check_candidate_placement_with_approximation(
+                        doc,
+                        &level_rooms,
+                        request.level_id,
+                        &placement,
+                        candidate_approximate,
+                        dims_opt,
+                    ) {
+                        Some(rep) => {
+                            let nearest = rep.nearest_witness.as_ref().map(clearance_witness_json);
+                            let witnesses: Vec<serde_json::Value> = if rep.issues.is_empty() {
+                                nearest.iter().cloned().collect()
+                            } else {
+                                rep.issues.iter().map(clearance_witness_json).collect()
+                            };
+                            Ok(serde_json::json!({
+                                "levelId": request.level_id,
+                                "assetId": cand.ignore_asset_id,
+                                "assetLabel": rep.asset_label,
+                                "provenance": rep.provenance.as_str(),
+                                "thresholdMm": rep.threshold_mm,
+                                "status": rep.status.as_str(),
+                                "nearestWitness": nearest,
+                                "witnesses": witnesses,
+                                "doorSwingCollisions": rep.door_swing_collision_count,
+                                "truncated": rep.truncated,
+                            }))
+                        }
+                        None => {
+                            Err("candidate placement coordinates or dimensions are invalid".into())
+                        }
+                    }
+                } else if let Some(asset_id) = request.asset_id {
+                    let report_opt = if let Some(pose) = request.proposed_pose {
+                        let proposed = domowik_geometry::clearance::ProposedAssetPose {
+                            center_mm: domowik_format::Point::new(pose.x_mm, pose.y_mm),
+                            rotation_deg: pose.rotation_deg,
+                            elevation_mm: pose.elevation_mm,
+                        };
+                        domowik_geometry::clearance::check_asset_proposed_pose(
+                            doc,
+                            &level_rooms,
+                            request.level_id,
+                            asset_id,
+                            &proposed,
+                            threshold_mm,
+                            dims_opt,
+                        )
+                    } else {
+                        domowik_geometry::clearance::measure_asset_clearances(
+                            doc,
+                            &level_rooms,
+                            request.level_id,
+                            asset_id,
+                            threshold_mm,
+                            dims_opt,
+                        )
+                    };
+                    match report_opt {
+                        Some(rep) => {
+                            let nearest = rep.nearest_witness.as_ref().map(clearance_witness_json);
+                            let witnesses: Vec<serde_json::Value> = if rep.issues.is_empty() {
+                                nearest.iter().cloned().collect()
+                            } else {
+                                rep.issues.iter().map(clearance_witness_json).collect()
+                            };
+                            Ok(serde_json::json!({
+                                "levelId": request.level_id,
+                                "assetId": rep.asset_id,
+                                "assetLabel": rep.asset_label,
+                                "provenance": rep.provenance.as_str(),
+                                "thresholdMm": rep.threshold_mm,
+                                "status": rep.status.as_str(),
+                                "nearestWitness": nearest,
+                                "witnesses": witnesses,
+                                "doorSwingCollisions": rep.door_swing_collision_count,
+                                "truncated": rep.truncated,
+                            }))
+                        }
+                        None => Err(format!(
+                            "asset {asset_id} not found on level {} or proposed pose is invalid",
+                            request.level_id
+                        )),
+                    }
+                } else {
+                    let rep = domowik_geometry::clearance::level_clearance_report(
+                        doc,
+                        &level_rooms,
+                        request.level_id,
+                        threshold_mm,
+                        dims_opt,
+                    );
+                    let nearest = rep.nearest_witness.as_ref().map(clearance_witness_json);
+                    let witnesses: Vec<serde_json::Value> =
+                        rep.witnesses.iter().map(clearance_witness_json).collect();
+                    Ok(serde_json::json!({
+                        "levelId": rep.level_id,
+                        "assetId": serde_json::Value::Null,
+                        "assetLabel": serde_json::Value::Null,
+                        "provenance": rep.provenance.as_str(),
+                        "thresholdMm": rep.threshold_mm,
+                        "status": rep.status.as_str(),
+                        "nearestWitness": nearest,
+                        "witnesses": witnesses,
+                        "truncated": rep.truncated,
+                        "summary": {
+                            "status": rep.status.as_str(),
+                            "checkedAssets": rep.checked_assets,
+                            "passCount": rep.pass_count,
+                            "tightCount": rep.tight_count,
+                            "blockedCount": rep.blocked_count,
+                            "doorSwingCollisions": rep.door_swing_collisions,
+                        }
+                    }))
+                }
+            }
+        };
+
+        match payload.and_then(|v| serde_json::to_vec(&v).map_err(|e| e.to_string())) {
             Ok(bytes) => release(bytes, out),
             Err(e) => fail(&plan, status::REJECTED, e),
         }
@@ -9843,6 +10177,323 @@ mod tests {
             "expected read-only refusal in preview error, got {:?}",
             prev["error"]
         );
+        assert_eq!(domowik_plan_close(h), status::OK);
+    }
+
+    #[test]
+    fn plan_clearance_queries_candidate_and_level_without_mutating_plan() {
+        let mut h = 0u64;
+        assert_eq!(unsafe { domowik_plan_create_default(&mut h) }, status::OK);
+        let snap = snapshot_json(h);
+        let level_id = snap["levels"][0]["id"].as_str().unwrap().to_owned();
+
+        // Build a 4000x3000 room with an inward-swinging door on the south wall.
+        for (a, b) in [
+            ([0.0, 0.0], [4000.0, 0.0]),
+            ([4000.0, 0.0], [4000.0, 3000.0]),
+            ([4000.0, 3000.0], [0.0, 3000.0]),
+            ([0.0, 3000.0], [0.0, 0.0]),
+        ] {
+            let (code, _) = edit_json(
+                h,
+                serde_json::json!({
+                    "kind": "addWall",
+                    "levelId": level_id,
+                    "start": a,
+                    "end": b,
+                    "thicknessMm": 200.0,
+                    "heightMm": 2500.0,
+                }),
+            );
+            assert_eq!(code, status::OK);
+        }
+        let walls = snapshot_json(h)["walls"].as_array().unwrap().clone();
+        let south_id = walls[0]["id"].as_str().unwrap().to_owned();
+        let (code, _) = edit_json(
+            h,
+            serde_json::json!({
+                "kind": "addOpening",
+                "hostWallId": south_id,
+                "opening": "door",
+                "u": 0.5,
+                "widthMm": 900.0,
+                "heightMm": 2100.0,
+            }),
+        );
+        assert_eq!(code, status::OK);
+
+        let req = serde_json::json!({
+            "levelId": level_id,
+            "thresholdMm": 800.0,
+            "candidate": {
+                "centerMm": [1900.0, 600.0],
+                "widthMm": 600.0,
+                "depthMm": 400.0,
+                "rotationDeg": 0.0,
+                "elevationMm": 0.0,
+                "heightMm": 750.0,
+            }
+        });
+        let bytes = serde_json::to_vec(&req).unwrap();
+        let mut out = DomowikBuf {
+            data: std::ptr::null_mut(),
+            len: 0,
+            token: 0,
+        };
+        let code =
+            unsafe { domowik_plan_clearance(h, bytes.as_ptr(), bytes.len() as u64, &mut out) };
+        assert_eq!(code, status::OK);
+        let body: serde_json::Value = serde_json::from_slice(unsafe {
+            std::slice::from_raw_parts(out.data, out.len as usize)
+        })
+        .unwrap();
+        assert_eq!(domowik_buffer_free(out.token), status::OK);
+        assert_eq!(body["status"], "blocked");
+        assert_eq!(body["provenance"], "manual");
+        assert_eq!(body["doorSwingCollisions"], 1);
+        assert_eq!(domowik_plan_close(h), status::OK);
+    }
+
+    #[test]
+    fn plan_clearance_rejects_nonexistent_level_uuid() {
+        let mut h = 0u64;
+        assert_eq!(unsafe { domowik_plan_create_default(&mut h) }, status::OK);
+        let bogus_level = Uuid::now_v7().to_string();
+
+        for req in [
+            serde_json::json!({ "levelId": bogus_level, "thresholdMm": 800.0 }),
+            serde_json::json!({
+                "levelId": bogus_level,
+                "thresholdMm": 800.0,
+                "candidate": {
+                    "centerMm": [2000.0, 1500.0],
+                    "widthMm": 600.0,
+                    "depthMm": 600.0,
+                    "heightMm": 750.0,
+                }
+            }),
+        ] {
+            let bytes = serde_json::to_vec(&req).unwrap();
+            let mut out = DomowikBuf {
+                data: std::ptr::null_mut(),
+                len: 0,
+                token: 0,
+            };
+            let code =
+                unsafe { domowik_plan_clearance(h, bytes.as_ptr(), bytes.len() as u64, &mut out) };
+            assert_eq!(code, status::REJECTED);
+            assert!(out.data.is_null());
+            let mut err_buf = DomowikBuf {
+                data: std::ptr::null_mut(),
+                len: 0,
+                token: 0,
+            };
+            assert_eq!(unsafe { domowik_last_error(h, &mut err_buf) }, status::OK);
+            let msg = std::str::from_utf8(unsafe {
+                std::slice::from_raw_parts(err_buf.data, err_buf.len as usize)
+            })
+            .unwrap()
+            .to_owned();
+            assert_eq!(domowik_buffer_free(err_buf.token), status::OK);
+            assert!(msg.contains("not found"), "unexpected error: {msg}");
+        }
+
+        assert_eq!(domowik_plan_close(h), status::OK);
+    }
+
+    #[test]
+    fn plan_clearance_proposed_pose_preserves_2x_scale_and_model_height_ratio() {
+        let mut h = 0u64;
+        assert_eq!(unsafe { domowik_plan_create_default(&mut h) }, status::OK);
+        let level_id = snapshot_json(h)["levels"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Build a 4000x3000 room.
+        for (a, b) in [
+            ([0.0, 0.0], [4000.0, 0.0]),
+            ([4000.0, 0.0], [4000.0, 3000.0]),
+            ([4000.0, 3000.0], [0.0, 3000.0]),
+            ([0.0, 3000.0], [0.0, 0.0]),
+        ] {
+            let (code, _) = edit_json(
+                h,
+                serde_json::json!({
+                    "kind": "addWall",
+                    "levelId": level_id,
+                    "start": a,
+                    "end": b,
+                    "thicknessMm": 200.0,
+                    "heightMm": 2500.0,
+                }),
+            );
+            assert_eq!(code, status::OK);
+        }
+
+        // Import a tall unit OBJ model (width=1, depth=1, height=2.5 -> height_ratio=2.5).
+        let tall_obj = b"v 0 0 0\nv 1 0 0\nv 1 0 1\nv 0 0 1\nv 0 2.5 0\nv 1 2.5 0\nv 1 2.5 1\nv 0 2.5 1\nf 1 2 3\nf 1 3 4\nf 5 6 7\nf 5 7 8\n";
+        let name = b"tall_wardrobe.obj";
+        let mut imp_out = DomowikBuf {
+            data: std::ptr::null_mut(),
+            len: 0,
+            token: 0,
+        };
+        assert_eq!(
+            unsafe {
+                domowik_plan_import_model(
+                    h,
+                    name.as_ptr(),
+                    name.len() as u64,
+                    tall_obj.as_ptr(),
+                    tall_obj.len() as u64,
+                    &mut imp_out,
+                )
+            },
+            status::OK
+        );
+        let imp: serde_json::Value = serde_json::from_slice(unsafe {
+            std::slice::from_raw_parts(imp_out.data, imp_out.len as usize)
+        })
+        .unwrap();
+        assert_eq!(domowik_buffer_free(imp_out.token), status::OK);
+        let digest = imp["digest"].as_str().unwrap().to_owned();
+
+        // Add legacy wardrobe WITHOUT editorHeightMm, footprint [800, 600], scaleUniform = 2.0!
+        // Scaled width=1600, depth=1200; model height_ratio=2.5 -> unscaled h=2000 -> scaled h=4000!
+        let level_uuid = Uuid::parse_str(&level_id).unwrap();
+        let wardrobe_id = Uuid::now_v7();
+        let upper_id = Uuid::now_v7();
+        let mut wardrobe_unknown = serde_json::Map::new();
+        wardrobe_unknown.insert(
+            "editorFootprintMm".into(),
+            serde_json::json!([800.0, 600.0]),
+        );
+        let mut upper_unknown = serde_json::Map::new();
+        upper_unknown.insert(
+            "editorFootprintMm".into(),
+            serde_json::json!([600.0, 400.0]),
+        );
+        upper_unknown.insert("editorHeightMm".into(), serde_json::json!(300.0));
+        upper_unknown.insert("editorElevationMm".into(), serde_json::json!(1500.0));
+        let ops = vec![
+            Operation::create(domowik_format::Entity::AssetInstance(
+                domowik_format::AssetInstance {
+                    id: wardrobe_id,
+                    level_id: level_uuid,
+                    digest: digest.clone(),
+                    transform: domowik_format::InstanceTransform {
+                        translation_mm: [2000.0, 1500.0],
+                        scale_uniform: 2.0,
+                        rotation_deg: 0.0,
+                        unknown: Default::default(),
+                    },
+                    display_name: Some("Tall Wardrobe".into()),
+                    attachment: Some(domowik_format::AssetAttachment::Floor),
+                    role: Some(domowik_format::AssetRole::Furniture),
+                    unknown: wardrobe_unknown,
+                },
+            )),
+            Operation::create(domowik_format::Entity::AssetInstance(
+                domowik_format::AssetInstance {
+                    id: upper_id,
+                    level_id: level_uuid,
+                    digest: digest.clone(),
+                    transform: domowik_format::InstanceTransform {
+                        translation_mm: [2000.0, 1500.0],
+                        scale_uniform: 1.0,
+                        rotation_deg: 0.0,
+                        unknown: Default::default(),
+                    },
+                    display_name: Some("High Shelf".into()),
+                    attachment: Some(domowik_format::AssetAttachment::Floor),
+                    role: Some(domowik_format::AssetRole::Furniture),
+                    unknown: upper_unknown,
+                },
+            )),
+        ];
+        let exec_req = serde_json::json!({ "operations": ops });
+        let exec_bytes = serde_json::to_vec(&exec_req).unwrap();
+        let mut exec_out = DomowikBuf {
+            data: std::ptr::null_mut(),
+            len: 0,
+            token: 0,
+        };
+        assert_eq!(
+            unsafe {
+                domowik_plan_execute(
+                    h,
+                    exec_bytes.as_ptr(),
+                    exec_bytes.len() as u64,
+                    &mut exec_out,
+                )
+            },
+            status::OK
+        );
+        assert_eq!(domowik_buffer_free(exec_out.token), status::OK);
+
+        // 1. P2.9 check: wardrobe without editorHeightMm uses model height_ratio (2000mm*2=4000mm),
+        //    so it collides vertically with High Shelf at elevation 1500..1800mm (whereas a 900mm fallback would miss!).
+        let query_wardrobe = serde_json::json!({
+            "levelId": level_id,
+            "assetId": wardrobe_id,
+            "thresholdMm": 800.0,
+        });
+        let qb = serde_json::to_vec(&query_wardrobe).unwrap();
+        let mut qout = DomowikBuf {
+            data: std::ptr::null_mut(),
+            len: 0,
+            token: 0,
+        };
+        assert_eq!(
+            unsafe { domowik_plan_clearance(h, qb.as_ptr(), qb.len() as u64, &mut qout) },
+            status::OK
+        );
+        let qbody: serde_json::Value = serde_json::from_slice(unsafe {
+            std::slice::from_raw_parts(qout.data, qout.len as usize)
+        })
+        .unwrap();
+        assert_eq!(domowik_buffer_free(qout.token), status::OK);
+        assert_eq!(qbody["status"], "blocked");
+        assert_eq!(qbody["provenance"], "manual");
+
+        // 2. P1.5 check: proposedPose drag preview at (2000, 600) must apply 2x scale
+        //    (scaled half_d = 600 -> hits South wall y=100 -> blocked by 100mm!).
+        let drag_req = serde_json::json!({
+            "levelId": level_id,
+            "assetId": wardrobe_id,
+            "thresholdMm": 800.0,
+            "proposedPose": {
+                "xMm": 2000.0,
+                "yMm": 600.0,
+                "rotationDeg": 0.0,
+                "elevationMm": 0.0,
+            }
+        });
+        let db = serde_json::to_vec(&drag_req).unwrap();
+        let mut dout = DomowikBuf {
+            data: std::ptr::null_mut(),
+            len: 0,
+            token: 0,
+        };
+        assert_eq!(
+            unsafe { domowik_plan_clearance(h, db.as_ptr(), db.len() as u64, &mut dout) },
+            status::OK
+        );
+        let dbody: serde_json::Value = serde_json::from_slice(unsafe {
+            std::slice::from_raw_parts(dout.data, dout.len as usize)
+        })
+        .unwrap();
+        assert_eq!(domowik_buffer_free(dout.token), status::OK);
+        assert_eq!(
+            dbody["status"], "blocked",
+            "2x scaled drag preview must report blocked against South wall"
+        );
+        assert_eq!(dbody["nearestWitness"]["obstacleKind"], "wall-face");
+        assert!(
+            (dbody["nearestWitness"]["minDistanceMm"].as_f64().unwrap() - (-100.0)).abs() < 1e-2
+        );
+
         assert_eq!(domowik_plan_close(h), status::OK);
     }
 }

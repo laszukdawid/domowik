@@ -329,6 +329,25 @@ class WebCore implements DomowikCore {
       _request('domowik_plan_room_preview', handle, request);
 
   @override
+  CoreReply clearance(int handle, String request) =>
+      _request('domowik_plan_clearance', handle, request);
+
+  @override
+  CoreReply queryAssetClearance(
+    int handle,
+    String levelId,
+    String assetId, {
+    double thresholdMm = 800.0,
+  }) => clearance(
+    handle,
+    jsonEncode({
+      'levelId': levelId,
+      'assetId': assetId,
+      'thresholdMm': thresholdMm,
+    }),
+  );
+
+  @override
   CoreReply sceneFrame(int handle, String request) =>
       _request('domowik_plan_scene_frame', handle, request, binary: true);
 

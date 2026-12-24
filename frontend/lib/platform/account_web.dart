@@ -353,6 +353,64 @@ class BrowserAccountClient extends HostedPlanProtocol
   );
 
   @override
+  Future<PlannerAssetItemCard> fetchAssetItem(
+    AccountSession session,
+    String planId,
+    String assetInstanceId,
+  ) async => PlannerAssetItemCard.fromJson(
+    await requestJson(
+      session,
+      'GET',
+      '${_assetPath(planId, assetInstanceId)}/item',
+    ),
+  );
+
+  @override
+  Future<PlannerAssetItemCard> linkAssetItem(
+    AccountSession session,
+    String planId,
+    String assetInstanceId,
+    String itemId,
+  ) async => PlannerAssetItemCard.fromJson(
+    await requestJson(
+      session,
+      'PUT',
+      '${_assetPath(planId, assetInstanceId)}/item',
+      json: {'itemId': itemId},
+    ),
+  );
+
+  @override
+  Future<void> unlinkAssetItem(
+    AccountSession session,
+    String planId,
+    String assetInstanceId,
+  ) async {
+    final response = await request(
+      session,
+      'DELETE',
+      '${_assetPath(planId, assetInstanceId)}/item',
+    );
+    if (!response.ok) throw response.refused();
+  }
+
+  @override
+  Future<List<PlannerAssetItemDetail>> fetchPropertyItems(
+    AccountSession session,
+    String planId, {
+    String? locationId,
+  }) async => PlannerAssetItemDetail.listFromJson(
+    await requestJson(
+      session,
+      'GET',
+      '${HostedPlanProtocol.planPath(planId)}/property/items',
+      query: locationId == null || locationId.isEmpty
+          ? null
+          : {'locationId': locationId},
+    ),
+  );
+
+  @override
   Future<bool> openItemUri(Uri uri) async {
     final safe = validatedHomeHeroItemUri(uri.toString());
     if (safe == null) return false;
@@ -395,6 +453,9 @@ class BrowserAccountClient extends HostedPlanProtocol
 
   static String _roomPath(String planId, String roomId) =>
       '${HostedPlanProtocol.planPath(planId)}/rooms/${Uri.encodeComponent(roomId)}';
+
+  static String _assetPath(String planId, String assetInstanceId) =>
+      '${HostedPlanProtocol.planPath(planId)}/assets/${Uri.encodeComponent(assetInstanceId)}';
 
   /// Same-origin `fetch`: the cookie is sent and redirects are refused.
   @override

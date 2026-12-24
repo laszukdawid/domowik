@@ -59,6 +59,30 @@ class PlannerRoomLink {
   }
 }
 
+class PlannerAssetItemLink {
+  const PlannerAssetItemLink({
+    required this.assetInstanceId,
+    required this.itemId,
+  });
+
+  final String assetInstanceId;
+  final String itemId;
+
+  factory PlannerAssetItemLink.fromJson(Object? value) {
+    if (value is! Map ||
+        value['assetInstanceId'] is! String ||
+        value['itemId'] is! String) {
+      throw const AccountException(
+        'The server sent an unexpected asset item link',
+      );
+    }
+    return PlannerAssetItemLink(
+      assetInstanceId: value['assetInstanceId'] as String,
+      itemId: value['itemId'] as String,
+    );
+  }
+}
+
 class PlannerPropertyOverview {
   const PlannerPropertyOverview({
     required this.property,
@@ -98,17 +122,25 @@ class PlannerPlanContext {
     required this.property,
     required this.locations,
     required this.roomLinks,
+    this.assetLinks = const [],
   });
 
   final PlannerPlanSummary plan;
   final PlannerNamedId property;
   final List<PlannerNamedId> locations;
   final List<PlannerRoomLink> roomLinks;
+  final List<PlannerAssetItemLink> assetLinks;
 
   factory PlannerPlanContext.fromJson(Object? value) {
     if (value is! Map ||
         value['locations'] is! List ||
         value['roomLinks'] is! List) {
+      throw const AccountException(
+        'The server sent an unexpected plan property context',
+      );
+    }
+    final rawAssetLinks = value['assetLinks'];
+    if (rawAssetLinks != null && rawAssetLinks is! List) {
       throw const AccountException(
         'The server sent an unexpected plan property context',
       );
@@ -124,6 +156,132 @@ class PlannerPlanContext {
         for (final row in value['roomLinks'] as List)
           PlannerRoomLink.fromJson(row),
       ],
+      assetLinks: [
+        if (rawAssetLinks is List)
+          for (final row in rawAssetLinks) PlannerAssetItemLink.fromJson(row),
+      ],
+    );
+  }
+}
+
+class PlannerAssetItemDetail {
+  const PlannerAssetItemDetail({
+    required this.id,
+    required this.name,
+    this.locationId,
+    this.locationName,
+    this.brand,
+    this.model,
+    this.warrantyStatus,
+    this.warrantyLabel,
+    this.attachmentCount = 0,
+    this.hasPdf = false,
+    this.nextTaskTitle,
+    this.nextTaskDueAt,
+    required this.detailsUrl,
+  });
+
+  final String id;
+  final String name;
+  final String? locationId;
+  final String? locationName;
+  final String? brand;
+  final String? model;
+
+  /// `'active'`, `'expired'`, `'recorded'`, or `null` when none.
+  final String? warrantyStatus;
+  final String? warrantyLabel;
+  final int attachmentCount;
+  final bool hasPdf;
+  final String? nextTaskTitle;
+  final String? nextTaskDueAt;
+  final String detailsUrl;
+
+  factory PlannerAssetItemDetail.fromJson(Object? value) {
+    if (value is! Map ||
+        value['id'] is! String ||
+        value['name'] is! String ||
+        value['detailsUrl'] is! String) {
+      throw const AccountException(
+        'The server sent an unexpected HomeHero item record',
+      );
+    }
+    String? optionalString(String key) {
+      final raw = value[key];
+      if (raw is! String) return null;
+      final trimmed = raw.trim();
+      return trimmed.isEmpty ? null : trimmed;
+    }
+
+    final rawAttachmentCount = value['attachmentCount'];
+    final attachmentCount = rawAttachmentCount is num
+        ? rawAttachmentCount.toInt()
+        : 0;
+    return PlannerAssetItemDetail(
+      id: value['id'] as String,
+      name: value['name'] as String,
+      locationId: optionalString('locationId'),
+      locationName: optionalString('locationName'),
+      brand: optionalString('brand'),
+      model: optionalString('model'),
+      warrantyStatus: optionalString('warrantyStatus'),
+      warrantyLabel: optionalString('warrantyLabel'),
+      attachmentCount: attachmentCount < 0 ? 0 : attachmentCount,
+      hasPdf: value['hasPdf'] == true,
+      nextTaskTitle: optionalString('nextTaskTitle'),
+      nextTaskDueAt: optionalString('nextTaskDueAt'),
+      detailsUrl: value['detailsUrl'] as String,
+    );
+  }
+
+  static List<PlannerAssetItemDetail> listFromJson(Object? value) {
+    final List<Object?> rawList;
+    if (value is List) {
+      rawList = value;
+    } else if (value is Map && value['items'] is List) {
+      rawList = value['items'] as List;
+    } else {
+      throw const AccountException(
+        'The server sent an unexpected property items list',
+      );
+    }
+    return [for (final row in rawList) PlannerAssetItemDetail.fromJson(row)];
+  }
+}
+
+typedef PlannerAssetItemSummary = PlannerAssetItemDetail;
+
+class PlannerAssetItemCard {
+  const PlannerAssetItemCard({
+    required this.linked,
+    required this.assetInstanceId,
+    this.itemId,
+    this.stale = false,
+    this.item,
+  });
+
+  final bool linked;
+  final String assetInstanceId;
+  final String? itemId;
+  final bool stale;
+  final PlannerAssetItemDetail? item;
+
+  factory PlannerAssetItemCard.fromJson(Object? value) {
+    if (value is! Map ||
+        value['linked'] is! bool ||
+        value['assetInstanceId'] is! String) {
+      throw const AccountException(
+        'The server sent an unexpected asset item card',
+      );
+    }
+    final rawItemId = value['itemId'];
+    final rawItem = value['item'];
+    return PlannerAssetItemCard(
+      linked: value['linked'] as bool,
+      assetInstanceId: value['assetInstanceId'] as String,
+      itemId: rawItemId is String && rawItemId.isNotEmpty ? rawItemId : null,
+      stale: value['stale'] == true,
+      item: rawItem == null ? null : PlannerAssetItemDetail.fromJson(rawItem),
     );
   }
 }
@@ -220,6 +378,27 @@ abstract interface class PropertyPlannerClient {
     String planId,
     String roomId,
   );
+  Future<PlannerAssetItemCard> fetchAssetItem(
+    AccountSession session,
+    String planId,
+    String assetInstanceId,
+  );
+  Future<PlannerAssetItemCard> linkAssetItem(
+    AccountSession session,
+    String planId,
+    String assetInstanceId,
+    String itemId,
+  );
+  Future<void> unlinkAssetItem(
+    AccountSession session,
+    String planId,
+    String assetInstanceId,
+  );
+  Future<List<PlannerAssetItemDetail>> fetchPropertyItems(
+    AccountSession session,
+    String planId, {
+    String? locationId,
+  });
   Future<bool> openItemUri(Uri uri);
 }
 
@@ -229,7 +408,7 @@ String? validatedPropertyHint(String? value) {
   return value;
 }
 
-Uri? validatedHomeHeroItemUri(String value) {
+Uri? validatedHomeHeroItemUri(String value, {String? expectedItemId}) {
   final uri = Uri.tryParse(value);
   if (uri == null ||
       uri.scheme != 'https' ||
@@ -237,10 +416,20 @@ Uri? validatedHomeHeroItemUri(String value) {
       uri.port != 443 ||
       uri.userInfo.isNotEmpty ||
       uri.hasQuery ||
-      uri.hasFragment ||
-      uri.pathSegments.length != 2 ||
-      uri.pathSegments.first != 'view' ||
-      uri.pathSegments.last.isEmpty) {
+      uri.hasFragment) {
+    return null;
+  }
+  final List<String> segments;
+  try {
+    segments = uri.pathSegments;
+  } on ArgumentError {
+    return null;
+  }
+  if (segments.length != 2 || segments.first != 'view' || segments.last.isEmpty) {
+    return null;
+  }
+  if (expectedItemId != null &&
+      (expectedItemId.isEmpty || segments.last != expectedItemId)) {
     return null;
   }
   return uri;
@@ -994,7 +1183,10 @@ class _PropertyRoomInventoryDialogState
       _invalidateStaleContext();
       return;
     }
-    final uri = validatedHomeHeroItemUri(item.detailsUrl);
+    final uri = validatedHomeHeroItemUri(
+      item.detailsUrl,
+      expectedItemId: item.id,
+    );
     if (uri == null) {
       setState(() => _error = 'HomeHero returned an unsafe item link.');
       return;

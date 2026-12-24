@@ -105,6 +105,8 @@ static int32_t (*plan_marquee)(uint64_t, const uint8_t *, uint64_t,
 static int32_t (*plan_edit)(uint64_t, const uint8_t *, uint64_t, domowik_buf *);
 static int32_t (*plan_room_preview)(uint64_t, const uint8_t *, uint64_t,
                                     domowik_buf *);
+static int32_t (*plan_clearance)(uint64_t, const uint8_t *, uint64_t,
+                                 domowik_buf *);
 static int64_t (*debug_hit_index_builds)(uint64_t);
 static int64_t (*debug_snap_index_builds)(uint64_t);
 static int32_t (*last_error)(uint64_t, domowik_buf *);
@@ -247,6 +249,7 @@ int main(int argc, char **argv) {
   RESOLVE(plan_marquee, "domowik_plan_marquee");
   RESOLVE(plan_edit, "domowik_plan_edit");
   RESOLVE(plan_room_preview, "domowik_plan_room_preview");
+  RESOLVE(plan_clearance, "domowik_plan_clearance");
   RESOLVE(debug_hit_index_builds, "domowik_debug_hit_index_builds");
   RESOLVE(debug_snap_index_builds, "domowik_debug_snap_index_builds");
   RESOLVE(last_error, "domowik_last_error");
@@ -258,7 +261,7 @@ int main(int argc, char **argv) {
   RESOLVE(outstanding_buffers, "domowik_outstanding_buffers");
   RESOLVE(open_plans, "domowik_open_plans");
 
-  check_eq(abi_version(), 27, "abi version");
+  check_eq(abi_version(), 28, "abi version");
 
   /* ---- a stateful round trip ---- */
   uint64_t h = 0;
@@ -689,6 +692,32 @@ int main(int argc, char **argv) {
     check_contains(&place_out, "\"roomAssets\"",
                    "placeRoom reports item models (ABI 27)");
     check_eq(buffer_free(place_out.token), DOMOWIK_OK, "free placeRoom");
+
+    char clr_req[256];
+    snprintf(clr_req, sizeof clr_req,
+             "{\"levelId\":\"%s\",\"thresholdMm\":800}", lvl);
+    domowik_buf clr_out = {NULL, 0, 0};
+    check_eq(plan_clearance(rh, (const uint8_t *)clr_req, strlen(clr_req),
+                            &clr_out),
+             DOMOWIK_OK, "clearance succeeds");
+    check_contains(&clr_out, "\"provenance\":\"manual\"",
+                   "clearance reports provenance");
+    check_eq(buffer_free(clr_out.token), DOMOWIK_OK, "free clearance");
+
+    /* Unknown level UUID must be rejected for both whole-level and candidate queries. */
+    const char *bad_lvl_req =
+        "{\"levelId\":\"00000000-0000-7000-8000-000000000999\",\"thresholdMm\":800}";
+    domowik_buf bad_out = {NULL, 0, 0};
+    check_eq(plan_clearance(rh, (const uint8_t *)bad_lvl_req, strlen(bad_lvl_req),
+                            &bad_out),
+             DOMOWIK_REJECTED, "clearance rejects nonexistent level");
+    const char *bad_cand_req =
+        "{\"levelId\":\"00000000-0000-7000-8000-000000000999\",\"thresholdMm\":800,"
+        "\"candidate\":{\"centerMm\":[2000,1500],\"widthMm\":600,\"depthMm\":600,\"heightMm\":750}}";
+    check_eq(plan_clearance(rh, (const uint8_t *)bad_cand_req, strlen(bad_cand_req),
+                            &bad_out),
+             DOMOWIK_REJECTED, "candidate clearance rejects nonexistent level");
+
     check_eq(plan_close(rh), DOMOWIK_OK, "close room plan");
   }
 

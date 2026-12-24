@@ -28,6 +28,7 @@ class AssetFootprint {
       position = _point(j['positionMm']),
       widthMm = ((j['dimensionsMm'] as List)[0] as num).toDouble(),
       depthMm = ((j['dimensionsMm'] as List)[1] as num).toDouble(),
+      scaleUniform = (j['scaleUniform'] as num?)?.toDouble() ?? 1.0,
       heightMm = (j['heightMm'] as num?)?.toDouble(),
       rotationDeg = (j['rotationDeg'] as num).toDouble(),
       elevationMm = ((j['pose3d'] as List?)?[0] as num?)?.toDouble() ?? 0,
@@ -53,7 +54,7 @@ class AssetFootprint {
   }
 
   final Offset position;
-  final double widthMm, depthMm, rotationDeg;
+  final double widthMm, depthMm, scaleUniform, rotationDeg;
   final double elevationMm, rotationXDeg, rotationYDeg;
   final double? heightMm;
   final List<Offset> corners;

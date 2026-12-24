@@ -75,7 +75,7 @@ void main(List<String> args) {
   final out = alloc<DomowikBuf>(sizeOf<DomowikBuf>());
   final handleOut = alloc<Uint64>(sizeOf<Uint64>());
 
-  checkEq(b.abiVersion(), 27, 'abi version');
+  checkEq(b.abiVersion(), 28, 'abi version');
 
   // ---- a stateful round trip ----
   checkEq(b.planCreateDefault(handleOut), ok, 'clean editor baseline');
@@ -424,6 +424,13 @@ void main(List<String> args) {
     checkEq(placeBody['undo_depth'], 1, 'placeRoom is one atomic batch');
     checkEq(b.planUndo(rh, out), ok, 'undo placeRoom');
     b.takeString(out);
+    final clrJson = jsonEncode({'levelId': rLevel, 'thresholdMm': 800.0});
+    final clrPtr = toNative(clrJson);
+    checkEq(b.planClearance(rh, clrPtr, utf8.encode(clrJson).length, out), ok,
+        'plan clearance');
+    release(clrPtr);
+    final clrBody = jsonDecode(b.takeString(out)) as Map<String, Object?>;
+    checkEq(clrBody['provenance'], 'manual', 'clearance provenance');
     checkEq(b.planClose(rh), ok, 'close room plan');
     release(rhOut);
   }

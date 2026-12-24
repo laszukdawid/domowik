@@ -172,6 +172,20 @@ void main() {
     );
     expect(
       validatedHomeHeroItemUri(
+        'https://console.homehero.pro/view/item%2Fsamsung-fridge',
+        expectedItemId: 'item/samsung-fridge',
+      )?.toString(),
+      'https://console.homehero.pro/view/item%2Fsamsung-fridge',
+    );
+    expect(
+      validatedHomeHeroItemUri(
+        'https://console.homehero.pro/view/item%2Fother-fridge',
+        expectedItemId: 'item/samsung-fridge',
+      ),
+      isNull,
+    );
+    expect(
+      validatedHomeHeroItemUri(
         'https://console.homehero.pro.evil.test/view/item',
       ),
       isNull,
