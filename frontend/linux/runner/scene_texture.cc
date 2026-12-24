@@ -72,15 +72,15 @@ in vec3 aPosition; in vec3 aNormal; in vec4 aColor;
 in vec3 aUvLayer; in vec2 aWrap; out vec2 vUv; flat out int vLayer; flat out vec2 vWrap;
 in vec4 iM0; in vec4 iM1; in vec4 iM2; in vec4 iM3;
 in vec3 iN0; in vec3 iN1; in vec3 iN2; in vec4 iColor;
-uniform mat4 uCamera; out vec3 vNormal; out vec4 vColor; out float vWorldY;
+uniform mat4 uCamera; out vec3 vNormal; out vec4 vColor; out vec3 vWorldPos;
 // OpenGL framebuffer rows are bottom-origin; Flutter samples this external
 // texture with top-origin presentation. Reflect clip Y, not world/camera data.
 void main(){mat4 m=mat4(iM0,iM1,iM2,iM3);vec4 world=m*vec4(aPosition,1.0);
 gl_Position=uCamera*world;gl_Position.y=-gl_Position.y;
-vNormal=mat3(iN0,iN1,iN2)*aNormal;vColor=aColor*iColor;vUv=aUvLayer.xy;vLayer=int(aUvLayer.z);vWrap=aWrap;vWorldY=world.y;}
+vNormal=mat3(iN0,iN1,iN2)*aNormal;vColor=aColor*iColor;vUv=aUvLayer.xy;vLayer=int(aUvLayer.z);vWrap=aWrap;vWorldPos=world.xyz;}
 )",r->error);
   GLuint fragment=shader(GL_FRAGMENT_SHADER,prelude+R"(
-in vec3 vNormal; in vec4 vColor; in float vWorldY; out vec4 color;
+in vec3 vNormal; in vec4 vColor; in vec3 vWorldPos; out vec4 color;
 in vec2 vUv; flat in int vLayer; flat in vec2 vWrap;
 uniform highp sampler2DArray uBaseColor;
 void main(){vec2 uv=vUv;vec2 halfTexel=0.5/vec2(textureSize(uBaseColor,0).xy);
@@ -90,6 +90,42 @@ vec4 texel=texture(uBaseColor,vec3(uv,float(max(vLayer,0))));vec4 base=vColor;
 vec3 linear=mix(pow((base.rgb+0.055)/1.055,vec3(2.4)),base.rgb/12.92,lessThanEqual(base.rgb,vec3(0.04045)));
 if(vLayer>=0){linear*=texel.rgb;base.a*=texel.a;}
 if(base.a<0.01)discard;vec3 n=normalize(vNormal);if(!gl_FrontFacing)n=-n;
+// Procedural floor finish shading on upward floor slab surfaces (vLayer == -2),
+// matching scene.wgsl across WebGPU/Metal and Linux OpenGL.
+if(vLayer==-2&&n.y>0.95){
+vec2 p=vWorldPos.xz;
+float warmth=base.r-base.b;
+if(warmth>0.10){
+float plankW=0.18;float plankL=1.20;
+float row=floor(p.y/plankW);
+float rowHash=fract(sin(row*127.1)*43758.5453);
+float px=p.x+rowHash*plankL;
+float col=floor(px/plankL);
+float plankH=fract(sin(row*127.1+col*311.7)*43758.5453);
+float grain=sin(p.y*95.0+sin(p.x*3.5+plankH*6.2831853)*1.6)*0.018;
+float uRow=fract(p.y/plankW);
+float edgeRow=min(uRow,1.0-uRow);
+float seamRow=1.0-smoothstep(0.0,0.032,edgeRow);
+float uCol=fract(px/plankL);
+float edgeCol=min(uCol,1.0-uCol);
+float seamCol=1.0-smoothstep(0.0,0.0055,edgeCol);
+float seam=max(seamRow,seamCol*0.75);
+float plankFactor=(1.0+(plankH-0.5)*0.09+grain)*(1.0-0.11*seam);
+linear*=plankFactor;
+}else{
+float tilePitch=0.45;
+vec2 ti=floor(p/tilePitch);
+vec2 tu=fract(p/tilePitch);
+float edge=min(min(tu.x,1.0-tu.x),min(tu.y,1.0-tu.y));
+float grout=1.0-smoothstep(0.0,0.016,edge);
+float tileH=fract(sin(dot(ti,vec2(127.1,311.7)))*43758.5453);
+float tileFactor=(1.0+(tileH-0.5)*0.045)*(1.0-0.13*grout);
+linear*=tileFactor;
+}}
+// Crisp foamcore architectural cut-cap brightening on horizontal wall tops (vLayer == -3).
+if(vLayer==-3&&n.y>0.95){
+linear=mix(linear,vec3(0.96,0.95,0.93),0.24)*1.08;
+}
 // Architectural miniature lighting in linear RGB (+Y up), matching scene.wgsl.
 vec3 keyDir=normalize(vec3(0.58,0.72,0.38));
 vec3 fillDir=normalize(vec3(-0.32,0.34,-0.88));
@@ -97,7 +133,7 @@ float hemiT=n.y*0.5+0.5;
 vec3 hemi=mix(vec3(0.24,0.21,0.18),vec3(0.37,0.41,0.47),hemiT);
 vec3 key=vec3(1.0,0.95,0.86)*(0.68*max(dot(n,keyDir),0.0));
 vec3 fill=vec3(0.84,0.91,1.0)*(0.18*max(dot(n,fillDir),0.0));
-float groundProx=1.0-smoothstep(0.0,0.55,abs(vWorldY));
+float groundProx=1.0-smoothstep(0.0,0.55,abs(vWorldPos.y));
 float groundAo=1.0-0.14*groundProx*(1.0-max(n.y,0.0));
 linear=clamp(linear*((hemi+key+fill)*groundAo),vec3(0.0),vec3(1.0));
 color=vec4(mix(1.055*pow(linear,vec3(1.0/2.4))-0.055,linear*12.92,lessThanEqual(linear,vec3(0.0031308))),base.a);}
@@ -116,8 +152,9 @@ color=vec4(mix(1.055*pow(linear,vec3(1.0/2.4))-0.055,linear*12.92,lessThanEqual(
 void upload(Renderer* r) {
   glActiveTexture(GL_TEXTURE0);
   glBindBuffer(GL_PIXEL_UNPACK_BUFFER,0);glPixelStorei(GL_UNPACK_ALIGNMENT,1);glPixelStorei(GL_UNPACK_ROW_LENGTH,0);glPixelStorei(GL_UNPACK_IMAGE_HEIGHT,0);glPixelStorei(GL_UNPACK_SKIP_PIXELS,0);glPixelStorei(GL_UNPACK_SKIP_ROWS,0);glPixelStorei(GL_UNPACK_SKIP_IMAGES,0);
-  for(auto& [_,mesh]:r->meshes) {auto& m=*mesh;if(m.buffer==0){glGenBuffers(1,&m.buffer);glBindBuffer(GL_ARRAY_BUFFER,m.buffer);glBufferData(GL_ARRAY_BUFFER,m.vertices.size()*sizeof(float),m.vertices.data(),GL_STATIC_DRAW);r->mesh_uploads++;
-    std::vector<float> fallback;if(m.coordinates.empty()){for(size_t i=0;i<m.vertices.size()/10;i++)fallback.insert(fallback.end(),{0.f,0.f,-1.f,0.f,0.f});}
+  for(auto& [key,mesh]:r->meshes) {auto& m=*mesh;if(m.buffer==0){glGenBuffers(1,&m.buffer);glBindBuffer(GL_ARRAY_BUFFER,m.buffer);glBufferData(GL_ARRAY_BUFFER,m.vertices.size()*sizeof(float),m.vertices.data(),GL_STATIC_DRAW);r->mesh_uploads++;
+    const float surface_layer=key.rfind("geometry:floor:",0)==0?-2.f:(key=="builtin:wall"||key.rfind("geometry:join:",0)==0?-3.f:-1.f);
+    std::vector<float> fallback;if(m.coordinates.empty()){for(size_t i=0;i<m.vertices.size()/10;i++)fallback.insert(fallback.end(),{0.f,0.f,surface_layer,0.f,0.f});}
     const auto& coords=m.coordinates.empty()?fallback:m.coordinates;
     glGenBuffers(1,&m.uv_buffer);glBindBuffer(GL_ARRAY_BUFFER,m.uv_buffer);glBufferData(GL_ARRAY_BUFFER,coords.size()*sizeof(float),coords.data(),GL_STATIC_DRAW);
     const uint8_t white[]={255,255,255,255};glGenTextures(1,&m.image);glBindTexture(GL_TEXTURE_2D_ARRAY,m.image);glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_MIN_FILTER,GL_LINEAR);glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_MAG_FILTER,GL_LINEAR);glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_WRAP_S,GL_REPEAT);glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_WRAP_T,GL_REPEAT);glTexImage3D(GL_TEXTURE_2D_ARRAY,0,GL_SRGB8_ALPHA8,m.width,m.height,m.layers,0,GL_RGBA,GL_UNSIGNED_BYTE,m.rgba.empty()?white:m.rgba.data());
@@ -234,6 +271,14 @@ MeshSnapshot snapshot_meshes(Renderer* r){
   std::lock_guard<std::mutex> lock(r->mutex);
   return {r->mesh_revision,r->meshes};
 }
+// Matches frontend/renderer/src/lib.rs transparent_pass_rank so blended
+// ghosted floors, contact shadows, and other translucent geometry draw in
+// identical order across Linux OpenGL and WebGPU/Metal.
+int transparent_pass_rank(const std::string& mesh) {
+  if (mesh.rfind("geometry:floor:", 0) == 0) return 0;
+  if (mesh == "builtin:contact_shadow") return 1;
+  return 2;
+}
 struct PreparedScene {
   std::map<std::string,std::shared_ptr<Mesh>> meshes;
   std::vector<Group> groups;
@@ -264,15 +309,24 @@ bool prepare_scene(FlValue* args,const MeshSnapshot& snapshot,PreparedScene& out
     if(!floats(field(args,"matrix"),16,out.camera)||!w||!h||fl_value_get_type(w)!=FL_VALUE_TYPE_INT||fl_value_get_type(h)!=FL_VALUE_TYPE_INT)return fail("Invalid scene camera");
     out.width=std::clamp<int64_t>(fl_value_get_int(w),32,4096);out.height=std::clamp<int64_t>(fl_value_get_int(h),32,4096);
   }
+  std::vector<std::pair<std::string,bool>> order;
   std::map<std::pair<std::string,bool>,std::vector<float>> grouped;
   for(size_t i=0;i<fl_value_get_length(nodes);i++){
     FlValue* node=fl_value_get_list_value(nodes,i);FlValue* id=field(node,"mesh");FlValue* transparent=field(node,"transparent");std::vector<float> matrix,normal,color;
     if(!id||fl_value_get_type(id)!=FL_VALUE_TYPE_STRING||!floats(field(node,"matrix"),16,matrix)||!floats(field(node,"normalMatrix"),9,normal)||!floats(field(node,"color"),4,color))return fail("Invalid instance transform");
-    auto& group=grouped[{fl_value_get_string(id),transparent&&fl_value_get_type(transparent)==FL_VALUE_TYPE_BOOL&&fl_value_get_bool(transparent)}];group.insert(group.end(),matrix.begin(),matrix.end());group.insert(group.end(),normal.begin(),normal.end());group.insert(group.end(),color.begin(),color.end());
+    std::pair<std::string,bool> key{fl_value_get_string(id),transparent&&fl_value_get_type(transparent)==FL_VALUE_TYPE_BOOL&&fl_value_get_bool(transparent)};
+    auto [it,inserted]=grouped.emplace(key,std::vector<float>{});
+    if(inserted)order.push_back(key);
+    auto& group=it->second;group.insert(group.end(),matrix.begin(),matrix.end());group.insert(group.end(),normal.begin(),normal.end());group.insert(group.end(),color.begin(),color.end());
   }
-  for(auto& [key,instances]:grouped){
+  std::stable_sort(order.begin(),order.end(),[](const auto& a,const auto& b){
+    if(a.second!=b.second)return !a.second&&b.second;
+    if(!a.second)return false;
+    return transparent_pass_rank(a.first)<transparent_pass_rank(b.first);
+  });
+  for(const auto& key:order){
     if(!out.meshes.count(key.first)&&!snapshot.meshes.count(key.first))return fail("Missing scene mesh");
-    out.groups.push_back(Group{key.first,key.second,std::move(instances),0,0});
+    out.groups.push_back(Group{key.first,key.second,std::move(grouped[key]),0,0});
   }
   for(auto it=out.meshes.begin();it!=out.meshes.end();){
     auto existing=snapshot.meshes.find(it->first);

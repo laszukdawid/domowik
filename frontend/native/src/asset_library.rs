@@ -59,6 +59,32 @@ fn update_pose_node(
         domowik_scene::asset_pose::matrices(p.position_m, p.scale_m, p.angles_deg, ratio);
 }
 
+fn update_shadow_node(
+    plan: &Plan,
+    asset: &AssetInstance,
+    origin: [f64; 2],
+    node: &mut domowik_scene::Node,
+) {
+    let Some(level) = plan.session().document().level(asset.level_id) else {
+        return;
+    };
+    let ratio = plan
+        .scene_models
+        .get(&asset.digest)
+        .map(|m| m.height_ratio)
+        .map(|h| if h > 0. { h } else { 0.001 })
+        .unwrap_or(1.);
+    let p = domowik_scene::asset_pose::placement_in_doc(
+        plan.session().document(),
+        asset,
+        origin,
+        level.elevation_mm,
+        ratio,
+    );
+    (node.matrix, node.normal_matrix) =
+        domowik_scene::contact_shadow_matrices(&p, level.elevation_mm);
+}
+
 fn cached_pose_scene(
     plan: &Plan,
     levels: &[Uuid],
@@ -129,11 +155,18 @@ fn presented_nodes<'a>(
     };
     let mut nodes = cache.nodes.clone();
     for node in &mut nodes {
-        let preview = Uuid::parse_str(&node.id)
+        if let Some(preview) = Uuid::parse_str(&node.id)
             .ok()
-            .and_then(|id| previews.get(&id));
-        if let Some(preview) = preview {
+            .and_then(|id| previews.get(&id))
+        {
             update_pose_node(plan, preview, cache.origin, node);
+        } else if let Some(preview) = node
+            .id
+            .strip_prefix("shadow:")
+            .and_then(|id| Uuid::parse_str(id).ok())
+            .and_then(|id| previews.get(&id))
+        {
+            update_shadow_node(plan, preview, cache.origin, node);
         }
     }
     std::borrow::Cow::Owned(nodes)
@@ -2751,7 +2784,21 @@ mod tests {
         let digest = before["models"][0]["digest"].clone();
         let scene = request(h, json!({"kind":"scene","levelIds":[level]})).unwrap();
         assert_eq!(scene["modelDecodes"], 1);
-        assert_eq!(scene["nodes"].as_array().unwrap().len(), 3);
+        let nodes = scene["nodes"].as_array().unwrap();
+        assert_eq!(
+            nodes
+                .iter()
+                .filter(|n| !n["id"].as_str().unwrap_or("").starts_with("shadow:"))
+                .count(),
+            3
+        );
+        assert_eq!(
+            nodes
+                .iter()
+                .filter(|n| n["id"].as_str().unwrap_or("").starts_with("shadow:"))
+                .count(),
+            3
+        );
         assert_eq!(scene["requiredModels"], json!([digest]));
         let mesh = request(h, json!({"kind":"mesh","digest":digest})).unwrap();
         assert!(mesh["triangles"].as_u64().unwrap() <= 20000);
@@ -3149,7 +3196,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(frame.header.extra["instanceOnly"], true);
-        assert_eq!(frame.instances.len(), 1);
+        assert_eq!(frame.instances.len(), 2); // placed asset + its planar contact shadow
         assert!(
             frame.meshes.iter().all(|(_, vertices)| vertices.is_empty()),
             "binary transport contains names, never model vertices"

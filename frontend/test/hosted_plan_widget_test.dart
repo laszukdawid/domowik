@@ -342,6 +342,42 @@ class _PropertyHostedClient extends _HostedClient
   ) => throw UnimplementedError();
 
   @override
+  Future<PlannerAssetItemCard> fetchAssetItem(
+    AccountSession session,
+    String planId,
+    String assetInstanceId,
+  ) async => PlannerAssetItemCard(
+    linked: false,
+    assetInstanceId: assetInstanceId,
+  );
+
+  @override
+  Future<PlannerAssetItemCard> linkAssetItem(
+    AccountSession session,
+    String planId,
+    String assetInstanceId,
+    String itemId,
+  ) async => PlannerAssetItemCard(
+    linked: true,
+    assetInstanceId: assetInstanceId,
+    itemId: itemId,
+  );
+
+  @override
+  Future<void> unlinkAssetItem(
+    AccountSession session,
+    String planId,
+    String assetInstanceId,
+  ) async {}
+
+  @override
+  Future<List<PlannerAssetItemDetail>> fetchPropertyItems(
+    AccountSession session,
+    String planId, {
+    String? locationId,
+  }) async => const [];
+
+  @override
   Future<bool> openItemUri(Uri uri) async => true;
 }
 

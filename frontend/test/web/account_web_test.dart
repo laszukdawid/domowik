@@ -431,6 +431,75 @@ void main() {
         expect(inventory.items.single.id, 'item/1');
         expect(inventoryRequests.single.method, 'GET');
         expect(inventoryRequests.single.csrf, isNull);
+
+        final assetCardRequests = answer(
+          200,
+          '{"linked":true,"assetInstanceId":"asset-1","itemId":"item-dw",'
+          '"stale":false,"item":{"id":"item-dw","name":"Dishwasher",'
+          '"brand":"Bosch","warrantyStatus":"active","attachmentCount":2,'
+          '"hasPdf":true,"detailsUrl":"https://console.homehero.pro/view/item-dw"}}',
+        );
+        final card = await client.fetchAssetItem(account, 'plan-1', 'asset-1');
+        expect(card.linked, isTrue);
+        expect(card.item?.name, 'Dishwasher');
+        expect(
+          assetCardRequests.single.url,
+          '$origin/api/v1/plans/plan-1/assets/asset-1/item',
+        );
+        expect(assetCardRequests.single.method, 'GET');
+        expect(assetCardRequests.single.csrf, isNull);
+
+        final linkAssetRequests = answer(
+          200,
+          '{"linked":true,"assetInstanceId":"asset-1","itemId":"item-dw",'
+          '"stale":false,"item":{"id":"item-dw","name":"Dishwasher",'
+          '"brand":"Bosch","warrantyStatus":"active","attachmentCount":2,'
+          '"hasPdf":true,"detailsUrl":"https://console.homehero.pro/view/item-dw"}}',
+        );
+        final linkedCard = await client.linkAssetItem(
+          account,
+          'plan-1',
+          'asset-1',
+          'item-dw',
+        );
+        expect(linkedCard.linked, isTrue);
+        expect(linkedCard.item?.id, 'item-dw');
+        expect(linkedCard.item?.name, 'Dishwasher');
+        expect(
+          linkAssetRequests.single.url,
+          '$origin/api/v1/plans/plan-1/assets/asset-1/item',
+        );
+        expect(linkAssetRequests.single.method, 'PUT');
+        expect(linkAssetRequests.single.csrf, 'session-csrf');
+        expect(linkAssetRequests.single.jsonBody, '{"itemId":"item-dw"}');
+
+        final unlinkAssetRequests = answer(204, null);
+        await client.unlinkAssetItem(account, 'plan-1', 'asset-1');
+        expect(
+          unlinkAssetRequests.single.url,
+          '$origin/api/v1/plans/plan-1/assets/asset-1/item',
+        );
+        expect(unlinkAssetRequests.single.method, 'DELETE');
+        expect(unlinkAssetRequests.single.csrf, 'session-csrf');
+
+        final propertyItemsRequests = answer(
+          200,
+          '{"items":[{"id":"item-dw","name":"Dishwasher",'
+          '"locationId":"loc-1","locationName":"Kitchen",'
+          '"detailsUrl":"https://console.homehero.pro/view/item-dw"}]}',
+        );
+        final propertyItems = await client.fetchPropertyItems(
+          account,
+          'plan-1',
+          locationId: 'loc-1',
+        );
+        expect(propertyItems.single.id, 'item-dw');
+        expect(
+          propertyItemsRequests.single.url,
+          '$origin/api/v1/plans/plan-1/property/items?locationId=loc-1',
+        );
+        expect(propertyItemsRequests.single.method, 'GET');
+        expect(propertyItemsRequests.single.csrf, isNull);
       },
     );
 

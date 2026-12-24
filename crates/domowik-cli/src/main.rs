@@ -179,12 +179,36 @@ enum Command {
         /// Only this level.
         #[arg(long)]
         level: Option<String>,
+        /// Include walking-height spatial clearance and door-swing checks.
+        #[arg(long)]
+        clearance: bool,
+        /// Minimum comfortable walkway clearance in millimetres (default 800).
+        #[arg(long, default_value_t = domowik_commands::clearance::DEFAULT_THRESHOLD_MM)]
+        min_walkway_mm: f64,
         /// Emit a machine-readable report.
         #[arg(long)]
         json: bool,
         /// Exit 1 when any warning is found (notes do not count).
         #[arg(long)]
         strict: bool,
+    },
+    /// Measure walking-height spatial clearances and door-swing collisions
+    /// for one placed asset or a whole level.
+    Clearance {
+        /// Plan file.
+        path: PathBuf,
+        /// Inspect one placed asset by UUID, short ID, or unique display name.
+        #[arg(long)]
+        asset: Option<String>,
+        /// Level name (defaults to the first level, or the asset's level).
+        #[arg(long)]
+        level: Option<String>,
+        /// Minimum comfortable walkway clearance in millimetres (default 800).
+        #[arg(long, default_value_t = domowik_commands::clearance::DEFAULT_THRESHOLD_MM)]
+        min_walkway_mm: f64,
+        /// Emit a machine-readable JSON report.
+        #[arg(long)]
+        json: bool,
     },
     /// Change a wall's geometry by its `info` number.
     // Plan coordinates and elevations are SIGNED. Without this, clap reads
@@ -1196,9 +1220,33 @@ fn main() -> ExitCode {
         Command::Check {
             path,
             level,
+            clearance,
+            min_walkway_mm,
             json,
             strict,
-        } => domowik_cli::check::cmd_check(path, level.as_deref(), *json, *strict),
+        } => domowik_cli::check::cmd_check_with_options(
+            path,
+            level.as_deref(),
+            *json,
+            *strict,
+            domowik_cli::check::CheckOptions {
+                clearance: *clearance,
+                min_walkway_mm: *min_walkway_mm,
+            },
+        ),
+        Command::Clearance {
+            path,
+            asset,
+            level,
+            min_walkway_mm,
+            json,
+        } => domowik_cli::check::cmd_clearance(
+            path,
+            asset.as_deref(),
+            level.as_deref(),
+            *min_walkway_mm,
+            *json,
+        ),
         Command::ReverseWall { path, wall } => domowik_cli::cmd_reverse_wall(path, wall),
         Command::Detach { path, wall, end } => domowik_cli::cmd_detach(path, wall, end == "end"),
         Command::SetWall {

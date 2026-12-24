@@ -39,6 +39,13 @@ LEAF = [0.27, 0.50, 0.31]
 RUG_WARM = [0.68, 0.58, 0.48]
 RUG_ACCENT = [0.46, 0.39, 0.34]
 GLASS_MIRROR = [0.76, 0.84, 0.88]
+METAL = [0.74, 0.76, 0.78]
+COUNTER = [0.89, 0.87, 0.83]
+WALNUT = [0.46, 0.31, 0.19]
+CUSHION_ALT = [0.40, 0.56, 0.57]
+BOOK_A = [0.66, 0.34, 0.27]
+BOOK_B = [0.30, 0.44, 0.56]
+BOOK_C = [0.78, 0.69, 0.50]
 
 
 def cyl(x, y, z, r_bottom, r_top, height, color, segments=16):
@@ -46,35 +53,50 @@ def cyl(x, y, z, r_bottom, r_top, height, color, segments=16):
     return ("cyl", [x, y, z], [r_bottom, r_top, height, segments], color)
 
 
-def part_bounds(part):
-    if len(part) == 4 and part[0] == "cyl":
-        _, c, params, _ = part
-        r = max(params[0], params[1])
-        h = params[2]
-        return (
-            [c[0] - r, c[1] - h / 2, c[2] - r],
-            [c[0] + r, c[1] + h / 2, c[2] + r],
-        )
-    c, s, _ = part
-    return (
-        [c[0] - s[0] / 2, c[1] - s[1] / 2, c[2] - s[2] / 2],
-        [c[0] + s[0] / 2, c[1] + s[1] / 2, c[2] + s[2] / 2],
-    )
+def hcyl(x, y, z, radius, length, axis, color, segments=12):
+    """Horizontal cylinder along 'x' or 'z', centered at (x, y, z)."""
+    return ("hcyl", [x, y, z], [radius, length, axis, segments], color)
 
 
-def write_mixed_glb(name, parts, *, directory, generator):
-    """Write a deterministic GLB supporting both axis-aligned boxes and cylinders/frustums."""
-    if all(not (len(p) == 4 and p[0] == "cyl") for p in parts):
-        return original.model(name, parts, directory=directory, generator=generator)
+def bevel_box(x, y, z, w, h, d, b_xz, b_y, color):
+    """Axis-aligned solid with horizontal corner chamfers (b_xz) and top/bottom edge bevels (b_y)."""
+    return ("bevel_box", [x, y, z], [w, h, d, b_xz, b_y], color)
 
-    blob = bytearray()
-    views, accessors, primitives, materials = [], [], [], []
 
-    for part in parts:
-        vertices, normals = [], []
-        if len(part) == 4 and part[0] == "cyl":
-            _, center, (rb, rt, h, segs), color = part
-            cx, cy, cz = center
+def rot_box(x, y, z, w, h, d, rx_deg, ry_deg, rz_deg, color):
+    """Oriented box rotated by (rx_deg, ry_deg, rz_deg) around its center."""
+    return ("rot_box", [x, y, z], [w, h, d, rx_deg, ry_deg, rz_deg], color)
+
+
+def ring(x, y, z, r_major, r_tube, color, segs=12, tube_segs=4):
+    """Horizontal torus ring centered at (x, y, z) in the XZ plane."""
+    return ("ring", [x, y, z], [r_major, r_tube, segs, tube_segs], color)
+
+
+def _tri(vertices, normals, a, b, c, n=None):
+    if n is None:
+        e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+        e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]]
+        nx = e1[1] * e2[2] - e1[2] * e2[1]
+        ny = e1[2] * e2[0] - e1[0] * e2[2]
+        nz = e1[0] * e2[1] - e1[1] * e2[0]
+        ln = math.sqrt(nx * nx + ny * ny + nz * nz)
+        if ln < 1e-12:
+            return
+        n = [nx / ln, ny / ln, nz / ln]
+    for v in (a, b, c):
+        vertices.extend(v)
+        normals.extend(n)
+
+
+def _emit_part(part):
+    """Emit (vertices, normals, color) for any supported procedural primitive."""
+    vertices, normals = [], []
+    if len(part) == 4 and isinstance(part[0], str):
+        tag, center, params, color = part
+        cx, cy, cz = center
+        if tag == "cyl":
+            rb, rt, h, segs = params
             y0, y1 = cy - h / 2, cy + h / 2
             angles = [2.0 * math.pi * i / segs for i in range(segs)]
             cos_a = [math.cos(a) for a in angles]
@@ -89,7 +111,6 @@ def write_mixed_glb(name, parts, *, directory, generator):
                 t1 = [cx + rt * cos_a[j], y1, cz + rt * sin_a[j]]
                 n0 = [cos_a[i] * n_scale, slope * n_scale, sin_a[i] * n_scale]
                 n1 = [cos_a[j] * n_scale, slope * n_scale, sin_a[j] * n_scale]
-                # Side quad (CCW from outside)
                 if rb > 1e-6:
                     for v, n in [(b0, n0), (t0, n0), (b1, n1)]:
                         vertices.extend(v)
@@ -98,37 +119,275 @@ def write_mixed_glb(name, parts, *, directory, generator):
                     for v, n in [(t0, n0), (t1, n1), (b1, n1)]:
                         vertices.extend(v)
                         normals.extend(n)
-                # Top cap (+Y)
                 if rt > 1e-6:
                     for v in [[cx, y1, cz], t1, t0]:
                         vertices.extend(v)
                         normals.extend([0.0, 1.0, 0.0])
-                # Bottom cap (-Y)
                 if rb > 1e-6:
                     for v in [[cx, y0, cz], b0, b1]:
                         vertices.extend(v)
                         normals.extend([0.0, -1.0, 0.0])
-        else:
-            center, size, color = part
+        elif tag == "hcyl":
+            r, length, axis, segs = params
+            half = length / 2.0
+            angles = [2.0 * math.pi * i / segs for i in range(segs)]
+            cos_a = [math.cos(a) for a in angles]
+            sin_a = [math.sin(a) for a in angles]
+
+            def pt(along, u, v):
+                if axis == "x":
+                    return [cx + along, cy + u, cz + v]
+                return [cx + u, cy + v, cz + along]
+
+            def nrm(u, v):
+                if axis == "x":
+                    return [0.0, u, v]
+                return [u, v, 0.0]
+
+            end_pos = [1.0, 0.0, 0.0] if axis == "x" else [0.0, 0.0, 1.0]
+            end_neg = [-end_pos[0], 0.0, -end_pos[2]]
+            c_neg = pt(-half, 0.0, 0.0)
+            c_pos = pt(half, 0.0, 0.0)
+            for i in range(segs):
+                j = (i + 1) % segs
+                p0 = pt(-half, r * cos_a[i], r * sin_a[i])
+                p1 = pt(-half, r * cos_a[j], r * sin_a[j])
+                q0 = pt(half, r * cos_a[i], r * sin_a[i])
+                q1 = pt(half, r * cos_a[j], r * sin_a[j])
+                n0 = nrm(cos_a[i], sin_a[i])
+                n1 = nrm(cos_a[j], sin_a[j])
+                for v, n in [(p0, n0), (p1, n1), (q1, n1), (p0, n0), (q1, n1), (q0, n0)]:
+                    vertices.extend(v)
+                    normals.extend(n)
+                _tri(vertices, normals, c_pos, q0, q1, end_pos)
+                _tri(vertices, normals, c_neg, p1, p0, end_neg)
+        elif tag == "bevel_box":
+            w, h, d, b_xz, b_y = params
+            hx, hy, hz = w / 2.0, h / 2.0, d / 2.0
+            by = min(max(b_y, 0.0), hy * 0.45)
+            bxz = min(max(b_xz, 0.0), hx * 0.45, hz * 0.45)
+
+            def profile(rx, rz, chamfer):
+                if chamfer > 1e-6:
+                    c = min(chamfer, rx * 0.45, rz * 0.45)
+                    return [
+                        (-rx + c, -rz),
+                        (-rx, -rz + c),
+                        (-rx, rz - c),
+                        (-rx + c, rz),
+                        (rx - c, rz),
+                        (rx, rz - c),
+                        (rx, -rz + c),
+                        (rx - c, -rz),
+                    ]
+                return [(-rx, -rz), (-rx, rz), (rx, rz), (rx, -rz)]
+
+            if by > 1e-6:
+                inset = min(by, hx * 0.4, hz * 0.4)
+                rings = [
+                    (cy - hy, profile(hx - inset, hz - inset, max(bxz - inset * 0.4, 0.0))),
+                    (cy - hy + by, profile(hx, hz, bxz)),
+                    (cy + hy - by, profile(hx, hz, bxz)),
+                    (cy + hy, profile(hx - inset, hz - inset, max(bxz - inset * 0.4, 0.0))),
+                ]
+            else:
+                p = profile(hx, hz, bxz)
+                rings = [(cy - hy, p), (cy + hy, p)]
+
+            m = len(rings[0][1])
+            for k in range(len(rings) - 1):
+                ya, pa = rings[k]
+                yb, pb = rings[k + 1]
+                for i in range(m):
+                    j = (i + 1) % m
+                    a0 = [cx + pa[i][0], ya, cz + pa[i][1]]
+                    a1 = [cx + pa[j][0], ya, cz + pa[j][1]]
+                    b0 = [cx + pb[i][0], yb, cz + pb[i][1]]
+                    b1 = [cx + pb[j][0], yb, cz + pb[j][1]]
+                    _tri(vertices, normals, a0, a1, b1)
+                    _tri(vertices, normals, a0, b1, b0)
+            y_top, p_top = rings[-1]
+            c_top = [cx, y_top, cz]
+            for i in range(m):
+                j = (i + 1) % m
+                _tri(
+                    vertices,
+                    normals,
+                    c_top,
+                    [cx + p_top[i][0], y_top, cz + p_top[i][1]],
+                    [cx + p_top[j][0], y_top, cz + p_top[j][1]],
+                    [0.0, 1.0, 0.0],
+                )
+            y_bot, p_bot = rings[0]
+            c_bot = [cx, y_bot, cz]
+            for i in range(m):
+                j = (i + 1) % m
+                _tri(
+                    vertices,
+                    normals,
+                    c_bot,
+                    [cx + p_bot[j][0], y_bot, cz + p_bot[j][1]],
+                    [cx + p_bot[i][0], y_bot, cz + p_bot[i][1]],
+                    [0.0, -1.0, 0.0],
+                )
+        elif tag == "rot_box":
+            w, h, d, rx_d, ry_d, rz_d = params
+            sx, cx_r = math.sin(math.radians(rx_d)), math.cos(math.radians(rx_d))
+            sy, cy_r = math.sin(math.radians(ry_d)), math.cos(math.radians(ry_d))
+            sz, cz_r = math.sin(math.radians(rz_d)), math.cos(math.radians(rz_d))
+
+            def rot(v):
+                x, y, z = v
+                y, z = cx_r * y - sx * z, sx * y + cx_r * z
+                x, z = cy_r * x + sy * z, -sy * x + cy_r * z
+                x, y = cz_r * x - sz * y, sz * x + cz_r * y
+                return [x, y, z]
+
+            size = [w, h, d]
             for axis in range(3):
                 a, b = (axis + 1) % 3, (axis + 2) % 3
-                for sign in [-1, 1]:
+                for sign in (-1, 1):
                     face = []
                     for u, v in [(-1, -1), (1, -1), (1, 1), (-1, 1)]:
-                        p = list(center)
-                        p[axis] += sign * size[axis] / 2
-                        p[a] += u * size[a] / 2
-                        p[b] += v * size[b] / 2
-                        face.append(p)
+                        lp = [0.0, 0.0, 0.0]
+                        lp[axis] = sign * size[axis] / 2.0
+                        lp[a] = u * size[a] / 2.0
+                        lp[b] = v * size[b] / 2.0
+                        rp = rot(lp)
+                        face.append([cx + rp[0], cy + rp[1], cz + rp[2]])
+                    ln = [0.0, 0.0, 0.0]
+                    ln[axis] = float(sign)
+                    rn = rot(ln)
                     order = [0, 1, 2, 0, 2, 3] if sign > 0 else [0, 2, 1, 0, 3, 2]
                     for idx in order:
                         vertices.extend(face[idx])
-                        n = [0.0, 0.0, 0.0]
-                        n[axis] = float(sign)
+                        normals.extend(rn)
+        elif tag == "ring":
+            r_maj, r_tube, segs, tsegs = params
+            for i in range(segs):
+                ni = (i + 1) % segs
+                a0 = 2.0 * math.pi * i / segs
+                a1 = 2.0 * math.pi * ni / segs
+                ca0, sa0 = math.cos(a0), math.sin(a0)
+                ca1, sa1 = math.cos(a1), math.sin(a1)
+                for k in range(tsegs):
+                    nk = (k + 1) % tsegs
+                    b0 = 2.0 * math.pi * k / tsegs
+                    b1 = 2.0 * math.pi * nk / tsegs
+                    cb0, sb0 = math.cos(b0), math.sin(b0)
+                    cb1, sb1 = math.cos(b1), math.sin(b1)
+
+                    def tpt(ca, sa, cb, sb):
+                        rr = r_maj + r_tube * cb
+                        return [cx + rr * ca, cy + r_tube * sb, cz + rr * sa]
+
+                    def tnrm(ca, sa, cb, sb):
+                        return [cb * ca, sb, cb * sa]
+
+                    p00 = tpt(ca0, sa0, cb0, sb0)
+                    p01 = tpt(ca0, sa0, cb1, sb1)
+                    p10 = tpt(ca1, sa1, cb0, sb0)
+                    p11 = tpt(ca1, sa1, cb1, sb1)
+                    n00 = tnrm(ca0, sa0, cb0, sb0)
+                    n01 = tnrm(ca0, sa0, cb1, sb1)
+                    n10 = tnrm(ca1, sa1, cb0, sb0)
+                    n11 = tnrm(ca1, sa1, cb1, sb1)
+                    for v, n in [
+                        (p00, n00),
+                        (p01, n01),
+                        (p11, n11),
+                        (p00, n00),
+                        (p11, n11),
+                        (p10, n10),
+                    ]:
+                        vertices.extend(v)
                         normals.extend(n)
+        else:
+            raise ValueError(f"Unknown primitive tag: {tag}")
+        return vertices, normals, color
+
+    center, size, color = part
+    for axis in range(3):
+        a, b = (axis + 1) % 3, (axis + 2) % 3
+        for sign in [-1, 1]:
+            face = []
+            for u, v in [(-1, -1), (1, -1), (1, 1), (-1, 1)]:
+                p = list(center)
+                p[axis] += sign * size[axis] / 2
+                p[a] += u * size[a] / 2
+                p[b] += v * size[b] / 2
+                face.append(p)
+            order = [0, 1, 2, 0, 2, 3] if sign > 0 else [0, 2, 1, 0, 3, 2]
+            for idx in order:
+                vertices.extend(face[idx])
+                n = [0.0, 0.0, 0.0]
+                n[axis] = float(sign)
+                normals.extend(n)
+    return vertices, normals, color
+
+
+def part_bounds(part):
+    if len(part) == 3 and not isinstance(part[0], str):
+        c, s, _ = part
+        return (
+            [c[0] - s[0] / 2, c[1] - s[1] / 2, c[2] - s[2] / 2],
+            [c[0] + s[0] / 2, c[1] + s[1] / 2, c[2] + s[2] / 2],
+        )
+    vertices, _, _ = _emit_part(part)
+    return (
+        [min(vertices[i::3]) for i in range(3)],
+        [max(vertices[i::3]) for i in range(3)],
+    )
+
+
+def write_mixed_glb(name, parts, *, directory, generator):
+    """Write a deterministic indexed GLB grouping parts by material color."""
+    blob = bytearray()
+    views, accessors, primitives, materials = [], [], [], []
+    groups = []
+    by_color = {}
+
+    for part in parts:
+        vertices, normals, color = _emit_part(part)
+        if not vertices:
+            continue
+        key = tuple(color)
+        if key not in by_color:
+            by_color[key] = (list(color), [], [])
+            groups.append(by_color[key])
+        _, gv, gn = by_color[key]
+        gv.extend(vertices)
+        gn.extend(normals)
+
+    for color, raw_v, raw_n in groups:
+        # Deduplicate identical (position, normal) vertices per color group into
+        # an indexed UNSIGNED_SHORT primitive, keeping geometry rich and < 44 KiB.
+        v_map = {}
+        u_pos, u_nrm, indices = [], [], []
+        n_verts = len(raw_v) // 3
+        for idx in range(n_verts):
+            px, py, pz = raw_v[3 * idx : 3 * idx + 3]
+            nx, ny, nz = raw_n[3 * idx : 3 * idx + 3]
+            vkey = (
+                round(px, 6),
+                round(py, 6),
+                round(pz, 6),
+                round(nx, 4),
+                round(ny, 4),
+                round(nz, 4),
+            )
+            vi = v_map.get(vkey)
+            if vi is None:
+                vi = len(u_pos) // 3
+                v_map[vkey] = vi
+                u_pos.extend((px, py, pz))
+                u_nrm.extend((nx, ny, nz))
+            indices.append(vi)
 
         attrs = {}
-        for semantic, data in [("POSITION", vertices), ("NORMAL", normals)]:
+        for semantic, data in [("POSITION", u_pos), ("NORMAL", u_nrm)]:
+            if len(blob) % 4:
+                blob.extend(b"\0" * (4 - len(blob) % 4))
             start = len(blob)
             blob.extend(struct.pack("<" + "f" * len(data), *data))
             views.append(
@@ -145,16 +404,38 @@ def write_mixed_glb(name, parts, *, directory, generator):
                 acc["max"] = [max(data[i::3]) for i in range(3)]
             accessors.append(acc)
             attrs[semantic] = len(accessors) - 1
+
+        if len(blob) % 4:
+            blob.extend(b"\0" * (4 - len(blob) % 4))
+        idx_start = len(blob)
+        assert len(u_pos) // 3 <= 65535, f"{name}: vertex count exceeds u16"
+        blob.extend(struct.pack("<" + "H" * len(indices), *indices))
+        views.append(
+            {"buffer": 0, "byteOffset": idx_start, "byteLength": len(blob) - idx_start}
+        )
+        accessors.append(
+            {
+                "bufferView": len(views) - 1,
+                "componentType": 5123,
+                "count": len(indices),
+                "type": "SCALAR",
+            }
+        )
+        idx_accessor = len(accessors) - 1
+
+        is_metal = color in (METAL, BRASS)
         materials.append(
             {
                 "pbrMetallicRoughness": {
                     "baseColorFactor": [*color, 1],
-                    "metallicFactor": 0,
-                    "roughnessFactor": 0.85,
+                    "metallicFactor": 0.35 if is_metal else 0,
+                    "roughnessFactor": 0.45 if is_metal else 0.85,
                 }
             }
         )
-        primitives.append({"attributes": attrs, "material": len(materials) - 1})
+        primitives.append(
+            {"attributes": attrs, "indices": idx_accessor, "material": len(materials) - 1}
+        )
 
     doc = {
         "asset": {"version": "2.0", "generator": generator},
@@ -565,7 +846,7 @@ RECIPES = [
 
 
 def geometry(recipe):
-    kind, _, _, _, wm, dm, hm, *option = recipe
+    kind, slug, _, _, wm, dm, hm, *option = recipe
     w, d, h = wm / 1000, dm / 1000, hm / 1000
     style = option[0] if option else ""
     parts = []
@@ -578,7 +859,139 @@ def geometry(recipe):
             for z in [-d / 2 + thick, d / 2 - thick]:
                 add(x, top / 2, z, thick, top, thick)
 
-    if kind in ["table", "desk", "stool", "bench"]:
+    def tapered_legs(top, r_bot=0.016, r_top=0.026, inset_x=0.055, inset_z=0.055, color=WALNUT, segs=8):
+        ix = min(inset_x, w * 0.25)
+        iz = min(inset_z, d * 0.25)
+        for sx in (-1, 1):
+            for sz in (-1, 1):
+                parts.append(
+                    cyl(
+                        sx * (w / 2 - ix),
+                        top / 2,
+                        sz * (d / 2 - iz),
+                        r_bot,
+                        r_top,
+                        top,
+                        color,
+                        segments=segs,
+                    )
+                )
+
+    def shaker_panel(cx, cy, cz, pw, ph, facing=-1, frame_col=WHITE, panel_col=LIGHT, pull=None):
+        """Recessed shaker door/drawer front on -Z (facing=-1) or +Z (facing=+1)."""
+        st = min(0.042, pw * 0.16, ph * 0.22)
+        ft = 0.016
+        # Recessed center panel
+        add(cx, cy, cz - facing * 0.004, max(pw - 0.006, 0.02), max(ph - 0.006, 0.02), 0.010, panel_col)
+        # Perimeter shaker rails and stiles proud of center panel
+        fz = cz + facing * 0.004
+        add(cx, cy + ph / 2 - st / 2, fz, pw, st, ft, frame_col)
+        add(cx, cy - ph / 2 + st / 2, fz, pw, st, ft, frame_col)
+        inner_h = max(ph - 2 * st, 0.01)
+        add(cx - pw / 2 + st / 2, cy, fz, st, inner_h, ft, frame_col)
+        add(cx + pw / 2 - st / 2, cy, fz, st, inner_h, ft, frame_col)
+        if pull == "horiz":
+            pl = min(pw * 0.34, 0.16)
+            pz = cz + facing * 0.022
+            add(cx, cy, pz, pl, 0.013, 0.012, METAL)
+            for sx in (-1, 1):
+                add(cx + sx * (pl * 0.36), cy, cz + facing * 0.014, 0.010, 0.010, 0.014, DARK)
+        elif pull in ("left", "right"):
+            px = cx + (-1 if pull == "left" else 1) * (pw / 2 - st * 0.55)
+            pl = min(ph * 0.26, 0.15)
+            py = cy + ph * 0.12 if ph > 0.45 else cy
+            pz = cz + facing * 0.022
+            add(px, py, pz, 0.013, pl, 0.012, METAL)
+            for sy in (-1, 1):
+                add(px, py + sy * (pl * 0.36), cz + facing * 0.014, 0.010, 0.010, 0.014, DARK)
+        elif pull in ("bottom-left", "bottom-right"):
+            px = cx + (-1 if pull == "bottom-left" else 1) * (pw / 2 - st * 0.55)
+            pl = min(ph * 0.22, 0.12)
+            py = cy - ph / 2 + st + pl * 0.45
+            pz = cz + facing * 0.022
+            add(px, py, pz, 0.013, pl, 0.012, METAL)
+            for sy in (-1, 1):
+                add(px, py + sy * (pl * 0.36), cz + facing * 0.014, 0.010, 0.010, 0.014, DARK)
+
+    if kind == "table":
+        if slug in ("side-table", "tall-side-table"):
+            # Round chamfered side/coffee table with lower round shelf & tapered legs.
+            r = w / 2.0
+            parts.append(cyl(0, h - 0.014, 0, r, r - 0.008, 0.028, WOOD, segments=16))
+            parts.append(cyl(0, h - 0.032, 0, r - 0.022, r, 0.008, WOOD, segments=16))
+            parts.append(cyl(0, h * 0.28, 0, r * 0.72, r * 0.72, 0.018, WALNUT, segments=16))
+            leg_h = h - 0.036
+            ring_r = r * 0.68
+            for k in range(4):
+                ang = math.pi / 4 + k * math.pi / 2
+                parts.append(
+                    cyl(
+                        ring_r * math.cos(ang),
+                        leg_h / 2,
+                        ring_r * math.sin(ang),
+                        0.012,
+                        0.020,
+                        leg_h,
+                        WALNUT,
+                        segments=8,
+                    )
+                )
+        elif slug in ("coffee-table", "square-coffee-table", "low-coffee-table"):
+            # Chamfered coffee table with recessed apron, lower shelf & slender tapered legs.
+            top_h = 0.038
+            parts.append(bevel_box(0, h - top_h / 2, 0, w, top_h, d, 0.018, 0.009, WOOD))
+            apron_h = min(0.042, h * 0.14)
+            add(0, h - top_h - apron_h / 2, 0, w - 0.10, apron_h, d - 0.10, WALNUT)
+            shelf_y = max(0.08, h * 0.28)
+            parts.append(
+                bevel_box(0, shelf_y, 0, w - 0.09, 0.020, d - 0.09, 0.010, 0.004, WOOD)
+            )
+            tapered_legs(h - top_h, r_bot=0.014, r_top=0.023, inset_x=0.055, inset_z=0.055)
+        else:
+            # Dining / meeting / counter / work tables: chamfered top, apron frame, tapered legs.
+            top_h = 0.042
+            parts.append(bevel_box(0, h - top_h / 2, 0, w, top_h, d, 0.016, 0.010, WOOD))
+            apron_h = 0.058
+            ay = h - top_h - apron_h / 2
+            inset = min(0.055, w * 0.12, d * 0.12)
+            rail_t = 0.026
+            for sz in (-1, 1):
+                add(0, ay, sz * (d / 2 - inset), w - 2 * inset, apron_h, rail_t, WALNUT)
+            for sx in (-1, 1):
+                add(sx * (w / 2 - inset), ay, 0, rail_t, apron_h, d - 2 * inset, WALNUT)
+            tapered_legs(h - top_h, r_bot=0.018, r_top=0.032, inset_x=inset, inset_z=inset)
+    elif kind == "stool":
+        if style == "padded":
+            # Upholstered footstool with bevelled cushion & short tapered legs.
+            leg_h = h * 0.42
+            tapered_legs(leg_h, r_bot=0.014, r_top=0.022, inset_x=0.045, inset_z=0.045)
+            parts.append(
+                bevel_box(0, (h + leg_h) / 2, 0, w, h - leg_h, d, 0.020, 0.018, FABRIC)
+            )
+        else:
+            # Kitchen / counter bar stool: round chamfered seat, tapered legs, metallic footrest ring.
+            r = w / 2.0
+            seat_h = 0.048
+            parts.append(cyl(0, h - 0.016, 0, r, r - 0.012, 0.032, WOOD, segments=16))
+            parts.append(cyl(0, h - 0.040, 0, r - 0.026, r, 0.016, WALNUT, segments=16))
+            leg_h = h - seat_h
+            ring_r = r * 0.68
+            for k in range(4):
+                ang = math.pi / 4 + k * math.pi / 2
+                parts.append(
+                    cyl(
+                        ring_r * math.cos(ang),
+                        leg_h / 2,
+                        ring_r * math.sin(ang),
+                        0.013,
+                        0.020,
+                        leg_h,
+                        WALNUT,
+                        segments=8,
+                    )
+                )
+            parts.append(ring(0, h * 0.34, 0, ring_r, 0.010, METAL, segs=12, tube_segs=4))
+    elif kind in ["desk", "bench"]:
         seat = h * 0.55 if style == "back" else h
         add(0, seat - 0.025, 0, w, 0.05, d, FABRIC if style == "padded" else WOOD)
         legs(seat - 0.05)
@@ -600,54 +1013,190 @@ def geometry(recipe):
                 add(w * 0.3, h * 0.43, 0, w * 0.23, h * 0.65, d * 0.8, LIGHT)
     elif kind == "chair":
         seat = h * 0.51 if h < 1 else h * 0.70
-        add(0, seat - 0.045, 0, w, 0.09, d, FABRIC)
-        legs(seat - 0.09)
-        if style == "slats":
-            for x in [-w * 0.4, 0, w * 0.4]:
-                add(x, (seat + h) / 2, d / 2 - 0.025, 0.055, h - seat, 0.05)
-            add(0, h - 0.035, d / 2 - 0.025, w, 0.07, 0.05)
-        else:
-            add(
-                0,
-                (seat + h) / 2,
-                d / 2 - 0.035,
-                w,
-                h - seat,
-                0.07,
-                FABRIC if style == "padded" else WOOD,
-            )
         if style == "arms":
-            for x in [-w / 2 + 0.035, w / 2 - 0.035]:
-                add(x, seat + (h - seat) * 0.42, 0, 0.07, 0.07, d)
-    elif kind in ["sofa", "ottoman"]:
-        seat = h if kind == "ottoman" else min(0.45, h * 0.6)
-        add(0, 0.09, 0, w * 0.9, 0.18, d * 0.9, DARK)
-        if style in ["left", "right"]:
-            side = -1 if style == "left" else 1
-            add(0, seat / 2 + 0.06, d / 2 - 0.45, w, seat - 0.12, 0.9, FABRIC)
-            add(
-                side * (w / 2 - 0.4),
-                seat / 2 + 0.06,
-                -0.45,
-                0.8,
-                seat - 0.12,
-                d - 0.9,
-                FABRIC,
+            # Sculpted accent armchair / lounge chair: tapered legs, bevelled cushion,
+            # reclined wrap backrest, and rounded armrests.
+            leg_h = max(0.14, seat - 0.13)
+            tapered_legs(leg_h, r_bot=0.015, r_top=0.025, inset_x=0.065, inset_z=0.065)
+            # Base wood frame rail
+            add(0, leg_h + 0.022, 0, w * 0.86, 0.044, d * 0.86, WALNUT)
+            # Plush bevelled seat cushion
+            cush_h = max(0.09, seat - leg_h - 0.03)
+            arm_w = min(0.085, w * 0.13)
+            inner_w = max(w - 2 * arm_w, w * 0.62)
+            parts.append(
+                bevel_box(
+                    0,
+                    leg_h + 0.03 + cush_h / 2,
+                    -d * 0.04,
+                    inner_w,
+                    cush_h,
+                    d * 0.82,
+                    0.022,
+                    0.020,
+                    CUSHION_ALT,
+                )
             )
-        else:
-            add(0, (seat + 0.16) / 2, 0, w, seat - 0.16, d, FABRIC)
-        if kind == "sofa":
-            add(0, (seat + h) / 2, d / 2 - 0.07, w, h - seat, 0.14, FABRIC)
-            for x in [-w / 2 + 0.06, w / 2 - 0.06]:
-                add(
-                    x,
-                    seat,
-                    d / 2 - min(d, 0.9) / 2,
-                    0.12,
-                    h * 0.38,
-                    min(d, 0.9),
+            # Sculpted angled backrest + subtle side wings
+            back_h = max(0.24, h - seat + 0.06)
+            back_y = seat - 0.04 + back_h / 2
+            parts.append(
+                rot_box(
+                    0,
+                    back_y,
+                    d / 2 - 0.085,
+                    inner_w * 0.88,
+                    back_h * 0.96,
+                    0.085,
+                    -10.0,
+                    0.0,
+                    0.0,
                     FABRIC,
                 )
+            )
+            for sx in (-1, 1):
+                parts.append(
+                    rot_box(
+                        sx * (inner_w * 0.44),
+                        back_y - 0.02,
+                        d / 2 - 0.125,
+                        0.085,
+                        back_h * 0.84,
+                        0.12,
+                        -8.0,
+                        sx * 22.0,
+                        0.0,
+                        FABRIC,
+                    )
+                )
+            # Rounded armrests flush with ±w/2
+            arm_top = seat + (h - seat) * 0.46
+            arm_r = arm_w / 2.0
+            arm_body_h = max(0.06, arm_top - arm_r - (leg_h + 0.03))
+            arm_d = d * 0.86
+            for sx in (-1, 1):
+                ax = sx * (w / 2 - arm_r)
+                add(ax, leg_h + 0.03 + arm_body_h / 2, 0.0, arm_w, arm_body_h, arm_d, FABRIC)
+                parts.append(
+                    hcyl(ax, arm_top - arm_r, 0.0, arm_r, arm_d, "z", FABRIC, segments=12)
+                )
+        elif slug == "bar-chair":
+            # Tall bar chair with tapered legs, footrest rails, bevelled seat & backrest.
+            tapered_legs(seat - 0.06, r_bot=0.014, r_top=0.022, inset_x=0.045, inset_z=0.045)
+            fy = seat * 0.38
+            ix, iz = w / 2 - 0.045, d / 2 - 0.045
+            for sz in (-1, 1):
+                parts.append(hcyl(0, fy, sz * iz, 0.009, w - 0.09, "x", METAL, segments=8))
+            for sx in (-1, 1):
+                parts.append(hcyl(sx * ix, fy, 0, 0.009, d - 0.09, "z", METAL, segments=8))
+            parts.append(bevel_box(0, seat - 0.035, 0, w, 0.07, d, 0.018, 0.014, FABRIC))
+            parts.append(
+                bevel_box(0, (seat + h) / 2, d / 2 - 0.035, w * 0.94, h - seat, 0.06, 0.015, 0.012, WOOD)
+            )
+        else:
+            tapered_legs(seat - 0.08, r_bot=0.014, r_top=0.022, inset_x=0.045, inset_z=0.045)
+            parts.append(bevel_box(0, seat - 0.042, 0, w, 0.084, d, 0.016, 0.014, FABRIC))
+            if style == "slats":
+                for x in [-w * 0.4, 0, w * 0.4]:
+                    add(x, (seat + h) / 2, d / 2 - 0.025, 0.05, h - seat, 0.045)
+                add(0, h - 0.035, d / 2 - 0.025, w, 0.065, 0.05)
+            else:
+                parts.append(
+                    bevel_box(
+                        0,
+                        (seat + h) / 2,
+                        d / 2 - 0.035,
+                        w,
+                        h - seat,
+                        0.068,
+                        0.014,
+                        0.012,
+                        FABRIC if style == "padded" else WOOD,
+                    )
+                )
+    elif kind == "sofa":
+        # Architectural sofa: subtle tapered wood legs, recessed plinth, rounded armrests,
+        # distinct bevelled seat & back cushions with shadow gaps.
+        seat = min(0.44, h * 0.56)
+        leg_h = 0.08 if h < 0.72 else 0.12
+        base_h = 0.11
+        base_top = leg_h + base_h
+        cush_h = max(0.11, seat - base_top)
+        arm_w = min(0.13, w * 0.14)
+        arm_r = arm_w / 2.0
+        arm_h = min(seat + 0.22, h * 0.74)
+        back_t = 0.13
+        main_d = min(d, 0.95) if style in ("left", "right") else d
+        main_z_center = d / 2 - main_d / 2
+
+        # Tapered wood legs at outer corners
+        tapered_legs(leg_h, r_bot=0.017, r_top=0.027, inset_x=0.075, inset_z=0.075)
+        # Recessed under-frame rail
+        add(0, leg_h + base_h / 2, main_z_center, w - 0.08, base_h, main_d - 0.08, DARK)
+
+        # Rounded armrests (solid lower body + horizontal cylindrical cap)
+        arm_body_h = max(0.08, arm_h - arm_r - leg_h)
+        for sx in (-1, 1):
+            ax = sx * (w / 2 - arm_r)
+            add(ax, leg_h + arm_body_h / 2, main_z_center, arm_w, arm_body_h, main_d, FABRIC)
+            parts.append(
+                hcyl(ax, arm_h - arm_r, main_z_center, arm_r, main_d, "z", FABRIC, segments=12)
+            )
+
+        # Upholstered back shell
+        shell_h = max(0.18, h - leg_h - 0.05)
+        add(0, leg_h + shell_h / 2, d / 2 - back_t / 2, w - 0.02, shell_h, back_t, FABRIC)
+
+        # Separated bevelled seat cushions
+        inner_w = max(w - 2 * arm_w, 0.4)
+        n_cush = 1 if inner_w < 0.85 else (2 if inner_w < 1.55 else (3 if inner_w < 2.25 else 4))
+        gap = 0.016
+        cw = (inner_w - gap * (n_cush + 1)) / n_cush
+        seat_d = main_d - back_t - 0.02
+        seat_z = d / 2 - back_t - seat_d / 2 - 0.01
+        for i in range(n_cush):
+            cx = -inner_w / 2 + gap + cw / 2 + i * (cw + gap)
+            parts.append(
+                bevel_box(cx, base_top + cush_h / 2, seat_z, cw, cush_h, seat_d, 0.0, 0.022, CUSHION_ALT)
+            )
+
+        # Separated bevelled back cushions reaching full height h
+        bc_h = max(0.18, h - seat)
+        bc_d = min(0.18, main_d * 0.22)
+        bc_z = d / 2 - back_t - bc_d / 2 + 0.01
+        for i in range(n_cush):
+            cx = -inner_w / 2 + gap + cw / 2 + i * (cw + gap)
+            parts.append(
+                bevel_box(cx, seat + bc_h / 2, bc_z, cw * 0.98, bc_h, bc_d, 0.0, 0.024, CUSHION_ALT)
+            )
+
+        # Chaise extension for left/right sectionals
+        if style in ("left", "right"):
+            side = -1 if style == "left" else 1
+            chaise_w = min(0.82, w * 0.34)
+            chaise_d = d - main_d
+            chaise_x = side * (w / 2 - chaise_w / 2)
+            chaise_z = -d / 2 + chaise_d / 2
+            add(chaise_x, leg_h + base_h / 2, chaise_z, chaise_w - 0.04, base_h, chaise_d - 0.04, DARK)
+            parts.append(
+                bevel_box(
+                    chaise_x,
+                    base_top + cush_h / 2,
+                    chaise_z,
+                    chaise_w,
+                    cush_h,
+                    chaise_d,
+                    0.0,
+                    0.022,
+                    CUSHION_ALT,
+                )
+            )
+    elif kind == "ottoman":
+        leg_h = 0.06
+        tapered_legs(leg_h, r_bot=0.016, r_top=0.024, inset_x=0.06, inset_z=0.06)
+        parts.append(
+            bevel_box(0, (h + leg_h) / 2, 0, w, h - leg_h, d, 0.024, 0.022, FABRIC)
+        )
     elif kind in ["bed", "crib"]:
         if kind == "crib":
             add(0, 0.28, 0, w, 0.12, d, LIGHT)
@@ -667,8 +1216,224 @@ def geometry(recipe):
             if style in ["bunk", "daybed"]:
                 add(-w / 2 + 0.025, h / 2, 0, 0.05, h, d)
                 add(w / 2 - 0.025, h / 2, 0, 0.05, h, d)
+    elif slug == "kitchen-island":
+        # Architectural kitchen island: chamfered overhang countertop, shaker doors & drawers,
+        # recessed plinth toe-kick, and paneled seating back.
+        plinth_h = 0.095
+        top_h = 0.048
+        body_d = d * 0.72
+        body_z = -d / 2 + body_d / 2 + 0.036  # overhang extends toward +Z seating side
+        add(0, plinth_h / 2, body_z, w - 0.08, plinth_h, body_d - 0.07, DARK)
+        body_h = h - plinth_h - top_h
+        add(0, plinth_h + body_h / 2, body_z, w - 0.03, body_h, body_d, WHITE)
+        # Chamfered overhanging countertop
+        parts.append(bevel_box(0, h - top_h / 2, 0, w, top_h, d, 0.014, 0.008, COUNTER))
+        # Three shaker bays on working front (-Z)
+        bays = 3
+        bay_w = (w - 0.07) / bays
+        drawer_h = 0.16
+        door_h = body_h - drawer_h - 0.024
+        front_z = body_z - body_d / 2 - 0.006
+        back_z = body_z + body_d / 2 + 0.006
+        for i in range(bays):
+            bx = -(w - 0.07) / 2 + bay_w / 2 + i * bay_w
+            # Sleek bevelled drawer front + bar pull
+            add(bx, h - top_h - drawer_h / 2 - 0.008, front_z, bay_w - 0.010, drawer_h - 0.008, 0.016, WHITE)
+            add(bx, h - top_h - drawer_h / 2 - 0.008, front_z - 0.014, min(bay_w * 0.34, 0.15), 0.013, 0.012, METAL)
+            shaker_panel(
+                bx,
+                plinth_h + door_h / 2 + 0.008,
+                front_z,
+                bay_w - 0.010,
+                door_h - 0.008,
+                facing=-1,
+                pull="right" if i == 0 else "left",
+            )
+        # Clean wide paneled wainscot trim on seating back (+Z)
+        shaker_panel(
+            0,
+            plinth_h + body_h / 2,
+            back_z,
+            w - 0.08,
+            body_h - 0.024,
+            facing=1,
+            pull=None,
+        )
+    elif slug in ("kitchen-base-cabinet", "sink-cabinet"):
+        # Kitchen base / sink cabinet: recessed plinth, overhanging countertop, shaker doors & pulls.
+        plinth_h = 0.095
+        top_h = 0.042
+        body_d = d - 0.036
+        body_z = 0.018
+        body_h = h - plinth_h - top_h
+        add(0, plinth_h / 2, body_z + 0.02, w - 0.03, plinth_h, body_d - 0.05, DARK)
+        add(0, plinth_h + body_h / 2, body_z, w, body_h, body_d, WHITE)
+        parts.append(bevel_box(0, h - top_h / 2, 0, w, top_h, d, 0.010, 0.007, COUNTER))
+        front_z = body_z - body_d / 2 - 0.006
+        if slug == "kitchen-base-cabinet":
+            drawer_h = 0.165
+            door_h = body_h - drawer_h - 0.022
+            shaker_panel(
+                0,
+                h - top_h - drawer_h / 2 - 0.008,
+                front_z,
+                w - 0.018,
+                drawer_h - 0.008,
+                facing=-1,
+                pull="horiz",
+            )
+            shaker_panel(
+                0,
+                plinth_h + door_h / 2 + 0.008,
+                front_z,
+                w - 0.018,
+                door_h - 0.008,
+                facing=-1,
+                pull="right",
+            )
+        else:
+            # Sink cabinet: twin shaker doors, top apron, recessed basin & gooseneck faucet.
+            apron_h = 0.14
+            door_h = body_h - apron_h - 0.022
+            shaker_panel(
+                0,
+                h - top_h - apron_h / 2 - 0.008,
+                front_z,
+                w - 0.018,
+                apron_h - 0.008,
+                facing=-1,
+                pull=None,
+            )
+            dw = (w - 0.024) / 2
+            for sx, side in [(-1, "right"), (1, "left")]:
+                shaker_panel(
+                    sx * (dw / 2 + 0.004),
+                    plinth_h + door_h / 2 + 0.008,
+                    front_z,
+                    dw - 0.006,
+                    door_h - 0.008,
+                    facing=-1,
+                    pull=side,
+                )
+            # Basin rim & recessed sink interior flush at countertop height
+            add(0, h - 0.006, -0.02, w * 0.62, 0.012, d * 0.56, METAL)
+            add(0, h - 0.012, -0.02, w * 0.54, 0.010, d * 0.46, DARK)
+            # Low-profile brushed-metal faucet kept within height h
+            parts.append(cyl(0, h - 0.010, d * 0.32, 0.014, 0.012, 0.020, METAL, segments=8))
+    elif slug == "kitchen-wall-cabinet":
+        # Upper kitchen wall cabinet: crown trim lip + twin recessed shaker doors with bottom pulls.
+        crown_h = 0.026
+        body_h = h - crown_h
+        add(0, body_h / 2, 0.008, w, body_h, d - 0.020, WHITE)
+        parts.append(bevel_box(0, h - crown_h / 2, 0, w, crown_h, d, 0.008, 0.006, LIGHT))
+        front_z = -d / 2 + 0.014
+        dw = (w - 0.022) / 2
+        for sx, pull in [(-1, "bottom-right"), (1, "bottom-left")]:
+            shaker_panel(
+                sx * (dw / 2 + 0.004),
+                body_h / 2,
+                front_z,
+                dw - 0.006,
+                body_h - 0.016,
+                facing=-1,
+                pull=pull,
+            )
+    elif slug == "pantry-cabinet":
+        # Tall pantry cabinet with recessed plinth and upper/lower shaker doors.
+        plinth_h = 0.095
+        body_h = h - plinth_h
+        add(0, plinth_h / 2, 0.02, w - 0.03, plinth_h, d - 0.06, DARK)
+        add(0, plinth_h + body_h / 2, 0.008, w, body_h, d - 0.024, WHITE)
+        front_z = -d / 2 + 0.014
+        lower_h = body_h * 0.42
+        upper_h = body_h - lower_h - 0.018
+        shaker_panel(0, plinth_h + lower_h / 2 + 0.004, front_z, w - 0.018, lower_h - 0.008, facing=-1, pull="right")
+        shaker_panel(0, plinth_h + lower_h + 0.014 + upper_h / 2, front_z, w - 0.018, upper_h - 0.008, facing=-1, pull="bottom-right")
+    elif slug == "refrigerator":
+        # Counter-depth top-fridge / bottom-freezer refrigerator with plinth, bevelled doors & metal handles.
+        plinth_h = 0.065
+        add(0, plinth_h / 2, 0.02, w - 0.05, plinth_h, d - 0.08, DARK)
+        body_d = d - 0.065
+        body_z = 0.032
+        add(0, plinth_h + (h - plinth_h) / 2, body_z, w, h - plinth_h, body_d, LIGHT)
+        # Split reveal shadow seam between fridge & freezer
+        split_y = h * 0.35
+        door_z = body_z - body_d / 2 - 0.016
+        # Freezer bottom door
+        fz_h = split_y - plinth_h - 0.014
+        parts.append(
+            bevel_box(0, plinth_h + fz_h / 2 + 0.004, door_z, w - 0.008, fz_h, 0.032, 0.008, 0.008, WHITE)
+        )
+        # Fridge upper door
+        fr_h = h - split_y - 0.014
+        parts.append(
+            bevel_box(0, split_y + fr_h / 2 + 0.006, door_z, w - 0.008, fr_h, 0.032, 0.008, 0.008, WHITE)
+        )
+        # Vertical brushed-metal cylindrical handles with standoffs on left edge
+        hx = -w / 2 + 0.055
+        hz = -d / 2 + 0.011
+        for hy, hl in [(split_y + fr_h * 0.40, fr_h * 0.42), (plinth_h + fz_h * 0.52, fz_h * 0.56)]:
+            parts.append(cyl(hx, hy, hz, 0.010, 0.010, hl, METAL, segments=8))
+            for sy in (-1, 1):
+                add(hx, hy + sy * (hl * 0.38), door_z - 0.020, 0.012, 0.012, 0.022, DARK)
+    elif kind == "shelf" and style != "cubes":
+        # Architectural bookcase: recessed plinth, side stiles, cornice cap, distinct shelves,
+        # solid back, and tasteful book & divider accents.
+        t = min(0.028, w * 0.05, d * 0.09)
+        plinth_h = 0.068
+        crown_h = 0.026
+        add(0, plinth_h / 2, 0.012, w - 0.02, plinth_h, d - 0.032, WALNUT)
+        # Back panel
+        add(0, plinth_h + (h - plinth_h - crown_h) / 2, d / 2 - 0.009, w - t, h - plinth_h - crown_h, 0.018, LIGHT)
+        # Side stiles
+        for sx in (-1, 1):
+            add(sx * (w / 2 - t / 2), (plinth_h + h - crown_h) / 2, 0, t, h - plinth_h - crown_h, d - 0.008, WOOD)
+        # Top chamfered cornice cap
+        parts.append(bevel_box(0, h - crown_h / 2, 0, w, crown_h, d, 0.008, 0.006, WOOD))
+        # Bottom shelf & interior shelves
+        inner_h = h - plinth_h - crown_h
+        n = max(2, round(inner_h / 0.34))
+        add(0, plinth_h + t / 2, 0, w - 2 * t, t, d - 0.014, WOOD)
+        book_colors = [BOOK_A, BOOK_B, BOOK_C, DARK, TERRACOTTA, FABRIC]
+        for i in range(1, n):
+            sy = plinth_h + inner_h * i / n
+            add(0, sy, 0, w - 2 * t, t, d - 0.014, WOOD)
+        # Subtle book clusters & divider accents on each shelf bay
+        inner_w = w - 2 * t - 0.03
+        bay_h = inner_h / n - t
+        for i in range(n):
+            floor_y = plinth_h + inner_h * i / n + (t if i == 0 else t / 2)
+            # Place a neat cluster of 3 upright books on alternating left/right side
+            side = -1 if i % 2 == 0 else 1
+            start_x = side * (inner_w * 0.36)
+            for k in range(3):
+                bh = min(bay_h * (0.72 - 0.08 * ((i + k) % 3)), 0.24)
+                bw = 0.028
+                bx = start_x - side * (k * 0.032)
+                bc = book_colors[(i * 3 + k) % len(book_colors)]
+                add(bx, floor_y + bh / 2, 0.01, bw, bh, min(d * 0.62, 0.19), bc)
+            # Subtle leaned book next to cluster
+            lean_h = min(bay_h * 0.64, 0.21)
+            lean_x = start_x - side * 0.115
+            parts.append(
+                rot_box(
+                    lean_x,
+                    floor_y + lean_h * 0.48,
+                    0.01,
+                    0.024,
+                    lean_h,
+                    min(d * 0.58, 0.18),
+                    0.0,
+                    0.0,
+                    side * 14.0,
+                    book_colors[(i + 4) % len(book_colors)],
+                )
+            )
+            # Subtle vertical divider on wide bookcases
+            if w >= 1.1:
+                add(0, floor_y + bay_h / 2, 0.0, 0.018, bay_h, d - 0.03, WALNUT)
     elif kind in ["shelf", "cabinet", "sink", "appliance"]:
-        # Open shelves, cabinets and appliance silhouettes. Front faces point -Z.
+        # Open cube shelves, wardrobes, dressers, vanities and freestanding appliances. Front faces point -Z.
         t = min(0.035, w * 0.08, d * 0.08)
         add(0, h / 2, d / 2 - t / 2, w, h, t, LIGHT)
         for x in [-w / 2 + t / 2, w / 2 - t / 2]:
@@ -708,9 +1473,18 @@ def geometry(recipe):
             add(0, h * 0.45, 0.01, 0.024, 0.024, d * 0.55, BRASS)
             parts.append(cyl(0, h * 0.65, -d / 2 + w * 0.42, w * 0.42, w * 0.34, h * 0.68, WARM_GLOW))
         elif style == "floor":
-            parts.append(cyl(0, 0.015, 0, w * 0.42, w * 0.42, 0.03, DARK))
-            parts.append(cyl(0, h * 0.46, 0, 0.014, 0.014, h * 0.88, BRASS))
-            parts.append(cyl(0, h - 0.16, 0, w / 2, w * 0.36, 0.32, WARM_GLOW))
+            # Weighted two-tier circular base, slender brass stem with collar, flared drum/cone shade.
+            parts.append(cyl(0, 0.012, 0, w * 0.42, w * 0.39, 0.024, DARK, segments=12))
+            parts.append(cyl(0, 0.034, 0, w * 0.20, w * 0.11, 0.020, BRASS, segments=12))
+            stem_h = h - 0.24
+            parts.append(cyl(0, 0.04 + stem_h / 2, 0, 0.012, 0.010, stem_h, BRASS, segments=8))
+            parts.append(cyl(0, h * 0.48, 0, 0.018, 0.018, 0.020, DARK, segments=8))
+            parts.append(cyl(0, h - 0.22, 0, 0.022, 0.016, 0.055, BRASS, segments=8))
+            shade_h = 0.34
+            shade_y = h - shade_h / 2
+            parts.append(cyl(0, shade_y, 0, w / 2, w * 0.35, shade_h, WARM_GLOW, segments=16))
+            parts.append(cyl(0, h - 0.005, 0, w * 0.355, w * 0.35, 0.010, BRASS, segments=16))
+            parts.append(cyl(0, h - shade_h + 0.005, 0, w / 2, w * 0.495, 0.010, BRASS, segments=16))
         else:  # table lamp
             parts.append(cyl(0, h * 0.24, 0, w * 0.28, w * 0.22, h * 0.48, TERRACOTTA))
             parts.append(cyl(0, h * 0.72, 0, w / 2, w * 0.38, h * 0.54, WARM_GLOW))
@@ -808,14 +1582,51 @@ def geometry(recipe):
             add(0, body_h / 2, 0, w, body_h, d, WHITE)
             add(0, body_h + (h - body_h) / 2, d / 2 - 0.06, w, h - body_h, 0.12, LIGHT)
             add(0, body_h * 0.54, -d / 2 + 0.01, w * 0.62, body_h * 0.52, 0.02, DARK)
-        else:  # french-door fridge
-            add(0, h / 2, 0, w, h, d, LIGHT)
-            add(0, h * 0.18, -d / 2 + 0.012, w * 0.96, h * 0.30, 0.024, WHITE)
-            for sx in [-w * 0.245, w * 0.245]:
-                add(sx, h * 0.67, -d / 2 + 0.012, w * 0.47, h * 0.62, 0.024, WHITE)
-            for hx in [-0.035, 0.035]:
-                add(hx, h * 0.64, -d / 2 - 0.012, 0.02, h * 0.36, 0.024, DARK)
-            add(0, h * 0.28, -d / 2 - 0.012, w * 0.56, 0.022, 0.024, DARK)
+        else:  # french-door fridge (36 in counter-depth)
+            plinth_h = 0.068
+            add(0, plinth_h / 2, 0.024, w - 0.06, plinth_h, d - 0.09, DARK)
+            body_d = d - 0.072
+            body_z = 0.036
+            add(0, plinth_h + (h - plinth_h) / 2, body_z, w, h - plinth_h, body_d, LIGHT)
+            # Crisp dark recessed reveal strip between freezer drawer & upper French doors
+            split_y = h * 0.345
+            door_z = body_z - body_d / 2 - 0.018
+            # Bottom pull-out freezer drawer
+            fz_h = split_y - plinth_h - 0.014
+            parts.append(
+                bevel_box(0, plinth_h + fz_h / 2 + 0.004, door_z, w - 0.010, fz_h, 0.034, 0.009, 0.009, WHITE)
+            )
+            # Left & right split French doors with crisp center vertical seam
+            fr_h = h - split_y - 0.014
+            dw = (w - 0.022) / 2
+            for sx in (-1, 1):
+                parts.append(
+                    bevel_box(
+                        sx * (dw / 2 + 0.005),
+                        split_y + fr_h / 2 + 0.006,
+                        door_z,
+                        dw,
+                        fr_h,
+                        0.034,
+                        0.009,
+                        0.009,
+                        WHITE,
+                    )
+                )
+            # Vertical brushed-metal cylindrical handles with standoffs on French doors
+            hz = -d / 2 + 0.011
+            hl = fr_h * 0.46
+            hy = split_y + fr_h * 0.46
+            for hx in (-0.044, 0.044):
+                parts.append(cyl(hx, hy, hz, 0.011, 0.011, hl, METAL, segments=8))
+                for sy in (-1, 1):
+                    add(hx, hy + sy * (hl * 0.38), door_z - 0.021, 0.013, 0.013, 0.024, DARK)
+            # Horizontal brushed-metal freezer handle with standoffs
+            fhl = w * 0.62
+            fhy = plinth_h + fz_h * 0.74
+            parts.append(hcyl(0, fhy, hz, 0.011, fhl, "x", METAL, segments=8))
+            for sx in (-1, 1):
+                add(sx * (fhl * 0.38), fhy, door_z - 0.021, 0.013, 0.013, 0.024, DARK)
     return parts
 
 

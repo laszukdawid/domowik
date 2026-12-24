@@ -18,6 +18,16 @@ pub mod usd;
 /// `f32`s per mesh vertex: position xyz, normal xyz, rgba.
 pub const VERTEX_FLOATS: usize = 10;
 
+/// Built-in mesh key for wall segments (same unit cube geometry as `builtin:cube`,
+/// distinguished so renderers can shade horizontal architectural wall cut-tops).
+pub const WALL_MESH: &str = "builtin:wall";
+/// Built-in mesh key for soft planar floor contact shadows under floor-standing assets.
+pub const CONTACT_SHADOW_MESH: &str = "builtin:contact_shadow";
+/// Vertical lift of contact shadows above the host level floor slab, in metres.
+pub const CONTACT_SHADOW_LIFT_M: f64 = 0.0015;
+/// Peak opacity multiplier for contact shadow nodes (multiplied by level alpha and vertex alpha).
+pub const CONTACT_SHADOW_ALPHA: f32 = 0.28;
+
 /// Display-space wall finish when no explicit per-wall colour is stored.
 /// Light warm beige (#E8DCC4); the technical 2D plan keeps its own ink default.
 const DEFAULT_WALL_COLOR: domowik_format::appearance::RgbColor =
@@ -166,6 +176,116 @@ pub fn cube() -> Vec<f32> {
         }
     }
     out
+}
+
+/// Unit horizontal contact-shadow mesh on `Y = 0`, spanning `[-0.5, 0.5]` in X and Z.
+///
+/// Built from a 9-vertex chamfered inner core (full to high vertex alpha) plus an
+/// 8-vertex outer soft feather ring (zero vertex alpha), giving smooth radial alpha
+/// falloff across WebGPU, Metal, WebGL2, and OpenGL with zero extra textures.
+/// All triangles wind CCW when viewed from `+Y` with normal `[0, 1, 0]`.
+pub fn contact_shadow() -> Vec<f32> {
+    const RGB: [f32; 3] = [0.06, 0.055, 0.05];
+    const NORMAL: [f32; 3] = [0.0, 1.0, 0.0];
+    // Chamfered inner core (alpha 0.78) and outer feather perimeter (alpha 0.0),
+    // ordered CCW when viewed from +Y.
+    const INNER: [[f32; 2]; 8] = [
+        [-0.28, -0.36],
+        [-0.36, -0.28],
+        [-0.36, 0.28],
+        [-0.28, 0.36],
+        [0.28, 0.36],
+        [0.36, 0.28],
+        [0.36, -0.28],
+        [0.28, -0.36],
+    ];
+    const OUTER: [[f32; 2]; 8] = [
+        [-0.36, -0.50],
+        [-0.50, -0.36],
+        [-0.50, 0.36],
+        [-0.36, 0.50],
+        [0.36, 0.50],
+        [0.50, 0.36],
+        [0.50, -0.36],
+        [0.36, -0.50],
+    ];
+    let mut out = Vec::with_capacity(24 * 3 * VERTEX_FLOATS);
+    let mut push = |xz: [f32; 2], alpha: f32| {
+        out.extend([xz[0], 0.0, xz[1]]);
+        out.extend(NORMAL);
+        out.extend([RGB[0], RGB[1], RGB[2], alpha]);
+    };
+    for i in 0..8 {
+        let j = (i + 1) % 8;
+        // Core fan triangle
+        push([0.0, 0.0], 1.0);
+        push(INNER[i], 0.78);
+        push(INNER[j], 0.78);
+        // Outer soft feather quad (2 triangles)
+        push(INNER[i], 0.78);
+        push(OUTER[i], 0.0);
+        push(OUTER[j], 0.0);
+
+        push(INNER[i], 0.78);
+        push(OUTER[j], 0.0);
+        push(INNER[j], 0.78);
+    }
+    out
+}
+
+/// Returns whether a placed asset should receive a planar floor contact shadow.
+///
+/// Skips floor-covering rugs (`FloorSurface` / `AssetRole::Rug`), ceiling fixtures,
+/// wall-mounted items above floor level, and elevated items not resting on the floor.
+pub fn should_emit_contact_shadow(
+    asset: &domowik_format::AssetInstance,
+    pose: &asset_pose::Placement,
+    level_elevation_mm: f64,
+) -> bool {
+    use domowik_format::{AssetAttachment, AssetRole};
+    if matches!(
+        asset.attachment,
+        Some(AssetAttachment::FloorSurface { .. } | AssetAttachment::Ceiling { .. })
+    ) {
+        return false;
+    }
+    if matches!(asset.role, Some(AssetRole::Rug | AssetRole::LampCeiling)) {
+        return false;
+    }
+    if let Some(AssetAttachment::Wall { elevation_mm, .. }) = asset.attachment {
+        if elevation_mm > 25.0 {
+            return false;
+        }
+    }
+    let above_floor_m = pose.position_m[1] - level_elevation_mm / 1000.0;
+    if !above_floor_m.is_finite() || above_floor_m.abs() > 0.05 {
+        return false;
+    }
+    pose.scale_m[0].is_finite()
+        && pose.scale_m[2].is_finite()
+        && pose.scale_m[0] > 0.0
+        && pose.scale_m[2] > 0.0
+}
+
+/// Model and normal matrices for an asset's planar floor contact shadow at
+/// `level_elevation_mm / 1000.0 + CONTACT_SHADOW_LIFT_M`, expanded slightly
+/// beyond the asset's horizontal footprint.
+pub fn contact_shadow_matrices(
+    pose: &asset_pose::Placement,
+    level_elevation_mm: f64,
+) -> ([f32; 16], [f32; 9]) {
+    let w = pose.scale_m[0];
+    let d = pose.scale_m[2];
+    let pad = (w.min(d) * 0.16).clamp(0.045, 0.16);
+    matrix(
+        [
+            pose.position_m[0],
+            level_elevation_mm / 1000.0 + CONTACT_SHADOW_LIFT_M,
+            pose.position_m[2],
+        ],
+        [w + 2.0 * pad, 1.0, d + 2.0 * pad],
+        pose.angles_deg[2],
+    )
 }
 
 struct Builder {
@@ -333,6 +453,20 @@ impl Builder {
         thickness: f64,
         color: [f32; 4],
     ) {
+        self.box_segment_mesh(id, "builtin:cube", a, b, bottom, height, thickness, color);
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn box_segment_mesh(
+        &mut self,
+        id: String,
+        mesh: &str,
+        a: Point,
+        b: Point,
+        bottom: f64,
+        height: f64,
+        thickness: f64,
+        color: [f32; 4],
+    ) {
         if height <= 0. || thickness <= 0. {
             return;
         }
@@ -341,9 +475,12 @@ impl Builder {
         if length <= 0. {
             return;
         }
+        if mesh == WALL_MESH && !self.scene.meshes.contains_key(WALL_MESH) {
+            self.scene.meshes.insert(WALL_MESH.into(), cube());
+        }
         self.node(
             id,
-            "builtin:cube".into(),
+            mesh.into(),
             self.point(Point::new((a.x + b.x) / 2., (a.y + b.y) / 2.), bottom),
             [length / 1000., height / 1000., thickness / 1000.],
             delta.y.atan2(delta.x).to_degrees(),
@@ -364,6 +501,11 @@ impl Builder {
         (e0, e1): (f64, f64),
         [left, right]: [[f32; 4]; 2],
     ) {
+        let mesh = if id.starts_with("wall:") || id.starts_with("recess:") {
+            WALL_MESH
+        } else {
+            "builtin:cube"
+        };
         let length = (b.x - a.x).hypot(b.y - a.y);
         if length <= 0. {
             return;
@@ -371,8 +513,9 @@ impl Builder {
         let n = Point::new(-(b.y - a.y) / length, (b.x - a.x) / length);
         let mut slab = |id: String, e0: f64, e1: f64, color| {
             let c = (e0 + e1) / 2.;
-            self.box_segment(
+            self.box_segment_mesh(
                 id,
+                mesh,
                 Point::new(a.x + n.x * c, a.y + n.y * c),
                 Point::new(b.x + n.x * c, b.y + n.y * c),
                 bottom,
@@ -896,6 +1039,7 @@ pub fn build_with_floors_and_options(
                 }
             }
         }
+        let mut pending_shadows: Vec<Node> = Vec::new();
         for a in doc.asset_instances_on_level(level.id) {
             let is_placeholder = a.digest == domowik_format::PLACEHOLDER_ASSET_DIGEST;
             let model = if is_placeholder {
@@ -960,6 +1104,24 @@ pub fn build_with_floors_and_options(
                 color,
                 height_ratio,
             );
+            if should_emit_contact_shadow(a, &pose, level.elevation_mm) {
+                let (matrix, normal_matrix) = contact_shadow_matrices(&pose, level.elevation_mm);
+                pending_shadows.push(Node {
+                    id: format!("shadow:{}", a.id),
+                    mesh: CONTACT_SHADOW_MESH.into(),
+                    matrix,
+                    normal_matrix,
+                    color: [1.0, 1.0, 1.0, CONTACT_SHADOW_ALPHA * alpha],
+                    transparent: true,
+                });
+            }
+        }
+        if !pending_shadows.is_empty() {
+            b.scene
+                .meshes
+                .entry(CONTACT_SHADOW_MESH.into())
+                .or_insert_with(contact_shadow);
+            b.scene.nodes.extend(pending_shadows);
         }
     }
     for s in &doc.staircases {

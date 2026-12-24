@@ -210,6 +210,20 @@ fn digest(values: &[f32]) -> u64 {
     h.finish()
 }
 
+/// Negative texture-layer sentinel assigned to untextured scene meshes so the
+/// fragment shader can apply procedural floor finish patterns (`-2`) and crisp
+/// wall cut-top caps (`-3`) without altering vertex/instance wire formats or
+/// touching furniture tops, area rugs, or contact shadows (`-1`).
+fn untextured_surface_layer(key: &str) -> f32 {
+    if key.starts_with("geometry:floor:") {
+        -2.0
+    } else if key == "builtin:wall" || key.starts_with("geometry:join:") {
+        -3.0
+    } else {
+        -1.0
+    }
+}
+
 impl Renderer {
     /// Creates a renderer on the platform's primary backend (Metal on Apple).
     /// Fails, rather than panicking, when no backend is compiled in or no
@@ -544,11 +558,12 @@ impl Renderer {
             if !vertices.is_empty() {
                 self.queue.write_buffer(&buffer, 0, bytes(vertices));
             }
+            let surface_layer = untextured_surface_layer(key);
             let defaults: Vec<f32> = if textures.contains_key(key) {
                 Vec::new()
             } else {
                 (0..vertices.len() / VERTEX_FLOATS)
-                    .flat_map(|_| [0., 0., -1., 0., 0.])
+                    .flat_map(|_| [0., 0., surface_layer, 0., 0.])
                     .collect()
             };
             let fallback = TextureData {
@@ -631,12 +646,10 @@ impl Renderer {
             );
             self.stats.mesh_uploads += 1;
         }
-        // Transparent groups are not sorted by camera depth: two overlapping
-        // differently tinted panes (glass doors, ghosted levels) can blend in
-        // the wrong order. Rare in plans, and sorting would cost work on every
-        // camera move. The Linux GL presenter draws in the same order.
-        // Group by (mesh, transparency) in first-appearance order so the draw
-        // order, and hence blending, is deterministic for a given scene.
+        // Transparent groups are ordered deterministically by semantic pass:
+        // ghosted floors first, then contact shadows, then other translucent
+        // geometry (preserving first-appearance order within each pass).
+        // The Linux OpenGL presenter uses the exact same pass ordering.
         let mut order: Vec<(String, bool)> = Vec::new();
         let mut grouped: HashMap<(String, bool), Vec<f32>> = HashMap::new();
         for i in instances {
@@ -649,6 +662,7 @@ impl Renderer {
             data.extend_from_slice(&i.normal_matrix);
             data.extend_from_slice(&i.color);
         }
+        sort_group_draw_order(&mut order);
         let mut previous = std::mem::take(&mut self.groups).into_iter();
         for key in order {
             let data = grouped.remove(&key).expect("grouped above");
@@ -983,6 +997,29 @@ pub fn non_background_pixels(bgra: &[u8]) -> u64 {
         .count() as u64
 }
 
+fn transparent_pass_rank(mesh: &str) -> u8 {
+    if mesh.starts_with("geometry:floor:") {
+        0
+    } else if mesh == "builtin:contact_shadow" {
+        1
+    } else {
+        2
+    }
+}
+
+fn sort_group_draw_order(order: &mut [(String, bool)]) {
+    order.sort_by_key(|(mesh, transparent)| {
+        (
+            *transparent,
+            if *transparent {
+                transparent_pass_rank(mesh)
+            } else {
+                0
+            },
+        )
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1127,9 +1164,32 @@ mod tests {
     #[test]
     fn wgsl_shader_includes_architectural_lighting_terms() {
         let wgsl = include_str!("scene.wgsl");
-        for token in ["world_y", "key_dir", "fill_dir", "hemi", "ground_ao"] {
+        for token in [
+            "world_pos",
+            "world_y",
+            "key_dir",
+            "fill_dir",
+            "hemi",
+            "ground_ao",
+            "in.layer == -2",
+            "in.layer == -3",
+            "plank_factor",
+            "tile_factor",
+        ] {
             assert!(wgsl.contains(token), "missing {token} in scene.wgsl");
         }
+    }
+
+    #[test]
+    fn untextured_surface_layer_tags_floors_and_walls_without_affecting_furniture() {
+        assert_eq!(untextured_surface_layer("geometry:floor:lvl:0"), -2.0);
+        assert_eq!(untextured_surface_layer("geometry:floor:lvl:0:1"), -2.0);
+        assert_eq!(untextured_surface_layer("builtin:wall"), -3.0);
+        assert_eq!(untextured_surface_layer("geometry:join:lvl:0"), -3.0);
+        assert_eq!(untextured_surface_layer("builtin:cube"), -1.0);
+        assert_eq!(untextured_surface_layer("builtin:contact_shadow"), -1.0);
+        assert_eq!(untextured_surface_layer("geometry:ceiling:lvl:0"), -1.0);
+        assert_eq!(untextured_surface_layer("sha256:abcdef"), -1.0);
     }
 
     #[test]
@@ -1347,5 +1407,33 @@ mod tests {
         let mut camera = IDENTITY;
         camera[0] = f32::NAN;
         assert!(r.render(&view, 8, 8, &camera).is_err());
+    }
+
+    #[test]
+    fn transparent_draw_order_places_ghosted_floors_before_contact_shadows_and_other_translucents()
+    {
+        let mut order = vec![
+            ("builtin:contact_shadow".to_owned(), true),
+            ("builtin:wall".to_owned(), false),
+            ("builtin:door_glass".to_owned(), true),
+            ("geometry:floor:upper".to_owned(), true),
+            ("geometry:floor:ground".to_owned(), false),
+            ("geometry:floor:lower".to_owned(), true),
+            ("builtin:window_pane".to_owned(), true),
+        ];
+        sort_group_draw_order(&mut order);
+        let keys: Vec<(&str, bool)> = order.iter().map(|(m, t)| (m.as_str(), *t)).collect();
+        assert_eq!(
+            keys,
+            vec![
+                ("builtin:wall", false),
+                ("geometry:floor:ground", false),
+                ("geometry:floor:upper", true),
+                ("geometry:floor:lower", true),
+                ("builtin:contact_shadow", true),
+                ("builtin:door_glass", true),
+                ("builtin:window_pane", true),
+            ]
+        );
     }
 }

@@ -38,8 +38,10 @@ import 'account_button.dart';
 import 'hosted_library.dart';
 import 'hosted_live_sync.dart';
 import 'hosted_workflow.dart';
+import 'asset_item_card.dart';
 import 'property_planner.dart';
 import 'catalog.dart';
+import 'clearance_overlay.dart';
 import 'planner_theme.dart';
 import 'editor_shell.dart';
 import 'editor_start_card.dart';
@@ -103,7 +105,7 @@ bool get _firstFrameProbeRequested =>
 /// A mismatch is fatal on purpose. The header says a caller reading a
 /// different number must not proceed, and an app that proceeded anyway would
 /// be interpreting one struct layout as another.
-const int expectedAbi = 27;
+const int expectedAbi = 28;
 
 void main(List<String> arguments) {
   // Native builds may be launched as a headless probe; see platform/entry.dart.
@@ -291,6 +293,8 @@ class _PlanPageState extends State<PlanPage>
   int _userDocumentActionGeneration = 0;
   final ValueNotifier<int> _propertyContextChanges = ValueNotifier(0);
   final ValueNotifier<int> _accountSessionChanges = ValueNotifier(0);
+  final AssetItemCardController _assetItemController =
+      AssetItemCardController();
   int? _propertyObservedDocumentRevision;
   String? _propertyObservedPlanId;
   String? _propertyObservedLevelId;
@@ -500,6 +504,9 @@ class _PlanPageState extends State<PlanPage>
   Offset? _pendingCenterPlanMm;
   String _laidOutViewMode = '2d';
   bool _showGrid = true;
+  bool _showClearances = false;
+  String? _clearanceCacheKey;
+  AssetClearanceResult? _clearanceCacheResult;
   bool _snapGrid = true;
   bool _snapObject = true;
   bool _snapAngle = true;
@@ -1225,6 +1232,7 @@ class _PlanPageState extends State<PlanPage>
     _session?.dispose();
     _propertyContextChanges.dispose();
     _accountSessionChanges.dispose();
+    _assetItemController.dispose();
     super.dispose();
   }
 
@@ -2490,6 +2498,89 @@ class _PlanPageState extends State<PlanPage>
     }
     final decoded = jsonDecode(reply.text!) as Map<String, Object?>;
     return RoomPreviewState.fromJson(decoded, roomName: fragment.name);
+  }
+
+  /// Queries Rust-derived spatial clearances for the currently dragged or
+  /// selected asset on the active level when the Clearances toggle is enabled.
+  AssetClearanceResult? _resolveClearanceOverlay() {
+    if (!_showClearances) return null;
+    final core = _bridge;
+    final levelId = _levelId;
+    if (core == null || levelId == null || _handle == 0) return null;
+
+    if (_mode == _DragMode.asset &&
+        _dragClassified &&
+        _dragFrom != null &&
+        _dragTo != null &&
+        _dragWall != null) {
+      final dragged = _activeAssets
+          .where((a) => a.id == _dragWall)
+          .firstOrNull;
+      if (dragged != null) {
+        final target = dragged.position + (_dragTo! - _dragFrom!);
+        final cx = roundPositionMm(target.dx);
+        final cy = roundPositionMm(target.dy);
+        final key =
+            'drag:$_handle:$_documentRevision:$_assetRevision:$levelId:${dragged.id}:$cx:$cy';
+        if (_clearanceCacheKey == key) return _clearanceCacheResult;
+        final reply = core.clearance(
+          _handle,
+          jsonEncode({
+            'levelId': levelId,
+            'assetId': dragged.id,
+            'thresholdMm': 800.0,
+            'proposedPose': {
+              'xMm': cx,
+              'yMm': cy,
+              'rotationDeg': dragged.rotationDeg,
+              'elevationMm': dragged.elevationMm,
+            },
+          }),
+        );
+        _clearanceCacheKey = key;
+        if (!reply.succeeded || reply.text == null) {
+          _clearanceCacheResult = null;
+          return null;
+        }
+        try {
+          final decoded = jsonDecode(reply.text!);
+          _clearanceCacheResult = decoded is Map<String, Object?>
+              ? AssetClearanceResult.fromJson(decoded)
+              : null;
+        } on FormatException {
+          _clearanceCacheResult = null;
+        }
+        return _clearanceCacheResult;
+      }
+    }
+
+    final selectedId = _selected;
+    if (selectedId == null) return null;
+    final asset = _activeAssets.where((a) => a.id == selectedId).firstOrNull;
+    if (asset == null) return null;
+    final key =
+        'asset:$_handle:$_documentRevision:$_assetRevision:$levelId:${asset.id}';
+    if (_clearanceCacheKey == key) return _clearanceCacheResult;
+    final reply = core.queryAssetClearance(
+      _handle,
+      levelId,
+      asset.id,
+      thresholdMm: 800.0,
+    );
+    _clearanceCacheKey = key;
+    if (!reply.succeeded || reply.text == null) {
+      _clearanceCacheResult = null;
+      return null;
+    }
+    try {
+      final decoded = jsonDecode(reply.text!);
+      _clearanceCacheResult = decoded is Map<String, Object?>
+          ? AssetClearanceResult.fromJson(decoded)
+          : null;
+    } on FormatException {
+      _clearanceCacheResult = null;
+    }
+    return _clearanceCacheResult;
   }
 
   void _scheduleRoomPreview(Offset at, {Offset? screen}) {
@@ -5230,6 +5321,7 @@ class _PlanPageState extends State<PlanPage>
   void _accountSessionChanged(AccountSession? session) {
     if (!mounted) return;
     _accountSessionChanges.value++;
+    _assetItemController.reset();
     _roomDraftCountGen++;
     setState(() {
       _accountSession = session;
@@ -5902,6 +5994,7 @@ class _PlanPageState extends State<PlanPage>
         return false;
       }
       String? resolvedPropertyId = linkedPropertyId;
+      PlannerPlanContext? resolvedPlanContext;
       var propertyLookupFailed = false;
       if (resolvedPropertyId == null &&
           resolvePropertyLink &&
@@ -5913,6 +6006,7 @@ class _PlanPageState extends State<PlanPage>
               accountSession,
               plan.id,
             );
+            resolvedPlanContext = context;
             resolvedPropertyId = context.property.id.isEmpty
                 ? null
                 : context.property.id;
@@ -5956,6 +6050,13 @@ class _PlanPageState extends State<PlanPage>
       session.detachFile(plan.title);
       setState(() {
         _resetForPlanReplacement();
+        if (resolvedPlanContext != null) {
+          _assetItemController.seedPlanContext(
+            accountSession,
+            plan.id,
+            resolvedPlanContext,
+          );
+        }
         _startCardDismissedForPlan = !isNewBlankPlan;
         _hostedPlan = plan;
         _hostedWorkflow = candidate;
@@ -6564,6 +6665,7 @@ class _PlanPageState extends State<PlanPage>
 
   Future<void> _detachHosted() async {
     _liveSync.stop();
+    _assetItemController.reset();
     final previous = _hostedWorkflow;
     final hadHostedPlan = _hostedPlan != null;
     _hostedWorkflow = null;
@@ -7033,6 +7135,7 @@ class _PlanPageState extends State<PlanPage>
 
   /// Shared UI baseline after the session successfully replaces a plan.
   void _resetForPlanReplacement() {
+    _assetItemController.reset();
     _customPlanTitle = null;
     _activePlanPropertyLookupFailed = false;
     _inspectorPinned = null;
@@ -7937,6 +8040,7 @@ class _PlanPageState extends State<PlanPage>
                   floorElevationMm: elevation,
                   active: _viewMode != '2d',
                   selectedIds: _selection.ids.toList()..sort(),
+                  floatingOverlay: _build3dAssetItemOverlay(),
                   onPick: _pickIn3d,
                   onUnavailable: _on3dUnavailable,
                   onUndo:
@@ -8930,6 +9034,7 @@ class _PlanPageState extends State<PlanPage>
                     constructionPreview: _stairPreview,
                     roomPreview: _roomPreview,
                     roomCommitPulse: _roomCommitPulse,
+                    clearanceOverlay: _resolveClearanceOverlay(),
                     resizingStairId: _resizingStairId,
                     visibleLayers: Set<String>.of(_visibleLayers),
                     showStairResizeHandles:
@@ -10548,6 +10653,154 @@ class _PlanPageState extends State<PlanPage>
         contextChanges: _propertyContextChanges,
       ),
     );
+    _assetItemController.invalidatePlanContext();
+  }
+
+  bool get _canShowAssetItemCard =>
+      _propertyPlannerClient != null &&
+      _accountSession != null &&
+      _hostedPlan != null &&
+      _activePlanPropertyId != null;
+
+  Future<void> _openAssetItemLinkPicker(AssetFootprint asset) async {
+    final client = _propertyPlannerClient;
+    final session = _accountSession;
+    final planId = _hostedPlan?.id;
+    final levelId = _levelId;
+    final propertyContextRevision = _propertyContextChanges.value;
+    final accountSessionRevision = _accountSessionChanges.value;
+    if (client == null ||
+        session == null ||
+        planId == null ||
+        _activePlanPropertyId == null) {
+      return;
+    }
+    await _assetItemController.ensurePlanContext(
+      client: client,
+      session: session,
+      planId: planId,
+    );
+    if (!mounted ||
+        !identical(_accountSession, session) ||
+        _hostedPlan?.id != planId ||
+        _accountSessionChanges.value != accountSessionRevision) {
+      return;
+    }
+    final roomHint = _assetItemController.enclosingRoomLocation(
+      asset,
+      _derived.rooms,
+    );
+    final currentCard = _assetItemController.cardFor(asset.id);
+    bool isCurrent() =>
+        mounted &&
+        identical(_accountSession, session) &&
+        _accountSessionChanges.value == accountSessionRevision &&
+        _propertyContextChanges.value == propertyContextRevision &&
+        _hostedPlan?.id == planId &&
+        _levelId == levelId;
+    final picked = await showAssetItemLinkPickerDialog(
+      context,
+      client: client,
+      session: session,
+      planId: planId,
+      assetName: asset.name,
+      preferredLocationId: roomHint.locationId,
+      preferredLocationName: roomHint.locationName,
+      currentItemId: currentCard?.itemId,
+      isContextCurrent: isCurrent,
+      sessionChanges: _accountSessionChanges,
+      contextChanges: _propertyContextChanges,
+    );
+    if (picked == null || !isCurrent()) return;
+    await _assetItemController.linkAsset(
+      client: client,
+      session: session,
+      planId: planId,
+      assetInstanceId: asset.id,
+      item: picked,
+    );
+  }
+
+  Widget? _buildSelectedAssetItemCard(AssetFootprint asset) {
+    if (!_canShowAssetItemCard) return null;
+    final client = _propertyPlannerClient!;
+    final session = _accountSession!;
+    final planId = _hostedPlan!.id;
+    _assetItemController.ensureAssetLoaded(
+      client: client,
+      session: session,
+      planId: planId,
+      assetInstanceId: asset.id,
+    );
+    return ListenableBuilder(
+      listenable: _assetItemController,
+      builder: (context, _) => HomeHeroAssetItemCard(
+        card: _assetItemController.cardFor(asset.id),
+        loading: _assetItemController.isLoading(asset.id),
+        working: _assetItemController.isWorking(asset.id),
+        error: _assetItemController.errorFor(asset.id),
+        onOpenItem: (item) async {
+          await _assetItemController.openItem(
+            client: client,
+            assetInstanceId: asset.id,
+            item: item,
+          );
+        },
+        onLink: () => _openAssetItemLinkPicker(asset),
+        onUnlink: () => _assetItemController.unlinkAsset(
+          client: client,
+          session: session,
+          planId: planId,
+          assetInstanceId: asset.id,
+        ),
+        onRetry: () => _assetItemController.loadAssetCard(
+          client: client,
+          session: session,
+          planId: planId,
+          assetInstanceId: asset.id,
+        ),
+      ),
+    );
+  }
+
+  Widget? _build3dAssetItemOverlay() {
+    if (!_canShowAssetItemCard) return null;
+    final selectedAsset = _activeAssets
+        .where((a) => a.id == _selected)
+        .firstOrNull;
+    if (selectedAsset == null) return null;
+    final client = _propertyPlannerClient!;
+    final session = _accountSession!;
+    final planId = _hostedPlan!.id;
+    _assetItemController.ensureAssetLoaded(
+      client: client,
+      session: session,
+      planId: planId,
+      assetInstanceId: selectedAsset.id,
+    );
+    return ListenableBuilder(
+      listenable: _assetItemController,
+      builder: (context, _) {
+        final card = _assetItemController.cardFor(selectedAsset.id);
+        if (card == null || !card.linked) return const SizedBox.shrink();
+        return HomeHero3dAssetPill(
+          card: card,
+          onOpenItem: (item) async {
+            await _assetItemController.openItem(
+              client: client,
+              assetInstanceId: selectedAsset.id,
+              item: item,
+            );
+          },
+          onInspect: () {
+            setState(() {
+              _inspectorPinned = true;
+              _showSelectionInspector();
+            });
+          },
+        );
+      },
+    );
   }
 
   List<Widget> _roomPanel(ThemeData theme) {
@@ -10667,6 +10920,18 @@ class _PlanPageState extends State<PlanPage>
                 });
               },
             ),
+          FilterChip(
+            key: const ValueKey('toggle-clearances'),
+            label: const Text('Clearances'),
+            selected: _showClearances,
+            onSelected: (on) {
+              setState(() {
+                _showClearances = on;
+                _clearanceCacheKey = null;
+                _clearanceCacheResult = null;
+              });
+            },
+          ),
         ],
       ),
     ];
@@ -11054,6 +11319,7 @@ class _PlanPageState extends State<PlanPage>
             ),
           ),
         ] else if (selectedAsset != null) ...[
+          if (_buildSelectedAssetItemCard(selectedAsset) case final card?) card,
           Text(selectedAsset.name),
           if (_poseAssetId == selectedAsset.id)
             AssetPoseControls(

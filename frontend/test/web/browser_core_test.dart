@@ -13,8 +13,8 @@ void main() {
     core = await WebCore.instantiate(await fetchBytes('domowik_bridge.wasm'));
   });
 
-  test('the browser core is the ABI 27 bridge and round-trips a plan', () {
-    expect(core.abiVersion(), 27);
+  test('the browser core is the ABI 28 bridge and round-trips a plan', () {
+    expect(core.abiVersion(), 28);
     final plan = core.createDefault();
     expect(plan.code, ok);
     final snapshot = jsonDecode(core.snapshot(plan.handle).text!) as Map;
@@ -288,6 +288,40 @@ void main() {
       expect(commit2.code, ok, reason: core.lastError(plan.handle));
       expect(core.undo(plan.handle).code, ok);
       expect(snapshot(), afterLiving);
+    } finally {
+      expect(core.close(plan.handle), ok);
+    }
+    expect(core.outstandingBuffers(), 0);
+    expect(core.openPlans(), 0);
+  });
+
+  test('ABI 28 clearance rejects nonexistent level UUIDs in WASM core', () {
+    final plan = core.createDefault();
+    expect(plan.code, ok);
+    try {
+      const bogusLevel = '00000000-0000-7000-8000-000000000999';
+      final levelReply = core.clearance(
+        plan.handle,
+        jsonEncode({'levelId': bogusLevel, 'thresholdMm': 800.0}),
+      );
+      expect(levelReply.code, isNot(ok));
+      expect(core.lastError(plan.handle), contains('not found'));
+
+      final candReply = core.clearance(
+        plan.handle,
+        jsonEncode({
+          'levelId': bogusLevel,
+          'thresholdMm': 800.0,
+          'candidate': {
+            'centerMm': [2000.0, 1500.0],
+            'widthMm': 600.0,
+            'depthMm': 600.0,
+            'heightMm': 750.0,
+          },
+        }),
+      );
+      expect(candReply.code, isNot(ok));
+      expect(core.lastError(plan.handle), contains('not found'));
     } finally {
       expect(core.close(plan.handle), ok);
     }

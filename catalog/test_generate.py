@@ -43,7 +43,7 @@ class CatalogGenerationTests(unittest.TestCase):
         self.assertLess((self.first / "index.json").stat().st_size, 96 * 1024)
         for entry in entries:
             self.assertEqual(entry["license"], "Apache-2.0")
-            for field, limit in [("model", 256 * 1024), ("thumbnail", 64 * 1024)]:
+            for field, limit in [("model", 44 * 1024), ("thumbnail", 64 * 1024)]:
                 item = entry[field]
                 raw = (self.first / item["path"]).read_bytes()
                 self.assertEqual(hashlib.sha256(raw).hexdigest(), item["sha256"])

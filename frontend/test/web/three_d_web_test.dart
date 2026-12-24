@@ -199,10 +199,14 @@ void main() {
         before['triangles'],
         reason: 'names-only frames must not replace resident geometry with empty meshes',
       );
+      // Lifting the model off the floor on the first preview frame also
+      // collapses its grounding contact shadow; later frames at z=1500 only
+      // update the model instance group (never wall instances).
+      updates += i == 1 ? 2 : 1;
       expect(
         after['instanceUploads'],
-        ++updates,
-        reason: 'only the model group changes, not wall instances',
+        updates,
+        reason: 'only the model (and contact shadow on lift) changes, not wall instances',
       );
       expect(after['error'], isEmpty);
     }

@@ -117,6 +117,20 @@ class _FakeCore implements DomowikCore {
   );
 
   @override
+  CoreReply clearance(int handle, String request) => const CoreReply(
+    ok,
+    text: '{"levelId":"","provenance":"manual","thresholdMm":800.0,"status":"pass","nearestWitness":null,"witnesses":[]}',
+  );
+
+  @override
+  CoreReply queryAssetClearance(
+    int handle,
+    String levelId,
+    String assetId, {
+    double thresholdMm = 800.0,
+  }) => clearance(handle, '{}');
+
+  @override
   CoreReply undo(int handle) => const CoreReply(ok, text: '{"batch_id":""}');
 
   @override
@@ -464,6 +478,42 @@ class _WebPropertyAccountClient
     String planId,
     String roomId,
   ) => throw UnimplementedError();
+
+  @override
+  Future<PlannerAssetItemCard> fetchAssetItem(
+    AccountSession session,
+    String planId,
+    String assetInstanceId,
+  ) async => PlannerAssetItemCard(
+    linked: false,
+    assetInstanceId: assetInstanceId,
+  );
+
+  @override
+  Future<PlannerAssetItemCard> linkAssetItem(
+    AccountSession session,
+    String planId,
+    String assetInstanceId,
+    String itemId,
+  ) async => PlannerAssetItemCard(
+    linked: true,
+    assetInstanceId: assetInstanceId,
+    itemId: itemId,
+  );
+
+  @override
+  Future<void> unlinkAssetItem(
+    AccountSession session,
+    String planId,
+    String assetInstanceId,
+  ) async {}
+
+  @override
+  Future<List<PlannerAssetItemDetail>> fetchPropertyItems(
+    AccountSession session,
+    String planId, {
+    String? locationId,
+  }) async => const [];
 
   @override
   Future<bool> openItemUri(Uri uri) async => true;

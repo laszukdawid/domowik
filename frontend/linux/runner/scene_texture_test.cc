@@ -126,5 +126,41 @@ int main(int argc,char** argv) {
     g_assert_cmpuint(old.meshes.count("model:red"),==,1);
     g_assert_cmpuint(renderer.mesh_revision,!=,snapshot.revision);
   });
+  g_test_add_func("/scene/transparent-draw-order",[]{
+    Renderer renderer;
+    for(const char* key:{"builtin:contact_shadow","builtin:wall","builtin:door_glass","geometry:floor:upper","geometry:floor:ground"}){
+      renderer.meshes.emplace(key,std::make_shared<Mesh>(std::vector<float>(30,1)));
+    }
+    g_autoptr(FlValue) args=packet();
+    const double identity[16]={1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1},normal[9]={1,0,0,0,1,0,0,0,1},color[4]={1,1,1,1};
+    for(const auto& item:{
+      std::pair<const char*,bool>{"builtin:contact_shadow",true},
+      {"builtin:wall",false},
+      {"builtin:door_glass",true},
+      {"geometry:floor:upper",true},
+      {"geometry:floor:ground",false},
+    }){
+      auto* node=fl_value_new_map();
+      fl_value_set_string_take(node,"mesh",fl_value_new_string(item.first));
+      fl_value_set_string_take(node,"transparent",fl_value_new_bool(item.second));
+      fl_value_set_string_take(node,"matrix",fl_value_new_float_list(identity,16));
+      fl_value_set_string_take(node,"normalMatrix",fl_value_new_float_list(normal,9));
+      fl_value_set_string_take(node,"color",fl_value_new_float_list(color,4));
+      fl_value_append_take(field(args,"nodes"),node);
+    }
+    const auto snapshot=snapshot_meshes(&renderer);PreparedScene prepared;std::string error;
+    g_assert_true(prepare_scene(args,snapshot,prepared,error));
+    g_assert_cmpuint(prepared.groups.size(),==,5);
+    g_assert_cmpstr(prepared.groups[0].mesh.c_str(),==,"builtin:wall");
+    g_assert_false(prepared.groups[0].transparent);
+    g_assert_cmpstr(prepared.groups[1].mesh.c_str(),==,"geometry:floor:ground");
+    g_assert_false(prepared.groups[1].transparent);
+    g_assert_cmpstr(prepared.groups[2].mesh.c_str(),==,"geometry:floor:upper");
+    g_assert_true(prepared.groups[2].transparent);
+    g_assert_cmpstr(prepared.groups[3].mesh.c_str(),==,"builtin:contact_shadow");
+    g_assert_true(prepared.groups[3].transparent);
+    g_assert_cmpstr(prepared.groups[4].mesh.c_str(),==,"builtin:door_glass");
+    g_assert_true(prepared.groups[4].transparent);
+  });
   return g_test_run();
 }

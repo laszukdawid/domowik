@@ -1257,6 +1257,10 @@ void main() {
               ghostedIds: const [],
               floorElevationMm: 0,
               active: true,
+              floatingOverlay: const Text(
+                'Linked item pill',
+                key: ValueKey('test-floating-overlay'),
+              ),
               onPick: (_) => picks++,
             ),
           ),
@@ -1280,6 +1284,10 @@ void main() {
       expect(find.byKey(const ValueKey('3d-clean-view-restore')), findsNothing);
       expect(find.textContaining('Click to select'), findsOneWidget);
       expect(find.text('1 model warning(s)'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('test-floating-overlay')),
+        findsOneWidget,
+      );
 
       // Enter Clean view: toolbar, hints, and diagnostics hide; restore appears.
       await tester.tap(find.byKey(const ValueKey('3d-clean-view')));
@@ -1289,6 +1297,10 @@ void main() {
       expect(find.byKey(const ValueKey('3d-clean-view')), findsNothing);
       expect(find.textContaining('Click to select'), findsNothing);
       expect(find.text('1 model warning(s)'), findsNothing);
+      expect(
+        find.byKey(const ValueKey('test-floating-overlay')),
+        findsNothing,
+      );
       expect(
         find.byKey(const ValueKey('3d-clean-view-restore')),
         findsOneWidget,
@@ -1301,6 +1313,10 @@ void main() {
       expect(find.byKey(const ValueKey('3d-orbit')), findsOneWidget);
       expect(find.textContaining('Click to select'), findsOneWidget);
       expect(find.text('1 model warning(s)'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('test-floating-overlay')),
+        findsOneWidget,
+      );
       expect(find.byKey(const ValueKey('3d-clean-view-restore')), findsNothing);
 
       // Enter Clean view again and restore via the floating Show HUD button;

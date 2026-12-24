@@ -1,8 +1,8 @@
-//! Accuracy-tiered MCP tool catalog (9 tools) and dispatcher for local `.domo`
+//! Accuracy-tiered MCP tool catalog (10 tools) and dispatcher for local `.domo`
 //! floor plans.
 //!
 //! Design split:
-//! - Read-only inspection & visual feedback (`plan_inspect`, `plan_render_png`)
+//! - Read-only inspection & visual feedback (`plan_inspect`, `plan_clearance`, `plan_render_png`)
 //!   are strictly read-only so MCP clients can auto-approve inspect/review loops.
 //! - High-precision, high-frequency structural and placement tools (`wall_edit`,
 //!   `furniture_edit`, `plan_place_room`) carry dedicated typed schemas.
@@ -16,8 +16,9 @@ use crate::mcp::McpConfig;
 use crate::{appearance, check, png, CliError, Plan};
 use domowik_commands::edit::{self, RoomPlacementTarget};
 use domowik_commands::mcp::{
-    execute_batch_command, parse_asset_role, parse_side, parse_wall_end, BatchCommand,
-    CallToolResult, Tool, ToolAnnotations,
+    execute_batch_command, execute_plan_clearance, parse_asset_role, parse_side, parse_wall_end,
+    plan_clearance_tool_properties, BatchCommand, CallToolResult, CheckPlacementArgs,
+    PlanClearanceArgs, Tool, ToolAnnotations,
 };
 use domowik_commands::{levels, refs, CommandError};
 use domowik_container::{read_package, AssetRoot};
@@ -84,7 +85,7 @@ fn point_schema(description: &str) -> Value {
     })
 }
 
-/// Returns the compact 9-tool catalog advertised by `tools/list`.
+/// Returns the compact 10-tool catalog advertised by `tools/list`.
 pub fn list_tools(has_default_plan: bool) -> Vec<Tool> {
     vec![
         Tool {
@@ -104,6 +105,17 @@ pub fn list_tools(has_default_plan: bool) -> Vec<Tool> {
                         "description": "Optional level filter (for `check` or `furniture`)."
                     }
                 }),
+                &[],
+            ),
+            annotations: Some(ToolAnnotations::read_only()),
+        },
+        Tool {
+            name: "plan_clearance".to_owned(),
+            description: "Read-only deterministic 2D/2.5D spatial clearance and candidate fit check over walls, hinged door swings, and walking-height furniture. Supports level-wide report (default), single placed asset (`asset_id`/`asset_ref`), or hypothetical candidate (`check_placement`) without mutating the plan. Always returns measurement provenance, threshold, summary, and exact witness coordinates."
+                .to_owned(),
+            input_schema: schema_with_path(
+                has_default_plan,
+                plan_clearance_tool_properties(),
                 &[],
             ),
             annotations: Some(ToolAnnotations::read_only()),
@@ -357,6 +369,7 @@ pub fn dispatch(
     }
     match name {
         "plan_inspect" => tool_plan_inspect(config, args),
+        "plan_clearance" => tool_plan_clearance(config, args),
         "plan_render_png" => tool_plan_render_png(config, args),
         "wall_edit" => tool_wall_edit(config, args),
         "furniture_edit" => tool_furniture_edit(config, args),
@@ -366,6 +379,42 @@ pub fn dispatch(
         "plan_undo" => tool_plan_undo(config, args),
         "plan_export" => tool_plan_export(config, args),
         other => Err(DispatchError::UnknownTool(other.to_owned())),
+    }
+}
+
+// ------------------------------------------------------------ plan_clearance
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalPlanClearanceArgs {
+    path: Option<String>,
+    level: Option<String>,
+    asset_id: Option<String>,
+    asset_ref: Option<String>,
+    min_walkway_mm: Option<f64>,
+    check_placement: Option<CheckPlacementArgs>,
+}
+
+fn tool_plan_clearance(config: &McpConfig, args: Value) -> Result<CallToolResult, DispatchError> {
+    let a: LocalPlanClearanceArgs = parse_args(args)?;
+    let path = match resolve_plan_path(config, a.path.as_deref()) {
+        Ok(p) => p,
+        Err(r) => return Ok(r),
+    };
+    let plan = match open_plan(&path) {
+        Ok(p) => p,
+        Err(r) => return Ok(r),
+    };
+    let shared_args = PlanClearanceArgs {
+        level: a.level,
+        asset_id: a.asset_id,
+        asset_ref: a.asset_ref,
+        min_walkway_mm: a.min_walkway_mm,
+        check_placement: a.check_placement,
+    };
+    match execute_plan_clearance(plan.document(), &shared_args, &path.display().to_string()) {
+        Ok(report) => Ok(CallToolResult::json(&report)),
+        Err(err) => Ok(CallToolResult::command_error(&err)),
     }
 }
 

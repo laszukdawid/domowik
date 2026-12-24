@@ -478,6 +478,126 @@ pub struct ResolvedAssetPose {
     pub elevation_mm: f64,
 }
 
+/// Reads optional `editorFootprintMm` (`[width_mm, depth_mm]`) from an asset's
+/// preserved `unknown` map when both dimensions are finite and within bounds.
+pub fn editor_footprint_mm(asset: &crate::AssetInstance) -> Option<[f64; 2]> {
+    let arr = asset.unknown.get("editorFootprintMm")?.as_array()?;
+    if arr.len() != 2 {
+        return None;
+    }
+    let w = arr[0].as_f64()?;
+    let d = arr[1].as_f64()?;
+    (positive(w) && positive(d)).then_some([w, d])
+}
+
+/// Reads optional `editorHeightMm` from an asset's preserved `unknown` map when
+/// finite and within bounds.
+pub fn editor_height_mm(asset: &crate::AssetInstance) -> Option<f64> {
+    asset
+        .unknown
+        .get("editorHeightMm")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|h| positive(*h))
+}
+
+/// Reads an optional measurement provenance hint from an entity's preserved
+/// `unknown` map (FORMAT-SPEC §8 U2) without modifying `.domo` schema
+/// compatibility.
+///
+/// Recognized keys:
+/// - `"measurementProvenance"`: `"manual" | "calibrated-scan" | "uncalibrated-scan" | "catalog-approx"`
+/// - `"scanCalibrated"`: `bool` (`true` -> `"calibrated-scan"`, `false` -> `"uncalibrated-scan"`)
+/// - `"scanCalibration"`: `"calibrated" | "uncalibrated"`
+/// - `"measurementSource"` / `"surveySource"` / `"source"`:
+///   - `"manual"` -> `"manual"`
+///   - `"calibrated-scan"` -> `"calibrated-scan"`
+///   - `"uncalibrated-scan" | "photo-scan" | "room-survey" | "scan" | "lidar" | "laser-scan"` -> `"uncalibrated-scan"`
+///     (sensor technology alone does not establish calibration without explicit
+///     `"scanCalibrated": true`, `"scanCalibration": "calibrated"`, or `"calibrated-scan"`)
+///   - `"catalog-approx" | "catalog"` -> `"catalog-approx"`
+pub fn measurement_provenance_hint(
+    unknown: &serde_json::Map<String, serde_json::Value>,
+) -> Option<&'static str> {
+    if let Some(raw) = unknown
+        .get("measurementProvenance")
+        .and_then(serde_json::Value::as_str)
+    {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "manual" => return Some("manual"),
+            "calibrated-scan" | "calibrated_scan" | "calibratedscan" => {
+                return Some("calibrated-scan")
+            }
+            "uncalibrated-scan" | "uncalibrated_scan" | "uncalibratedscan" => {
+                return Some("uncalibrated-scan")
+            }
+            "catalog-approx" | "catalog_approx" | "catalogapprox" => return Some("catalog-approx"),
+            _ => {}
+        }
+    }
+    if let Some(cal) = unknown
+        .get("scanCalibrated")
+        .and_then(serde_json::Value::as_bool)
+    {
+        return Some(if cal {
+            "calibrated-scan"
+        } else {
+            "uncalibrated-scan"
+        });
+    }
+    if let Some(cal) = unknown
+        .get("scanCalibration")
+        .and_then(serde_json::Value::as_str)
+    {
+        match cal.trim().to_ascii_lowercase().as_str() {
+            "calibrated" => return Some("calibrated-scan"),
+            "uncalibrated" => return Some("uncalibrated-scan"),
+            _ => {}
+        }
+    }
+    for key in ["measurementSource", "surveySource", "source"] {
+        if let Some(src) = unknown.get(key).and_then(serde_json::Value::as_str) {
+            match src.trim().to_ascii_lowercase().as_str() {
+                "manual" => return Some("manual"),
+                "calibrated-scan" | "calibrated_scan" => {
+                    return Some("calibrated-scan");
+                }
+                "uncalibrated-scan" | "uncalibrated_scan" | "photo-scan" | "photo_scan"
+                | "room-survey" | "room_survey" | "scan" | "lidar" | "laser-scan"
+                | "laser_scan" => {
+                    return Some("uncalibrated-scan");
+                }
+                "catalog-approx" | "catalog_approx" | "catalog" => {
+                    return Some("catalog-approx");
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// Convenience provenance-hint accessors across document/level/wall/room/asset
+/// preserved `unknown` maps.
+pub fn document_provenance_hint(doc: &Document) -> Option<&'static str> {
+    measurement_provenance_hint(&doc.unknown)
+}
+
+pub fn level_provenance_hint(level: &crate::Level) -> Option<&'static str> {
+    measurement_provenance_hint(&level.unknown)
+}
+
+pub fn wall_provenance_hint(wall: &crate::Wall) -> Option<&'static str> {
+    measurement_provenance_hint(&wall.unknown)
+}
+
+pub fn room_provenance_hint(room: &crate::RoomRecord) -> Option<&'static str> {
+    measurement_provenance_hint(&room.unknown)
+}
+
+pub fn asset_provenance_hint(asset: &crate::AssetInstance) -> Option<&'static str> {
+    measurement_provenance_hint(&asset.unknown)
+}
+
 /// Derives the authoritative 2D/3D pose of `asset` from its attachment and
 /// host geometry. `depth_mm` and `height_mm` are the asset's unscaled local
 /// depth (plan Y at yaw 0) and vertical height in millimetres.
@@ -725,5 +845,45 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rug, AssetAttachment::FloorSurface { thickness_mm: 10.0 });
+    }
+
+    #[test]
+    fn sensor_source_alone_does_not_claim_calibrated_scan() {
+        for raw_src in ["lidar", "laser-scan", "laser_scan", "scan", "photo-scan"] {
+            let mut map = serde_json::Map::new();
+            map.insert("measurementSource".into(), serde_json::json!(raw_src));
+            assert_eq!(
+                measurement_provenance_hint(&map),
+                Some("uncalibrated-scan"),
+                "source {raw_src:?} without calibration evidence must remain uncalibrated"
+            );
+        }
+
+        // Affirmative calibration evidence promotes a scan to calibrated-scan.
+        let mut cal_bool = serde_json::Map::new();
+        cal_bool.insert("measurementSource".into(), serde_json::json!("lidar"));
+        cal_bool.insert("scanCalibrated".into(), serde_json::json!(true));
+        assert_eq!(
+            measurement_provenance_hint(&cal_bool),
+            Some("calibrated-scan")
+        );
+
+        let mut cal_str = serde_json::Map::new();
+        cal_str.insert("measurementSource".into(), serde_json::json!("laser-scan"));
+        cal_str.insert("scanCalibration".into(), serde_json::json!("calibrated"));
+        assert_eq!(
+            measurement_provenance_hint(&cal_str),
+            Some("calibrated-scan")
+        );
+
+        let mut explicit = serde_json::Map::new();
+        explicit.insert(
+            "measurementSource".into(),
+            serde_json::json!("calibrated-scan"),
+        );
+        assert_eq!(
+            measurement_provenance_hint(&explicit),
+            Some("calibrated-scan")
+        );
     }
 }

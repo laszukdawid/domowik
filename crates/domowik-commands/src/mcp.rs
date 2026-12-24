@@ -5,6 +5,7 @@
 //! any hosted MCP transport (such as Streamable HTTP in a plan service).
 //! Keeps zero external dependencies beyond `serde` and `serde_json`.
 
+use crate::clearance::{self, ClearanceReport};
 use crate::edit::{self, NewOpening, NewRoom, OpeningChanges, Orientation, Placement, RoomChanges};
 use crate::{levels, refs, CommandError, Result};
 use domowik_container::Plan;
@@ -13,7 +14,10 @@ use domowik_edit::{FieldEdit, LevelFields};
 use domowik_format::appearance::{self as fmt_appearance, DoorStyle, RgbColor};
 use domowik_format::layout::AssetRole;
 use domowik_format::{
-    ConnectionEndpoint, Hinge, OpeningKind, OpeningMechanism, Point, Side, WindowSill,
+    ConnectionEndpoint, Document, Hinge, OpeningKind, OpeningMechanism, Point, Side, WindowSill,
+};
+use domowik_geometry::clearance::{
+    CandidatePlacement, DEFAULT_ASSET_HEIGHT_MM, DEFAULT_WALKWAY_THRESHOLD_MM,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
@@ -1458,6 +1462,150 @@ fn resolve_room_by_name_or_id(doc: &domowik_format::Document, reference: &str) -
     }
 }
 
+// -------------------------------------------------- Shared `plan_clearance` MCP
+
+/// Hypothetical furniture/object rectangle for `plan_clearance.check_placement`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckPlacementArgs {
+    pub width_mm: f64,
+    pub depth_mm: f64,
+    #[serde(default)]
+    pub height_mm: Option<f64>,
+    pub x_mm: f64,
+    pub y_mm: f64,
+    #[serde(default)]
+    pub rotation_deg: Option<f64>,
+    #[serde(default)]
+    pub elevation_mm: Option<f64>,
+    #[serde(default)]
+    pub ignore_asset_id: Option<String>,
+}
+
+/// Shared MCP input payload for the read-only `plan_clearance` tool (excluding
+/// transport-specific plan locator fields like `path` or `plan_id`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanClearanceArgs {
+    #[serde(default)]
+    pub level: Option<String>,
+    #[serde(default)]
+    pub asset_id: Option<String>,
+    #[serde(default)]
+    pub asset_ref: Option<String>,
+    #[serde(default)]
+    pub min_walkway_mm: Option<f64>,
+    #[serde(default)]
+    pub check_placement: Option<CheckPlacementArgs>,
+}
+
+/// Reusable JSON Schema `properties` object for the `plan_clearance` MCP tool,
+/// shared by local CLI MCP (`domowik mcp`) and hosted MCP services.
+pub fn plan_clearance_tool_properties() -> Value {
+    json!({
+        "level": {
+            "type": "string",
+            "description": "Optional level name (defaults to the first/active level)."
+        },
+        "asset_id": {
+            "type": "string",
+            "description": "Inspect one placed asset by UUID, 6-hex short ID, or unique display name (mutually exclusive with `check_placement`)."
+        },
+        "asset_ref": {
+            "type": "string",
+            "description": "Alias for `asset_id`: UUID, 6-hex short ID, or unique display name."
+        },
+        "min_walkway_mm": {
+            "type": "number",
+            "description": "Minimum comfortable walkway clearance in mm (default 800)."
+        },
+        "check_placement": {
+            "type": "object",
+            "description": "Simulate a hypothetical candidate rectangle without mutating the plan (mutually exclusive with `asset_id`/`asset_ref`).",
+            "properties": {
+                "width_mm": { "type": "number", "description": "Width in mm (> 0)." },
+                "depth_mm": { "type": "number", "description": "Depth in mm (> 0)." },
+                "height_mm": { "type": "number", "description": "Optional vertical height in mm (default 900)." },
+                "x_mm": { "type": "number", "description": "Plan center X in mm." },
+                "y_mm": { "type": "number", "description": "Plan center Y in mm." },
+                "rotation_deg": { "type": "number", "description": "CCW yaw angle in degrees (default 0)." },
+                "elevation_mm": { "type": "number", "description": "Bottom elevation above finished floor in mm (default 0)." },
+                "ignore_asset_id": { "type": "string", "description": "Optional existing asset UUID to ignore (e.g. when simulating moving an existing item)." }
+            },
+            "required": ["width_mm", "depth_mm", "x_mm", "y_mm"],
+            "additionalProperties": false
+        }
+    })
+}
+
+/// Executes the read-only `plan_clearance` MCP query against `doc`.
+///
+/// Supports three mutually exclusive modes:
+/// 1. Level report (default when neither `asset_id`/`asset_ref` nor `check_placement` is set)
+/// 2. Single placed asset inspection (`asset_id` or `asset_ref`)
+/// 3. Hypothetical candidate fit check (`check_placement`)
+pub fn execute_plan_clearance(
+    doc: &Document,
+    args: &PlanClearanceArgs,
+    plan_label: &str,
+) -> Result<ClearanceReport> {
+    let threshold = args.min_walkway_mm.unwrap_or(DEFAULT_WALKWAY_THRESHOLD_MM);
+    let asset_ref = match (args.asset_id.as_deref(), args.asset_ref.as_deref()) {
+        (Some(a), Some(b)) if a.trim() != b.trim() => {
+            return Err(CommandError::usage(
+                "pass either `asset_id` or `asset_ref`, not two different values",
+            ));
+        }
+        (Some(a), _) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    };
+
+    if asset_ref.is_some() && args.check_placement.is_some() {
+        return Err(CommandError::usage(
+            "pass either `asset_id`/`asset_ref` or `check_placement`, not both",
+        ));
+    }
+
+    if let Some(cp) = &args.check_placement {
+        let ignore_asset_id = match cp.ignore_asset_id.as_deref() {
+            Some(raw) => Some(Uuid::parse_str(raw.trim()).map_err(|_| {
+                CommandError::usage(format!("invalid ignore_asset_id {raw:?}; expected a UUID"))
+            })?),
+            None => None,
+        };
+        let candidate_approximate = cp.height_mm.is_none();
+        let candidate = CandidatePlacement {
+            center_mm: Point::new(cp.x_mm, cp.y_mm),
+            width_mm: cp.width_mm,
+            depth_mm: cp.depth_mm,
+            rotation_deg: cp.rotation_deg.unwrap_or(0.0),
+            elevation_mm: cp.elevation_mm.unwrap_or(0.0),
+            height_mm: cp.height_mm.unwrap_or(DEFAULT_ASSET_HEIGHT_MM),
+            threshold_mm: threshold,
+            ignore_asset_id,
+        };
+        return clearance::query_candidate_with_approximation(
+            doc,
+            args.level.as_deref(),
+            &candidate,
+            candidate_approximate,
+            plan_label,
+        );
+    }
+
+    if let Some(reference) = asset_ref {
+        return clearance::query_asset(
+            doc,
+            reference,
+            args.level.as_deref(),
+            threshold,
+            plan_label,
+        );
+    }
+
+    clearance::query_level(doc, args.level.as_deref(), threshold, plan_label)
+}
+
 // ------------------------------------------------------ Pure-Rust Base64 (RFC 4648)
 
 const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -1551,5 +1699,151 @@ mod tests {
         assert!(parse_side("middle").is_err());
         assert!(parse_hinge("center").is_err());
         assert!(parse_mechanism("portal").is_err());
+    }
+
+    #[test]
+    fn execute_plan_clearance_covers_level_asset_and_candidate_modes() {
+        use domowik_format::{
+            AssetAttachment, AssetInstance, AssetRole, InstanceTransform, JoinMember, Role, Wall,
+            WallJoin,
+        };
+        let mut doc = Document::with_ground_floor();
+        let level_id = doc.levels[0].id;
+        let pts = [
+            (0.0, 0.0),
+            (4000.0, 0.0),
+            (4000.0, 3000.0),
+            (0.0, 3000.0),
+            (0.0, 0.0),
+        ];
+        let mut wids = Vec::new();
+        for pair in pts.windows(2) {
+            let w = Wall::new(
+                level_id,
+                Point::new(pair[0].0, pair[0].1),
+                Point::new(pair[1].0, pair[1].1),
+                200.0,
+                2500.0,
+            );
+            wids.push(w.id);
+            doc.walls.push(w);
+        }
+        for i in 0..4 {
+            doc.joins.push(WallJoin::new(vec![
+                JoinMember::new(wids[i], Role::End),
+                JoinMember::new(wids[(i + 1) % 4], Role::Start),
+            ]));
+        }
+        let mut unknown = serde_json::Map::new();
+        unknown.insert(
+            "editorFootprintMm".into(),
+            serde_json::json!([1000.0, 800.0]),
+        );
+        unknown.insert("editorHeightMm".into(), serde_json::json!(750.0));
+        let desk_id = Uuid::now_v7();
+        doc.asset_instances.push(AssetInstance {
+            id: desk_id,
+            level_id,
+            digest: format!("sha256:{}", "c".repeat(64)),
+            transform: InstanceTransform {
+                translation_mm: [2000.0, 1500.0],
+                scale_uniform: 1.0,
+                rotation_deg: 0.0,
+                unknown: Default::default(),
+            },
+            display_name: Some("Desk".into()),
+            attachment: Some(AssetAttachment::Floor),
+            role: Some(AssetRole::Furniture),
+            unknown,
+        });
+
+        // 1. Level mode.
+        let lvl = execute_plan_clearance(&doc, &PlanClearanceArgs::default(), "p.domo").unwrap();
+        assert_eq!(lvl.mode, "level");
+        assert_eq!(lvl.provenance, "manual");
+        assert_eq!(lvl.summary.checked_assets, 1);
+        assert_eq!(lvl.summary.pass_count, 1);
+
+        // 2. Single asset mode.
+        let single = execute_plan_clearance(
+            &doc,
+            &PlanClearanceArgs {
+                asset_ref: Some("Desk".into()),
+                min_walkway_mm: Some(800.0),
+                ..Default::default()
+            },
+            "p.domo",
+        )
+        .unwrap();
+        assert_eq!(single.mode, "asset");
+        assert_eq!(single.asset_id, Some(desk_id));
+        assert_eq!(single.summary.status, "pass");
+
+        // 3. Candidate placement mode (tight next to Desk).
+        let cand = execute_plan_clearance(
+            &doc,
+            &PlanClearanceArgs {
+                check_placement: Some(CheckPlacementArgs {
+                    width_mm: 600.0,
+                    depth_mm: 600.0,
+                    height_mm: Some(800.0),
+                    x_mm: 3200.0,
+                    y_mm: 1500.0,
+                    rotation_deg: Some(0.0),
+                    elevation_mm: Some(0.0),
+                    ignore_asset_id: None,
+                }),
+                ..Default::default()
+            },
+            "p.domo",
+        )
+        .unwrap();
+        assert_eq!(cand.mode, "candidate");
+        assert_eq!(cand.summary.status, "tight");
+        assert_eq!(cand.provenance, "manual");
+        assert!(!cand.witnesses.is_empty());
+
+        // 3b. Omitted candidate height_mm downgrades provenance to catalog-approx.
+        let omitted_h = execute_plan_clearance(
+            &doc,
+            &PlanClearanceArgs {
+                check_placement: Some(CheckPlacementArgs {
+                    width_mm: 600.0,
+                    depth_mm: 600.0,
+                    height_mm: None,
+                    x_mm: 3200.0,
+                    y_mm: 1500.0,
+                    rotation_deg: Some(0.0),
+                    elevation_mm: Some(0.0),
+                    ignore_asset_id: None,
+                }),
+                ..Default::default()
+            },
+            "p.domo",
+        )
+        .unwrap();
+        assert_eq!(omitted_h.mode, "candidate");
+        assert_eq!(omitted_h.provenance, "catalog-approx");
+
+        // 4. Rejects conflicting asset_id + check_placement.
+        assert!(execute_plan_clearance(
+            &doc,
+            &PlanClearanceArgs {
+                asset_id: Some("Desk".into()),
+                check_placement: Some(CheckPlacementArgs {
+                    width_mm: 500.0,
+                    depth_mm: 500.0,
+                    height_mm: None,
+                    x_mm: 1000.0,
+                    y_mm: 1000.0,
+                    rotation_deg: None,
+                    elevation_mm: None,
+                    ignore_asset_id: None,
+                }),
+                ..Default::default()
+            },
+            "p.domo",
+        )
+        .is_err());
     }
 }
