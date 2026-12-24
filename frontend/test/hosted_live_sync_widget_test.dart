@@ -1218,6 +1218,85 @@ void main() {
   );
 
   testWidgets(
+    'failed plan switch while resuming restores original observer and cancels stale resume',
+    (tester) async {
+      const wallA2 = '01950000-0000-7000-8000-000000000901';
+      final rev2Bytes = _buildPackage(
+        core,
+        extraLevels: const [],
+        walls: const [
+          (
+            id: wallA2,
+            levelId: 'GROUND',
+            startMm: Offset(0, 0),
+            endMm: Offset(3100, 0),
+          ),
+        ],
+      );
+
+      await start(tester, pollInterval: const Duration(milliseconds: 200));
+      final planA = client.addPlan('Resuming A', seedBytes);
+      final planB = client.addPlan('Locked B', seedBytes);
+      await openHosted(tester, planA);
+      await tap(tester, find.byKey(const ValueKey('ai-live-sync-toggle')));
+      expect(find.text('AI live sync · rev 1'), findsOneWidget);
+
+      // Start Resume on Plan A with a delayed lease acquisition (phase = resuming).
+      final delayedAcquireA = Completer<HostedPlanLease>();
+      client.onAcquire = (planId) {
+        if (planId == planA.id) return delayedAcquireA.future;
+        return Future.error(
+          const AccountException('locked elsewhere', code: 'lease-held'),
+        );
+      };
+      await tester.tap(find.byKey(const ValueKey('ai-live-sync-resume')));
+      await tester.pump();
+      expect(
+        find.byKey(const ValueKey('ai-live-sync-busy-pill')),
+        findsOneWidget,
+      );
+
+      // While Resume is in flight, attempt to open Plan B (which fails).
+      await tester.tap(find.byKey(const ValueKey('plan-file-menu')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.byKey(const ValueKey('plan-menu-open-online')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.byKey(ValueKey('online-open-${planB.id}')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      if (find.text('Close').evaluate().isNotEmpty) {
+        await tester.tap(find.text('Close'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+      }
+
+      // Plan A's observation must be restored (not stranded idle/disconnected).
+      expect(find.text('AI live sync · rev 1'), findsOneWidget);
+
+      // Complete the cancelled Resume's acquireLease late -> its lease must be
+      // released cleanly without hijacking restored observation.
+      delayedAcquireA.complete(
+        const HostedPlanLease(
+          leaseId: 'stale-resume-lease',
+          revision: '1',
+          expiresInSeconds: 90,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('AI live sync · rev 1'), findsOneWidget);
+
+      // Polling on Plan A continues working and picks up rev 2.
+      client.pushRemoteRevision(planA.id, rev2Bytes, revision: '2');
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pumpAndSettle();
+      expect(find.text('AI live sync · rev 2'), findsOneWidget);
+      expect(readPainter(tester).walls.single.id, wallA2);
+    },
+  );
+
+  testWidgets(
     'ThreeDView preserves 3D camera pose and rebases origin across live hot-reload handle swap',
     (tester) async {
       tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
@@ -1366,67 +1445,87 @@ void main() {
   });
 
   testWidgets(
-    'EditorShell preserves accessible Resume hit target (>= 40px) at narrow widths and 200% text scale',
+    'EditorShell preserves accessible Resume hit target (>= 44px) and semantics at narrow widths and 200% text scale',
     (tester) async {
-      for (final size in const [Size(390, 844), Size(920, 800)]) {
-        var resumed = 0;
-        await tester.binding.setSurfaceSize(size);
-        await tester.pumpWidget(
-          MaterialApp(
-            home: MediaQuery(
-              data: MediaQueryData(
-                size: size,
-                textScaler: const TextScaler.linear(2.0),
-              ),
-              child: EditorShell(
-                fileName: 'Very Long Apartment Floor Plan Name',
-                isOnline: true,
-                liveSyncControl: Builder(
-                  builder: (context) => HostedLiveSyncPill(
-                    phase: HostedLiveSyncPhase.observing,
-                    revision: '2026-12-24-very-long-revision-identifier-9999',
-                    compact: EditorCompactScope.of(context),
-                    onEnterLiveSync: () {},
-                    onResumeEditing: () => resumed++,
-                  ),
+      final semanticsHandle = tester.ensureSemantics();
+      try {
+        for (final size in const [Size(390, 844), Size(920, 800)]) {
+          var resumed = 0;
+          await tester.binding.setSurfaceSize(size);
+          await tester.pumpWidget(
+            MaterialApp(
+              home: MediaQuery(
+                data: MediaQueryData(
+                  size: size,
+                  textScaler: const TextScaler.linear(2.0),
                 ),
-                onNew: () {},
-                onOpen: () {},
-                onSave: () {},
-                onSaveAs: () {},
-                onUndo: null,
-                onRedo: null,
-                leftRail: const SizedBox(width: 56),
-                mobileBottomDock: const SizedBox(height: 56),
-                tools: const SizedBox(),
-                inspector: const SizedBox(),
-                canvas: const SizedBox(),
-                status: 'Updated by assistant',
-                statusIsError: false,
-                showStatusBar: false,
+                child: EditorShell(
+                  fileName: 'Very Long Apartment Floor Plan Name',
+                  isOnline: true,
+                  liveSyncControl: Builder(
+                    builder: (context) => HostedLiveSyncPill(
+                      phase: HostedLiveSyncPhase.observing,
+                      revision: '2026-12-24-very-long-revision-identifier-9999',
+                      compact: EditorCompactScope.of(context),
+                      onEnterLiveSync: () {},
+                      onResumeEditing: () => resumed++,
+                    ),
+                  ),
+                  onNew: () {},
+                  onOpen: () {},
+                  onSave: () {},
+                  onSaveAs: () {},
+                  onUndo: null,
+                  onRedo: null,
+                  leftRail: const SizedBox(width: 56),
+                  mobileBottomDock: const SizedBox(height: 56),
+                  tools: const SizedBox(),
+                  inspector: const SizedBox(),
+                  canvas: const SizedBox(),
+                  status: 'Updated by assistant',
+                  statusIsError: false,
+                  showStatusBar: false,
+                ),
               ),
             ),
-          ),
-        );
-        await tester.pumpAndSettle();
-        expect(
-          tester.takeException(),
-          isNull,
-          reason: 'No overflow at $size with 200% text scale',
-        );
-        final resumeFinder = find.byKey(const ValueKey('ai-live-sync-resume'));
-        expect(resumeFinder, findsOneWidget);
-        final resumeSize = tester.getSize(resumeFinder);
-        expect(
-          resumeSize.height,
-          greaterThanOrEqualTo(40.0),
-          reason: 'Resume button hit target must stay >= 40px at $size',
-        );
-        expect(resumeSize.width, greaterThanOrEqualTo(44.0));
-        await tester.tap(resumeFinder);
-        expect(resumed, 1);
+          );
+          await tester.pumpAndSettle();
+          expect(
+            tester.takeException(),
+            isNull,
+            reason: 'No overflow at $size with 200% text scale',
+          );
+          final resumeFinder = find.byKey(
+            const ValueKey('ai-live-sync-resume'),
+          );
+          expect(resumeFinder, findsOneWidget);
+          final resumeSize = tester.getSize(resumeFinder);
+          expect(
+            resumeSize.height,
+            greaterThanOrEqualTo(44.0),
+            reason: 'Resume button hit target must stay >= 44px at $size',
+          );
+          expect(resumeSize.width, greaterThanOrEqualTo(44.0));
+          expect(
+            tester.getSemantics(resumeFinder),
+            matchesSemantics(
+              isButton: true,
+              isEnabled: true,
+              hasEnabledState: true,
+              hasTapAction: true,
+              hasFocusAction: true,
+              isFocusable: true,
+              label: 'Resume editing',
+              tooltip: 'Re-acquire the editing lock and resume editing',
+            ),
+          );
+          await tester.tap(resumeFinder);
+          expect(resumed, 1);
+        }
+      } finally {
+        semanticsHandle.dispose();
+        await tester.binding.setSurfaceSize(null);
       }
-      await tester.binding.setSurfaceSize(null);
     },
   );
 }

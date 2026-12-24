@@ -445,16 +445,20 @@ class HostedLiveSyncController {
       if (!_disposed && generation == _generation) {
         _setPhase(HostedLiveSyncPhase.observing);
         _startPollingTimer();
+        rethrow;
       }
-      rethrow;
+      return null;
     }
   }
 
-  /// Suspends active observation (stopping polling and invalidating any
-  /// in-flight poll) and returns a snapshot that can be passed to [restore]
-  /// if the caller's transition fails or is cancelled.
+  /// Suspends active live sync (stopping polling and invalidating any
+  /// in-flight poll or resume) and returns a snapshot that can be passed to
+  /// [restore] if the caller's transition fails or is cancelled.
   ///
-  /// Returns `null` when the controller is not currently observing.
+  /// Preserves the observer snapshot both while actively observing/syncing and
+  /// while a `resume()` lease acquisition is in flight, so cancelling a resume
+  /// for a failed plan switch or Save as online never strands the original
+  /// plan in an idle disconnected state. Returns `null` when idle or entering.
   HostedLiveSyncSuspension? suspend() {
     final client = _client;
     final session = _session;
@@ -462,14 +466,14 @@ class HostedLiveSyncController {
     final onRemoteRevision = _onRemoteRevision;
     final onPollError = _onPollError;
     final currentRevision = _currentRevision;
-    final wasObserving =
-        isObserving &&
+    final canRestoreObserver =
+        (isObserving || _phase == HostedLiveSyncPhase.resuming) &&
         client != null &&
         session != null &&
         plan != null &&
         onRemoteRevision != null;
     stop();
-    if (!wasObserving) return null;
+    if (!canRestoreObserver) return null;
     return HostedLiveSyncSuspension._(
       client: client,
       session: session,
@@ -554,7 +558,10 @@ class HostedLiveSyncPill extends StatelessWidget {
   final bool hasError;
 
   /// Minimum interactive hit-target height for accessible tap controls.
-  static const double minHitTargetHeight = 40.0;
+  static const double minHitTargetHeight = 44.0;
+
+  /// Minimum interactive hit-target width for accessible tap controls.
+  static const double minHitTargetWidth = 44.0;
 
   @override
   Widget build(BuildContext context) {
@@ -571,60 +578,68 @@ class HostedLiveSyncPill extends StatelessWidget {
 
     switch (phase) {
       case HostedLiveSyncPhase.idle:
-        return Tooltip(
-          message: 'Release the editing lock and watch live edits from an external assistant',
-          child: Material(
-            color: Colors.transparent,
-            child: InkWell(
-              key: const ValueKey('ai-live-sync-toggle'),
-              onTap: onEnterLiveSync,
-              customBorder: const StadiumBorder(),
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(
-                  minWidth: 44,
-                  minHeight: minHitTargetHeight,
-                ),
-                child: Center(
-                  widthFactor: 1,
-                  child: DecoratedBox(
-                    decoration: ShapeDecoration(
-                      color: colors.surfaceContainerHighest.withValues(
-                        alpha: 0.65,
-                      ),
-                      shape: StadiumBorder(
-                        side: BorderSide(
-                          color: colors.outlineVariant.withValues(alpha: 0.8),
+        return Semantics(
+          container: true,
+          button: true,
+          enabled: onEnterLiveSync != null,
+          label: 'AI live sync',
+          child: Tooltip(
+            message: 'Release the editing lock and watch live edits from an external assistant',
+            child: Material(
+              color: Colors.transparent,
+              child: InkWell(
+                key: const ValueKey('ai-live-sync-toggle'),
+                onTap: onEnterLiveSync,
+                customBorder: const StadiumBorder(),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(
+                    minWidth: minHitTargetWidth,
+                    minHeight: minHitTargetHeight,
+                  ),
+                  child: Center(
+                    widthFactor: 1,
+                    child: DecoratedBox(
+                      decoration: ShapeDecoration(
+                        color: colors.surfaceContainerHighest.withValues(
+                          alpha: 0.65,
+                        ),
+                        shape: StadiumBorder(
+                          side: BorderSide(
+                            color: colors.outlineVariant.withValues(alpha: 0.8),
+                          ),
                         ),
                       ),
-                    ),
-                    child: Padding(
-                      padding: EdgeInsets.symmetric(
-                        horizontal: compact ? 8 : 10,
-                        vertical: compact ? 4 : 5,
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            Icons.sync_rounded,
-                            size: compact ? 13 : 14,
-                            color: colors.primary,
-                          ),
-                          const SizedBox(width: 4),
-                          Flexible(
-                            child: Text(
-                              compact ? 'AI sync' : 'AI live sync',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              softWrap: false,
-                              style: TextStyle(
-                                fontSize: compact ? 10.5 : 11,
-                                fontWeight: FontWeight.w600,
-                                color: colors.onSurface,
+                      child: Padding(
+                        padding: EdgeInsets.symmetric(
+                          horizontal: compact ? 8 : 10,
+                          vertical: compact ? 4 : 5,
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.sync_rounded,
+                              size: compact ? 13 : 14,
+                              color: colors.primary,
+                            ),
+                            const SizedBox(width: 4),
+                            Flexible(
+                              child: ExcludeSemantics(
+                                child: Text(
+                                  compact ? 'AI sync' : 'AI live sync',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  softWrap: false,
+                                  style: TextStyle(
+                                    fontSize: compact ? 10.5 : 11,
+                                    fontWeight: FontWeight.w600,
+                                    color: colors.onSurface,
+                                  ),
+                                ),
                               ),
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
                     ),
                   ),
@@ -763,43 +778,51 @@ class HostedLiveSyncPill extends StatelessWidget {
                 ),
               ),
               SizedBox(width: compact ? 4 : 6),
-              Tooltip(
-                message: 'Re-acquire the editing lock and resume editing',
-                child: Material(
-                  color: Colors.transparent,
-                  child: InkWell(
-                    key: const ValueKey('ai-live-sync-resume'),
-                    onTap: onResumeEditing,
-                    customBorder: const StadiumBorder(),
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(
-                        minWidth: 44,
-                        minHeight: minHitTargetHeight,
-                      ),
-                      child: Center(
-                        widthFactor: 1,
-                        child: DecoratedBox(
-                          decoration: ShapeDecoration(
-                            color: onResumeEditing == null
-                                ? liveAccent.withValues(alpha: 0.45)
-                                : liveAccent,
-                            shape: const StadiumBorder(),
-                          ),
-                          child: Padding(
-                            padding: EdgeInsets.symmetric(
-                              horizontal: compact ? 8 : 10,
-                              vertical: compact ? 4.5 : 5.5,
+              Semantics(
+                container: true,
+                button: true,
+                enabled: onResumeEditing != null,
+                label: 'Resume editing',
+                child: Tooltip(
+                  message: 'Re-acquire the editing lock and resume editing',
+                  child: Material(
+                    color: Colors.transparent,
+                    child: InkWell(
+                      key: const ValueKey('ai-live-sync-resume'),
+                      onTap: onResumeEditing,
+                      customBorder: const StadiumBorder(),
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(
+                          minWidth: minHitTargetWidth,
+                          minHeight: minHitTargetHeight,
+                        ),
+                        child: Center(
+                          widthFactor: 1,
+                          child: DecoratedBox(
+                            decoration: ShapeDecoration(
+                              color: onResumeEditing == null
+                                  ? liveAccent.withValues(alpha: 0.45)
+                                  : liveAccent,
+                              shape: const StadiumBorder(),
                             ),
-                            child: Text(
-                              compact ? 'Resume' : 'Resume editing',
-                              maxLines: 1,
-                              softWrap: false,
-                              style: TextStyle(
-                                fontSize: compact ? 10.5 : 11,
-                                fontWeight: FontWeight.w600,
-                                color: dark
-                                    ? const Color(0xFF042F2E)
-                                    : Colors.white,
+                            child: Padding(
+                              padding: EdgeInsets.symmetric(
+                                horizontal: compact ? 8 : 10,
+                                vertical: compact ? 4.5 : 5.5,
+                              ),
+                              child: ExcludeSemantics(
+                                child: Text(
+                                  compact ? 'Resume' : 'Resume editing',
+                                  maxLines: 1,
+                                  softWrap: false,
+                                  style: TextStyle(
+                                    fontSize: compact ? 10.5 : 11,
+                                    fontWeight: FontWeight.w600,
+                                    color: dark
+                                        ? const Color(0xFF042F2E)
+                                        : Colors.white,
+                                  ),
+                                ),
                               ),
                             ),
                           ),

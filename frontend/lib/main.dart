@@ -6178,7 +6178,12 @@ class _PlanPageState extends State<PlanPage>
       final outcome = await _liveSync.resume(
         createWorkflow: _hostedWorkflowFor,
         applyLatestRevision: (update) async {
-          if (!mounted || _hostedPlan?.id != update.plan.id) return false;
+          if (!mounted ||
+              _hostedPlan?.id != update.plan.id ||
+              _hostedReloadInFlight ||
+              _fileActionPending) {
+            return false;
+          }
           return _hotReloadHostedPlanBytes(
             update.plan,
             update.download,
@@ -6285,6 +6290,18 @@ class _PlanPageState extends State<PlanPage>
     final startHandle = session.handle;
     final startGeneration = session.generation;
     final startDocState = session.readDocumentState();
+    if (startDocState == null) {
+      _hostedReloadInFlight = false;
+      if (mounted) {
+        setState(
+          () => _setStatus(
+            'Could not verify current plan state before reloading.',
+            isError: true,
+          ),
+        );
+      }
+      return false;
+    }
     bool canReplaceDocument() {
       if (!mounted || _hostedPlan?.id != hosted.id) return false;
       if (!identical(_session, session) ||
@@ -6293,13 +6310,14 @@ class _PlanPageState extends State<PlanPage>
         return false;
       }
       final currentState = session.readDocumentState();
-      if (startDocState != null && currentState != null) {
-        if (currentState.documentRevision != startDocState.documentRevision ||
-            currentState.assetRevision != startDocState.assetRevision) {
-          return false;
-        }
+      if (currentState == null) return false;
+      if (currentState.documentRevision != startDocState.documentRevision ||
+          currentState.assetRevision != startDocState.assetRevision) {
+        return false;
       }
-      if (!allowReplacingDirty && session.isDirty) return false;
+      if (!allowReplacingDirty && (currentState.dirty || session.isDirty)) {
+        return false;
+      }
       return true;
     }
 

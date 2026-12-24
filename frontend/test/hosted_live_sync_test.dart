@@ -729,6 +729,59 @@ void main() {
       expect(updates, hasLength(1));
       expect(updates.single.revision, '2');
     });
+
+    test('suspend while resuming captures restorable observer and releases cancelled late lease', () async {
+      final pendingAcquire = Completer<HostedPlanLease>();
+      final client = _FakeHostedClient()
+        ..onAcquire = () => pendingAcquire.future;
+      final controller = HostedLiveSyncController(
+        pollInterval: const Duration(days: 1),
+      );
+      addTearDown(controller.dispose);
+
+      await controller.enter(
+        client: client,
+        session: _session,
+        plan: _plan(revision: '1'),
+        readCurrentRevision: () => '1',
+        isDirty: false,
+        saveBeforeObserve: () async => true,
+        releaseLease: () async => true,
+        onRemoteRevision: (_) async => true,
+      );
+
+      final resumeFuture = controller.resume(
+        createWorkflow: (c, s) => HostedWorkflowCoordinator(
+          client: c,
+          session: s,
+          renewalInterval: const Duration(days: 1),
+        ),
+        applyLatestRevision: (_) async => true,
+      );
+      expect(controller.phase, HostedLiveSyncPhase.resuming);
+
+      // Suspending during resume must capture the observer snapshot.
+      final suspension = controller.suspend();
+      expect(suspension, isNotNull);
+      expect(suspension!.plan.id, 'plan-1');
+      expect(suspension.currentRevision, '1');
+      expect(controller.phase, HostedLiveSyncPhase.idle);
+
+      // Restore observation and resolve the superseded acquireLease: it must
+      // release the late lease and leave restored observation untouched.
+      controller.restore(suspension);
+      expect(controller.phase, HostedLiveSyncPhase.observing);
+      pendingAcquire.complete(
+        const HostedPlanLease(
+          leaseId: 'late-lease',
+          revision: '1',
+          expiresInSeconds: 90,
+        ),
+      );
+      expect(await resumeFuture, isNull);
+      expect(controller.phase, HostedLiveSyncPhase.observing);
+      expect(client.calls, contains('release:plan-1:late-lease'));
+    });
   });
 
   group('HostedLiveSyncPill widget', () {
@@ -793,7 +846,7 @@ void main() {
     });
 
     testWidgets(
-      'preserves >= 40px Resume hit target and truncates long revision cleanly at 200% text scale',
+      'preserves >= 44px Resume hit target and truncates long revision cleanly at 200% text scale',
       (tester) async {
         var resumed = 0;
         await tester.pumpWidget(
@@ -823,7 +876,7 @@ void main() {
         final resumeSize = tester.getSize(
           find.byKey(const ValueKey('ai-live-sync-resume')),
         );
-        expect(resumeSize.height, greaterThanOrEqualTo(40.0));
+        expect(resumeSize.height, greaterThanOrEqualTo(44.0));
         expect(resumeSize.width, greaterThanOrEqualTo(44.0));
         await tester.tap(find.byKey(const ValueKey('ai-live-sync-resume')));
         expect(resumed, 1);
