@@ -64,6 +64,7 @@ abstract class HostedPlanProtocol
     implements
         HostedPlanClient,
         HostedRoomDraftClient,
+        HostedRoomDraftAssetClient,
         HostedCapabilitiesClient,
         RoomSourceLaunchCapability {
   ServerEndpoint get server;
@@ -354,6 +355,41 @@ abstract class HostedPlanProtocol
       summary: _roomDraft(decoded),
       fragment: Map<String, Object?>.from(decoded['fragment'] as Map),
     );
+  }
+
+  /// Largest item model accepted from a room draft.
+  static const maxRoomDraftAssetBytes = 128 * 1024;
+
+  @override
+  Future<Uint8List?> getRoomDraftAsset(
+    AccountSession session,
+    String draftId,
+    String hex,
+  ) async {
+    if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(hex)) {
+      throw const AccountException('Invalid room model digest');
+    }
+    final response = await request(
+      session,
+      'GET',
+      'room-drafts/${Uri.encodeComponent(draftId)}/assets/$hex',
+    );
+    if (response.status == 404) return null;
+    if (!response.ok) throw response.refused();
+    final type = response.header('content-type');
+    if (type == null ||
+        type.split(';').first.trim().toLowerCase() != 'model/gltf-binary') {
+      throw const AccountException(
+        'The server sent a room model that is not GLB',
+      );
+    }
+    if (response.body.isEmpty ||
+        response.body.length > maxRoomDraftAssetBytes) {
+      throw const AccountException(
+        'The server sent an empty room model or one over 128 KiB',
+      );
+    }
+    return response.body;
   }
 
   @override

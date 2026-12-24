@@ -20,7 +20,7 @@ See [Getting started](../../docs/GETTING-STARTED.md),
 ## ABI summary (internal, not a stable product contract)
 
 ```c
-int32_t domowik_abi_version(void); /* 26 */
+int32_t domowik_abi_version(void); /* 27 */
 int32_t domowik_plan_create(uint64_t* out_handle);
 int32_t domowik_plan_create_default(uint64_t* out_handle);
 int32_t domowik_plan_execute(uint64_t, const uint8_t*, uint64_t, domowik_buf*);
@@ -139,6 +139,9 @@ or non-finite poses return transport errors (`MALFORMED_REQUEST` / `REJECTED`)
 and leave `out` untouched. Native panics surface via guarded status transport
 while WASI traps per [ADR 0012](../../docs/decisions/0012-browser-editor.md).
 Ownership, errors, threading and hosts are unchanged.
+
+ABI 27 lets `placeRoom` carry item model bytes in an optional `assets` object,
+embedded with the placement batch or not at all; see `include/domowik_bridge.h`.
 
 The plan-local model library embeds placed content by digest. Model decoding,
 texturing and preview limits are described in [Compatibility](../../docs/COMPATIBILITY.md).

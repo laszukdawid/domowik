@@ -13,8 +13,8 @@ void main() {
     core = await WebCore.instantiate(await fetchBytes('domowik_bridge.wasm'));
   });
 
-  test('the browser core is the ABI 26 bridge and round-trips a plan', () {
-    expect(core.abiVersion(), 26);
+  test('the browser core is the ABI 27 bridge and round-trips a plan', () {
+    expect(core.abiVersion(), 27);
     final plan = core.createDefault();
     expect(plan.code, ok);
     final snapshot = jsonDecode(core.snapshot(plan.handle).text!) as Map;

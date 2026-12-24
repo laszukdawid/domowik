@@ -80,6 +80,7 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use uuid::Uuid;
 
 mod asset_library;
+mod room_assets;
 #[cfg(test)]
 #[path = "../../../crates/domowik-models/tests/support/mod.rs"]
 mod texture_fixture;
@@ -200,7 +201,12 @@ pub mod status {
 /// and wall-face snapping in Rust and runs authoritative scratch-session
 /// admission without mutating the plan or history. Existing ownership, panic
 /// transport, threading and platform support are unchanged.
-const ABI_VERSION: i32 = 26;
+/// **27** adds an optional `assets` object to `placeRoom`: item model bytes
+/// keyed by `sha256:<hex>` digest, standard padded base64. Valid models are
+/// embedded with the placement in one step; any item whose model is missing
+/// or invalid becomes a placeholder. The response gains `roomAssets`, each
+/// item's outcome. Symbols, ownership and threading are unchanged.
+const ABI_VERSION: i32 = 27;
 
 /// An owned byte buffer handed to the caller.
 ///
@@ -510,6 +516,15 @@ impl Plan {
                 .iter()
                 .cloned()
                 .map(|mut entry| {
+                    // The reserved placeholder has no bytes by design (room
+                    // fragment items without a usable model). Without a
+                    // descriptor saying otherwise it is an optional box and
+                    // never locks the plan for want of a blob.
+                    if entry.digest == domowik_format::PLACEHOLDER_ASSET_DIGEST
+                        && !descriptors.contains_key(&entry.digest)
+                    {
+                        entry.requirement = domowik_assets::Requirement::Optional;
+                    }
                     if !entry.state.is_degraded() {
                         if let Some(bytes) = embedded.get(&entry.digest) {
                             let usable =
@@ -1668,6 +1683,8 @@ pub unsafe extern "C" fn domowik_plan_snapshot(handle: u64, out: *mut DomowikBuf
 /// {"kind":"addRoom","levelId":"…","seed":[x,y],"name":"Salon"}   // id optional
 /// {"kind":"setRoom","roomId":"…","name":"Kuchnia"}               // fields optional
 /// {"kind":"deleteRoom","roomId":"…"}
+/// {"kind":"placeRoom","request":{"levelId":"…","fragment":{…},"placement":{…}},
+///  "assets":{"sha256:…":"<base64 GLB>"}}           // assets optional
 /// ```
 ///
 /// # Safety
@@ -1714,6 +1731,24 @@ pub unsafe extern "C" fn domowik_plan_edit(
         };
         let mut plan = plan.lock().unwrap_or_else(|e| e.into_inner());
 
+        if let EditRequest::PlaceRoom { request, assets } = request {
+            return match room_assets::place_room(&mut plan, request, &assets) {
+                Ok((batch, report)) => {
+                    let mut body =
+                        serde_json::to_value(mutation_response(&mut plan, batch.to_string()))
+                            .expect("a mutation response serialises");
+                    body["roomAssets"] =
+                        serde_json::to_value(report).expect("an asset report serialises");
+                    let bytes = serde_json::to_vec(&body).expect("JSON serialises");
+                    drop(plan);
+                    release(bytes, out)
+                }
+                Err(message) => {
+                    plan.last_error = message;
+                    status::REJECTED
+                }
+            };
+        }
         if let EditRequest::TranslateSelection { entity_ids, .. } = &request {
             if plan
                 .resolutions()
@@ -1948,9 +1983,12 @@ enum EditRequest {
     ResizeStaircase {
         request: domowik_edit::architecture::ResizeStairRequest,
     },
-    /// ABI 26: atomically place one portable RoomFragment v1 into a level.
+    /// ABI 26: atomically place one portable RoomFragment into a level.
+    /// ABI 27: `assets` maps item model digests to base64 GLB bytes.
     PlaceRoom {
         request: domowik_edit::room_placement::RoomPlacementRequest,
+        #[serde(default)]
+        assets: std::collections::BTreeMap<String, String>,
     },
     #[serde(rename_all = "camelCase")]
     AddStaircase {
@@ -2237,11 +2275,8 @@ fn build_edit(doc: &Document, request: &EditRequest) -> Result<Vec<Operation>, S
         EditRequest::ResizeStaircase { request } => {
             domowik_edit::architecture::resize_stair_operations(doc, request)
         }
-        EditRequest::PlaceRoom { request } => {
-            domowik_edit::room_placement::place_room_operations(doc, request)
-                .map(|planned| planned.operations)
-                .map_err(|e| e.to_string())
-        }
+        // Committed with its models by `room_assets::place_room`.
+        EditRequest::PlaceRoom { .. } => Err("placeRoom is not a plain operation batch".into()),
         EditRequest::TranslateSelection { entity_ids, delta } => {
             domowik_edit::translate_selection_operations(
                 doc,

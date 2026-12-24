@@ -201,6 +201,17 @@ pub struct License {
     pub expression: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copyright: Option<String>,
+    /// The credit line an attribution licence (such as CC BY) asks a reuser
+    /// to show, as the creator wrote it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit: Option<String>,
+    /// A licence or disclaimer notice that must travel with the content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+    /// How the content was modified from its source, for licences that
+    /// require an indication of changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes: Option<String>,
 }
 
 /// A retrieval hint (§10.2 `hints`, semantics in §10.5/§10.8).
@@ -385,11 +396,14 @@ impl AssetDescriptor {
         }
         if let Some(license) = &self.license {
             check_display("license.expression", Some(&license.expression), &mut faults);
-            check_display(
-                "license.copyright",
-                license.copyright.as_deref(),
-                &mut faults,
-            );
+            for (field, value) in [
+                ("license.copyright", &license.copyright),
+                ("license.credit", &license.credit),
+                ("license.notice", &license.notice),
+                ("license.changes", &license.changes),
+            ] {
+                check_display(field, value.as_deref(), &mut faults);
+            }
         }
 
         if let Some(extent) = self.placeholder_dimensions {
