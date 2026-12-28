@@ -1360,7 +1360,14 @@ void main() {
 
     // Open the full Asset Library dialog while in 3D view and pick cabinet.obj.
     await tap(find.byKey(const ValueKey('asset-library')));
-    await tap(find.text('cabinet'));
+    await tap(
+      find
+          .descendant(
+            of: find.byType(Dialog),
+            matching: find.text('cabinet'),
+          )
+          .first,
+    );
     await tap(find.byKey(const ValueKey('choose-asset')));
 
     // 3D placement banner is shown in 3D mode, and directory-backed model
@@ -1409,6 +1416,33 @@ void main() {
     expect(find.byKey(const ValueKey('3d-placement-banner')), findsNothing);
     final threeD = tester.widget<ThreeDView>(find.byType(ThreeDView));
     expect(threeD.selectedIds, hasLength(1));
+
+    // In split view with that existing asset still selected, arming another
+    // item and pressing R rotates the 3D placement preview instead of
+    // cancelling placement into the selected asset's pose editor.
+    await tap(find.byKey(const ValueKey('view-mode-menu')));
+    await tap(find.text('2D + 3D split view'));
+    await tap(find.byKey(const ValueKey('asset-library')));
+    await tap(
+      find
+          .descendant(
+            of: find.byType(Dialog),
+            matching: find.text('cabinet'),
+          )
+          .first,
+    );
+    await tap(find.byKey(const ValueKey('choose-asset')));
+    expect(find.byKey(const ValueKey('3d-placement-banner')), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyR);
+    await tester.pump();
+    expect(find.byKey(const ValueKey('3d-placement-banner')), findsOneWidget);
+    expect(
+      tester.widget<ThreeDView>(find.byType(ThreeDView)).placement?.rotationDeg,
+      90.0,
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    expect(find.byKey(const ValueKey('3d-placement-banner')), findsNothing);
 
     // Undo removes the newly placed 3D item cleanly.
     await tap(find.byTooltip('Undo'));

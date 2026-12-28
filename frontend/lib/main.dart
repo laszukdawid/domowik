@@ -1310,10 +1310,13 @@ class _PlanPageState extends State<PlanPage>
       final typing = ToolShortcutMatcher.isTextInputFocused();
       final threeDViewportFocused =
           _threeDKey.currentState?.hasViewportFocus == true;
+      final threeDHoveringPlacement =
+          _threeDKey.currentState?.isPlacementHoverActive == true;
       final inThreeD =
           _effectiveViewMode == '3d' ||
           threeDViewportFocused ||
-          _isThreeDViewFocused();
+          _isThreeDViewFocused() ||
+          threeDHoveringPlacement;
       final hasModifier =
           keyboard.isControlPressed ||
           keyboard.isMetaPressed ||
@@ -1354,16 +1357,21 @@ class _PlanPageState extends State<PlanPage>
           _rotateRoomPreview(keyboard.isShiftPressed ? -90 : 90);
           return true;
         }
-        if (inThreeD && _placing == 'asset' && _assetChoice != null) {
+        if (_placing == 'asset' && _assetChoice != null) {
           if (threeDViewportFocused) {
             // ThreeDView's Focus.onKeyEvent handles R once when the viewport
             // owns focus; return false so we neither rotate twice nor fall
             // through to rotating a previously selected document asset.
             return false;
           }
-          if (!(_threeDPlacementSpec?.isWallOnly ?? false)) {
-            _rotateAssetPlacement(keyboard.isShiftPressed ? -90 : 90);
+          if (inThreeD || _effectiveViewMode == 'split') {
+            if (!(_threeDPlacementSpec?.isWallOnly ?? false)) {
+              _rotateAssetPlacement(keyboard.isShiftPressed ? -90 : 90);
+            }
+            return true;
           }
+          // While placing an asset in 2D, never hijack R to cancel placement
+          // and open a previously selected asset's pose editor.
           return true;
         }
         final asset = _activeAssets.where((a) => a.id == _selected).firstOrNull;

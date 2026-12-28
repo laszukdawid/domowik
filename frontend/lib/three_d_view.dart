@@ -294,6 +294,9 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
   /// Whether the 3D viewport's own [Focus] node currently receives key events.
   bool get hasViewportFocus => _focus.hasFocus;
 
+  /// Whether the pointer is currently hovering inside the 3D viewport during placement.
+  bool get isPlacementHoverActive => _hoverAt != null;
+
   /// The 3D viewport's logical size, as picks address it.
   Size get viewportSize => _size;
   double get _viewportAspect => _size.width / math.max(1, _size.height);
@@ -1412,6 +1415,8 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
                               (e.localPosition - press).distance >
                                   (e.kind == PointerDeviceKind.mouse ? 4 : 10)) {
                             _pressMoved = true;
+                            _hoverAt = null;
+                            _pendingHoverAt = null;
                             _clearNativePlacementGhost(refreshScene: true);
                             if (_placementPreview != null) {
                               setState(() => _placementPreview = null);
@@ -1433,10 +1438,22 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
                           // Shift-drag pans, but a Shift-click still selects.
                           final click =
                               _pressAt != null && !_pressMoved && _pressPrimary;
+                          final wasDrag = _pressAt != null && _pressMoved;
                           _mouseDragging = false;
                           _pressAt = null;
                           _pivot = null;
-                          if (click) _click(e.localPosition, e.timeStamp);
+                          if (click) {
+                            _click(e.localPosition, e.timeStamp);
+                          } else if (wasDrag &&
+                              widget.placement != null &&
+                              _down.isEmpty &&
+                              e.kind == PointerDeviceKind.mouse &&
+                              e.localPosition.dx >= 0 &&
+                              e.localPosition.dy >= 0 &&
+                              e.localPosition.dx <= _size.width &&
+                              e.localPosition.dy <= _size.height) {
+                            _scheduleHoverProbe(e.localPosition);
+                          }
                         },
                         onPointerCancel: (e) {
                           _down.remove(e.pointer);

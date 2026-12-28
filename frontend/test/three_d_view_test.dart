@@ -1547,7 +1547,9 @@ void main() {
       places.clear();
       ghostClearedBeforeOnPlace.clear();
 
-      // Dragging orbits the camera without triggering a placement click.
+      // Dragging orbits the camera without triggering a placement click, clears
+      // the ghost mid-drag, and immediately reprobes at the release cursor so
+      // live aiming resumes without requiring another mouse move.
       final yawBefore = key.currentState!.camera.yaw;
       final drag = await tester.createGesture(
         pointer: 30,
@@ -1555,11 +1557,19 @@ void main() {
       );
       await drag.down(centre);
       await drag.moveBy(const Offset(60, 0));
+      await tester.pump();
+      expect(find.byKey(const ValueKey('3d-placement-overlay')), findsNothing);
       await drag.up();
+      await tester.pump();
       await tester.pump();
       expect(key.currentState!.camera.yaw, isNot(yawBefore));
       expect(places, isEmpty);
       expect(picks, isEmpty);
+      expect(
+        find.byKey(const ValueKey('3d-placement-overlay')),
+        findsOneWidget,
+        reason: 'ending an orbit drag must restore the live placement preview',
+      );
 
       // Reset camera cleanly onto the wall center and click to place.
       key.currentState!.camera.fit([0, 1.25, 0], 2.5, aspect: 800 / 600);
