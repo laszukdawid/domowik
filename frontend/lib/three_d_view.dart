@@ -1982,23 +1982,41 @@ class _ThreeDPlacementOverlayPainter extends CustomPainter {
     final color = preview.valid ? PlannerColors.primary : PlannerColors.amber;
 
     if (preview.valid) {
-      // Ceiling / elevated plumb line down to the floor anchor.
+      // Ceiling / elevated plumb line down to the floor anchor, clipped
+      // against the camera near plane and viewport before dashing.
       final anchor = proj(preview.anchorM);
       final pin = proj(preview.pointM);
-      if (anchor != null && pin != null) {
-        final linePaint = Paint()
-          ..color = color.withValues(alpha: 0.72)
-          ..strokeWidth = 1.5
-          ..style = PaintingStyle.stroke;
-        _drawDashedLine(canvas, anchor, pin, linePaint);
-        canvas.drawCircle(
-          anchor,
-          4.0,
-          Paint()
-            ..color = color.withValues(alpha: 0.85)
-            ..style = PaintingStyle.stroke
-            ..strokeWidth = 1.5,
-        );
+      if (preview.anchorM case final anchorM?) {
+        if (preview.pointM case final pointM?) {
+          final guide = Camera3D.projectSegmentWithMatrix(
+            vp,
+            anchorM,
+            pointM,
+            size.width,
+            size.height,
+          );
+          if (guide != null) {
+            final linePaint = Paint()
+              ..color = color.withValues(alpha: 0.72)
+              ..strokeWidth = 1.5
+              ..style = PaintingStyle.stroke;
+            _drawDashedLine(canvas, guide.$1, guide.$2, size, linePaint);
+          }
+          if (anchor != null &&
+              anchor.dx >= -16 &&
+              anchor.dy >= -16 &&
+              anchor.dx <= size.width + 16 &&
+              anchor.dy <= size.height + 16) {
+            canvas.drawCircle(
+              anchor,
+              4.0,
+              Paint()
+                ..color = color.withValues(alpha: 0.85)
+                ..style = PaintingStyle.stroke
+                ..strokeWidth = 1.5,
+            );
+          }
+        }
       }
 
       // Perspective-projected footprint or wall rectangle.
@@ -2140,16 +2158,48 @@ class _ThreeDPlacementOverlayPainter extends CustomPainter {
     tp.paint(canvas, Offset(left + padX, top + padY));
   }
 
-  void _drawDashedLine(Canvas canvas, Offset a, Offset b, Paint paint) {
-    final delta = b - a;
+  void _drawDashedLine(
+    Canvas canvas,
+    Offset a,
+    Offset b,
+    Size viewport,
+    Paint paint,
+  ) {
+    // Defense-in-depth 2D Liang-Barsky clip against the viewport before
+    // generating dash segments, bounding iteration count by viewport diagonal.
+    var t0 = 0.0, t1 = 1.0;
+    final dx = b.dx - a.dx, dy = b.dy - a.dy;
+    bool clip2d(double p, double q) {
+      if (p == 0) return q >= 0;
+      final r = q / p;
+      if (p < 0) {
+        if (r > t1) return false;
+        if (r > t0) t0 = r;
+      } else {
+        if (r < t0) return false;
+        if (r < t1) t1 = r;
+      }
+      return true;
+    }
+
+    const pad = 16.0;
+    if (!clip2d(-dx, a.dx + pad) ||
+        !clip2d(dx, viewport.width + pad - a.dx) ||
+        !clip2d(-dy, a.dy + pad) ||
+        !clip2d(dy, viewport.height + pad - a.dy)) {
+      return;
+    }
+    final start = Offset(a.dx + dx * t0, a.dy + dy * t0);
+    final endPt = Offset(a.dx + dx * t1, a.dy + dy * t1);
+    final delta = endPt - start;
     final dist = delta.distance;
-    if (dist < 1) return;
+    if (!dist.isFinite || dist < 1) return;
     final dir = delta / dist;
     const dash = 5.0, gap = 4.0;
     var t = 0.0;
     while (t < dist) {
-      final end = math.min(t + dash, dist);
-      canvas.drawLine(a + dir * t, a + dir * end, paint);
+      final segEnd = math.min(t + dash, dist);
+      canvas.drawLine(start + dir * t, start + dir * segEnd, paint);
       t += dash + gap;
     }
   }

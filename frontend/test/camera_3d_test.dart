@@ -245,4 +245,57 @@ void _cursorTests() {
       expect(c.project([double.nan, 0, 0], 800, 600), isNull);
     }
   });
+
+  test('projectSegmentWithMatrix clips near-plane and off-screen guides to viewport', () {
+    // Reproduce Walk Through ceiling guide where the ceiling endpoint lies
+    // ~1e-5 in front of the camera plane and raw projection lands millions of
+    // pixels above the viewport.
+    final c = Camera3D()
+      ..walking = true
+      ..walkEye = [0.0, 1.65, 0.0]
+      ..yaw = 0.0
+      ..pitch = math.pi / 4 - 1e-5 / (0.65 * math.sqrt2);
+    final vp = c.matrix(800 / 600);
+    final seg = Camera3D.projectSegmentWithMatrix(
+      vp,
+      [0.0, 0.0, -0.65],
+      [0.0, 2.3, -0.65],
+      800,
+      600,
+    );
+    expect(seg, isNotNull);
+    final (p0, p1) = seg!;
+    for (final p in [p0, p1]) {
+      expect(p.dx, inInclusiveRange(-1e-3, 800 + 1e-3));
+      expect(p.dy, inInclusiveRange(-1e-3, 600 + 1e-3));
+    }
+    expect((p1 - p0).distance, lessThan(1000.0));
+
+    // Also clips cleanly when the upper endpoint is behind the camera.
+    c.pitch = math.pi / 4 + 0.1;
+    final vpBehind = c.matrix(800 / 600);
+    final behindSeg = Camera3D.projectSegmentWithMatrix(
+      vpBehind,
+      [0.0, 0.0, -0.65],
+      [0.0, 2.3, -0.65],
+      800,
+      600,
+    );
+    expect(behindSeg, isNotNull);
+    for (final p in [behindSeg!.$1, behindSeg.$2]) {
+      expect(p.dx, inInclusiveRange(-1e-3, 800 + 1e-3));
+      expect(p.dy, inInclusiveRange(-1e-3, 600 + 1e-3));
+    }
+    // Completely behind camera returns null.
+    expect(
+      Camera3D.projectSegmentWithMatrix(
+        vp,
+        [0.0, 0.0, 2.0],
+        [0.0, 2.3, 2.0],
+        800,
+        600,
+      ),
+      isNull,
+    );
+  });
 }
