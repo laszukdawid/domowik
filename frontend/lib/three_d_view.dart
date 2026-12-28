@@ -12,6 +12,7 @@ import 'package:flutter/services.dart';
 import 'camera_3d.dart';
 import 'core/domowik_core.dart';
 import 'editor_workflows.dart';
+import 'measurement_units.dart';
 import 'planner_theme.dart';
 import 'platform/scene_presenter_host.dart';
 import 'scene_presenter.dart';
@@ -57,6 +58,85 @@ class ScenePick {
   final bool open;
 }
 
+/// Armed asset placement parameters passed to [ThreeDView] while the user
+/// is placing an item in 3D or Split view.
+class ThreeDPlacementSpec {
+  const ThreeDPlacementSpec({
+    required this.name,
+    required this.activeLevelId,
+    this.defaultAttachment,
+    this.defaultElevationMm,
+    this.wallMount = false,
+    this.rotationDeg = 0.0,
+    this.dimensionsMm,
+    this.canToggleWallMount = false,
+  });
+
+  final String name;
+  final String activeLevelId;
+  final String? defaultAttachment;
+  final double? defaultElevationMm;
+  final bool wallMount;
+  final double rotationDeg;
+  final List<double>? dimensionsMm;
+  final bool canToggleWallMount;
+
+  bool get isWallOnly => defaultAttachment == 'wall' || wallMount;
+  bool get isCeiling => defaultAttachment == 'ceiling';
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    if (other is! ThreeDPlacementSpec) return false;
+    final a = dimensionsMm, b = other.dimensionsMm;
+    final sameDims =
+        identical(a, b) ||
+        (a != null &&
+            b != null &&
+            a.length == b.length &&
+            [for (var i = 0; i < a.length; i++) a[i] == b[i]].every((v) => v));
+    return name == other.name &&
+        activeLevelId == other.activeLevelId &&
+        defaultAttachment == other.defaultAttachment &&
+        defaultElevationMm == other.defaultElevationMm &&
+        wallMount == other.wallMount &&
+        rotationDeg == other.rotationDeg &&
+        canToggleWallMount == other.canToggleWallMount &&
+        sameDims;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    name,
+    activeLevelId,
+    defaultAttachment,
+    defaultElevationMm,
+    wallMount,
+    rotationDeg,
+    canToggleWallMount,
+    dimensionsMm == null ? null : Object.hashAll(dimensionsMm!),
+  );
+}
+
+/// One 3D ray-based placement request produced when the user clicks/taps in
+/// [ThreeDView] while [ThreeDPlacementSpec] is active.
+class ThreeDPlacementRequest {
+  const ThreeDPlacementRequest({
+    required this.placement3d,
+    this.previewTarget,
+    this.rejectReason,
+  });
+
+  /// Authoritative `placement3d` payload for the core `place` request.
+  final Map<String, Object?> placement3d;
+
+  /// The synchronous `placement3d` target resolved at click time, or null.
+  final Map<String, Object?>? previewTarget;
+
+  /// User-facing explanation when [previewTarget] is null.
+  final String? rejectReason;
+}
+
 /// GPU texture client. Document revisions trigger asynchronous scene work;
 /// pointer/keyboard navigation sends only one coalesced camera matrix per frame.
 class ThreeDView extends StatefulWidget {
@@ -74,7 +154,13 @@ class ThreeDView extends StatefulWidget {
     required this.active,
     this.selectedIds = const [],
     this.floatingOverlay,
+    this.placement,
+    this.units = UnitSystem.metric,
     this.onPick,
+    this.onPlace,
+    this.onCancelPlacement,
+    this.onToggleWallMount,
+    this.onRotatePlacement,
     this.onUndo,
     this.onRedo,
     this.onUnavailable,
@@ -101,7 +187,19 @@ class ThreeDView extends StatefulWidget {
   /// Optional floating overlay shown in 3D view and automatically hidden while
   /// Clean View is active.
   final Widget? floatingOverlay;
+
+  /// Active 3D item placement parameters; when non-null, clicking places onto
+  /// the hovered 3D surface instead of selecting.
+  final ThreeDPlacementSpec? placement;
+
+  /// Display unit system for surface elevation badges during 3D placement.
+  final UnitSystem units;
+
   final ValueChanged<ScenePick>? onPick;
+  final ValueChanged<ThreeDPlacementRequest>? onPlace;
+  final VoidCallback? onCancelPlacement;
+  final VoidCallback? onToggleWallMount;
+  final ValueChanged<double>? onRotatePlacement;
   final VoidCallback? onUndo, onRedo;
 
   /// Reports a recoverable WebGPU startup refusal after the current frame.
@@ -174,8 +272,16 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
   Map<String, Object?>? _pendingCamera;
   int sceneRequests = 0, meshRequests = 0;
 
+  // Live 3D placement hover state (frame-coalesced, never mutates the scene).
+  Offset? _hoverAt, _pendingHoverAt;
+  bool _hoverProbeScheduled = false;
+  _ThreeDPlacementPreview? _placementPreview;
+
   /// Scene-load samples, recorded only while non-null (benchmarks).
   List<SceneLoadSample>? loadSamples;
+
+  /// Moves keyboard focus into the 3D viewport (e.g. when arming an item in 3D).
+  void requestFocus() => _focus.requestFocus();
 
   /// The 3D viewport's logical size, as picks address it.
   Size get viewportSize => _size;
@@ -281,6 +387,15 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
       // During a full load, the pending update can reuse that load's baseline.
       if (!_sceneDirty) _poseOnly = _hasScene || _loading;
       _sceneDirty = true;
+    }
+    if (old.placement != widget.placement) {
+      if (widget.placement == null) {
+        _hoverAt = null;
+        _pendingHoverAt = null;
+        _placementPreview = null;
+      } else if (_hoverAt != null) {
+        _scheduleHoverProbe(_hoverAt!);
+      }
     }
     if (widget.active) {
       _ensureSurface();
@@ -552,6 +667,9 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
       () => _diagnostics = (scene['diagnostics'] as List).cast<String>(),
     );
     _sendCamera();
+    if (widget.placement != null && _hoverAt != null) {
+      _scheduleHoverProbe(_hoverAt!);
+    }
   }
 
   /// Zooms toward the scene point under logical pixel [at].
@@ -586,6 +704,12 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
   void _sendCamera() {
     if (!mounted || !widget.active || session == null) return;
     _pendingCamera = _cameraPacket(camera);
+    if (widget.placement != null &&
+        _hoverAt != null &&
+        !_mouseDragging &&
+        _down.isEmpty) {
+      _scheduleHoverProbe(_hoverAt!);
+    }
     if (_cameraScheduled) return;
     _cameraScheduled = true;
     SchedulerBinding.instance.addPostFrameCallback((_) {
@@ -682,7 +806,108 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
     });
   }
 
+  Map<String, Object?>? _placementQueryPayload(
+    Offset at,
+    ThreeDPlacementSpec spec,
+  ) {
+    final token = _sceneToken, poseVersion = _poseVersion;
+    if (!_hasScene || token == null || poseVersion == null) return null;
+    final ray = camera.ray(at.dx, at.dy, _size.width, _size.height);
+    if (ray == null) return null;
+    return {
+      'levelIds': widget.levelIds,
+      'ghostedIds': widget.ghostedIds,
+      'activeLevelId': spec.activeLevelId,
+      'sceneToken': token,
+      'poseVersion': poseVersion,
+      'rangeM': camera.visibleRange(ray.$2),
+      'originM': ray.$1,
+      'direction': ray.$2,
+      if (spec.defaultAttachment != null)
+        'defaultAttachment': spec.defaultAttachment,
+      if (spec.defaultElevationMm != null)
+        'defaultElevationMm': spec.defaultElevationMm,
+      'wallMount': spec.wallMount,
+      'rotationDeg': spec.rotationDeg,
+      if (spec.dimensionsMm != null) 'dimensionsMm': spec.dimensionsMm,
+    };
+  }
+
+  /// Resolves the 3D surface placement target under logical pixel [at], or
+  /// null when placement is inactive or the presented scene is stale/unavailable.
+  Map<String, Object?>? placementAt(Offset at) {
+    final spec = widget.placement;
+    if (spec == null) return null;
+    final payload = _placementQueryPayload(at, spec);
+    if (payload == null) return null;
+    final reply = widget.core.assets(
+      widget.handle,
+      jsonEncode({'kind': 'placement3d', ...payload}),
+    );
+    if (!reply.succeeded) return null;
+    final result = jsonDecode(reply.text!) as Map<String, Object?>;
+    return result['stale'] == true ? null : result;
+  }
+
+  void _scheduleHoverProbe(Offset at) {
+    _pendingHoverAt = at;
+    if (_hoverProbeScheduled) return;
+    _hoverProbeScheduled = true;
+    SchedulerBinding.instance.addPostFrameCallback((_) {
+      _hoverProbeScheduled = false;
+      if (!mounted || !widget.active || widget.placement == null) return;
+      if (_mouseDragging || _down.isNotEmpty) return;
+      final targetAt = _pendingHoverAt;
+      _pendingHoverAt = null;
+      if (targetAt == null) return;
+      final answer = placementAt(targetAt);
+      if (answer == null) return;
+      final next = _ThreeDPlacementPreview.fromResponse(answer);
+      if (_hoverAt != targetAt || _placementPreview != next) {
+        setState(() {
+          _hoverAt = targetAt;
+          _placementPreview = next;
+        });
+      }
+    });
+    SchedulerBinding.instance.scheduleFrame();
+  }
+
+  void _clearPlacementHover() {
+    _pendingHoverAt = null;
+    if (_hoverAt != null || _placementPreview != null) {
+      setState(() {
+        _hoverAt = null;
+        _placementPreview = null;
+      });
+    }
+  }
+
   void _click(Offset at, Duration now) {
+    if (widget.placement case final spec?) {
+      final onPlace = widget.onPlace;
+      if (onPlace == null) return;
+      final payload = _placementQueryPayload(at, spec);
+      if (payload == null) return;
+      final answer = placementAt(at);
+      if (answer == null) return;
+      final target = answer['target'] as Map<String, Object?>?;
+      final reason = answer['reason'] as String?;
+      if (target == null) {
+        setState(() {
+          _hoverAt = at;
+          _placementPreview = _ThreeDPlacementPreview.fromResponse(answer);
+        });
+      }
+      onPlace(
+        ThreeDPlacementRequest(
+          placement3d: payload,
+          previewTarget: target,
+          rejectReason: reason,
+        ),
+      );
+      return;
+    }
     final open =
         _lastClickTime != null &&
         _lastClickAt != null &&
@@ -979,8 +1204,26 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
                             ?.call();
                         return KeyEventResult.handled;
                       }
-                      if (key == LogicalKeyboardKey.escape && _cleanView) {
-                        setState(() => _cleanView = false);
+                      if (key == LogicalKeyboardKey.escape) {
+                        if (widget.placement != null) {
+                          widget.onCancelPlacement?.call();
+                          return KeyEventResult.handled;
+                        }
+                        if (_cleanView) {
+                          setState(() => _cleanView = false);
+                          return KeyEventResult.handled;
+                        }
+                      }
+                      if (key == LogicalKeyboardKey.keyR &&
+                          widget.placement != null &&
+                          !widget.placement!.isWallOnly &&
+                          widget.onRotatePlacement != null &&
+                          !keyboard.isControlPressed &&
+                          !keyboard.isMetaPressed &&
+                          !keyboard.isAltPressed) {
+                        widget.onRotatePlacement!(
+                          keyboard.isShiftPressed ? -90 : 90,
+                        );
                         return KeyEventResult.handled;
                       }
                       if (key == LogicalKeyboardKey.keyF) {
@@ -1016,181 +1259,226 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
                       }
                       return KeyEventResult.ignored;
                     },
-                    child: Listener(
-                      onPointerDown: (e) {
-                        _focus.requestFocus();
-                        _interrupt();
-                        _down.add(e.pointer);
-                        _pressAt = e.localPosition;
-                        // A second finger makes this a gesture, never a click.
-                        _pressMoved = _down.length > 1;
-                        _pivot = null;
-                        final primary =
-                            e.kind != PointerDeviceKind.mouse ||
-                            e.buttons == kPrimaryMouseButton;
-                        _pressPrimary = primary;
-                        if (e.kind == PointerDeviceKind.mouse) {
-                          _mouseDragging = true;
-                          _pan =
-                              e.buttons == kMiddleMouseButton ||
-                              e.buttons == kSecondaryMouseButton ||
-                              HardwareKeyboard.instance.isShiftPressed;
-                        }
-                        if (primary && !_pan && !camera.walking) {
-                          _pivot =
-                              ((pickAt(e.localPosition)?['hit']
-                                          as Map?)?['pointM']
-                                      as List?)
-                                  ?.cast<num>()
-                                  .map((v) => v.toDouble())
-                                  .toList();
-                        }
+                    child: MouseRegion(
+                      cursor: widget.placement == null
+                          ? MouseCursor.defer
+                          : (_placementPreview?.valid == false
+                                ? SystemMouseCursors.forbidden
+                                : SystemMouseCursors.precise),
+                      onHover: (e) {
+                        if (widget.placement == null) return;
+                        if (_mouseDragging || _down.isNotEmpty) return;
+                        _scheduleHoverProbe(e.localPosition);
                       },
-                      onPointerMove: (e) {
-                        final press = _pressAt;
-                        if (press != null &&
-                            (e.localPosition - press).distance >
-                                (e.kind == PointerDeviceKind.mouse ? 4 : 10))
-                          _pressMoved = true;
-                        if (!_mouseDragging ||
-                            e.kind != PointerDeviceKind.mouse)
-                          return;
-                        if (_pan)
-                          camera.pan(e.delta.dx, e.delta.dy);
-                        else if (_pivot case final pivot?)
-                          camera.orbitAround(pivot, e.delta.dx, e.delta.dy);
-                        else
-                          camera.orbit(e.delta.dx, e.delta.dy);
-                        _sendCamera();
-                      },
-                      onPointerUp: (e) {
-                        _down.remove(e.pointer);
-                        // Shift-drag pans, but a Shift-click still selects.
-                        final click =
-                            _pressAt != null && !_pressMoved && _pressPrimary;
-                        _mouseDragging = false;
-                        _pressAt = null;
-                        _pivot = null;
-                        if (click) _click(e.localPosition, e.timeStamp);
-                      },
-                      onPointerCancel: (e) {
-                        _down.remove(e.pointer);
-                        _mouseDragging = false;
-                        _pressAt = null;
-                        _pivot = null;
-                      },
-                      onPointerSignal: (e) {
-                        if (e is PointerScrollEvent) {
-                          GestureBinding.instance.pointerSignalResolver
-                              .register(e, (_) {
-                                _interrupt();
-                                _zoomAt(
-                                  e.localPosition,
-                                  math.exp(e.scrollDelta.dy * 0.002),
-                                );
-                              });
-                        } else if (e is PointerScaleEvent) {
-                          // Web pinch (ctrl+wheel); scale > 1 zooms in.
-                          GestureBinding.instance.pointerSignalResolver
-                              .register(e, (_) {
-                                _interrupt();
-                                _zoomAt(e.localPosition, 1 / e.scale);
-                              });
-                        }
-                      },
-                      onPointerPanZoomStart: (_) {
-                        _interrupt();
-                        _lastScale = 1;
-                      },
-                      onPointerPanZoomUpdate: (e) {
-                        camera.pan(e.panDelta.dx, e.panDelta.dy);
-                        _zoomAt(e.localPosition, _lastScale / e.scale);
-                        _lastScale = e.scale;
-                      },
-                      child: GestureDetector(
-                        onScaleStart: (_) => _lastScale = 1,
-                        onScaleUpdate: (e) {
-                          if (_mouseDragging) return;
-                          if (e.pointerCount >= 2) {
-                            camera.pan(
-                              e.focalPointDelta.dx,
-                              e.focalPointDelta.dy,
-                            );
-                            camera.zoom(_lastScale / e.scale);
-                          } else if (_pivot case final pivot?) {
-                            camera.orbitAround(
-                              pivot,
-                              e.focalPointDelta.dx,
-                              e.focalPointDelta.dy,
-                            );
-                          } else {
-                            camera.orbit(
-                              e.focalPointDelta.dx,
-                              e.focalPointDelta.dy,
-                            );
+                      onExit: (_) => _clearPlacementHover(),
+                      child: Listener(
+                        onPointerDown: (e) {
+                          _focus.requestFocus();
+                          _interrupt();
+                          _down.add(e.pointer);
+                          _pressAt = e.localPosition;
+                          // A second finger makes this a gesture, never a click.
+                          _pressMoved = _down.length > 1;
+                          _pivot = null;
+                          final primary =
+                              e.kind != PointerDeviceKind.mouse ||
+                              e.buttons == kPrimaryMouseButton;
+                          _pressPrimary = primary;
+                          if (e.kind == PointerDeviceKind.mouse) {
+                            _mouseDragging = true;
+                            _pan =
+                                e.buttons == kMiddleMouseButton ||
+                                e.buttons == kSecondaryMouseButton ||
+                                HardwareKeyboard.instance.isShiftPressed;
                           }
-                          _lastScale = e.scale;
+                          if (primary && !_pan && !camera.walking) {
+                            _pivot =
+                                ((pickAt(e.localPosition)?['hit']
+                                            as Map?)?['pointM']
+                                        as List?)
+                                    ?.cast<num>()
+                                    .map((v) => v.toDouble())
+                                    .toList();
+                          }
+                        },
+                        onPointerMove: (e) {
+                          final press = _pressAt;
+                          if (press != null &&
+                              (e.localPosition - press).distance >
+                                  (e.kind == PointerDeviceKind.mouse ? 4 : 10)) {
+                            _pressMoved = true;
+                            if (_placementPreview != null) {
+                              setState(() => _placementPreview = null);
+                            }
+                          }
+                          if (!_mouseDragging ||
+                              e.kind != PointerDeviceKind.mouse)
+                            return;
+                          if (_pan)
+                            camera.pan(e.delta.dx, e.delta.dy);
+                          else if (_pivot case final pivot?)
+                            camera.orbitAround(pivot, e.delta.dx, e.delta.dy);
+                          else
+                            camera.orbit(e.delta.dx, e.delta.dy);
                           _sendCamera();
                         },
-                        child: Stack(
-                          fit: StackFit.expand,
-                          children: [
-                            ColoredBox(
-                              color: PlannerColors.stage3d,
-                              child: textureId == null
-                                  ? const SizedBox()
-                                  : RepaintBoundary(
-                                      key: _textureBoundary,
-                                      child: _presenter.surface(textureId!),
+                        onPointerUp: (e) {
+                          _down.remove(e.pointer);
+                          // Shift-drag pans, but a Shift-click still selects.
+                          final click =
+                              _pressAt != null && !_pressMoved && _pressPrimary;
+                          _mouseDragging = false;
+                          _pressAt = null;
+                          _pivot = null;
+                          if (click) _click(e.localPosition, e.timeStamp);
+                        },
+                        onPointerCancel: (e) {
+                          _down.remove(e.pointer);
+                          _mouseDragging = false;
+                          _pressAt = null;
+                          _pivot = null;
+                        },
+                        onPointerSignal: (e) {
+                          if (e is PointerScrollEvent) {
+                            GestureBinding.instance.pointerSignalResolver
+                                .register(e, (_) {
+                                  _interrupt();
+                                  _zoomAt(
+                                    e.localPosition,
+                                    math.exp(e.scrollDelta.dy * 0.002),
+                                  );
+                                });
+                          } else if (e is PointerScaleEvent) {
+                            // Web pinch (ctrl+wheel); scale > 1 zooms in.
+                            GestureBinding.instance.pointerSignalResolver
+                                .register(e, (_) {
+                                  _interrupt();
+                                  _zoomAt(e.localPosition, 1 / e.scale);
+                                });
+                          }
+                        },
+                        onPointerPanZoomStart: (_) {
+                          _interrupt();
+                          _lastScale = 1;
+                        },
+                        onPointerPanZoomUpdate: (e) {
+                          camera.pan(e.panDelta.dx, e.panDelta.dy);
+                          _zoomAt(e.localPosition, _lastScale / e.scale);
+                          _lastScale = e.scale;
+                        },
+                        child: GestureDetector(
+                          onScaleStart: (_) => _lastScale = 1,
+                          onScaleUpdate: (e) {
+                            if (_mouseDragging) return;
+                            if (e.pointerCount >= 2) {
+                              camera.pan(
+                                e.focalPointDelta.dx,
+                                e.focalPointDelta.dy,
+                              );
+                              camera.zoom(_lastScale / e.scale);
+                            } else if (_pivot case final pivot?) {
+                              camera.orbitAround(
+                                pivot,
+                                e.focalPointDelta.dx,
+                                e.focalPointDelta.dy,
+                              );
+                            } else {
+                              camera.orbit(
+                                e.focalPointDelta.dx,
+                                e.focalPointDelta.dy,
+                              );
+                            }
+                            _lastScale = e.scale;
+                            _sendCamera();
+                          },
+                          child: Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              ColoredBox(
+                                color: PlannerColors.stage3d,
+                                child: textureId == null
+                                    ? const SizedBox()
+                                    : RepaintBoundary(
+                                        key: _textureBoundary,
+                                        child: _presenter.surface(textureId!),
+                                      ),
+                              ),
+                              if (widget.placement != null &&
+                                  _placementPreview != null &&
+                                  _hoverAt != null)
+                                IgnorePointer(
+                                  child: CustomPaint(
+                                    key: const ValueKey('3d-placement-overlay'),
+                                    painter: _ThreeDPlacementOverlayPainter(
+                                      camera: camera,
+                                      preview: _placementPreview!,
+                                      hoverAt: _hoverAt!,
+                                      units: widget.units,
                                     ),
-                            ),
-                            if (_loading && !_cleanView)
-                              const Positioned(
-                                top: 8,
-                                right: 8,
-                                child: Card(
-                                  child: Padding(
-                                    padding: EdgeInsets.all(8),
-                                    child: Text('Updating 3D scene…'),
                                   ),
                                 ),
-                              ),
-                            if (!_cleanView)
-                              Positioned(
-                                left: 8,
-                                bottom: 8,
-                                right: 8,
-                                child: IgnorePointer(
-                                  child: Text(
-                                    camera.walking
-                                        ? 'Drag to look · WASD to move · Q/E height · Shift faster'
-                                        : 'Click to select · drag to orbit · right/Shift-drag to pan · scroll to zoom · F to frame',
-                                    style: const TextStyle(
-                                      fontSize: 12,
-                                      color: PlannerColors.inkSecondary,
+                              if (_loading && !_cleanView)
+                                const Positioned(
+                                  top: 8,
+                                  right: 8,
+                                  child: Card(
+                                    child: Padding(
+                                      padding: EdgeInsets.all(8),
+                                      child: Text('Updating 3D scene…'),
                                     ),
                                   ),
                                 ),
-                              ),
-                            if (_diagnostics.isNotEmpty && !_cleanView)
-                              Positioned(
-                                left: 8,
-                                top: 8,
-                                child: Tooltip(
-                                  message: _diagnostics.join('\n'),
-                                  child: Text(
-                                    '${_diagnostics.length} model warning(s)',
-                                    style: const TextStyle(
-                                      color: PlannerColors.inkSecondary,
+                              if (!_cleanView)
+                                Positioned(
+                                  left: 8,
+                                  bottom: 8,
+                                  right: 8,
+                                  child: IgnorePointer(
+                                    child: Text(
+                                      widget.placement != null
+                                          ? (widget.placement!.isWallOnly
+                                                ? 'Click a wall to place · drag to orbit · Esc to cancel'
+                                                : 'Click floor, surface, or wall to place · drag to orbit · R to rotate · Esc to cancel')
+                                          : camera.walking
+                                          ? 'Drag to look · WASD to move · Q/E height · Shift faster'
+                                          : 'Click to select · drag to orbit · right/Shift-drag to pan · scroll to zoom · F to frame',
+                                      style: const TextStyle(
+                                        fontSize: 12,
+                                        color: PlannerColors.inkSecondary,
+                                      ),
                                     ),
                                   ),
                                 ),
-                              ),
-                          ],
+                              if (_diagnostics.isNotEmpty && !_cleanView)
+                                Positioned(
+                                  left: 8,
+                                  top: 8,
+                                  child: Tooltip(
+                                    message: _diagnostics.join('\n'),
+                                    child: Text(
+                                      '${_diagnostics.length} model warning(s)',
+                                      style: const TextStyle(
+                                        color: PlannerColors.inkSecondary,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
                         ),
                       ),
                     ),
                   ),
+                  if (widget.placement case final spec?)
+                    Positioned(
+                      top: 10,
+                      left: 12,
+                      right: 12,
+                      child: Align(
+                        alignment: Alignment.topCenter,
+                        child: _buildPlacementBanner(context, spec),
+                      ),
+                    ),
                   if (!_cleanView && widget.floatingOverlay != null)
                     Positioned(
                       left: 12,
@@ -1313,4 +1601,446 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
       ],
     );
   }
+
+  Widget _buildPlacementBanner(BuildContext context, ThreeDPlacementSpec spec) {
+    final hint = spec.isWallOnly
+        ? 'Click a wall to place'
+        : spec.isCeiling
+        ? 'Click floor or ceiling'
+        : 'Click floor, surface, or wall';
+    return Material(
+      key: const ValueKey('3d-placement-banner'),
+      color: PlannerColors.surface.withValues(alpha: 0.94),
+      elevation: 2,
+      shadowColor: const Color(0x26000000),
+      shape: const StadiumBorder(
+        side: BorderSide(color: PlannerColors.hairline),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        child: SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(
+                Icons.push_pin_outlined,
+                size: 16,
+                color: PlannerColors.primary,
+              ),
+              const SizedBox(width: 8),
+              Text(
+                'Place ${spec.name}',
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  color: PlannerColors.ink,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Text(
+                hint,
+                style: const TextStyle(
+                  fontSize: 12,
+                  color: PlannerColors.inkSecondary,
+                ),
+              ),
+              if (spec.canToggleWallMount &&
+                  widget.onToggleWallMount != null) ...[
+                const SizedBox(width: 10),
+                FilterChip(
+                  key: const ValueKey('3d-wall-mount-toggle'),
+                  label: const Text('Wall mount'),
+                  selected: spec.wallMount,
+                  visualDensity: VisualDensity.compact,
+                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  onSelected: (_) {
+                    widget.onToggleWallMount!.call();
+                    _focus.requestFocus();
+                  },
+                ),
+              ],
+              if (!spec.isWallOnly && widget.onRotatePlacement != null) ...[
+                const SizedBox(width: 4),
+                IconButton(
+                  key: const ValueKey('3d-rotate-placement'),
+                  tooltip: 'Rotate 90° (R)',
+                  visualDensity: VisualDensity.compact,
+                  constraints: const BoxConstraints.tightFor(
+                    width: 28,
+                    height: 28,
+                  ),
+                  padding: EdgeInsets.zero,
+                  onPressed: () {
+                    widget.onRotatePlacement!(90);
+                    _focus.requestFocus();
+                  },
+                  icon: const Icon(Icons.rotate_right, size: 17),
+                ),
+              ],
+              if (widget.onCancelPlacement != null) ...[
+                const SizedBox(width: 4),
+                TextButton(
+                  key: const ValueKey('3d-cancel-placement'),
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 4,
+                    ),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: widget.onCancelPlacement,
+                  child: const Text('Cancel'),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ThreeDPlacementPreview {
+  const _ThreeDPlacementPreview({
+    required this.valid,
+    this.surface,
+    this.elevationMm = 0,
+    this.pointM,
+    this.cornersM,
+    this.frontM,
+    this.anchorM,
+    this.reason,
+  });
+
+  final bool valid;
+  final String? surface;
+  final double elevationMm;
+  final List<double>? pointM;
+  final List<List<double>>? cornersM;
+  final List<double>? frontM;
+  final List<double>? anchorM;
+  final String? reason;
+
+  static List<double>? _vec3(Object? raw) {
+    if (raw is! List || raw.length != 3) return null;
+    final out = <double>[];
+    for (final v in raw) {
+      if (v is! num || !v.isFinite) return null;
+      out.add(v.toDouble());
+    }
+    return out;
+  }
+
+  factory _ThreeDPlacementPreview.fromResponse(Map<String, Object?> response) {
+    final target = response['target'] as Map<String, Object?>?;
+    if (target == null) {
+      return _ThreeDPlacementPreview(
+        valid: false,
+        reason: response['reason'] as String?,
+      );
+    }
+    List<List<double>>? corners;
+    final rawCorners = target['previewCornersM'];
+    if (rawCorners is List && rawCorners.length == 4) {
+      final parsed = <List<double>>[];
+      for (final c in rawCorners) {
+        final v = _vec3(c);
+        if (v == null) {
+          parsed.clear();
+          break;
+        }
+        parsed.add(v);
+      }
+      if (parsed.length == 4) corners = parsed;
+    }
+    return _ThreeDPlacementPreview(
+      valid: true,
+      surface: target['surface'] as String?,
+      elevationMm: (target['elevationMm'] as num?)?.toDouble() ?? 0,
+      pointM: _vec3(target['pointM']),
+      cornersM: corners,
+      frontM: _vec3(target['previewFrontM']),
+      anchorM: _vec3(target['previewAnchorM']),
+    );
+  }
+
+  static bool _sameVec(List<double>? a, List<double>? b) {
+    if (identical(a, b)) return true;
+    if (a == null || b == null || a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if ((a[i] - b[i]).abs() > 1e-4) return false;
+    }
+    return true;
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    if (other is! _ThreeDPlacementPreview) return false;
+    final sameCorners =
+        identical(cornersM, other.cornersM) ||
+        (cornersM != null &&
+            other.cornersM != null &&
+            cornersM!.length == other.cornersM!.length &&
+            [
+              for (var i = 0; i < cornersM!.length; i++)
+                _sameVec(cornersM![i], other.cornersM![i]),
+            ].every((v) => v));
+    return valid == other.valid &&
+        surface == other.surface &&
+        (elevationMm - other.elevationMm).abs() < 0.5 &&
+        reason == other.reason &&
+        _sameVec(pointM, other.pointM) &&
+        _sameVec(frontM, other.frontM) &&
+        _sameVec(anchorM, other.anchorM) &&
+        sameCorners;
+  }
+
+  @override
+  int get hashCode => Object.hash(valid, surface, elevationMm.round(), reason);
+}
+
+class _ThreeDPlacementOverlayPainter extends CustomPainter {
+  const _ThreeDPlacementOverlayPainter({
+    required this.camera,
+    required this.preview,
+    required this.hoverAt,
+    required this.units,
+  });
+
+  final Camera3D camera;
+  final _ThreeDPlacementPreview preview;
+  final Offset hoverAt;
+  final UnitSystem units;
+
+  String _badgeLabel() {
+    if (!preview.valid) {
+      final r = preview.reason;
+      if (r != null && r.toLowerCase().contains('wall')) {
+        return 'Aim at a wall';
+      }
+      return 'Aim at floor or wall';
+    }
+    return switch (preview.surface) {
+      'floor' => 'Floor',
+      'ground' => 'Ground',
+      'againstWall' => 'Against wall',
+      'wall' => 'On wall · ${units.length(preview.elevationMm)}',
+      'assetTop' => 'On surface · ${units.length(preview.elevationMm)}',
+      'assetSide' => 'Beside item',
+      'ceiling' => 'Ceiling',
+      _ => 'Surface',
+    };
+  }
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.isEmpty) return;
+    final aspect = size.width / math.max(1.0, size.height);
+    final vp = camera.matrix(aspect);
+    Offset? proj(List<double>? p) => p == null
+        ? null
+        : Camera3D.projectWithMatrix(vp, p, size.width, size.height);
+
+    final color = preview.valid ? PlannerColors.primary : PlannerColors.amber;
+
+    if (preview.valid) {
+      // Ceiling / elevated plumb line down to the floor anchor.
+      final anchor = proj(preview.anchorM);
+      final pin = proj(preview.pointM);
+      if (anchor != null && pin != null) {
+        final linePaint = Paint()
+          ..color = color.withValues(alpha: 0.72)
+          ..strokeWidth = 1.5
+          ..style = PaintingStyle.stroke;
+        _drawDashedLine(canvas, anchor, pin, linePaint);
+        canvas.drawCircle(
+          anchor,
+          4.0,
+          Paint()
+            ..color = color.withValues(alpha: 0.85)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1.5,
+        );
+      }
+
+      // Perspective-projected footprint or wall rectangle.
+      if (preview.cornersM case final cornersM?) {
+        final pts = [for (final c in cornersM) proj(c)];
+        if (pts.every((p) => p != null)) {
+          final quad = pts.cast<Offset>();
+          final path = Path()
+            ..moveTo(quad[0].dx, quad[0].dy)
+            ..lineTo(quad[1].dx, quad[1].dy)
+            ..lineTo(quad[2].dx, quad[2].dy)
+            ..lineTo(quad[3].dx, quad[3].dy)
+            ..close();
+          canvas.drawPath(
+            path,
+            Paint()
+              ..color = color.withValues(alpha: 0.22)
+              ..style = PaintingStyle.fill,
+          );
+          canvas.drawPath(
+            path,
+            Paint()
+              ..color = color
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = 2.0
+              ..strokeJoin = StrokeJoin.round,
+          );
+          final frontTip = proj(preview.frontM);
+          if (frontTip != null) {
+            final isWall = preview.surface == 'wall';
+            final origin = isWall
+                ? Offset(
+                    (quad[0].dx + quad[1].dx + quad[2].dx + quad[3].dx) / 4,
+                    (quad[0].dy + quad[1].dy + quad[2].dy + quad[3].dy) / 4,
+                  )
+                : Offset(
+                    (quad[2].dx + quad[3].dx) / 2,
+                    (quad[2].dy + quad[3].dy) / 2,
+                  );
+            if (!isWall) {
+              canvas.drawLine(
+                quad[2],
+                quad[3],
+                Paint()
+                  ..color = color
+                  ..strokeWidth = 3.2
+                  ..strokeCap = StrokeCap.round,
+              );
+            }
+            _drawArrow(canvas, origin, frontTip, color);
+          }
+        }
+      }
+
+      // Surface pin dot + halo.
+      final pinAt = pin ?? hoverAt;
+      canvas.drawCircle(
+        pinAt,
+        8.0,
+        Paint()
+          ..color = color.withValues(alpha: 0.22)
+          ..style = PaintingStyle.fill,
+      );
+      canvas.drawCircle(
+        pinAt,
+        8.0,
+        Paint()
+          ..color = color
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.6,
+      );
+      canvas.drawCircle(
+        pinAt,
+        3.0,
+        Paint()
+          ..color = color
+          ..style = PaintingStyle.fill,
+      );
+    } else {
+      // Muted invalid reticle.
+      final p = Paint()
+        ..color = color
+        ..strokeWidth = 1.6
+        ..style = PaintingStyle.stroke;
+      canvas.drawCircle(hoverAt, 7, p);
+      canvas.drawLine(
+        hoverAt + const Offset(-4, -4),
+        hoverAt + const Offset(4, 4),
+        p,
+      );
+      canvas.drawLine(
+        hoverAt + const Offset(4, -4),
+        hoverAt + const Offset(-4, 4),
+        p,
+      );
+    }
+
+    // Surface pill label beside cursor, clamped inside viewport.
+    final tp = TextPainter(
+      text: TextSpan(
+        text: _badgeLabel(),
+        style: TextStyle(
+          fontSize: 11.5,
+          fontWeight: FontWeight.w600,
+          color: preview.valid ? PlannerColors.ink : color,
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+      maxLines: 1,
+    )..layout();
+    const padX = 8.0, padY = 4.0;
+    final boxW = tp.width + padX * 2;
+    final boxH = tp.height + padY * 2;
+    final left = (hoverAt.dx + 14)
+        .clamp(8.0, math.max(8.0, size.width - boxW - 8.0))
+        .toDouble();
+    final top = (hoverAt.dy - boxH - 12)
+        .clamp(8.0, math.max(8.0, size.height - boxH - 8.0))
+        .toDouble();
+    final rect = RRect.fromRectAndRadius(
+      Rect.fromLTWH(left, top, boxW, boxH),
+      const Radius.circular(999),
+    );
+    canvas.drawRRect(
+      rect,
+      Paint()
+        ..color = PlannerColors.surface.withValues(alpha: 0.92)
+        ..style = PaintingStyle.fill,
+    );
+    canvas.drawRRect(
+      rect,
+      Paint()
+        ..color = color.withValues(alpha: 0.65)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.2,
+    );
+    tp.paint(canvas, Offset(left + padX, top + padY));
+  }
+
+  void _drawDashedLine(Canvas canvas, Offset a, Offset b, Paint paint) {
+    final delta = b - a;
+    final dist = delta.distance;
+    if (dist < 1) return;
+    final dir = delta / dist;
+    const dash = 5.0, gap = 4.0;
+    var t = 0.0;
+    while (t < dist) {
+      final end = math.min(t + dash, dist);
+      canvas.drawLine(a + dir * t, a + dir * end, paint);
+      t += dash + gap;
+    }
+  }
+
+  void _drawArrow(Canvas canvas, Offset from, Offset to, Color color) {
+    final delta = to - from;
+    final dist = delta.distance;
+    if (dist < 4) return;
+    final dir = delta / dist;
+    final perp = Offset(-dir.dy, dir.dx);
+    final paint = Paint()
+      ..color = color
+      ..strokeWidth = 2.0
+      ..strokeCap = StrokeCap.round;
+    canvas.drawLine(from, to, paint);
+    final head = math.min(7.0, dist * 0.45);
+    canvas.drawLine(to, to - dir * head + perp * (head * 0.6), paint);
+    canvas.drawLine(to, to - dir * head - perp * (head * 0.6), paint);
+  }
+
+  @override
+  bool shouldRepaint(_ThreeDPlacementOverlayPainter old) =>
+      old.preview != preview ||
+      old.hoverAt != hoverAt ||
+      old.units != units ||
+      old.camera.yaw != camera.yaw ||
+      old.camera.pitch != camera.pitch ||
+      old.camera.distance != camera.distance ||
+      old.camera.walking != camera.walking;
 }

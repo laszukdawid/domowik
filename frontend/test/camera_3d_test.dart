@@ -221,4 +221,28 @@ void _cursorTests() {
     expect(px, closeTo(400, 1e-6));
     expect(py, closeTo(300, 1e-6));
   });
+
+  test('project is the inverse of ray in orbit and walk modes', () {
+    for (final walking in [false, true]) {
+      final c = Camera3D()..fit([1, 1, -2], 4);
+      if (walking) {
+        c
+          ..enterWalk(0)
+          ..yaw = 0.4
+          ..pitch = -0.15;
+      }
+      for (final (x, y) in [(120.0, 90.0), (400.0, 300.0), (710.0, 515.0)]) {
+        final (origin, dir) = c.ray(x, y, 800, 600)!;
+        final world = [for (var i = 0; i < 3; i++) origin[i] + dir[i] * 6.0];
+        final projected = c.project(world, 800, 600)!;
+        expect(projected.dx, closeTo(x, 1e-5));
+        expect(projected.dy, closeTo(y, 1e-5));
+        // Point behind the camera returns null.
+        final behind = [for (var i = 0; i < 3; i++) origin[i] - dir[i] * 2.0];
+        expect(c.project(behind, 800, 600), isNull);
+      }
+      expect(c.project([0, 0, 0], 0, 600), isNull);
+      expect(c.project([double.nan, 0, 0], 800, 600), isNull);
+    }
+  });
 }

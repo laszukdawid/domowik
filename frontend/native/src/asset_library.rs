@@ -201,17 +201,40 @@ fn scene_mesh<'a>(
     })
 }
 
-/// The first visible surface along a camera ray within `range` metres, in
-/// the presented scene. Ghosted levels are transparent to picking.
-/// `{"hit":null}` when the ray meets nothing.
-fn pick_3d(
+/// Internal ray pick result shared by `pick3d` and `placement3d`.
+struct RawPick3d {
+    hit: domowik_scene::pick::Hit,
+    kind: domowik_scene::pick::EntityKind,
+    surface: &'static str,
+    entity_id: Uuid,
+    level_id: Option<Uuid>,
+}
+
+fn pick_surface_name(node_id: &str, kind: domowik_scene::pick::EntityKind) -> &'static str {
+    match kind {
+        domowik_scene::pick::EntityKind::Wall => "wall",
+        domowik_scene::pick::EntityKind::Opening => "opening",
+        domowik_scene::pick::EntityKind::Asset => "asset",
+        domowik_scene::pick::EntityKind::Structure => {
+            if node_id.starts_with("floor:") {
+                "floor"
+            } else if node_id.starts_with("join:") {
+                "join"
+            } else {
+                "structure"
+            }
+        }
+    }
+}
+
+fn ray_pick_3d(
     plan: &Plan,
     cache: &CachedScene,
     ghosted: &[Uuid],
     range: [f64; 2],
     origin: [f64; 3],
     direction: [f64; 3],
-) -> Value {
+) -> Option<RawPick3d> {
     use domowik_scene::pick::{self, EntityKind};
     let doc = plan.session().document();
     let ghosted_levels: HashSet<Uuid> = ghosted.iter().copied().collect();
@@ -243,12 +266,11 @@ fn pick_3d(
         range,
         |key| scene_mesh(plan, cache, key),
         |node| pick::node_entity(&node.id).is_none_or(|(_, id)| hidden.contains(&id)),
-    );
-    let Some(hit) = hit else {
-        return json!({"hit": null});
-    };
-    let (kind, id) = pick::node_entity(&nodes[hit.node].id).expect("skip rejects unknown ids");
-    let level = match kind {
+    )?;
+    let node_id = &nodes[hit.node].id;
+    let (kind, id) = pick::node_entity(node_id).expect("skip rejects unknown ids");
+    let surface = pick_surface_name(node_id, kind);
+    let level_id = match kind {
         EntityKind::Structure => Some(id),
         EntityKind::Wall => doc.wall(id).map(|w| w.level_id),
         EntityKind::Opening => doc
@@ -259,13 +281,967 @@ fn pick_3d(
             .map(|w| w.level_id),
         EntityKind::Asset => doc.asset_instance(id).map(|a| a.level_id),
     };
+    Some(RawPick3d {
+        hit,
+        kind,
+        surface,
+        entity_id: id,
+        level_id,
+    })
+}
+
+/// The first visible surface along a camera ray within `range` metres, in
+/// the presented scene. Ghosted levels are transparent to picking.
+/// `{"hit":null}` when the ray meets nothing.
+fn pick_3d(
+    plan: &Plan,
+    cache: &CachedScene,
+    ghosted: &[Uuid],
+    range: [f64; 2],
+    origin: [f64; 3],
+    direction: [f64; 3],
+) -> Value {
+    use domowik_scene::pick::EntityKind;
+    let Some(picked) = ray_pick_3d(plan, cache, ghosted, range, origin, direction) else {
+        return json!({"hit": null});
+    };
     json!({"hit": {
-        "kind": kind.as_str(),
-        "entityId": (kind != EntityKind::Structure).then_some(id),
-        "levelId": level,
-        "pointM": hit.point,
-        "distanceM": hit.distance,
+        "kind": picked.kind.as_str(),
+        "surface": picked.surface,
+        "entityId": (picked.kind != EntityKind::Structure).then_some(picked.entity_id),
+        "levelId": picked.level_id,
+        "pointM": picked.hit.point,
+        "normalM": picked.hit.normal,
+        "distanceM": picked.hit.distance,
     }})
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlacementMode3d {
+    WallOnly,
+    Ceiling,
+    FloorSurface,
+    FloorOrSurface,
+}
+
+impl PlacementMode3d {
+    fn from_query(q: &Placement3dQuery) -> Self {
+        match q.default_attachment.as_deref() {
+            Some("wall") => Self::WallOnly,
+            Some("ceiling") => Self::Ceiling,
+            Some("floorSurface") => Self::FloorSurface,
+            _ if q.wall_mount => Self::WallOnly,
+            _ => Self::FloorOrSurface,
+        }
+    }
+}
+
+struct WallFaceHit<'a> {
+    wall: &'a domowik_format::Wall,
+    level: &'a domowik_format::Level,
+    side: domowik_format::Side,
+    u: f64,
+    outward_n: [f64; 2],
+    yaw_deg: f64,
+    is_vertical: bool,
+    hit_elev_mm: f64,
+}
+
+struct ResolvedPlacement3d {
+    surface: &'static str,
+    level_id: Uuid,
+    position_mm: [f64; 2],
+    elevation_mm: f64,
+    rotation_deg: f64,
+    attachment: Option<domowik_format::AssetAttachment>,
+    point_m: [f64; 3],
+    normal_m: [f64; 3],
+    preview_footprint_mm: Option<[f64; 3]>,
+    preview_corners_m: Option<[[f64; 3]; 4]>,
+    preview_front_m: Option<[f64; 3]>,
+    preview_anchor_m: Option<[f64; 3]>,
+}
+
+fn world_point_from_plan(origin_mm: [f64; 2], plan_mm: [f64; 2], world_y_mm: f64) -> [f64; 3] {
+    [
+        (plan_mm[0] - origin_mm[0]) / 1000.0,
+        world_y_mm / 1000.0,
+        -(plan_mm[1] - origin_mm[1]) / 1000.0,
+    ]
+}
+
+fn plan_from_world(origin_mm: [f64; 2], point_m: [f64; 3]) -> [f64; 2] {
+    [
+        origin_mm[0] + point_m[0] * 1000.0,
+        origin_mm[1] - point_m[2] * 1000.0,
+    ]
+}
+
+fn ray_horizontal_plane(
+    origin_m: [f64; 3],
+    direction: [f64; 3],
+    range_m: [f64; 2],
+    plane_y_m: f64,
+    origin_mm: [f64; 2],
+) -> Option<([f64; 3], [f64; 2])> {
+    let len = direction.iter().map(|v| v * v).sum::<f64>().sqrt();
+    if !len.is_finite()
+        || len <= 1e-12
+        || origin_m.iter().any(|v| !v.is_finite())
+        || !plane_y_m.is_finite()
+    {
+        return None;
+    }
+    let d = direction.map(|v| v / len);
+    if d[1].abs() <= 1e-5 {
+        return None;
+    }
+    let t = (plane_y_m - origin_m[1]) / d[1];
+    let [near, far] = range_m;
+    if !t.is_finite() || t <= 0.0 || t < near || t > far {
+        return None;
+    }
+    let point_m = std::array::from_fn(|k| origin_m[k] + d[k] * t);
+    let plan_mm = plan_from_world(origin_mm, point_m);
+    if plan_mm
+        .iter()
+        .any(|v| !v.is_finite() || v.abs() > domowik_format::COORD_BOUND_MM)
+    {
+        return None;
+    }
+    Some((point_m, plan_mm))
+}
+
+fn wall_face_from_hit<'a>(
+    doc: &'a Document,
+    wall_id: Uuid,
+    point_m: [f64; 3],
+    normal_m: [f64; 3],
+    origin_m: [f64; 3],
+    origin_mm: [f64; 2],
+) -> Option<WallFaceHit<'a>> {
+    let wall = doc.wall(wall_id)?;
+    let level = doc.level(wall.level_id)?;
+    let a = wall.start();
+    let b = wall.end();
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let len = dx.hypot(dy);
+    if !len.is_finite() || len <= 1e-6 {
+        return None;
+    }
+    let tx = dx / len;
+    let ty = dy / len;
+    let left_n = [-ty, tx];
+    let plan = plan_from_world(origin_mm, point_m);
+    let plan_n = [normal_m[0], -normal_m[2]];
+    let is_vertical = normal_m[1].abs() < 0.5;
+    let normal_dot = plan_n[0] * left_n[0] + plan_n[1] * left_n[1];
+    let side = if is_vertical && normal_dot.abs() > 0.25 {
+        if normal_dot >= 0.0 {
+            domowik_format::Side::Left
+        } else {
+            domowik_format::Side::Right
+        }
+    } else {
+        let eye_plan = plan_from_world(origin_mm, origin_m);
+        let eye_side = (eye_plan[0] - a.x) * left_n[0] + (eye_plan[1] - a.y) * left_n[1];
+        if eye_side >= 0.0 {
+            domowik_format::Side::Left
+        } else {
+            domowik_format::Side::Right
+        }
+    };
+    let along = (plan[0] - a.x) * tx + (plan[1] - a.y) * ty;
+    let u = (along / len).clamp(0.0, 1.0);
+    let (outward_n, yaw_deg) = match side {
+        domowik_format::Side::Left => (left_n, dy.atan2(dx).to_degrees().rem_euclid(360.0)),
+        domowik_format::Side::Right => (
+            [-left_n[0], -left_n[1]],
+            (dy.atan2(dx).to_degrees() + 180.0).rem_euclid(360.0),
+        ),
+    };
+    let hit_elev_mm = point_m[1] * 1000.0 - level.elevation_mm;
+    Some(WallFaceHit {
+        wall,
+        level,
+        side,
+        u,
+        outward_n,
+        yaw_deg,
+        is_vertical,
+        hit_elev_mm,
+    })
+}
+
+fn horizontal_preview_geometry(
+    origin_mm: [f64; 2],
+    position_mm: [f64; 2],
+    world_y_mm: f64,
+    yaw_deg: f64,
+    dims_mm: [f64; 3],
+) -> ([[f64; 3]; 4], [f64; 3]) {
+    let [w, d, _] = dims_mm;
+    let (s, c) = yaw_deg.rem_euclid(360.0).to_radians().sin_cos();
+    let local_to_world = |lx: f64, lz: f64| -> [f64; 3] {
+        let px = position_mm[0] + c * lx + s * lz;
+        let py = position_mm[1] + s * lx - c * lz;
+        world_point_from_plan(origin_mm, [px, py], world_y_mm)
+    };
+    let corners = [
+        local_to_world(-w / 2.0, d / 2.0),
+        local_to_world(w / 2.0, d / 2.0),
+        local_to_world(w / 2.0, -d / 2.0),
+        local_to_world(-w / 2.0, -d / 2.0),
+    ];
+    let arrow_ext = (d * 0.25).clamp(80.0, 240.0);
+    let front = local_to_world(0.0, -d / 2.0 - arrow_ext);
+    (corners, front)
+}
+
+fn wall_preview_geometry(
+    origin_mm: [f64; 2],
+    wall: &domowik_format::Wall,
+    level_elev_mm: f64,
+    side: domowik_format::Side,
+    u: f64,
+    elev_mm: f64,
+    dims_mm: [f64; 3],
+) -> Option<([[f64; 3]; 4], [f64; 3])> {
+    let a = wall.start();
+    let b = wall.end();
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let len = dx.hypot(dy);
+    if !len.is_finite() || len <= 1e-6 {
+        return None;
+    }
+    let tx = dx / len;
+    let ty = dy / len;
+    let (nx, ny) = match side {
+        domowik_format::Side::Left => (-ty, tx),
+        domowik_format::Side::Right => (ty, -tx),
+    };
+    let [w, d, h] = dims_mm;
+    let face_offset = wall.thickness_mm / 2.0 + 4.0;
+    let fx = a.x + dx * u + nx * face_offset;
+    let fy = a.y + dy * u + ny * face_offset;
+    let y0 = level_elev_mm + elev_mm;
+    let y1 = y0 + h;
+    let corners = [
+        world_point_from_plan(origin_mm, [fx - tx * w / 2.0, fy - ty * w / 2.0], y0),
+        world_point_from_plan(origin_mm, [fx + tx * w / 2.0, fy + ty * w / 2.0], y0),
+        world_point_from_plan(origin_mm, [fx + tx * w / 2.0, fy + ty * w / 2.0], y1),
+        world_point_from_plan(origin_mm, [fx - tx * w / 2.0, fy - ty * w / 2.0], y1),
+    ];
+    let arrow_ext = d.clamp(80.0, 220.0);
+    let front = world_point_from_plan(
+        origin_mm,
+        [fx + nx * arrow_ext, fy + ny * arrow_ext],
+        (y0 + y1) / 2.0,
+    );
+    Some((corners, front))
+}
+
+fn resolve_wall_attachment_result(
+    doc: &Document,
+    origin_mm: [f64; 2],
+    att: domowik_format::AssetAttachment,
+    known_dims: Option<[f64; 3]>,
+    fallback_point_m: [f64; 3],
+    fallback_normal_m: [f64; 3],
+) -> Result<ResolvedPlacement3d, String> {
+    let domowik_format::AssetAttachment::Wall {
+        host_wall_id,
+        side,
+        u,
+        elevation_mm,
+        inset_mm,
+    } = att
+    else {
+        return Err("Expected wall attachment".into());
+    };
+    let wall = doc
+        .wall(host_wall_id)
+        .ok_or_else(|| "Wall host is no longer present".to_owned())?;
+    let level = doc
+        .level(wall.level_id)
+        .ok_or_else(|| "Wall level is no longer present".to_owned())?;
+    let depth_mm = known_dims.map_or(0.0, |d| d[1]);
+    let height_mm = known_dims.map_or(0.0, |d| d[2]);
+    let dummy = AssetInstance {
+        id: Uuid::nil(),
+        level_id: wall.level_id,
+        digest: String::new(),
+        transform: InstanceTransform::default(),
+        display_name: None,
+        attachment: Some(domowik_format::AssetAttachment::Wall {
+            host_wall_id,
+            side,
+            u,
+            elevation_mm,
+            inset_mm,
+        }),
+        role: None,
+        unknown: serde_json::Map::new(),
+    };
+    let pose = domowik_format::layout::resolve_asset_pose(doc, &dummy, depth_mm, height_mm);
+    let a = wall.start();
+    let b = wall.end();
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let len = dx.hypot(dy);
+    let (point_m, normal_m) = if len.is_finite() && len > 1e-6 {
+        let tx = dx / len;
+        let ty = dy / len;
+        let (nx, ny) = match side {
+            domowik_format::Side::Left => (-ty, tx),
+            domowik_format::Side::Right => (ty, -tx),
+        };
+        let fx = a.x + dx * u + nx * (wall.thickness_mm / 2.0);
+        let fy = a.y + dy * u + ny * (wall.thickness_mm / 2.0);
+        (
+            world_point_from_plan(
+                origin_mm,
+                [fx, fy],
+                level.elevation_mm + elevation_mm + height_mm / 2.0,
+            ),
+            [nx, 0.0, -ny],
+        )
+    } else {
+        (fallback_point_m, fallback_normal_m)
+    };
+    let (preview_corners_m, preview_front_m) = known_dims
+        .and_then(|dims| {
+            wall_preview_geometry(
+                origin_mm,
+                wall,
+                level.elevation_mm,
+                side,
+                u,
+                elevation_mm,
+                dims,
+            )
+        })
+        .unzip();
+    Ok(ResolvedPlacement3d {
+        surface: "wall",
+        level_id: wall.level_id,
+        position_mm: [
+            pose.translation_mm[0].round(),
+            pose.translation_mm[1].round(),
+        ],
+        elevation_mm: pose.elevation_mm,
+        rotation_deg: pose.rotation_deg,
+        attachment: Some(domowik_format::AssetAttachment::Wall {
+            host_wall_id,
+            side,
+            u,
+            elevation_mm,
+            inset_mm,
+        }),
+        point_m,
+        normal_m,
+        preview_footprint_mm: known_dims,
+        preview_corners_m,
+        preview_front_m,
+        preview_anchor_m: None,
+    })
+}
+
+/// Resolves a 3D camera ray against the presented scene (and active level
+/// ground/ceiling plane fallback) into an authoritative placement pose.
+///
+/// Pure view/geometry computation: never mutates the document. Shared by both
+/// live hover previews (`placement3d`) and committing `place` requests.
+fn resolve_placement_3d(
+    plan: &Plan,
+    cache: &CachedScene,
+    query: &Placement3dQuery,
+    explicit_dims: Option<[f64; 3]>,
+) -> Result<ResolvedPlacement3d, String> {
+    use domowik_scene::pick::EntityKind;
+    let doc = plan.session().document();
+    let active_level = doc
+        .level(query.active_level_id)
+        .ok_or_else(|| "Unknown active level".to_owned())?;
+    let user_rotation_deg = if query.rotation_deg.is_finite() {
+        query.rotation_deg.rem_euclid(360.0)
+    } else {
+        return Err("Placement rotation must be finite".into());
+    };
+    let known_dims = explicit_dims.or(query.dimensions_mm).filter(|d| {
+        d.iter()
+            .all(|v| v.is_finite() && *v > 0.0 && *v <= MAX_DIMENSION_MM)
+    });
+    let depth_for_offset = known_dims.map_or(0.0, |d| d[1]);
+    let height_for_offset = known_dims.map_or(0.0, |d| d[2]);
+    let mode = PlacementMode3d::from_query(query);
+    let default_wall_elev = query
+        .default_elevation_mm
+        .filter(|v| v.is_finite() && *v >= 0.0 && *v <= domowik_format::COORD_BOUND_MM)
+        .unwrap_or(1100.0);
+    let range = query.range_m.unwrap_or([0.0, f64::INFINITY]);
+    let picked = ray_pick_3d(
+        plan,
+        cache,
+        &query.ghosted_ids,
+        range,
+        query.origin_m,
+        query.direction,
+    );
+
+    let horizontal_result = |surface: &'static str,
+                             level_id: Uuid,
+                             position_mm: [f64; 2],
+                             elevation_mm: f64,
+                             rotation_deg: f64,
+                             attachment: Option<domowik_format::AssetAttachment>,
+                             normal_m: [f64; 3],
+                             preview_anchor_m: Option<[f64; 3]>|
+     -> Result<ResolvedPlacement3d, String> {
+        let level = doc
+            .level(level_id)
+            .ok_or_else(|| "Unknown target level".to_owned())?;
+        let pos = [position_mm[0].round(), position_mm[1].round()];
+        if pos
+            .iter()
+            .any(|v| !v.is_finite() || v.abs() > domowik_format::COORD_BOUND_MM)
+        {
+            return Err("Target point is outside the supported coordinate range".into());
+        }
+        let resolved_elev = match attachment {
+            Some(domowik_format::AssetAttachment::Ceiling {
+                drop_mm,
+                ceiling_height_mm,
+            }) => {
+                let ceiling = ceiling_height_mm.unwrap_or(level.default_ceiling_height_mm);
+                (ceiling - drop_mm - height_for_offset).max(0.0)
+            }
+            Some(domowik_format::AssetAttachment::FloorSurface { .. }) => 2.0,
+            _ => elevation_mm.round(),
+        };
+        let lift_mm = match attachment {
+            Some(domowik_format::AssetAttachment::Ceiling { .. }) => 0.0,
+            _ => 4.0,
+        };
+        let point_m = world_point_from_plan(cache.origin, pos, level.elevation_mm + resolved_elev);
+        let (preview_corners_m, preview_front_m) = known_dims
+            .map(|dims| {
+                horizontal_preview_geometry(
+                    cache.origin,
+                    pos,
+                    level.elevation_mm + resolved_elev + lift_mm,
+                    rotation_deg,
+                    dims,
+                )
+            })
+            .unzip();
+        Ok(ResolvedPlacement3d {
+            surface,
+            level_id,
+            position_mm: pos,
+            elevation_mm: match attachment {
+                Some(
+                    domowik_format::AssetAttachment::Ceiling { .. }
+                    | domowik_format::AssetAttachment::FloorSurface { .. },
+                ) => resolved_elev,
+                _ => elevation_mm.round(),
+            },
+            rotation_deg,
+            attachment,
+            point_m,
+            normal_m,
+            preview_footprint_mm: known_dims,
+            preview_corners_m,
+            preview_front_m,
+            preview_anchor_m,
+        })
+    };
+
+    // Helper: resolve wall/opening hit into a `WallFaceHit`.
+    let wall_hit_for_pick = |p: &RawPick3d| -> Option<WallFaceHit<'_>> {
+        let wall_id = match p.kind {
+            EntityKind::Wall => Some(p.entity_id),
+            EntityKind::Opening => doc
+                .openings
+                .iter()
+                .find(|o| o.id == p.entity_id)
+                .map(|o| o.host_wall_id),
+            _ => None,
+        }?;
+        wall_face_from_hit(
+            doc,
+            wall_id,
+            p.hit.point,
+            p.hit.normal,
+            query.origin_m,
+            cache.origin,
+        )
+    };
+
+    match mode {
+        PlacementMode3d::WallOnly => {
+            if let Some(ref p) = picked {
+                if let Some(wf) = wall_hit_for_pick(p) {
+                    let max_elev = (wf.wall.height_mm - height_for_offset).max(0.0);
+                    let elev = if wf.is_vertical {
+                        (wf.hit_elev_mm - height_for_offset / 2.0)
+                            .clamp(0.0, max_elev)
+                            .round()
+                    } else {
+                        default_wall_elev.clamp(0.0, max_elev).round()
+                    };
+                    let att = domowik_format::AssetAttachment::Wall {
+                        host_wall_id: wf.wall.id,
+                        side: wf.side,
+                        u: wf.u,
+                        elevation_mm: elev,
+                        inset_mm: 0.0,
+                    };
+                    return resolve_wall_attachment_result(
+                        doc,
+                        cache.origin,
+                        att,
+                        known_dims,
+                        p.hit.point,
+                        p.hit.normal,
+                    );
+                }
+                let level_id = p.level_id.unwrap_or(active_level.id);
+                let level_elev = doc.level(level_id).map_or(0.0, |l| l.elevation_mm);
+                let plan_pt = plan_from_world(cache.origin, p.hit.point);
+                let elev_hint = if p.surface == "join" && p.hit.normal[1].abs() < 0.5 {
+                    (p.hit.point[1] * 1000.0 - level_elev - height_for_offset / 2.0).max(0.0)
+                } else {
+                    default_wall_elev
+                };
+                if let Some(mut att) = domowik_edit::layout::snap_point_to_wall_attachment(
+                    doc,
+                    level_id,
+                    domowik_format::Point::from(plan_pt),
+                    500.0,
+                    elev_hint.round(),
+                    0.0,
+                ) {
+                    if let domowik_format::AssetAttachment::Wall {
+                        host_wall_id,
+                        ref mut elevation_mm,
+                        ..
+                    } = att
+                    {
+                        if let Some(w) = doc.wall(host_wall_id) {
+                            let max_elev = (w.height_mm - height_for_offset).max(0.0);
+                            *elevation_mm = elevation_mm.clamp(0.0, max_elev).round();
+                        }
+                    }
+                    return resolve_wall_attachment_result(
+                        doc,
+                        cache.origin,
+                        att,
+                        known_dims,
+                        p.hit.point,
+                        p.hit.normal,
+                    );
+                }
+                return Err("Aim at a wall to place this wall-mounted item".into());
+            }
+            if let Some((ground_pt, plan_mm)) = ray_horizontal_plane(
+                query.origin_m,
+                query.direction,
+                range,
+                active_level.elevation_mm / 1000.0,
+                cache.origin,
+            ) {
+                if let Some(mut att) = domowik_edit::layout::snap_point_to_wall_attachment(
+                    doc,
+                    active_level.id,
+                    domowik_format::Point::from(plan_mm),
+                    500.0,
+                    default_wall_elev.round(),
+                    0.0,
+                ) {
+                    if let domowik_format::AssetAttachment::Wall {
+                        host_wall_id,
+                        ref mut elevation_mm,
+                        ..
+                    } = att
+                    {
+                        if let Some(w) = doc.wall(host_wall_id) {
+                            let max_elev = (w.height_mm - height_for_offset).max(0.0);
+                            *elevation_mm = elevation_mm.clamp(0.0, max_elev).round();
+                        }
+                    }
+                    return resolve_wall_attachment_result(
+                        doc,
+                        cache.origin,
+                        att,
+                        known_dims,
+                        ground_pt,
+                        [0.0, 1.0, 0.0],
+                    );
+                }
+            }
+            Err("Aim at a wall to place this wall-mounted item".into())
+        }
+        PlacementMode3d::Ceiling => {
+            let att = Some(domowik_format::AssetAttachment::Ceiling {
+                drop_mm: 0.0,
+                ceiling_height_mm: None,
+            });
+            if let Some(ref p) = picked {
+                if let Some(wf) = wall_hit_for_pick(p) {
+                    let a = wf.wall.start();
+                    let b = wf.wall.end();
+                    let px = a.x + (b.x - a.x) * wf.u;
+                    let py = a.y + (b.y - a.y) * wf.u;
+                    let offset = wf.wall.thickness_mm / 2.0 + depth_for_offset / 2.0;
+                    let pos = [px + wf.outward_n[0] * offset, py + wf.outward_n[1] * offset];
+                    let anchor = world_point_from_plan(cache.origin, pos, wf.level.elevation_mm);
+                    return horizontal_result(
+                        "ceiling",
+                        wf.wall.level_id,
+                        pos,
+                        0.0,
+                        wf.yaw_deg,
+                        att,
+                        [0.0, -1.0, 0.0],
+                        Some(anchor),
+                    );
+                }
+                let level_id = p.level_id.unwrap_or(active_level.id);
+                let level_elev = doc
+                    .level(level_id)
+                    .map_or(active_level.elevation_mm, |l| l.elevation_mm);
+                let pos = plan_from_world(cache.origin, p.hit.point);
+                let anchor = world_point_from_plan(cache.origin, pos, level_elev);
+                return horizontal_result(
+                    "ceiling",
+                    level_id,
+                    pos,
+                    0.0,
+                    user_rotation_deg,
+                    att,
+                    [0.0, -1.0, 0.0],
+                    Some(anchor),
+                );
+            }
+            if let Some((ground_pt, plan_mm)) = ray_horizontal_plane(
+                query.origin_m,
+                query.direction,
+                range,
+                active_level.elevation_mm / 1000.0,
+                cache.origin,
+            ) {
+                return horizontal_result(
+                    "ceiling",
+                    active_level.id,
+                    plan_mm,
+                    0.0,
+                    user_rotation_deg,
+                    att,
+                    [0.0, -1.0, 0.0],
+                    Some(ground_pt),
+                );
+            }
+            let ceiling_y_m =
+                (active_level.elevation_mm + active_level.default_ceiling_height_mm) / 1000.0;
+            if let Some((_, plan_mm)) = ray_horizontal_plane(
+                query.origin_m,
+                query.direction,
+                range,
+                ceiling_y_m,
+                cache.origin,
+            ) {
+                let anchor =
+                    world_point_from_plan(cache.origin, plan_mm, active_level.elevation_mm);
+                return horizontal_result(
+                    "ceiling",
+                    active_level.id,
+                    plan_mm,
+                    0.0,
+                    user_rotation_deg,
+                    att,
+                    [0.0, -1.0, 0.0],
+                    Some(anchor),
+                );
+            }
+            Err("Aim at the floor or ceiling to place this fixture".into())
+        }
+        PlacementMode3d::FloorSurface => {
+            let att = Some(domowik_format::AssetAttachment::FloorSurface { thickness_mm: 10.0 });
+            if let Some(ref p) = picked {
+                if let Some(wf) = wall_hit_for_pick(p) {
+                    let a = wf.wall.start();
+                    let b = wf.wall.end();
+                    let px = a.x + (b.x - a.x) * wf.u;
+                    let py = a.y + (b.y - a.y) * wf.u;
+                    let offset = wf.wall.thickness_mm / 2.0 + depth_for_offset / 2.0;
+                    let pos = [px + wf.outward_n[0] * offset, py + wf.outward_n[1] * offset];
+                    return horizontal_result(
+                        "againstWall",
+                        wf.wall.level_id,
+                        pos,
+                        0.0,
+                        wf.yaw_deg,
+                        att,
+                        [0.0, 1.0, 0.0],
+                        None,
+                    );
+                }
+                let level_id = p.level_id.unwrap_or(active_level.id);
+                let pos = plan_from_world(cache.origin, p.hit.point);
+                return horizontal_result(
+                    "floor",
+                    level_id,
+                    pos,
+                    0.0,
+                    user_rotation_deg,
+                    att,
+                    [0.0, 1.0, 0.0],
+                    None,
+                );
+            }
+            if let Some((_, plan_mm)) = ray_horizontal_plane(
+                query.origin_m,
+                query.direction,
+                range,
+                active_level.elevation_mm / 1000.0,
+                cache.origin,
+            ) {
+                return horizontal_result(
+                    "ground",
+                    active_level.id,
+                    plan_mm,
+                    0.0,
+                    user_rotation_deg,
+                    att,
+                    [0.0, 1.0, 0.0],
+                    None,
+                );
+            }
+            Err("Aim at the floor or a wall to place this item".into())
+        }
+        PlacementMode3d::FloorOrSurface => {
+            if let Some(ref p) = picked {
+                if let Some(wf) = wall_hit_for_pick(p) {
+                    let a = wf.wall.start();
+                    let b = wf.wall.end();
+                    let px = a.x + (b.x - a.x) * wf.u;
+                    let py = a.y + (b.y - a.y) * wf.u;
+                    let offset = wf.wall.thickness_mm / 2.0 + depth_for_offset / 2.0;
+                    let pos = [px + wf.outward_n[0] * offset, py + wf.outward_n[1] * offset];
+                    return horizontal_result(
+                        "againstWall",
+                        wf.wall.level_id,
+                        pos,
+                        0.0,
+                        wf.yaw_deg,
+                        None,
+                        [0.0, 1.0, 0.0],
+                        None,
+                    );
+                }
+                match p.kind {
+                    EntityKind::Structure => {
+                        let level_id = p.level_id.unwrap_or(active_level.id);
+                        let plan_pt = plan_from_world(cache.origin, p.hit.point);
+                        if p.surface == "join" {
+                            if let Some(domowik_format::AssetAttachment::Wall {
+                                host_wall_id,
+                                side,
+                                u,
+                                ..
+                            }) = domowik_edit::layout::snap_point_to_wall_attachment(
+                                doc,
+                                level_id,
+                                domowik_format::Point::from(plan_pt),
+                                500.0,
+                                0.0,
+                                0.0,
+                            ) {
+                                if let Some(w) = doc.wall(host_wall_id) {
+                                    let a = w.start();
+                                    let b = w.end();
+                                    let dx = b.x - a.x;
+                                    let dy = b.y - a.y;
+                                    let len = dx.hypot(dy);
+                                    if len.is_finite() && len > 1e-6 {
+                                        let tx = dx / len;
+                                        let ty = dy / len;
+                                        let (nx, ny, yaw_deg) = match side {
+                                            domowik_format::Side::Left => (
+                                                -ty,
+                                                tx,
+                                                dy.atan2(dx).to_degrees().rem_euclid(360.0),
+                                            ),
+                                            domowik_format::Side::Right => (
+                                                ty,
+                                                -tx,
+                                                (dy.atan2(dx).to_degrees() + 180.0)
+                                                    .rem_euclid(360.0),
+                                            ),
+                                        };
+                                        let offset = w.thickness_mm / 2.0 + depth_for_offset / 2.0;
+                                        let pos = [
+                                            a.x + dx * u + nx * offset,
+                                            a.y + dy * u + ny * offset,
+                                        ];
+                                        return horizontal_result(
+                                            "againstWall",
+                                            level_id,
+                                            pos,
+                                            0.0,
+                                            yaw_deg,
+                                            None,
+                                            [0.0, 1.0, 0.0],
+                                            None,
+                                        );
+                                    }
+                                }
+                            }
+                            let hn_len = p.hit.normal[0].hypot(-p.hit.normal[2]);
+                            let pos = if hn_len > 1e-4 {
+                                let nx = p.hit.normal[0] / hn_len;
+                                let ny = -p.hit.normal[2] / hn_len;
+                                [
+                                    plan_pt[0] + nx * (depth_for_offset / 2.0),
+                                    plan_pt[1] + ny * (depth_for_offset / 2.0),
+                                ]
+                            } else {
+                                plan_pt
+                            };
+                            return horizontal_result(
+                                "againstWall",
+                                level_id,
+                                pos,
+                                0.0,
+                                user_rotation_deg,
+                                None,
+                                [0.0, 1.0, 0.0],
+                                None,
+                            );
+                        }
+                        return horizontal_result(
+                            "floor",
+                            level_id,
+                            plan_pt,
+                            0.0,
+                            user_rotation_deg,
+                            None,
+                            [0.0, 1.0, 0.0],
+                            None,
+                        );
+                    }
+                    EntityKind::Asset => {
+                        let level_id = p.level_id.unwrap_or(active_level.id);
+                        let level_elev = doc
+                            .level(level_id)
+                            .map_or(active_level.elevation_mm, |l| l.elevation_mm);
+                        let plan_pt = plan_from_world(cache.origin, p.hit.point);
+                        let hit_is_rug = doc
+                            .asset_instance(p.entity_id)
+                            .is_some_and(is_floor_surface);
+                        if hit_is_rug {
+                            return horizontal_result(
+                                "floor",
+                                level_id,
+                                plan_pt,
+                                0.0,
+                                user_rotation_deg,
+                                None,
+                                [0.0, 1.0, 0.0],
+                                None,
+                            );
+                        }
+                        if p.hit.normal[1] > 0.7 {
+                            let elev = (p.hit.point[1] * 1000.0 - level_elev).max(0.0).round();
+                            if elev <= 25.0 {
+                                return horizontal_result(
+                                    "floor",
+                                    level_id,
+                                    plan_pt,
+                                    0.0,
+                                    user_rotation_deg,
+                                    None,
+                                    [0.0, 1.0, 0.0],
+                                    None,
+                                );
+                            }
+                            return horizontal_result(
+                                "assetTop",
+                                level_id,
+                                plan_pt,
+                                elev,
+                                user_rotation_deg,
+                                None,
+                                p.hit.normal,
+                                None,
+                            );
+                        }
+                        let hn_len = p.hit.normal[0].hypot(-p.hit.normal[2]);
+                        let pos = if hn_len > 1e-4 {
+                            let nx = p.hit.normal[0] / hn_len;
+                            let ny = -p.hit.normal[2] / hn_len;
+                            [
+                                plan_pt[0] + nx * (depth_for_offset / 2.0),
+                                plan_pt[1] + ny * (depth_for_offset / 2.0),
+                            ]
+                        } else {
+                            plan_pt
+                        };
+                        return horizontal_result(
+                            "assetSide",
+                            level_id,
+                            pos,
+                            0.0,
+                            user_rotation_deg,
+                            None,
+                            [0.0, 1.0, 0.0],
+                            None,
+                        );
+                    }
+                    EntityKind::Wall | EntityKind::Opening => unreachable!("handled above"),
+                }
+            }
+            if let Some((_, plan_mm)) = ray_horizontal_plane(
+                query.origin_m,
+                query.direction,
+                range,
+                active_level.elevation_mm / 1000.0,
+                cache.origin,
+            ) {
+                return horizontal_result(
+                    "ground",
+                    active_level.id,
+                    plan_mm,
+                    0.0,
+                    user_rotation_deg,
+                    None,
+                    [0.0, 1.0, 0.0],
+                    None,
+                );
+            }
+            Err("Aim at the floor or a wall to place this item".into())
+        }
+    }
+}
+
+fn placement_3d_json(resolved: &ResolvedPlacement3d) -> Value {
+    json!({
+        "surface": resolved.surface,
+        "levelId": resolved.level_id,
+        "positionMm": resolved.position_mm,
+        "elevationMm": resolved.elevation_mm,
+        "rotationDeg": resolved.rotation_deg,
+        "attachment": resolved.attachment,
+        "pointM": resolved.point_m,
+        "normalM": resolved.normal_m,
+        "previewFootprintMm": resolved.preview_footprint_mm,
+        "previewCornersM": resolved.preview_corners_m,
+        "previewFrontM": resolved.preview_front_m,
+        "previewAnchorM": resolved.preview_anchor_m,
+    })
 }
 
 const DIRECTORIES: &str = "editorAssetDirectories";
@@ -380,6 +1356,31 @@ pub(super) fn ensure_footprint_index(plan: &mut Plan, level_id: Uuid) {
     }
 }
 
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Placement3dQuery {
+    level_ids: Vec<Uuid>,
+    #[serde(default)]
+    ghosted_ids: Vec<Uuid>,
+    active_level_id: Uuid,
+    scene_token: u64,
+    pose_version: u64,
+    #[serde(default)]
+    range_m: Option<[f64; 2]>,
+    origin_m: [f64; 3],
+    direction: [f64; 3],
+    #[serde(default)]
+    default_attachment: Option<String>,
+    #[serde(default)]
+    default_elevation_mm: Option<f64>,
+    #[serde(default)]
+    wall_mount: bool,
+    #[serde(default)]
+    rotation_deg: f64,
+    #[serde(default)]
+    dimensions_mm: Option<[f64; 3]>,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 enum Request {
@@ -435,8 +1436,13 @@ enum Request {
         source_directory: Option<String>,
         digest: Option<String>,
         level_id: Uuid,
+        #[serde(default)]
         position_mm: [f64; 2],
         dimensions_mm: Option<[f64; 2]>,
+        #[serde(default)]
+        rotation_deg: Option<f64>,
+        #[serde(default)]
+        elevation_mm: Option<f64>,
         #[serde(default)]
         attachment: Option<domowik_format::AssetAttachment>,
         #[serde(default)]
@@ -445,6 +1451,10 @@ enum Request {
         /// nearest wall face within 500 mm at this elevation above the floor.
         #[serde(default)]
         snap_to_wall_elevation_mm: Option<f64>,
+        /// Optional 3D raycast surface placement query resolved using the
+        /// model's exact measured dimensions.
+        #[serde(default)]
+        placement3d: Option<Box<Placement3dQuery>>,
     },
     #[serde(rename_all = "camelCase")]
     SetLayout {
@@ -493,6 +1503,7 @@ enum Request {
         origin_m: [f64; 3],
         direction: [f64; 3],
     },
+    Placement3d(Box<Placement3dQuery>),
     #[serde(rename_all = "camelCase")]
     Bounds3d {
         level_ids: Vec<Uuid>,
@@ -868,6 +1879,21 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
                 direction,
             ));
         }
+        Request::Placement3d(query) => {
+            let Some(cache) = current_view_scene(
+                plan,
+                &query.level_ids,
+                &query.ghosted_ids,
+                query.scene_token,
+                query.pose_version,
+            ) else {
+                return Ok(json!({"stale": true}));
+            };
+            return Ok(match resolve_placement_3d(plan, cache, &query, None) {
+                Ok(resolved) => json!({"target": placement_3d_json(&resolved)}),
+                Err(reason) => json!({"target": null, "reason": reason}),
+            });
+        }
         Request::Bounds3d {
             level_ids,
             ghosted_ids,
@@ -1087,12 +2113,20 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
             level_id,
             position_mm,
             dimensions_mm,
+            rotation_deg,
+            elevation_mm,
             attachment,
             role,
             snap_to_wall_elevation_mm,
+            placement3d,
         } => {
             if let Some(size) = dimensions_mm {
-                validate(position_mm, size, 0.0)?;
+                validate(position_mm, size, rotation_deg.unwrap_or(0.0))?;
+            }
+            if let Some(elev) = elevation_mm {
+                if !elev.is_finite() || elev.abs() > domowik_format::COORD_BOUND_MM {
+                    return Err("Elevation is outside the supported coordinate range".into());
+                }
             }
             plan.session_mut().map_err(|e| e.to_string())?;
             if plan.session().document().level(level_id).is_none() {
@@ -1189,45 +2223,99 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
             } else {
                 size[2]
             };
-            validate(position_mm, footprint, 0.0)?;
             if !height.is_finite() || height <= 0. || height > MAX_DIMENSION_MM {
                 return Err("Model height exceeds the supported dimension range".into());
             }
-            let id = Uuid::now_v7();
-            let resolved_attachment = if let Some(att) = attachment {
-                Some(att)
-            } else if let Some(elev) = snap_to_wall_elevation_mm {
-                Some(
-                    domowik_edit::layout::snap_point_to_wall_attachment(
-                        plan.session().document(),
-                        level_id,
-                        domowik_format::Point::from(position_mm),
-                        500.0,
-                        elev,
-                        0.0,
-                    )
-                    .ok_or_else(|| {
-                        "Place wall-mounted items within 500 mm of a wall face".to_owned()
-                    })?,
+            let (
+                final_level_id,
+                final_position_mm,
+                final_rotation_deg,
+                final_elevation_mm,
+                resolved_attachment,
+                placed_surface,
+            ) = if let Some(ref query) = placement3d {
+                let cache = current_view_scene(
+                    plan,
+                    &query.level_ids,
+                    &query.ghosted_ids,
+                    query.scene_token,
+                    query.pose_version,
+                )
+                .ok_or_else(|| "3D scene updated; click again to place".to_owned())?;
+                let resolved = resolve_placement_3d(
+                    plan,
+                    cache,
+                    query,
+                    Some([footprint[0], footprint[1], height]),
+                )?;
+                let elev = match resolved.attachment {
+                    Some(
+                        domowik_format::AssetAttachment::Wall { .. }
+                        | domowik_format::AssetAttachment::Ceiling { .. }
+                        | domowik_format::AssetAttachment::FloorSurface { .. },
+                    ) => None,
+                    _ if resolved.elevation_mm != 0.0 => Some(resolved.elevation_mm),
+                    _ => None,
+                };
+                (
+                    resolved.level_id,
+                    resolved.position_mm,
+                    resolved.rotation_deg,
+                    elev,
+                    resolved.attachment,
+                    Some(resolved.surface),
                 )
             } else {
-                None
+                let resolved_att = if let Some(att) = attachment {
+                    Some(att)
+                } else if let Some(elev) = snap_to_wall_elevation_mm {
+                    Some(
+                        domowik_edit::layout::snap_point_to_wall_attachment(
+                            plan.session().document(),
+                            level_id,
+                            domowik_format::Point::from(position_mm),
+                            500.0,
+                            elev,
+                            0.0,
+                        )
+                        .ok_or_else(|| {
+                            "Place wall-mounted items within 500 mm of a wall face".to_owned()
+                        })?,
+                    )
+                } else {
+                    None
+                };
+                (
+                    level_id,
+                    position_mm,
+                    rotation_deg.unwrap_or(0.0).rem_euclid(360.0),
+                    elevation_mm.filter(|v| *v != 0.0),
+                    resolved_att,
+                    None,
+                )
             };
+            validate(final_position_mm, footprint, final_rotation_deg)?;
+            let id = Uuid::now_v7();
+            let mut unknown = serde_json::Map::from_iter([
+                (FOOTPRINT.into(), json!(footprint)),
+                ("editorHeightMm".into(), json!(height)),
+            ]);
+            if let Some(elev) = final_elevation_mm {
+                unknown.insert("editorElevationMm".into(), json!(elev));
+            }
             let mut instance = AssetInstance {
                 id,
-                level_id,
+                level_id: final_level_id,
                 digest: digest.clone(),
                 transform: InstanceTransform {
-                    translation_mm: position_mm,
+                    translation_mm: final_position_mm,
+                    rotation_deg: final_rotation_deg,
                     ..Default::default()
                 },
                 display_name: Some(name),
                 attachment: resolved_attachment,
                 role,
-                unknown: serde_json::Map::from_iter([
-                    (FOOTPRINT.into(), json!(footprint)),
-                    ("editorHeightMm".into(), json!(height)),
-                ]),
+                unknown,
             };
             if matches!(
                 instance.attachment,
@@ -1270,9 +2358,13 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
                         .expect("digest was computed from content");
                 }
             }
-            return Ok(
-                json!({"instanceId": id, "sizingSource":sizing_source, "sizingDiagnostic":diagnostic}),
-            );
+            return Ok(json!({
+                "instanceId": id,
+                "levelId": final_level_id,
+                "surface": placed_surface,
+                "sizingSource": sizing_source,
+                "sizingDiagnostic": diagnostic,
+            }));
         }
         Request::Set {
             instance_id,
@@ -1802,17 +2894,21 @@ pub(crate) fn derive_scene(
 /// `clearPosePreview` discards that plan-local overlay. Preview is invalidated
 /// by an accepted document revision and dies with the plan handle.
 ///
-/// `pick3d` and `bounds3d` query the last presented 3D scene identified by
-/// `levelIds`, `ghostedIds` and `sceneToken`, in that scene's origin-rebased
-/// metres. `pick3d` casts `originM` along `direction` and answers
-/// `{"hit":{kind,entityId,levelId,pointM,distanceM}}` (`entityId` is null for
-/// floors and join patches) or `{"hit":null}`; ghosted levels are skipped,
-/// and optional `rangeM` [near, far] limits hits to the camera's visible
-/// distances along the ray. `bounds3d` answers `{"bounds":{lowM,highM}}` for
-/// `entityIds`, or null. Both name the `poseVersion` of the last presented
-/// frame and answer `{"stale":true}` when that scene, or the pose overlay it
-/// drew, is no longer current.
-/// Both are view queries, linear in scene nodes, and never change the plan.
+/// `pick3d`, `placement3d` and `bounds3d` query the last presented 3D scene
+/// identified by `levelIds`, `ghostedIds` and `sceneToken`, in that scene's
+/// origin-rebased metres. `pick3d` casts `originM` along `direction` and
+/// answers `{"hit":{kind,surface,entityId,levelId,pointM,normalM,distanceM}}`
+/// (`entityId` is null for floors and join patches) or `{"hit":null}`; ghosted
+/// levels are skipped, and optional `rangeM` [near, far] limits hits to the
+/// camera's visible distances along the ray. `placement3d` resolves the same
+/// ray (falling back to the active level's ground or ceiling plane) into a
+/// surface-pinned placement target (floor, ground, wall, againstWall, assetTop,
+/// assetSide, or ceiling) with preview quad vertices in world metres, or
+/// `{"target":null,"reason":...}`. `bounds3d` answers
+/// `{"bounds":{lowM,highM}}` for `entityIds`, or null. All three name the
+/// `poseVersion` of the last presented frame and answer `{"stale":true}` when
+/// that scene, or the pose overlay it drew, is no longer current.
+/// All three are view queries, linear in scene nodes, and never change the plan.
 ///
 /// `copy`/`cut` capture asset instances into the plan-local clipboard (issue
 /// 0113); `cut` also deletes them in one batch, refused atomically. `paste`
@@ -2005,6 +3101,7 @@ pub unsafe extern "C" fn domowik_plan_assets(
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
     use std::ffi::CString;
@@ -3978,6 +5075,453 @@ def Mesh "Lamp" {
 
         assert_eq!(domowik_plan_close(h), status::OK);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn placement3d_and_place_pin_items_to_floor_ground_walls_tabletops_and_ceiling() {
+        let (h, level) = create();
+        // Build a closed 4 m × 4 m room so floor slab and four walls exist.
+        for (start, end) in [
+            ([0.0, 0.0], [4000.0, 0.0]),
+            ([4000.0, 0.0], [4000.0, 4000.0]),
+            ([4000.0, 4000.0], [0.0, 4000.0]),
+            ([0.0, 4000.0], [0.0, 0.0]),
+        ] {
+            let edit = json!({
+                "kind": "addWall",
+                "levelId": level,
+                "start": start,
+                "end": end,
+                "thicknessMm": 200.0,
+                "heightMm": 2500.0
+            });
+            let text = serde_json::to_vec(&edit).unwrap();
+            let mut buf = DomowikBuf {
+                data: std::ptr::null_mut(),
+                len: 0,
+                token: 0,
+            };
+            assert_eq!(
+                unsafe { domowik_plan_edit(h, text.as_ptr(), text.len() as u64, &mut buf) },
+                status::OK
+            );
+            assert_eq!(domowik_buffer_free(buf.token), status::OK);
+        }
+
+        // Build a closed box GLB with real flat top and vertical side faces.
+        let box_glb = |w: f32, d: f32, height: f32| -> Vec<u8> {
+            let hw = w / 2.0;
+            let hd = d / 2.0;
+            let p = [
+                [-hw, 0.0, -hd],
+                [hw, 0.0, -hd],
+                [hw, height, -hd],
+                [-hw, height, -hd],
+                [-hw, 0.0, hd],
+                [hw, 0.0, hd],
+                [hw, height, hd],
+                [-hw, height, hd],
+            ];
+            let faces = [
+                [0, 3, 2, 1],
+                [4, 5, 6, 7],
+                [0, 4, 7, 3],
+                [1, 2, 6, 5],
+                [3, 7, 6, 2],
+                [0, 1, 5, 4],
+            ];
+            let mut verts = Vec::new();
+            for f in faces {
+                for i in [0, 1, 2, 0, 2, 3] {
+                    verts.extend_from_slice(&p[f[i]]);
+                }
+            }
+            let bin: Vec<u8> = verts.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let root = json!({
+                "asset": {"version": "2.0"},
+                "buffers": [{"byteLength": bin.len()}],
+                "bufferViews": [{"buffer": 0, "byteLength": bin.len()}],
+                "accessors": [{"bufferView": 0, "componentType": 5126, "count": 36, "type": "VEC3"}],
+                "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+                "nodes": [{"mesh": 0}],
+                "scenes": [{"nodes": [0]}],
+                "scene": 0
+            });
+            let mut text = serde_json::to_vec(&root).unwrap();
+            while !text.len().is_multiple_of(4) {
+                text.push(b' ');
+            }
+            let mut bytes = b"glTF".to_vec();
+            for value in [
+                2u32,
+                (28 + text.len() + bin.len()) as u32,
+                text.len() as u32,
+                0x4e4f534a,
+            ] {
+                bytes.extend(value.to_le_bytes());
+            }
+            bytes.extend(text);
+            bytes.extend((bin.len() as u32).to_le_bytes());
+            bytes.extend(0x004e4942u32.to_le_bytes());
+            bytes.extend(bin);
+            bytes
+        };
+
+        // Import a 1.0 m × 0.5 m × 0.5 m box (sofa/table) and a 0.4 m × 0.2 m × 0.2 m box (art/lamp).
+        let sofa_digest = import(h, "sofa.glb", &box_glb(1.0, 0.5, 0.5)).unwrap()["digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let art_digest = import(h, "art.glb", &box_glb(0.4, 0.2, 0.2)).unwrap()["digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let rug_digest = import(h, "rug.glb", &box_glb(1.6, 1.2, 0.01)).unwrap()["digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let refresh_scene = |h: u64| -> (u64, u64, [f64; 2]) {
+            let s = request(h, json!({"kind": "scene", "levelIds": [level]})).unwrap();
+            let origin = [
+                s["originMm"][0].as_f64().unwrap(),
+                s["originMm"][1].as_f64().unwrap(),
+            ];
+            (
+                s["sceneToken"].as_u64().unwrap(),
+                s["poseVersion"].as_u64().unwrap(),
+                origin,
+            )
+        };
+
+        let (token, pose_version, origin) = refresh_scene(h);
+        // Room spans [0, 4000] × [0, 4000], so originMm is [2000, 2000].
+        assert_eq!(origin, [2000.0, 2000.0]);
+
+        // 1. pick3d reports world normal and surface kind on floor and wall.
+        let floor_pick = request(
+            h,
+            json!({
+                "kind": "pick3d",
+                "levelIds": [level],
+                "sceneToken": token,
+                "poseVersion": pose_version,
+                "originM": [0.0, 5.0, 0.0],
+                "direction": [0.0, -1.0, 0.0],
+            }),
+        )
+        .unwrap();
+        assert_eq!(floor_pick["hit"]["surface"], "floor");
+        assert!((floor_pick["hit"]["normalM"][1].as_f64().unwrap() - 1.0).abs() < 1e-6);
+
+        // 2. Floor hit places floor item cleanly on the room floor.
+        let floor_preview = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [level],
+                "activeLevelId": level,
+                "sceneToken": token,
+                "poseVersion": pose_version,
+                "originM": [0.0, 5.0, 0.0],
+                "direction": [0.0, -1.0, 0.0],
+                "dimensionsMm": [1000.0, 500.0, 500.0],
+                "rotationDeg": 90.0,
+            }),
+        )
+        .unwrap();
+        assert_eq!(floor_preview["target"]["surface"], "floor");
+        assert_eq!(
+            floor_preview["target"]["positionMm"],
+            json!([2000.0, 2000.0])
+        );
+        assert_eq!(floor_preview["target"]["elevationMm"], 0.0);
+        assert_eq!(floor_preview["target"]["rotationDeg"], 90.0);
+        assert_eq!(
+            floor_preview["target"]["previewCornersM"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
+
+        // 3. Empty space outside the room falls back to the active level ground plane.
+        let ground_preview = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [level],
+                "activeLevelId": level,
+                "sceneToken": token,
+                "poseVersion": pose_version,
+                "originM": [5.0, 3.0, 0.0],
+                "direction": [0.0, -1.0, 0.0],
+                "dimensionsMm": [1000.0, 500.0, 500.0],
+            }),
+        )
+        .unwrap();
+        assert_eq!(ground_preview["target"]["surface"], "ground");
+        assert_eq!(
+            ground_preview["target"]["positionMm"],
+            json!([7000.0, 2000.0])
+        );
+
+        // 4. Aiming up into empty sky returns target: null with a helpful reason.
+        let sky = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [level],
+                "activeLevelId": level,
+                "sceneToken": token,
+                "poseVersion": pose_version,
+                "originM": [0.0, 2.0, 0.0],
+                "direction": [0.0, 1.0, 0.0],
+            }),
+        )
+        .unwrap();
+        assert!(sky["target"].is_null());
+        assert!(sky["reason"].as_str().unwrap().contains("floor"));
+
+        // 5. Clicking a vertical wall face with a floor item pins it flush against
+        //    the wall on the floor, facing outward into the room.
+        //    South wall runs (0,0)->(4000,0) (world z = +2.0 m); Left face is at y=+100 mm (world z=+1.9 m).
+        let against_wall = request(
+            h,
+            json!({
+                "kind": "place",
+                "digest": sofa_digest,
+                "levelId": level,
+                "placement3d": {
+                    "levelIds": [level],
+                    "activeLevelId": level,
+                    "sceneToken": token,
+                    "poseVersion": pose_version,
+                    "originM": [0.0, 1.2, 0.0],
+                    "direction": [0.0, 0.0, 1.0],
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(against_wall["surface"], "againstWall");
+        let sofa_id = against_wall["instanceId"].as_str().unwrap().to_owned();
+        let list_after_sofa = request(h, json!({"kind": "list"})).unwrap();
+        let sofa = list_after_sofa["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == sofa_id)
+            .unwrap();
+        // Wall thickness 200 (half=100) + sofa depth 500 (half=250) => y = 350 mm, facing +Y (yaw 0).
+        assert_eq!(sofa["positionMm"], json!([2000.0, 350.0]));
+        assert_eq!(sofa["rotationDeg"], 0.0);
+        assert_eq!(sofa["pose3d"][0], 0.0);
+        assert!(sofa["attachment"].is_null());
+
+        // 6. Clicking a vertical wall face with a wall-mounted item pins it to the
+        //    wall at the clicked vertical height (centered on hit Y).
+        let (token, pose_version, _) = refresh_scene(h);
+        // Aim at North wall (4000,4000)->(0,4000) (world z=-2.0m, inside face at y=3900mm => world z=-1.9m) at y=1.5m.
+        let placed_art = request(
+            h,
+            json!({
+                "kind": "place",
+                "digest": art_digest,
+                "levelId": level,
+                "placement3d": {
+                    "levelIds": [level],
+                    "activeLevelId": level,
+                    "sceneToken": token,
+                    "poseVersion": pose_version,
+                    "originM": [0.0, 1.5, 0.0],
+                    "direction": [0.0, 0.0, -1.0],
+                    "defaultAttachment": "wall",
+                    "defaultElevationMm": 1100.0,
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(placed_art["surface"], "wall");
+        let art_id = placed_art["instanceId"].as_str().unwrap().to_owned();
+        let list_after_art = request(h, json!({"kind": "list"})).unwrap();
+        let art = list_after_art["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == art_id)
+            .unwrap();
+        assert_eq!(art["attachment"]["kind"], "wall");
+        // art height is 200 mm; click at 1500 mm centers bottom at 1400 mm.
+        assert_eq!(art["attachment"]["elevationMm"], 1400.0);
+        assert_eq!(art["pose3d"][0], 1400.0);
+
+        // 7. Clicking with explicit wallMount:true on a non-wall item mounts it on the wall.
+        let (token, pose_version, _) = refresh_scene(h);
+        let wall_mounted_custom = request(
+            h,
+            json!({
+                "kind": "place",
+                "digest": art_digest,
+                "levelId": level,
+                "placement3d": {
+                    "levelIds": [level],
+                    "activeLevelId": level,
+                    "sceneToken": token,
+                    "poseVersion": pose_version,
+                    "originM": [0.0, 2.48, 0.0],
+                    "direction": [0.0, 0.0, -1.0],
+                    "wallMount": true,
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(wall_mounted_custom["surface"], "wall");
+        let custom_id = wall_mounted_custom["instanceId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let list_after_custom = request(h, json!({"kind": "list"})).unwrap();
+        let custom = list_after_custom["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == custom_id)
+            .unwrap();
+        // Click near top of 2500mm wall with 200mm tall item clamps bottom to 2300mm.
+        assert_eq!(custom["attachment"]["kind"], "wall");
+        assert_eq!(custom["attachment"]["elevationMm"], 2300.0);
+
+        // 8. Clicking the top surface of an existing non-rug asset pins on top of it (`assetTop`).
+        let (token, pose_version, _) = refresh_scene(h);
+        // Sofa is at plan [2000, 350] => world [0.0, 0..0.5, +1.65]; shoot straight down at it.
+        let on_top = request(
+            h,
+            json!({
+                "kind": "place",
+                "digest": art_digest,
+                "levelId": level,
+                "placement3d": {
+                    "levelIds": [level],
+                    "activeLevelId": level,
+                    "sceneToken": token,
+                    "poseVersion": pose_version,
+                    "originM": [0.0, 2.0, 1.65],
+                    "direction": [0.0, -1.0, 0.0],
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(on_top["surface"], "assetTop");
+        let lamp_id = on_top["instanceId"].as_str().unwrap().to_owned();
+        let list_after_lamp = request(h, json!({"kind": "list"})).unwrap();
+        let lamp = list_after_lamp["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == lamp_id)
+            .unwrap();
+        assert!(
+            (lamp["pose3d"][0].as_f64().unwrap() - 500.0).abs() <= 1.0,
+            "expected tabletop elevation ~500 mm, got {}",
+            lamp["pose3d"][0]
+        );
+
+        // 8b. Placing a rug (`floorSurface`) and then placing furniture onto the rug keeps
+        //     the furniture grounded on the floor (`surface == "floor"`, elevation 0).
+        let (token, pose_version, _) = refresh_scene(h);
+        let placed_rug = request(
+            h,
+            json!({
+                "kind": "place",
+                "digest": rug_digest,
+                "levelId": level,
+                "placement3d": {
+                    "levelIds": [level],
+                    "activeLevelId": level,
+                    "sceneToken": token,
+                    "poseVersion": pose_version,
+                    "originM": [0.0, 5.0, 0.0],
+                    "direction": [0.0, -1.0, 0.0],
+                    "defaultAttachment": "floorSurface",
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(placed_rug["surface"], "floor");
+        let (token, pose_version, _) = refresh_scene(h);
+        let on_rug = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [level],
+                "activeLevelId": level,
+                "sceneToken": token,
+                "poseVersion": pose_version,
+                "originM": [0.0, 5.0, 0.0],
+                "direction": [0.0, -1.0, 0.0],
+                "dimensionsMm": [400.0, 200.0, 200.0],
+            }),
+        )
+        .unwrap();
+        assert_eq!(on_rug["target"]["surface"], "floor");
+        assert_eq!(on_rug["target"]["elevationMm"], 0.0);
+
+        // 9. Ceiling fixture resolves Ceiling attachment with floor anchor.
+        let (token, pose_version, _) = refresh_scene(h);
+        let ceiling_preview = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [level],
+                "activeLevelId": level,
+                "sceneToken": token,
+                "poseVersion": pose_version,
+                "originM": [0.0, 5.0, 0.0],
+                "direction": [0.0, -1.0, 0.0],
+                "defaultAttachment": "ceiling",
+                "dimensionsMm": [360.0, 360.0, 620.0],
+            }),
+        )
+        .unwrap();
+        assert_eq!(ceiling_preview["target"]["surface"], "ceiling");
+        assert_eq!(ceiling_preview["target"]["attachment"]["kind"], "ceiling");
+        assert!(ceiling_preview["target"]["previewAnchorM"].is_array());
+
+        // 10. Stale sceneToken returns stale:true for placement3d and refuses place.
+        let stale = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [level],
+                "activeLevelId": level,
+                "sceneToken": token + 99,
+                "poseVersion": pose_version,
+                "originM": [0.0, 5.0, 0.0],
+                "direction": [0.0, -1.0, 0.0],
+            }),
+        )
+        .unwrap();
+        assert_eq!(stale, json!({"stale": true}));
+
+        // 11. Wall-only item aiming at floor far from walls refuses cleanly.
+        let wall_miss = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [level],
+                "activeLevelId": level,
+                "sceneToken": token,
+                "poseVersion": pose_version,
+                "originM": [0.0, 5.0, 0.0],
+                "direction": [0.0, -1.0, 0.0],
+                "defaultAttachment": "wall",
+            }),
+        )
+        .unwrap();
+        assert!(wall_miss["target"].is_null());
+        assert!(wall_miss["reason"].as_str().unwrap().contains("wall"));
+
+        assert_eq!(domowik_plan_close(h), status::OK);
     }
 }
 

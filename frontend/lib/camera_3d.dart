@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 import 'dart:typed_data';
+import 'dart:ui' show Offset;
 
 /// Local camera state in renderer metres. No document or mesh dependency.
 class Camera3D {
@@ -187,6 +188,41 @@ class Camera3D {
     ];
     final l = math.sqrt(_dot(d, d));
     return (e, [for (final v in d) v / l]);
+  }
+
+  /// Projects world-space point [worldM] (metres) through precomputed
+  /// projection-view matrix [vp] onto logical viewport pixels, or null when
+  /// behind the camera or non-finite.
+  static Offset? projectWithMatrix(
+    Float64List vp,
+    List<double> worldM,
+    double width,
+    double height,
+  ) {
+    if (vp.length != 16 ||
+        worldM.length != 3 ||
+        !(width > 0) ||
+        !(height > 0) ||
+        worldM.any((v) => !v.isFinite)) {
+      return null;
+    }
+    final x = worldM[0], y = worldM[1], z = worldM[2];
+    final cx = vp[0] * x + vp[4] * y + vp[8] * z + vp[12];
+    final cy = vp[1] * x + vp[5] * y + vp[9] * z + vp[13];
+    final cw = vp[3] * x + vp[7] * y + vp[11] * z + vp[15];
+    if (!cw.isFinite || cw <= 1e-6) return null;
+    final ndcX = cx / cw;
+    final ndcY = cy / cw;
+    if (!ndcX.isFinite || !ndcY.isFinite) return null;
+    return Offset((ndcX + 1) * 0.5 * width, (1 - ndcY) * 0.5 * height);
+  }
+
+  /// Projects world-space point [worldM] (metres) to logical viewport
+  /// coordinates in a [width] × [height] viewport, or null when behind the
+  /// camera or for invalid inputs. Inverse of [ray].
+  Offset? project(List<double> worldM, double width, double height) {
+    if (!(width > 0) || !(height > 0)) return null;
+    return projectWithMatrix(matrix(width / height), worldM, width, height);
   }
 
   void pan(double dx, double dy) {

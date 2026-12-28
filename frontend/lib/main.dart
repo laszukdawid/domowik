@@ -426,6 +426,10 @@ class _PlanPageState extends State<PlanPage>
       {..._assetDirectories, ..._userConfig.assetDirectories}.toList();
   List<LibraryModel> _embeddedModels = const [];
   AssetChoice? _assetChoice;
+  bool _assetPlaceWallMount = false;
+  double _assetPlaceRotationDeg = 0.0;
+  List<double>? _assetPlaceDimensionsMm;
+  int _assetPlaceDimensionsGen = 0;
   String? _poseAssetId;
   List<double>? _poseInitial;
   List<double>? _poseDraft;
@@ -1330,9 +1334,24 @@ class _PlanPageState extends State<PlanPage>
       if (!typing &&
           !hasModifier &&
           _activeChord == null &&
+          inThreeD &&
+          _placing == 'asset' &&
+          event.logicalKey == LogicalKeyboardKey.escape) {
+        _cancelAssetPlacement();
+        return true;
+      }
+      if (!typing &&
+          !hasModifier &&
+          _activeChord == null &&
           event.logicalKey == LogicalKeyboardKey.keyR) {
         if (_placing == 'room' && _roomFragment != null) {
           _rotateRoomPreview(keyboard.isShiftPressed ? -90 : 90);
+          return true;
+        }
+        if (inThreeD && _placing == 'asset' && _assetChoice != null) {
+          if (!(_threeDPlacementSpec?.isWallOnly ?? false)) {
+            _rotateAssetPlacement(keyboard.isShiftPressed ? -90 : 90);
+          }
           return true;
         }
         final asset = _activeAssets.where((a) => a.id == _selected).firstOrNull;
@@ -1835,6 +1854,7 @@ class _PlanPageState extends State<PlanPage>
     setState(() {
       _startCardDismissedForPlan = true;
       _clearRoomPlacement();
+      _resetAssetPlacementOptions();
       _assetChoice = selected;
       _placing = 'asset';
       _wallChainTool = false;
@@ -1851,7 +1871,114 @@ class _PlanPageState extends State<PlanPage>
         }
       }
     });
-    _canvasFocus.requestFocus();
+    _resolveArmedAssetDimensions(selected.model);
+    if (_effectiveViewMode == '3d') {
+      _threeDKey.currentState?.requestFocus();
+    } else {
+      _canvasFocus.requestFocus();
+    }
+  }
+
+  void _resetAssetPlacementOptions() {
+    _assetPlaceWallMount = false;
+    _assetPlaceRotationDeg = 0.0;
+    _assetPlaceDimensionsMm = null;
+    _assetPlaceDimensionsGen++;
+  }
+
+  void _cancelAssetPlacement() {
+    if (_placing != 'asset' && _assetChoice == null) return;
+    setState(() {
+      _placing = null;
+      _assetChoice = null;
+      _resetAssetPlacementOptions();
+    });
+  }
+
+  void _rotateAssetPlacement(double deltaDeg) {
+    setState(() {
+      _assetPlaceRotationDeg = (_assetPlaceRotationDeg + deltaDeg) % 360.0;
+      if (_assetPlaceRotationDeg < 0) _assetPlaceRotationDeg += 360.0;
+    });
+  }
+
+  void _resolveArmedAssetDimensions(LibraryModel model) {
+    final catalogDims = model.catalog?.dimensionsMm;
+    if (catalogDims != null && catalogDims.length >= 3) {
+      setState(() {
+        _assetPlaceDimensionsMm = [
+          catalogDims[0].toDouble(),
+          catalogDims[1].toDouble(),
+          catalogDims[2].toDouble(),
+        ];
+      });
+      return;
+    }
+    final digest = model.digest;
+    final core = _bridge;
+    final handle = _handle;
+    if (digest == null || core == null || handle == 0) return;
+    final gen = _assetPlaceDimensionsGen;
+    unawaited(() async {
+      try {
+        final raw = await core.assetsInBackground(handle, {
+          'kind': 'size',
+          'digest': digest,
+        });
+        if (!mounted ||
+            _handle != handle ||
+            gen != _assetPlaceDimensionsGen ||
+            raw is! Map<String, Object?>) {
+          return;
+        }
+        final dims = (raw['dimensionsMm'] as List?)?.cast<num>();
+        if (dims == null || dims.length < 3) return;
+        final values = [
+          dims[0].toDouble(),
+          dims[1].toDouble(),
+          dims[2].toDouble(),
+        ];
+        if (values.any((v) => !v.isFinite || v <= 0)) return;
+        setState(() => _assetPlaceDimensionsMm = values);
+      } catch (_) {
+        // Preview dimensions are optional; placement measures bytes on commit.
+      }
+    }());
+  }
+
+  ThreeDPlacementSpec? get _threeDPlacementSpec {
+    if (_placing != 'asset' ||
+        _activePointer != null ||
+        _fileActionPending ||
+        _levelId == null) {
+      return null;
+    }
+    final choice = _assetChoice;
+    if (choice == null) return null;
+    final catalog = choice.model.catalog;
+    final defaultAttachment = catalog?.defaultAttachment;
+    final dims =
+        _assetPlaceDimensionsMm ??
+        (catalog != null && catalog.dimensionsMm.length >= 3
+            ? [
+                catalog.dimensionsMm[0].toDouble(),
+                catalog.dimensionsMm[1].toDouble(),
+                catalog.dimensionsMm[2].toDouble(),
+              ]
+            : null);
+    return ThreeDPlacementSpec(
+      name: choice.model.name,
+      activeLevelId: _levelId!,
+      defaultAttachment: defaultAttachment,
+      defaultElevationMm: catalog?.defaultElevationMm?.toDouble(),
+      wallMount: _assetPlaceWallMount,
+      rotationDeg: _assetPlaceRotationDeg,
+      dimensionsMm: dims,
+      canToggleWallMount:
+          defaultAttachment != 'wall' &&
+          defaultAttachment != 'ceiling' &&
+          defaultAttachment != 'floorSurface',
+    );
   }
 
   void _setChordPrefix(ChordPrefix? prefix) {
@@ -1877,6 +2004,7 @@ class _PlanPageState extends State<PlanPage>
       _chain.clear();
       _placing = null;
       _assetChoice = null;
+      _resetAssetPlacementOptions();
       _mobilePanel = MobileStudioPanel.none;
       _openingPlacementPreview = null;
       _wallStartPreview = null;
@@ -2149,6 +2277,7 @@ class _PlanPageState extends State<PlanPage>
     setState(() {
       _startCardDismissedForPlan = true;
       _clearRoomPlacement();
+      _resetAssetPlacementOptions();
       _assetChoice = selected;
       _placing = 'asset';
       _wallChainTool = false;
@@ -2156,7 +2285,12 @@ class _PlanPageState extends State<PlanPage>
       _catalogDrawerOpen = false;
       _hoverCursor = SystemMouseCursors.basic;
     });
-    _canvasFocus.requestFocus();
+    _resolveArmedAssetDimensions(selected.model);
+    if (_effectiveViewMode == '3d') {
+      _threeDKey.currentState?.requestFocus();
+    } else {
+      _canvasFocus.requestFocus();
+    }
   }
 
   /// Embeds a model file the user picks (browser hosts, issue 0088) and
@@ -3147,7 +3281,36 @@ class _PlanPageState extends State<PlanPage>
     );
   }
 
-  Future<void> _placeChosenAsset(AssetChoice choice, Offset at) async {
+  void _placeAssetIn3d(ThreeDPlacementRequest request) {
+    if (_placing != 'asset' || _activePointer != null || !_acceptAssetPose()) {
+      return;
+    }
+    final choice = _assetChoice;
+    if (choice == null || _levelId == null) return;
+    if (request.previewTarget == null) {
+      setState(
+        () => _setStatus(
+          request.rejectReason ??
+              'Click on the floor or a wall to place ${choice.model.name}',
+          isError: false,
+        ),
+      );
+      return;
+    }
+    unawaited(
+      _placeChosenAsset(
+        choice,
+        Offset.zero,
+        placement3d: request.placement3d,
+      ),
+    );
+  }
+
+  Future<void> _placeChosenAsset(
+    AssetChoice choice,
+    Offset at, {
+    Map<String, Object?>? placement3d,
+  }) async {
     if (_blockEditWhileLiveSyncing()) return;
     final core = _bridge;
     if (core == null) return;
@@ -3162,13 +3325,17 @@ class _PlanPageState extends State<PlanPage>
         'sourceDirectory': choice.model.sourceDirectory,
       if (choice.model.digest != null) 'digest': choice.model.digest,
       if (catalog?.role != null) 'role': catalog!.role,
-      if (catalog?.defaultAttachment == 'wall')
-        'snapToWallElevationMm': (catalog!.defaultElevationMm ?? 1100)
-            .toDouble()
-      else if (catalog?.defaultAttachment == 'ceiling')
-        'attachment': const {'kind': 'ceiling', 'dropMm': 0.0}
-      else if (catalog?.defaultAttachment == 'floorSurface')
-        'attachment': const {'kind': 'floorSurface', 'thicknessMm': 10.0},
+      if (placement3d != null)
+        'placement3d': placement3d
+      else ...{
+        if (catalog?.defaultAttachment == 'wall')
+          'snapToWallElevationMm': (catalog!.defaultElevationMm ?? 1100)
+              .toDouble()
+        else if (catalog?.defaultAttachment == 'ceiling')
+          'attachment': const {'kind': 'ceiling', 'dropMm': 0.0}
+        else if (catalog?.defaultAttachment == 'floorSurface')
+          'attachment': const {'kind': 'floorSurface', 'thicknessMm': 10.0},
+      },
     };
     await _fileAction(() async {
       _setStatus('Importing ${choice.model.name}…', isError: false);
@@ -3184,6 +3351,10 @@ class _PlanPageState extends State<PlanPage>
         return false;
       }
       if (!mounted || result == null) return false;
+      final placedLevelId = result['levelId'] as String?;
+      if (placedLevelId != null && placedLevelId != _levelId) {
+        _activateLevel(placedLevelId);
+      }
       final diagnostic = result['sizingDiagnostic'] as String?;
       final source = result['sizingSource'];
       _setStatus(
@@ -3201,6 +3372,7 @@ class _PlanPageState extends State<PlanPage>
         _selection.selectForDrag(instanceId);
         _placing = null;
         _assetChoice = null;
+        _resetAssetPlacementOptions();
       });
       return true;
     });
@@ -3595,6 +3767,7 @@ class _PlanPageState extends State<PlanPage>
       _chain.clear();
       _placing = null;
       _assetChoice = null;
+      _resetAssetPlacementOptions();
       _poseHeight = height;
       _selection.selectForDrag(asset.id);
       _poseAssetId = asset.id;
@@ -7778,9 +7951,15 @@ class _PlanPageState extends State<PlanPage>
           );
         }
         if (_placing == 'asset') {
+          final name = _assetChoice?.model.name ?? 'item';
+          final wallOnly = _threeDPlacementSpec?.isWallOnly ?? false;
           return MobileActiveToolPill(
             icon: Icons.chair_outlined,
-            message: 'Tap plan to place ${_assetChoice?.model.name ?? 'item'}',
+            message: _effectiveViewMode == '3d'
+                ? (wallOnly
+                      ? 'Tap a wall to place $name'
+                      : 'Tap floor or wall to place $name')
+                : 'Tap plan to place $name',
             secondaryLabel: 'Change',
             onSecondary: () => _toggleMobilePanel(MobileStudioPanel.furnish),
             onDone: _activateSelectTool,
@@ -8040,7 +8219,15 @@ class _PlanPageState extends State<PlanPage>
                   active: _viewMode != '2d',
                   selectedIds: _selection.ids.toList()..sort(),
                   floatingOverlay: _build3dAssetItemOverlay(),
+                  placement: _threeDPlacementSpec,
+                  units: _userConfig.unitSystem,
                   onPick: _pickIn3d,
+                  onPlace: _placeAssetIn3d,
+                  onCancelPlacement: _cancelAssetPlacement,
+                  onToggleWallMount: () => setState(
+                    () => _assetPlaceWallMount = !_assetPlaceWallMount,
+                  ),
+                  onRotatePlacement: _rotateAssetPlacement,
                   onUnavailable: _on3dUnavailable,
                   onUndo:
                       !_isLiveSyncActive &&
@@ -8669,6 +8856,7 @@ class _PlanPageState extends State<PlanPage>
                 setState(() {
                   _placing = null;
                   _assetChoice = null;
+                  _resetAssetPlacementOptions();
                 });
               }
               // R6.5.9: a pending chain anchor (even with no active pointer)
