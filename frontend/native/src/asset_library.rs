@@ -582,6 +582,25 @@ fn wall_face_from_hit<'a>(
     })
 }
 
+/// Support half-extent of a horizontal `[width, depth, _]` footprint rotated by
+/// `yaw_deg` along unit plan normal `normal_plan = [nx, ny]`.
+///
+/// Local `+X` (width) maps to `(cos, sin)` and local `+Z` (depth) maps to
+/// `(sin, -cos)`, matching `domowik_scene::matrix`.
+fn rotated_footprint_half_extent(
+    dims_mm: Option<[f64; 3]>,
+    yaw_deg: f64,
+    normal_plan: [f64; 2],
+) -> f64 {
+    let Some([w, d, _]) = dims_mm else {
+        return 0.0;
+    };
+    let (s, c) = yaw_deg.rem_euclid(360.0).to_radians().sin_cos();
+    let ux_dot = (c * normal_plan[0] + s * normal_plan[1]).abs();
+    let uz_dot = (s * normal_plan[0] - c * normal_plan[1]).abs();
+    (w / 2.0) * ux_dot + (d / 2.0) * uz_dot
+}
+
 fn horizontal_preview_geometry(
     origin_mm: [f64; 2],
     position_mm: [f64; 2],
@@ -819,14 +838,32 @@ fn resolve_placement_3d(
             return Err("Target point is outside the supported coordinate range".into());
         }
         let resolved_elev = match attachment {
-            Some(domowik_format::AssetAttachment::Ceiling {
-                drop_mm,
-                ceiling_height_mm,
-            }) => {
-                let ceiling = ceiling_height_mm.unwrap_or(level.default_ceiling_height_mm);
-                (ceiling - drop_mm - height_for_offset).max(0.0)
+            Some(
+                domowik_format::AssetAttachment::Ceiling { .. }
+                | domowik_format::AssetAttachment::FloorSurface { .. },
+            ) => {
+                let dummy = AssetInstance {
+                    id: Uuid::nil(),
+                    level_id,
+                    digest: String::new(),
+                    transform: InstanceTransform {
+                        translation_mm: pos,
+                        rotation_deg,
+                        ..Default::default()
+                    },
+                    display_name: None,
+                    attachment: attachment.clone(),
+                    role: None,
+                    unknown: serde_json::Map::new(),
+                };
+                domowik_format::layout::resolve_asset_pose(
+                    doc,
+                    &dummy,
+                    depth_for_offset,
+                    height_for_offset,
+                )
+                .elevation_mm
             }
-            Some(domowik_format::AssetAttachment::FloorSurface { .. }) => 2.0,
             _ => elevation_mm.round(),
         };
         let lift_mm = match attachment {
@@ -1212,10 +1249,12 @@ fn resolve_placement_3d(
                             let pos = if hn_len > 1e-4 {
                                 let nx = p.hit.normal[0] / hn_len;
                                 let ny = -p.hit.normal[2] / hn_len;
-                                [
-                                    plan_pt[0] + nx * (depth_for_offset / 2.0),
-                                    plan_pt[1] + ny * (depth_for_offset / 2.0),
-                                ]
+                                let extent = rotated_footprint_half_extent(
+                                    known_dims,
+                                    user_rotation_deg,
+                                    [nx, ny],
+                                );
+                                [plan_pt[0] + nx * extent, plan_pt[1] + ny * extent]
                             } else {
                                 plan_pt
                             };
@@ -1291,10 +1330,12 @@ fn resolve_placement_3d(
                         let pos = if hn_len > 1e-4 {
                             let nx = p.hit.normal[0] / hn_len;
                             let ny = -p.hit.normal[2] / hn_len;
-                            [
-                                plan_pt[0] + nx * (depth_for_offset / 2.0),
-                                plan_pt[1] + ny * (depth_for_offset / 2.0),
-                            ]
+                            let extent = rotated_footprint_half_extent(
+                                known_dims,
+                                user_rotation_deg,
+                                [nx, ny],
+                            );
+                            [plan_pt[0] + nx * extent, plan_pt[1] + ny * extent]
                         } else {
                             plan_pt
                         };
@@ -1531,8 +1572,11 @@ enum Request {
         file: Option<String>,
         source_directory: Option<String>,
     },
+    #[serde(rename_all = "camelCase")]
     Size {
-        digest: String,
+        digest: Option<String>,
+        file: Option<String>,
+        source_directory: Option<String>,
     },
     Attach {
         directory: String,
@@ -3140,18 +3184,12 @@ pub unsafe extern "C" fn domowik_plan_assets(
             Ok(r) => r,
             Err(e) => return fail(&plan, status::MALFORMED_REQUEST, e.to_string()),
         };
-        if let Request::Thumbnail {
-            digest,
-            file,
-            source_directory,
-        } = request
-        {
-            // Read-only: no ensure_file/import/commit or metadata updates. The
-            // lease lasts through bounded I/O and decoding, but neither holds
-            // the session lock. A configured root is borrowed for this request,
-            // not attached to the plan just because someone browsed it.
+        let read_readonly_model_bytes = |digest: Option<String>,
+                                         file: Option<String>,
+                                         source_directory: Option<String>|
+         -> Result<Vec<u8>, String> {
             let limit = domowik_container::Limits::MAX_ENTRY_BYTES.min(64 * 1024 * 1024);
-            let bytes = match (digest, file) {
+            match (digest, file) {
                 (Some(digest), None) if source_directory.is_none() => {
                     let locked = plan.lock().unwrap_or_else(|e| e.into_inner());
                     locked
@@ -3173,26 +3211,47 @@ pub unsafe extern "C" fn domowik_plan_assets(
                     if let Some(root) = source_directory {
                         roots.push(root);
                     }
-                    (|| {
-                        let path = std::fs::canonicalize(file).map_err(|e| e.to_string())?;
-                        model_media_type(&path)?;
-                        if !roots
-                            .iter()
-                            .filter_map(|p| std::fs::canonicalize(p).ok())
-                            .any(|root| root.is_dir() && path.starts_with(root))
-                        {
-                            return Err(
-                                "Model must belong to a selected library directory".to_owned()
-                            );
-                        }
-                        read_model(&path, limit)
-                    })()
+                    let path = std::fs::canonicalize(file).map_err(|e| e.to_string())?;
+                    model_media_type(&path)?;
+                    if !roots
+                        .iter()
+                        .filter_map(|p| std::fs::canonicalize(p).ok())
+                        .any(|root| root.is_dir() && path.starts_with(root))
+                    {
+                        return Err("Model must belong to a selected library directory".to_owned());
+                    }
+                    read_model(&path, limit)
                 }
                 _ => Err("Choose exactly one embedded model or library file".to_owned()),
-            };
-            let result = bytes
+            }
+        };
+        if let Request::Thumbnail {
+            digest,
+            file,
+            source_directory,
+        } = request
+        {
+            // Read-only: no ensure_file/import/commit or metadata updates. The
+            // lease lasts through bounded I/O and decoding, but neither holds
+            // the session lock. A configured root is borrowed for this request,
+            // not attached to the plan just because someone browsed it.
+            let result = read_readonly_model_bytes(digest, file, source_directory)
                 .and_then(|bytes| domowik_models::thumbnail(&bytes))
                 .and_then(|preview| serde_json::to_vec(&preview).map_err(|e| e.to_string()));
+            return match result {
+                Ok(bytes) => release(bytes, out),
+                Err(e) => fail(&plan, status::REJECTED, e),
+            };
+        }
+        if let Request::Size {
+            digest,
+            file,
+            source_directory,
+        } = request
+        {
+            let result = read_readonly_model_bytes(digest, file, source_directory)
+                .and_then(|bytes| domowik_models::dimensions(&bytes))
+                .and_then(|dims| serde_json::to_vec(&dims).map_err(|e| e.to_string()));
             return match result {
                 Ok(bytes) => release(bytes, out),
                 Err(e) => fail(&plan, status::REJECTED, e),
@@ -3242,10 +3301,7 @@ pub unsafe extern "C" fn domowik_plan_assets(
                 Err(e) => fail(&plan, status::REJECTED, e.to_string()),
             };
         }
-        if let Request::Preview { ref digest, .. }
-        | Request::Size { ref digest }
-        | Request::Materials { ref digest } = request
-        {
+        if let Request::Preview { ref digest, .. } | Request::Materials { ref digest } = request {
             // Copy a bounded blob while locked, then release the session for
             // interaction while decoding. The call lease still brackets work.
             let bytes = {
@@ -3266,9 +3322,6 @@ pub unsafe extern "C" fn domowik_plan_assets(
             };
             let result = if matches!(request, Request::Materials { .. }) {
                 domowik_models::appearance::materials(&bytes)
-                    .and_then(|p| serde_json::to_vec(&p).map_err(|e| e.to_string()))
-            } else if matches!(request, Request::Size { .. }) {
-                domowik_models::dimensions(&bytes)
                     .and_then(|p| serde_json::to_vec(&p).map_err(|e| e.to_string()))
             } else {
                 let Request::Preview {
@@ -5948,6 +6001,225 @@ def Mesh "Lamp" {
             .unwrap()
             .is_empty());
 
+        assert_eq!(domowik_plan_close(h), status::OK);
+    }
+
+    #[test]
+    fn placement3d_side_offset_uses_rotated_footprint_and_ceiling_matches_commit_and_file_size_is_readonly(
+    ) {
+        let (h, level) = create();
+        let make_box_glb = |w: f32, d: f32, height: f32| -> Vec<u8> {
+            let hw = w / 2.0;
+            let hd = d / 2.0;
+            let p = [
+                [-hw, 0.0, -hd],
+                [hw, 0.0, -hd],
+                [hw, height, -hd],
+                [-hw, height, -hd],
+                [-hw, 0.0, hd],
+                [hw, 0.0, hd],
+                [hw, height, hd],
+                [-hw, height, hd],
+            ];
+            let faces = [
+                [0, 3, 2, 1],
+                [4, 5, 6, 7],
+                [0, 4, 7, 3],
+                [1, 2, 6, 5],
+                [3, 7, 6, 2],
+                [0, 1, 5, 4],
+            ];
+            let mut verts = Vec::new();
+            for f in faces {
+                for i in [0, 1, 2, 0, 2, 3] {
+                    verts.extend_from_slice(&p[f[i]]);
+                }
+            }
+            let bin: Vec<u8> = verts.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let root = json!({
+                "asset": {"version": "2.0"},
+                "buffers": [{"byteLength": bin.len()}],
+                "bufferViews": [{"buffer": 0, "byteLength": bin.len()}],
+                "accessors": [{"bufferView": 0, "componentType": 5126, "count": 36, "type": "VEC3"}],
+                "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+                "nodes": [{"mesh": 0}],
+                "scenes": [{"nodes": [0]}],
+                "scene": 0
+            });
+            let mut text = serde_json::to_vec(&root).unwrap();
+            while !text.len().is_multiple_of(4) {
+                text.push(b' ');
+            }
+            let mut bytes = b"glTF".to_vec();
+            for value in [
+                2u32,
+                (28 + text.len() + bin.len()) as u32,
+                text.len() as u32,
+                0x4e4f534a,
+            ] {
+                bytes.extend(value.to_le_bytes());
+            }
+            bytes.extend(text);
+            bytes.extend((bin.len() as u32).to_le_bytes());
+            bytes.extend(0x004e4942u32.to_le_bytes());
+            bytes.extend(bin);
+            bytes
+        };
+
+        // 1. Place a 1000 × 500 × 600 host box centered at [0, 0] (right face at x = +500 mm).
+        let host_digest = import(h, "host.glb", &make_box_glb(1.0, 0.5, 0.6)).unwrap()["digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        request(
+            h,
+            json!({"kind": "place", "digest": host_digest, "levelId": level, "positionMm": [0.0, 0.0]}),
+        )
+        .unwrap();
+        let scene = request(h, json!({"kind": "scene", "levelIds": [level]})).unwrap();
+        let token = scene["sceneToken"].as_u64().unwrap();
+        let pose_version = scene["poseVersion"].as_u64().unwrap();
+
+        // Hit the host's +X face (x = +0.5 m) with a 1000 × 500 × 600 box:
+        // Unrotated (yaw 0): half-extent along +X is width/2 = 500 mm => center x = 1000 mm (zero overlap).
+        let side_0 = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [level],
+                "activeLevelId": level,
+                "sceneToken": token,
+                "poseVersion": pose_version,
+                "originM": [3.0, 0.3, 0.0],
+                "direction": [-1.0, 0.0, 0.0],
+                "rotationDeg": 0.0,
+                "dimensionsMm": [1000.0, 500.0, 600.0],
+            }),
+        )
+        .unwrap();
+        assert_eq!(side_0["target"]["surface"], "assetSide");
+        assert_eq!(side_0["target"]["positionMm"], json!([1000.0, 0.0]));
+
+        // Rotated 90°: half-extent along +X is depth/2 = 250 mm => center x = 750 mm (zero overlap).
+        let side_90 = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [level],
+                "activeLevelId": level,
+                "sceneToken": token,
+                "poseVersion": pose_version,
+                "originM": [3.0, 0.3, 0.0],
+                "direction": [-1.0, 0.0, 0.0],
+                "rotationDeg": 90.0,
+                "dimensionsMm": [1000.0, 500.0, 600.0],
+            }),
+        )
+        .unwrap();
+        assert_eq!(side_90["target"]["surface"], "assetSide");
+        assert_eq!(side_90["target"]["positionMm"], json!([750.0, 0.0]));
+
+        // 2. Ceiling fixture taller than default ceiling height (3000 mm under 2500 mm ceiling):
+        //    preview elevation MUST match committed resolve_asset_pose (-500 mm).
+        let tall_digest = import(h, "tall.glb", &make_box_glb(0.4, 0.4, 3.0)).unwrap()["digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let scene = request(h, json!({"kind": "scene", "levelIds": [level]})).unwrap();
+        let token = scene["sceneToken"].as_u64().unwrap();
+        let pose_version = scene["poseVersion"].as_u64().unwrap();
+        let ceiling_preview = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [level],
+                "activeLevelId": level,
+                "sceneToken": token,
+                "poseVersion": pose_version,
+                "originM": [2.0, 4.0, 0.0],
+                "direction": [0.0, -1.0, 0.0],
+                "defaultAttachment": "ceiling",
+                "dimensionsMm": [400.0, 400.0, 3000.0],
+            }),
+        )
+        .unwrap();
+        assert_eq!(ceiling_preview["target"]["elevationMm"], -500.0);
+        let placed_tall = request(
+            h,
+            json!({
+                "kind": "place",
+                "digest": tall_digest,
+                "levelId": level,
+                "placement3d": {
+                    "levelIds": [level],
+                    "activeLevelId": level,
+                    "sceneToken": token,
+                    "poseVersion": pose_version,
+                    "originM": [2.0, 4.0, 0.0],
+                    "direction": [0.0, -1.0, 0.0],
+                    "defaultAttachment": "ceiling",
+                }
+            }),
+        )
+        .unwrap();
+        let tall_id = placed_tall["instanceId"].as_str().unwrap();
+        let listed = request(h, json!({"kind": "list"})).unwrap();
+        let tall_inst = listed["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == tall_id)
+            .unwrap();
+        assert_eq!(
+            tall_inst["pose3d"][0],
+            ceiling_preview["target"]["elevationMm"]
+        );
+
+        // 3. Read-only size request supports directory-backed files without mutating the plan,
+        //    and refuses files outside any selected/attached library root.
+        let root = std::env::temp_dir().join(format!("domowik-size-ro-{}", Uuid::now_v7()));
+        let outside = std::env::temp_dir().join(format!("domowik-size-out-{}", Uuid::now_v7()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let inside_file = root.join("lamp.glb");
+        let outside_file = outside.join("secret.glb");
+        std::fs::write(&inside_file, make_box_glb(0.4, 0.3, 0.5)).unwrap();
+        std::fs::write(&outside_file, make_box_glb(0.4, 0.3, 0.5)).unwrap();
+
+        let measured = request(
+            h,
+            json!({
+                "kind": "size",
+                "file": inside_file,
+                "sourceDirectory": root,
+            }),
+        )
+        .unwrap();
+        let dims = measured["dimensionsMm"].as_array().unwrap();
+        assert_eq!(dims.len(), 3);
+        assert!((dims[0].as_f64().unwrap() - 400.0).abs() < 1e-3);
+        assert!((dims[1].as_f64().unwrap() - 300.0).abs() < 1e-3);
+        assert!((dims[2].as_f64().unwrap() - 500.0).abs() < 1e-3);
+        assert_eq!(
+            request(
+                h,
+                json!({
+                    "kind": "size",
+                    "file": outside_file,
+                    "sourceDirectory": root,
+                })
+            )
+            .unwrap_err(),
+            status::REJECTED
+        );
+        // Must not attach the borrowed directory to the plan.
+        assert!(request(h, json!({"kind": "list"})).unwrap()["directories"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(outside).unwrap();
         assert_eq!(domowik_plan_close(h), status::OK);
     }
 }

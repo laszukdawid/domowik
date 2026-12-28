@@ -289,6 +289,9 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
   /// Moves keyboard focus into the 3D viewport (e.g. when arming an item in 3D).
   void requestFocus() => _focus.requestFocus();
 
+  /// Whether the 3D viewport's own [Focus] node currently receives key events.
+  bool get hasViewportFocus => _focus.hasFocus;
+
   /// The 3D viewport's logical size, as picks address it.
   Size get viewportSize => _size;
   double get _viewportAspect => _size.width / math.max(1, _size.height);
@@ -1266,14 +1269,14 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
                       }
                       if (key == LogicalKeyboardKey.keyR &&
                           widget.placement != null &&
-                          !widget.placement!.isWallOnly &&
-                          widget.onRotatePlacement != null &&
                           !keyboard.isControlPressed &&
                           !keyboard.isMetaPressed &&
                           !keyboard.isAltPressed) {
-                        widget.onRotatePlacement!(
-                          keyboard.isShiftPressed ? -90 : 90,
-                        );
+                        if (!widget.placement!.isWallOnly) {
+                          widget.onRotatePlacement?.call(
+                            keyboard.isShiftPressed ? -90 : 90,
+                          );
+                        }
                         return KeyEventResult.handled;
                       }
                       if (key == LogicalKeyboardKey.keyF) {

@@ -219,7 +219,8 @@ int32_t domowik_plan_execute(uint64_t handle, const uint8_t *req,
 /* preview/size read bounded embedded bytes, then decode outside the plan lock
  * while retaining its close/drain lease. It returns derived PNG bytes in JSON.
  * size instead returns dimensionsMm [width,depth,height], physicalUnits and
- * heightRatio from bounded static geometry decode. No source bytes are changed.
+ * heightRatio from bounded static geometry decode for {digest} or read-only
+ * {file,sourceDirectory?}. No source bytes are changed.
  * place optionally accepts a validated sourceDirectory from user config,
  * optional rotationDeg/elevationMm, and optional placement3d (ray-based 3D
  * surface pinning onto floor/ground, wall face, tabletop, or ceiling resolved

@@ -1308,7 +1308,12 @@ class _PlanPageState extends State<PlanPage>
         _poseAssetId == null &&
         ModalRoute.of(context)?.isCurrent == true) {
       final typing = ToolShortcutMatcher.isTextInputFocused();
-      final inThreeD = _effectiveViewMode == '3d' || _isThreeDViewFocused();
+      final threeDViewportFocused =
+          _threeDKey.currentState?.hasViewportFocus == true;
+      final inThreeD =
+          _effectiveViewMode == '3d' ||
+          threeDViewportFocused ||
+          _isThreeDViewFocused();
       final hasModifier =
           keyboard.isControlPressed ||
           keyboard.isMetaPressed ||
@@ -1335,6 +1340,7 @@ class _PlanPageState extends State<PlanPage>
           !hasModifier &&
           _activeChord == null &&
           inThreeD &&
+          !threeDViewportFocused &&
           _placing == 'asset' &&
           event.logicalKey == LogicalKeyboardKey.escape) {
         _cancelAssetPlacement();
@@ -1349,6 +1355,12 @@ class _PlanPageState extends State<PlanPage>
           return true;
         }
         if (inThreeD && _placing == 'asset' && _assetChoice != null) {
+          if (threeDViewportFocused) {
+            // ThreeDView's Focus.onKeyEvent handles R once when the viewport
+            // owns focus; return false so we neither rotate twice nor fall
+            // through to rotating a previously selected document asset.
+            return false;
+          }
           if (!(_threeDPlacementSpec?.isWallOnly ?? false)) {
             _rotateAssetPlacement(keyboard.isShiftPressed ? -90 : 90);
           }
@@ -1915,16 +1927,21 @@ class _PlanPageState extends State<PlanPage>
       return;
     }
     final digest = model.digest;
+    final file = model.file;
     final core = _bridge;
     final handle = _handle;
-    if (digest == null || core == null || handle == 0) return;
+    if ((digest == null && file == null) || core == null || handle == 0) return;
+    final request = <String, Object?>{
+      'kind': 'size',
+      if (digest != null) 'digest': digest,
+      if (digest == null && file != null) 'file': file,
+      if (digest == null && file != null && model.sourceDirectory != null)
+        'sourceDirectory': model.sourceDirectory,
+    };
     final gen = _assetPlaceDimensionsGen;
     unawaited(() async {
       try {
-        final raw = await core.assetsInBackground(handle, {
-          'kind': 'size',
-          'digest': digest,
-        });
+        final raw = await core.assetsInBackground(handle, request);
         if (!mounted ||
             _handle != handle ||
             gen != _assetPlaceDimensionsGen ||

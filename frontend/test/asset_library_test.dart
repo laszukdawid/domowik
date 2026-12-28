@@ -1363,9 +1363,32 @@ void main() {
     await tap(find.text('cabinet'));
     await tap(find.byKey(const ValueKey('choose-asset')));
 
-    // 3D placement banner is shown in 3D mode.
+    // 3D placement banner is shown in 3D mode, and directory-backed model
+    // dimensions are resolved read-only for accurate preview bounds & offsets.
     expect(find.byKey(const ValueKey('3d-placement-banner')), findsOneWidget);
     expect(find.text('Place cabinet'), findsOneWidget);
+    final armedThreeD = tester.widget<ThreeDView>(find.byType(ThreeDView));
+    expect(armedThreeD.placement?.dimensionsMm, isNotNull);
+    expect(armedThreeD.placement!.dimensionsMm![0], closeTo(1000.0, 1.0));
+    expect(armedThreeD.placement!.dimensionsMm![1], closeTo(500.0, 1.0));
+    expect(armedThreeD.placement!.dimensionsMm![2], closeTo(600.0, 1.0));
+
+    // Pressing R once while ThreeDView is focused inside PlanPage rotates
+    // by exactly 90° (never double-handled to 180°), and Shift+R returns to 0°.
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyR);
+    await tester.pump();
+    expect(
+      tester.widget<ThreeDView>(find.byType(ThreeDView)).placement?.rotationDeg,
+      90.0,
+    );
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyR);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.pump();
+    expect(
+      tester.widget<ThreeDView>(find.byType(ThreeDView)).placement?.rotationDeg,
+      0.0,
+    );
 
     // Click in the center of the 3D viewport -> pins onto the ground plane!
     final texture = find.byType(Texture);
