@@ -1409,6 +1409,7 @@ void main() {
       final key = GlobalKey<ThreeDViewState>();
       final picks = <ScenePick>[];
       final places = <ThreeDPlacementRequest>[];
+      final ghostClearedBeforeOnPlace = <bool>[];
       var cancels = 0;
       var wallMountToggles = 0;
       final rotations = <double>[];
@@ -1439,7 +1440,22 @@ void main() {
                         )
                       : null,
                   onPick: picks.add,
-                  onPlace: places.add,
+                  onPlace: (req) {
+                    // Ghost must already be cleared before onPlace launches a
+                    // background worker so disabling placement never blocks UI.
+                    final probe = jsonDecode(
+                      real
+                          .assets(
+                            handle,
+                            jsonEncode(const {
+                              'kind': 'clearPlacementPreview',
+                            }),
+                          )
+                          .text!,
+                    ) as Map<String, Object?>;
+                    ghostClearedBeforeOnPlace.add(probe['changed'] == false);
+                    places.add(req);
+                  },
                   onCancelPlacement: () => cancels++,
                   onToggleWallMount: () {
                     wallMount = !wallMount;
@@ -1492,6 +1508,44 @@ void main() {
         isTrue,
         reason: 'scene includes the translucent 3D mesh ghost node',
       );
+
+      // Zooming without changing hover position or target must still repaint
+      // the placement overlay with an updated immutable camera snapshot.
+      final painterBeforeZoom = tester
+          .widget<CustomPaint>(find.byKey(const ValueKey('3d-placement-overlay')))
+          .painter!;
+      tester.binding.handlePointerEvent(
+        PointerScrollEvent(
+          position: centre,
+          scrollDelta: const Offset(0, -120),
+        ),
+      );
+      await tester.pump();
+      final painterAfterZoom = tester
+          .widget<CustomPaint>(find.byKey(const ValueKey('3d-placement-overlay')))
+          .painter!;
+      expect(
+        painterAfterZoom.shouldRepaint(painterBeforeZoom),
+        isTrue,
+        reason: 'camera zoom must invalidate the placement overlay painter',
+      );
+
+      // Click directly while the hover ghost is active: ghost is cleared
+      // synchronously BEFORE onPlace starts any background worker.
+      final directClick = await tester.createGesture(
+        pointer: 29,
+        kind: PointerDeviceKind.mouse,
+      );
+      await directClick.down(
+        centre,
+        timeStamp: const Duration(milliseconds: 50),
+      );
+      await directClick.up(timeStamp: const Duration(milliseconds: 80));
+      await tester.pump();
+      expect(places, hasLength(1));
+      expect(ghostClearedBeforeOnPlace, [true]);
+      places.clear();
+      ghostClearedBeforeOnPlace.clear();
 
       // Dragging orbits the camera without triggering a placement click.
       final yawBefore = key.currentState!.camera.yaw;

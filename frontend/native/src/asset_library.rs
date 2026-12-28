@@ -837,6 +837,18 @@ fn resolve_placement_3d(
         {
             return Err("Target point is outside the supported coordinate range".into());
         }
+        let effective_dims = known_dims.map(|[w, d, h]| {
+            let effective_h = match attachment {
+                Some(domowik_format::AssetAttachment::FloorSurface { thickness_mm })
+                    if thickness_mm.is_finite() && thickness_mm > 0.0 =>
+                {
+                    thickness_mm
+                }
+                _ => h,
+            };
+            [w, d, effective_h]
+        });
+        let effective_height = effective_dims.map_or(height_for_offset, |d| d[2]);
         let resolved_elev = match attachment {
             Some(
                 domowik_format::AssetAttachment::Ceiling { .. }
@@ -860,7 +872,7 @@ fn resolve_placement_3d(
                     doc,
                     &dummy,
                     depth_for_offset,
-                    height_for_offset,
+                    effective_height,
                 )
                 .elevation_mm
             }
@@ -871,7 +883,7 @@ fn resolve_placement_3d(
             _ => 4.0,
         };
         let point_m = world_point_from_plan(cache.origin, pos, level.elevation_mm + resolved_elev);
-        let (preview_corners_m, preview_front_m) = known_dims
+        let (preview_corners_m, preview_front_m) = effective_dims
             .map(|dims| {
                 horizontal_preview_geometry(
                     cache.origin,
@@ -897,7 +909,7 @@ fn resolve_placement_3d(
             attachment,
             point_m,
             normal_m,
-            preview_footprint_mm: known_dims,
+            preview_footprint_mm: effective_dims,
             preview_corners_m,
             preview_front_m,
             preview_anchor_m,
@@ -1647,7 +1659,11 @@ enum Request {
         delta_mm: [f64; 2],
     },
     ClearPosePreview,
-    ClearPlacementPreview,
+    #[serde(rename_all = "camelCase")]
+    ClearPlacementPreview {
+        #[serde(default)]
+        if_seq: Option<u64>,
+    },
     #[serde(rename_all = "camelCase")]
     Pick3d {
         level_ids: Vec<Uuid>,
@@ -2013,8 +2029,11 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
         Request::ClearPosePreview => {
             plan.set_pose_preview(None);
         }
-        Request::ClearPlacementPreview => {
-            let changed = plan.placement_ghost.take().is_some();
+        Request::ClearPlacementPreview { if_seq } => {
+            let changed = match if_seq {
+                Some(seq) if plan.placement_ghost_seq != seq => false,
+                _ => plan.placement_ghost.take().is_some(),
+            };
             return Ok(json!({"changed": changed}));
         }
         Request::Pick3d {
@@ -2053,7 +2072,7 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
                 };
                 resolve_placement_3d(plan, cache, &query, None)
             };
-            let ghost_changed = if query.preview {
+            let (ghost_changed, ghost_seq) = if query.preview {
                 let next_ghost = match &resolved {
                     Ok(res) => res.preview_footprint_mm.map(|dims| PlacementGhost {
                         revision: plan.content_revision(),
@@ -2067,16 +2086,25 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
                     Err(_) => None,
                 };
                 let changed = plan.placement_ghost != next_ghost;
+                let seq = if next_ghost.is_some() {
+                    plan.placement_ghost_seq = plan.placement_ghost_seq.wrapping_add(1);
+                    Some(plan.placement_ghost_seq)
+                } else {
+                    None
+                };
                 plan.placement_ghost = next_ghost;
-                Some(changed)
+                (Some(changed), seq)
             } else {
-                None
+                (None, None)
             };
             return Ok(match resolved {
                 Ok(res) => {
                     let mut out = json!({"target": placement_3d_json(&res)});
                     if let Some(changed) = ghost_changed {
                         out["ghostChanged"] = json!(changed);
+                    }
+                    if let Some(seq) = ghost_seq {
+                        out["ghostSeq"] = json!(seq);
                     }
                     out
                 }
@@ -6004,67 +6032,69 @@ def Mesh "Lamp" {
         assert_eq!(domowik_plan_close(h), status::OK);
     }
 
+    fn test_box_glb(w: f32, d: f32, height: f32) -> Vec<u8> {
+        let hw = w / 2.0;
+        let hd = d / 2.0;
+        let p = [
+            [-hw, 0.0, -hd],
+            [hw, 0.0, -hd],
+            [hw, height, -hd],
+            [-hw, height, -hd],
+            [-hw, 0.0, hd],
+            [hw, 0.0, hd],
+            [hw, height, hd],
+            [-hw, height, hd],
+        ];
+        let faces = [
+            [0, 3, 2, 1],
+            [4, 5, 6, 7],
+            [0, 4, 7, 3],
+            [1, 2, 6, 5],
+            [3, 7, 6, 2],
+            [0, 1, 5, 4],
+        ];
+        let mut verts = Vec::new();
+        for f in faces {
+            for i in [0, 1, 2, 0, 2, 3] {
+                verts.extend_from_slice(&p[f[i]]);
+            }
+        }
+        let bin: Vec<u8> = verts.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let root = json!({
+            "asset": {"version": "2.0"},
+            "buffers": [{"byteLength": bin.len()}],
+            "bufferViews": [{"buffer": 0, "byteLength": bin.len()}],
+            "accessors": [{"bufferView": 0, "componentType": 5126, "count": 36, "type": "VEC3"}],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+            "nodes": [{"mesh": 0}],
+            "scenes": [{"nodes": [0]}],
+            "scene": 0
+        });
+        let mut text = serde_json::to_vec(&root).unwrap();
+        while !text.len().is_multiple_of(4) {
+            text.push(b' ');
+        }
+        let mut bytes = b"glTF".to_vec();
+        for value in [
+            2u32,
+            (28 + text.len() + bin.len()) as u32,
+            text.len() as u32,
+            0x4e4f534a,
+        ] {
+            bytes.extend(value.to_le_bytes());
+        }
+        bytes.extend(text);
+        bytes.extend((bin.len() as u32).to_le_bytes());
+        bytes.extend(0x004e4942u32.to_le_bytes());
+        bytes.extend(bin);
+        bytes
+    }
+
     #[test]
     fn placement3d_side_offset_uses_rotated_footprint_and_ceiling_matches_commit_and_file_size_is_readonly(
     ) {
         let (h, level) = create();
-        let make_box_glb = |w: f32, d: f32, height: f32| -> Vec<u8> {
-            let hw = w / 2.0;
-            let hd = d / 2.0;
-            let p = [
-                [-hw, 0.0, -hd],
-                [hw, 0.0, -hd],
-                [hw, height, -hd],
-                [-hw, height, -hd],
-                [-hw, 0.0, hd],
-                [hw, 0.0, hd],
-                [hw, height, hd],
-                [-hw, height, hd],
-            ];
-            let faces = [
-                [0, 3, 2, 1],
-                [4, 5, 6, 7],
-                [0, 4, 7, 3],
-                [1, 2, 6, 5],
-                [3, 7, 6, 2],
-                [0, 1, 5, 4],
-            ];
-            let mut verts = Vec::new();
-            for f in faces {
-                for i in [0, 1, 2, 0, 2, 3] {
-                    verts.extend_from_slice(&p[f[i]]);
-                }
-            }
-            let bin: Vec<u8> = verts.iter().flat_map(|v| v.to_le_bytes()).collect();
-            let root = json!({
-                "asset": {"version": "2.0"},
-                "buffers": [{"byteLength": bin.len()}],
-                "bufferViews": [{"buffer": 0, "byteLength": bin.len()}],
-                "accessors": [{"bufferView": 0, "componentType": 5126, "count": 36, "type": "VEC3"}],
-                "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
-                "nodes": [{"mesh": 0}],
-                "scenes": [{"nodes": [0]}],
-                "scene": 0
-            });
-            let mut text = serde_json::to_vec(&root).unwrap();
-            while !text.len().is_multiple_of(4) {
-                text.push(b' ');
-            }
-            let mut bytes = b"glTF".to_vec();
-            for value in [
-                2u32,
-                (28 + text.len() + bin.len()) as u32,
-                text.len() as u32,
-                0x4e4f534a,
-            ] {
-                bytes.extend(value.to_le_bytes());
-            }
-            bytes.extend(text);
-            bytes.extend((bin.len() as u32).to_le_bytes());
-            bytes.extend(0x004e4942u32.to_le_bytes());
-            bytes.extend(bin);
-            bytes
-        };
+        let make_box_glb = test_box_glb;
 
         // 1. Place a 1000 × 500 × 600 host box centered at [0, 0] (right face at x = +500 mm).
         let host_digest = import(h, "host.glb", &make_box_glb(1.0, 0.5, 0.6)).unwrap()["digest"]
@@ -6220,6 +6250,145 @@ def Mesh "Lamp" {
 
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_dir_all(outside).unwrap();
+        assert_eq!(domowik_plan_close(h), status::OK);
+    }
+
+    #[test]
+    fn placement3d_floor_surface_ghost_matches_committed_thickness_and_if_seq_guards_clear() {
+        let (h, level) = create();
+        // 1200x800x200 mm model placed as floorSurface (10 mm thickness override).
+        let rug_glb = test_box_glb(1.2, 0.8, 0.2);
+        let imported = import(h, "rug.glb", &rug_glb).unwrap();
+        let digest = imported["digest"].as_str().unwrap().to_owned();
+
+        let scene0 = request(
+            h,
+            json!({"kind": "scene", "levelIds": [level], "ghostedIds": []}),
+        )
+        .unwrap();
+        let token = scene0["sceneToken"].as_u64().unwrap();
+        let pose_version = scene0["poseVersion"].as_u64().unwrap();
+
+        let preview = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [level],
+                "activeLevelId": level,
+                "sceneToken": token,
+                "poseVersion": pose_version,
+                "originM": [1.0, 3.0, 0.0],
+                "direction": [0.0, -1.0, 0.0],
+                "defaultAttachment": "floorSurface",
+                "dimensionsMm": [1200.0, 800.0, 200.0],
+                "digest": digest,
+                "preview": true,
+            }),
+        )
+        .unwrap();
+        let fp = preview["target"]["previewFootprintMm"].as_array().unwrap();
+        assert!((fp[2].as_f64().unwrap() - 10.0).abs() < 1e-6);
+        let seq = preview["ghostSeq"].as_u64().unwrap();
+        assert!(seq > 0);
+
+        let ghost_scene = request(
+            h,
+            json!({
+                "kind": "scene",
+                "levelIds": [level],
+                "ghostedIds": [],
+                "poseOnly": true,
+                "sceneToken": token,
+            }),
+        )
+        .unwrap();
+        let ghost_matrix: Vec<f64> = ghost_scene["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == "ghost:placement")
+            .expect("ghost node present")["matrix"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect();
+
+        // Stale ifSeq does not clear the newer ghost; matching ifSeq does.
+        let stale_clear = request(
+            h,
+            json!({"kind": "clearPlacementPreview", "ifSeq": seq.saturating_sub(1)}),
+        )
+        .unwrap();
+        assert_eq!(stale_clear["changed"], json!(false));
+        let good_clear =
+            request(h, json!({"kind": "clearPlacementPreview", "ifSeq": seq})).unwrap();
+        assert_eq!(good_clear["changed"], json!(true));
+
+        // Commit the same floorSurface placement and verify ghost matrix matches
+        // the committed renderer node (10 mm effective thickness, not 200 mm).
+        let placed = request(
+            h,
+            json!({
+                "kind": "place",
+                "digest": digest,
+                "levelId": level,
+                "placement3d": {
+                    "levelIds": [level],
+                    "activeLevelId": level,
+                    "sceneToken": token,
+                    "poseVersion": pose_version,
+                    "originM": [1.0, 3.0, 0.0],
+                    "direction": [0.0, -1.0, 0.0],
+                    "defaultAttachment": "floorSurface",
+                }
+            }),
+        )
+        .unwrap();
+        let placed_id = placed["instanceId"].as_str().unwrap();
+        let final_scene = request(
+            h,
+            json!({"kind": "scene", "levelIds": [level], "ghostedIds": []}),
+        )
+        .unwrap();
+        let ghost_origin = [
+            ghost_scene["originMm"][0].as_f64().unwrap(),
+            ghost_scene["originMm"][1].as_f64().unwrap(),
+        ];
+        let final_origin = [
+            final_scene["originMm"][0].as_f64().unwrap(),
+            final_scene["originMm"][1].as_f64().unwrap(),
+        ];
+        let committed_matrix: Vec<f64> = final_scene["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == placed_id)
+            .expect("committed asset node present")["matrix"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect();
+        assert_eq!(ghost_matrix.len(), 16);
+        assert_eq!(committed_matrix.len(), 16);
+        // Basis/scale columns (including vertical 10 mm FloorSurface thickness) match bit-for-bit.
+        for i in 0..12 {
+            assert!(
+                (ghost_matrix[i] - committed_matrix[i]).abs() < 1e-4,
+                "matrix[{i}] mismatch: ghost={} committed={}",
+                ghost_matrix[i],
+                committed_matrix[i],
+            );
+        }
+        // World position (plan mm + world Y) matches after accounting for scene origin rebasing.
+        let ghost_plan_x = ghost_origin[0] + ghost_matrix[12] * 1000.0;
+        let ghost_plan_y = ghost_origin[1] - ghost_matrix[14] * 1000.0;
+        let final_plan_x = final_origin[0] + committed_matrix[12] * 1000.0;
+        let final_plan_y = final_origin[1] - committed_matrix[14] * 1000.0;
+        assert!((ghost_plan_x - final_plan_x).abs() < 1e-2);
+        assert!((ghost_plan_y - final_plan_y).abs() < 1e-2);
+        assert!((ghost_matrix[13] - committed_matrix[13]).abs() < 1e-4);
         assert_eq!(domowik_plan_close(h), status::OK);
     }
 }

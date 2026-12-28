@@ -280,8 +280,10 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
   // Live 3D placement hover state (frame-coalesced, never mutates the plan).
   Offset? _hoverAt, _pendingHoverAt;
   bool _hoverProbeScheduled = false;
-  bool _hasNativePlacementGhost = false;
+  int? _nativePlacementGhostSeq;
+  bool get _hasNativePlacementGhost => _nativePlacementGhostSeq != null;
   _ThreeDPlacementPreview? _placementPreview;
+  final ValueNotifier<int> _cameraTick = ValueNotifier<int>(0);
 
   /// Scene-load samples, recorded only while non-null (benchmarks).
   List<SceneLoadSample>? loadSamples;
@@ -379,7 +381,7 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
       if (old.handle != widget.handle) {
         _interrupt();
         _uploadedModels.clear();
-        _hasNativePlacementGhost = false;
+        _nativePlacementGhostSeq = null;
         _resetSurface = true;
         _hasScene = false;
         _sceneToken = null;
@@ -403,7 +405,9 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
         _hoverAt = null;
         _pendingHoverAt = null;
         _placementPreview = null;
-        _clearNativePlacementGhost(refreshScene: true);
+        // Clear asynchronously so disabling placement during a background
+        // place/save worker never blocks the UI thread on the plan mutex.
+        _clearNativePlacementGhostAsync(refreshScene: widget.active);
       } else if (_hoverAt != null) {
         _scheduleHoverProbe(_hoverAt!);
       }
@@ -415,7 +419,7 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
       _ticker.stop();
       _flight.stop();
       _focus.unfocus();
-      _clearNativePlacementGhost(refreshScene: false);
+      _clearNativePlacementGhostAsync(refreshScene: false);
       if (old.active && session != null) {
         _releaseSurface();
       }
@@ -425,7 +429,8 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
   @override
   void dispose() {
     _generation++;
-    _clearNativePlacementGhost(refreshScene: false);
+    _clearNativePlacementGhostAsync(refreshScene: false);
+    _cameraTick.dispose();
     _presenter.setMethodCallHandler(null);
     _ticker.dispose();
     _flight.dispose();
@@ -722,9 +727,20 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
     };
   }
 
+  void _notifyOverlayCameraChanged() {
+    if (widget.placement == null || _placementPreview == null) return;
+    if (SchedulerBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      // Currently in layout/build; this frame already snapshots the camera.
+      return;
+    }
+    _cameraTick.value++;
+  }
+
   void _sendCamera() {
     if (!mounted || !widget.active || session == null) return;
     _pendingCamera = _cameraPacket(camera);
+    _notifyOverlayCameraChanged();
     if (widget.placement != null &&
         _hoverAt != null &&
         !_mouseDragging &&
@@ -881,17 +897,46 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
   }
 
   void _clearNativePlacementGhost({required bool refreshScene}) {
-    if (!_hasNativePlacementGhost) return;
-    _hasNativePlacementGhost = false;
+    final seq = _nativePlacementGhostSeq;
+    if (seq == null) return;
+    _nativePlacementGhostSeq = null;
     final reply = widget.core.assets(
       widget.handle,
-      jsonEncode(const {'kind': 'clearPlacementPreview'}),
+      jsonEncode({'kind': 'clearPlacementPreview', 'ifSeq': seq}),
     );
     if (!refreshScene || !reply.succeeded || reply.text == null) return;
     final result = jsonDecode(reply.text!) as Map<String, Object?>;
     if (result['changed'] == true) {
       _requestGhostSceneUpdate();
     }
+  }
+
+  void _clearNativePlacementGhostAsync({required bool refreshScene}) {
+    final seq = _nativePlacementGhostSeq;
+    if (seq == null) return;
+    _nativePlacementGhostSeq = null;
+    final handle = widget.handle;
+    unawaited(
+      widget.core
+          .assetsInBackground(handle, {
+            'kind': 'clearPlacementPreview',
+            'ifSeq': seq,
+          })
+          .then((raw) {
+            if (!refreshScene ||
+                !mounted ||
+                widget.handle != handle ||
+                !widget.active ||
+                _nativePlacementGhostSeq != null) {
+              return;
+            }
+            final result = raw as Map<String, Object?>?;
+            if (result?['changed'] == true) {
+              _requestGhostSceneUpdate();
+            }
+          })
+          .catchError((Object _) {}),
+    );
   }
 
   void _scheduleHoverProbe(Offset at) {
@@ -908,8 +953,10 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
       final answer = placementAt(targetAt, preview: true);
       if (answer == null) return;
       final target = answer['target'] as Map<String, Object?>?;
-      _hasNativePlacementGhost =
-          target != null && target['previewFootprintMm'] != null;
+      _nativePlacementGhostSeq =
+          target != null && target['previewFootprintMm'] != null
+          ? (answer['ghostSeq'] as num?)?.toInt()
+          : null;
       if (answer['ghostChanged'] == true) {
         _requestGhostSceneUpdate();
       }
@@ -951,6 +998,11 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
           _hoverAt = at;
           _placementPreview = _ThreeDPlacementPreview.fromResponse(answer);
         });
+      } else {
+        // Clear the native ghost before launching the placement worker so
+        // disabling placement during _fileActionPending never contends with
+        // Request::Place on the plan mutex.
+        _clearNativePlacementGhost(refreshScene: true);
       }
       onPlace(
         ThreeDPlacementRequest(
@@ -1461,16 +1513,22 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
                                   _placementPreview != null &&
                                   _hoverAt != null)
                                 IgnorePointer(
-                                  child: CustomPaint(
-                                    key: const ValueKey('3d-placement-overlay'),
-                                    painter: _ThreeDPlacementOverlayPainter(
-                                      camera: camera,
-                                      preview: _placementPreview!,
-                                      hoverAt: _hoverAt!,
-                                      units: widget.units,
-                                      hasMeshGhost:
-                                          _hasNativePlacementGhost &&
-                                          widget.placement!.dimensionsMm != null,
+                                  child: ValueListenableBuilder<int>(
+                                    valueListenable: _cameraTick,
+                                    builder: (_, _, _) => CustomPaint(
+                                      key: const ValueKey(
+                                        '3d-placement-overlay',
+                                      ),
+                                      painter: _ThreeDPlacementOverlayPainter(
+                                        camera: Camera3D.copy(camera),
+                                        preview: _placementPreview!,
+                                        hoverAt: _hoverAt!,
+                                        units: widget.units,
+                                        hasMeshGhost:
+                                            _hasNativePlacementGhost &&
+                                            widget.placement!.dimensionsMm !=
+                                                null,
+                                      ),
                                     ),
                                   ),
                                 ),
@@ -2095,14 +2153,24 @@ class _ThreeDPlacementOverlayPainter extends CustomPainter {
     canvas.drawLine(to, to - dir * head - perp * (head * 0.6), paint);
   }
 
+  static bool _sameCameraPose(Camera3D a, Camera3D b) =>
+      a.yaw == b.yaw &&
+      a.pitch == b.pitch &&
+      a.distance == b.distance &&
+      a.radius == b.radius &&
+      a.walking == b.walking &&
+      a.target[0] == b.target[0] &&
+      a.target[1] == b.target[1] &&
+      a.target[2] == b.target[2] &&
+      a.walkEye[0] == b.walkEye[0] &&
+      a.walkEye[1] == b.walkEye[1] &&
+      a.walkEye[2] == b.walkEye[2];
+
   @override
   bool shouldRepaint(_ThreeDPlacementOverlayPainter old) =>
       old.preview != preview ||
       old.hoverAt != hoverAt ||
       old.units != units ||
       old.hasMeshGhost != hasMeshGhost ||
-      old.camera.yaw != camera.yaw ||
-      old.camera.pitch != camera.pitch ||
-      old.camera.distance != camera.distance ||
-      old.camera.walking != camera.walking;
+      !_sameCameraPose(old.camera, camera);
 }

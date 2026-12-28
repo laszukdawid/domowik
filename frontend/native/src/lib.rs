@@ -286,6 +286,9 @@ struct Plan {
     /// View-only 3D placement ghost (never persisted, never in history, never
     /// pickable). Valid only for the captured content revision.
     placement_ghost: Option<asset_library::PlacementGhost>,
+    /// Monotonic counter bumped whenever `placement_ghost` is set to `Some`, so
+    /// asynchronous clears with `ifSeq` never wipe a newer hover ghost.
+    placement_ghost_seq: u64,
     /// Bumped on every overlay change; see [`Plan::set_pose_preview`].
     pose_version: u64,
     /// Plan-session-local furniture clipboard (issue 0113): captured asset
@@ -1403,6 +1406,7 @@ unsafe fn register_plan(
             asset_hits: None,
             asset_pose_preview: None,
             placement_ghost: None,
+            placement_ghost_seq: 0,
             pose_version: 0,
             asset_clipboard: None,
             view_scene: None,
