@@ -262,6 +262,14 @@ struct Plan {
     /// Keys in `scene_models` that are instance colour variants rather than
     /// decoded source models. Variants the document no longer uses are evicted.
     scene_color_variants: std::collections::BTreeSet<String>,
+    /// Keys in `scene_models` decoded only for an uncommitted 3D placement
+    /// ghost. Evicted whenever no longer active (or promoted on commit) so
+    /// browsing catalog previews can never exhaust the 128 MiB cache budget.
+    scene_preview_models: std::collections::BTreeSet<String>,
+    /// Preview-only digests that individually exceeded the remaining 128 MiB
+    /// budget; kept separate from `scene_model_errors` so transient hover
+    /// previews never permanently poison committed placements.
+    scene_preview_over_budget: std::collections::BTreeSet<String>,
     scene_model_decodes: u64,
     scene_model_errors: std::collections::BTreeMap<String, String>,
     resolutions: Option<(
@@ -1401,6 +1409,8 @@ unsafe fn register_plan(
             scene_models: Default::default(),
             scene_model_bounds: Default::default(),
             scene_color_variants: Default::default(),
+            scene_preview_models: Default::default(),
+            scene_preview_over_budget: Default::default(),
             scene_model_decodes: 0,
             scene_model_errors: Default::default(),
             asset_hits: None,

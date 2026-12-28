@@ -164,6 +164,7 @@ fn cached_pose_scene(
         if let Some(ref digest) = g.digest {
             if !plan.scene_models.contains_key(digest)
                 && !plan.scene_model_errors.contains_key(digest)
+                && !plan.scene_preview_over_budget.contains(digest)
             {
                 // Decode + upload the ghost model once through the full scene path.
                 return None;
@@ -455,6 +456,17 @@ struct WallFaceHit<'a> {
     hit_elev_mm: f64,
 }
 
+enum WallHitSurface<'a> {
+    Face(WallFaceHit<'a>),
+    EndCap {
+        wall: &'a domowik_format::Wall,
+        level: &'a domowik_format::Level,
+        point_plan: [f64; 2],
+        outward_n: [f64; 2],
+        yaw_deg: f64,
+    },
+}
+
 struct ResolvedPlacement3d {
     surface: &'static str,
     level_id: Uuid,
@@ -520,14 +532,14 @@ fn ray_horizontal_plane(
     Some((point_m, plan_mm))
 }
 
-fn wall_face_from_hit<'a>(
+fn wall_surface_from_hit<'a>(
     doc: &'a Document,
     wall_id: Uuid,
     point_m: [f64; 3],
     normal_m: [f64; 3],
     origin_m: [f64; 3],
     origin_mm: [f64; 2],
-) -> Option<WallFaceHit<'a>> {
+) -> Option<WallHitSurface<'a>> {
     let wall = doc.wall(wall_id)?;
     let level = doc.level(wall.level_id)?;
     let a = wall.start();
@@ -545,6 +557,27 @@ fn wall_face_from_hit<'a>(
     let plan_n = [normal_m[0], -normal_m[2]];
     let is_vertical = normal_m[1].abs() < 0.5;
     let normal_dot = plan_n[0] * left_n[0] + plan_n[1] * left_n[1];
+    // Exposed wall end caps (and opening jambs) have vertical normals aligned
+    // along the wall tangent rather than ±left_n. Handle them explicitly so
+    // clicks on a cap pin against that cap instead of jumping sideways onto a
+    // longitudinal face.
+    if is_vertical && normal_dot.abs() <= 0.25 {
+        let pn_len = plan_n[0].hypot(plan_n[1]);
+        if pn_len > 1e-4 {
+            let outward_n = [plan_n[0] / pn_len, plan_n[1] / pn_len];
+            let yaw_deg = (-outward_n[0])
+                .atan2(outward_n[1])
+                .to_degrees()
+                .rem_euclid(360.0);
+            return Some(WallHitSurface::EndCap {
+                wall,
+                level,
+                point_plan: plan,
+                outward_n,
+                yaw_deg,
+            });
+        }
+    }
     let side = if is_vertical && normal_dot.abs() > 0.25 {
         if normal_dot >= 0.0 {
             domowik_format::Side::Left
@@ -570,7 +603,7 @@ fn wall_face_from_hit<'a>(
         ),
     };
     let hit_elev_mm = point_m[1] * 1000.0 - level.elevation_mm;
-    Some(WallFaceHit {
+    Some(WallHitSurface::Face(WallFaceHit {
         wall,
         level,
         side,
@@ -579,7 +612,30 @@ fn wall_face_from_hit<'a>(
         yaw_deg,
         is_vertical,
         hit_elev_mm,
-    })
+    }))
+}
+
+/// Resolves the storey beneath a downward-facing underside hit (e.g. looking up
+/// at an upper storey's floor slab from the room below).
+fn level_below_underside(
+    doc: &Document,
+    level_ids: &[Uuid],
+    ghosted_ids: &[Uuid],
+    hit_y_mm: f64,
+    fallback: Uuid,
+) -> Uuid {
+    let best_in = |only_visible_unghosted: bool| -> Option<Uuid> {
+        doc.levels
+            .iter()
+            .filter(|l| {
+                l.elevation_mm < hit_y_mm - 1.0
+                    && (!only_visible_unghosted
+                        || (level_ids.contains(&l.id) && !ghosted_ids.contains(&l.id)))
+            })
+            .max_by(|a, b| a.elevation_mm.total_cmp(&b.elevation_mm))
+            .map(|l| l.id)
+    };
+    best_in(true).or_else(|| best_in(false)).unwrap_or(fallback)
 }
 
 /// Support half-extent of a horizontal `[width, depth, _]` footprint rotated by
@@ -916,8 +972,8 @@ fn resolve_placement_3d(
         })
     };
 
-    // Helper: resolve wall/opening hit into a `WallFaceHit`.
-    let wall_hit_for_pick = |p: &RawPick3d| -> Option<WallFaceHit<'_>> {
+    // Helper: resolve wall/opening hit into a longitudinal `Face` or `EndCap`.
+    let wall_hit_for_pick = |p: &RawPick3d| -> Option<WallHitSurface<'_>> {
         let wall_id = match p.kind {
             EntityKind::Wall => Some(p.entity_id),
             EntityKind::Opening => doc
@@ -927,7 +983,7 @@ fn resolve_placement_3d(
                 .map(|o| o.host_wall_id),
             _ => None,
         }?;
-        wall_face_from_hit(
+        wall_surface_from_hit(
             doc,
             wall_id,
             p.hit.point,
@@ -940,7 +996,13 @@ fn resolve_placement_3d(
     match mode {
         PlacementMode3d::WallOnly => {
             if let Some(ref p) = picked {
-                if let Some(wf) = wall_hit_for_pick(p) {
+                if let Some(hit) = wall_hit_for_pick(p) {
+                    let WallHitSurface::Face(wf) = hit else {
+                        return Err(
+                            "Aim at a longitudinal wall face to place this wall-mounted item"
+                                .into(),
+                        );
+                    };
                     let max_elev = (wf.wall.height_mm - height_for_offset).max(0.0);
                     let elev = if wf.is_vertical {
                         (wf.hit_elev_mm - height_for_offset / 2.0)
@@ -1047,26 +1109,67 @@ fn resolve_placement_3d(
                 ceiling_height_mm: None,
             });
             if let Some(ref p) = picked {
-                if let Some(wf) = wall_hit_for_pick(p) {
-                    let a = wf.wall.start();
-                    let b = wf.wall.end();
-                    let px = a.x + (b.x - a.x) * wf.u;
-                    let py = a.y + (b.y - a.y) * wf.u;
-                    let offset = wf.wall.thickness_mm / 2.0 + depth_for_offset / 2.0;
-                    let pos = [px + wf.outward_n[0] * offset, py + wf.outward_n[1] * offset];
-                    let anchor = world_point_from_plan(cache.origin, pos, wf.level.elevation_mm);
+                if let Some(hit) = wall_hit_for_pick(p) {
+                    let (level_id, level_elev, pos, yaw_deg) = match hit {
+                        WallHitSurface::Face(wf) => {
+                            let a = wf.wall.start();
+                            let b = wf.wall.end();
+                            let px = a.x + (b.x - a.x) * wf.u;
+                            let py = a.y + (b.y - a.y) * wf.u;
+                            let offset = wf.wall.thickness_mm / 2.0 + depth_for_offset / 2.0;
+                            (
+                                wf.wall.level_id,
+                                wf.level.elevation_mm,
+                                [px + wf.outward_n[0] * offset, py + wf.outward_n[1] * offset],
+                                wf.yaw_deg,
+                            )
+                        }
+                        WallHitSurface::EndCap {
+                            wall,
+                            level,
+                            point_plan,
+                            outward_n,
+                            yaw_deg,
+                        } => {
+                            let offset = depth_for_offset / 2.0;
+                            (
+                                wall.level_id,
+                                level.elevation_mm,
+                                [
+                                    point_plan[0] + outward_n[0] * offset,
+                                    point_plan[1] + outward_n[1] * offset,
+                                ],
+                                yaw_deg,
+                            )
+                        }
+                    };
+                    let anchor = world_point_from_plan(cache.origin, pos, level_elev);
                     return horizontal_result(
                         "ceiling",
-                        wf.wall.level_id,
+                        level_id,
                         pos,
                         0.0,
-                        wf.yaw_deg,
+                        yaw_deg,
                         att,
                         [0.0, -1.0, 0.0],
                         Some(anchor),
                     );
                 }
-                let level_id = p.level_id.unwrap_or(active_level.id);
+                let fallback_level = p.level_id.unwrap_or(active_level.id);
+                // Looking up at the underside of an upper floor slab hits with a
+                // downward normal (`normal[1] < -0.5`): attach to the room below
+                // rather than the upstairs storey's ceiling.
+                let level_id = if p.hit.normal[1] < -0.5 {
+                    level_below_underside(
+                        doc,
+                        &query.level_ids,
+                        &query.ghosted_ids,
+                        p.hit.point[1] * 1000.0,
+                        fallback_level,
+                    )
+                } else {
+                    fallback_level
+                };
                 let level_elev = doc
                     .level(level_id)
                     .map_or(active_level.elevation_mm, |l| l.elevation_mm);
@@ -1128,23 +1231,51 @@ fn resolve_placement_3d(
         PlacementMode3d::FloorSurface => {
             let att = Some(domowik_format::AssetAttachment::FloorSurface { thickness_mm: 10.0 });
             if let Some(ref p) = picked {
-                if let Some(wf) = wall_hit_for_pick(p) {
-                    let a = wf.wall.start();
-                    let b = wf.wall.end();
-                    let px = a.x + (b.x - a.x) * wf.u;
-                    let py = a.y + (b.y - a.y) * wf.u;
-                    let offset = wf.wall.thickness_mm / 2.0 + depth_for_offset / 2.0;
-                    let pos = [px + wf.outward_n[0] * offset, py + wf.outward_n[1] * offset];
+                if let Some(hit) = wall_hit_for_pick(p) {
+                    let (level_id, pos, yaw_deg) = match hit {
+                        WallHitSurface::Face(wf) => {
+                            let a = wf.wall.start();
+                            let b = wf.wall.end();
+                            let px = a.x + (b.x - a.x) * wf.u;
+                            let py = a.y + (b.y - a.y) * wf.u;
+                            let offset = wf.wall.thickness_mm / 2.0 + depth_for_offset / 2.0;
+                            (
+                                wf.wall.level_id,
+                                [px + wf.outward_n[0] * offset, py + wf.outward_n[1] * offset],
+                                wf.yaw_deg,
+                            )
+                        }
+                        WallHitSurface::EndCap {
+                            wall,
+                            point_plan,
+                            outward_n,
+                            yaw_deg,
+                            ..
+                        } => {
+                            let offset = depth_for_offset / 2.0;
+                            (
+                                wall.level_id,
+                                [
+                                    point_plan[0] + outward_n[0] * offset,
+                                    point_plan[1] + outward_n[1] * offset,
+                                ],
+                                yaw_deg,
+                            )
+                        }
+                    };
                     return horizontal_result(
                         "againstWall",
-                        wf.wall.level_id,
+                        level_id,
                         pos,
                         0.0,
-                        wf.yaw_deg,
+                        yaw_deg,
                         att,
                         [0.0, 1.0, 0.0],
                         None,
                     );
+                }
+                if p.hit.normal[1] < -0.5 {
+                    return Err("Aim at the floor or a wall to place this item".into());
                 }
                 let level_id = p.level_id.unwrap_or(active_level.id);
                 let pos = plan_from_world(cache.origin, p.hit.point);
@@ -1181,19 +1312,44 @@ fn resolve_placement_3d(
         }
         PlacementMode3d::FloorOrSurface => {
             if let Some(ref p) = picked {
-                if let Some(wf) = wall_hit_for_pick(p) {
-                    let a = wf.wall.start();
-                    let b = wf.wall.end();
-                    let px = a.x + (b.x - a.x) * wf.u;
-                    let py = a.y + (b.y - a.y) * wf.u;
-                    let offset = wf.wall.thickness_mm / 2.0 + depth_for_offset / 2.0;
-                    let pos = [px + wf.outward_n[0] * offset, py + wf.outward_n[1] * offset];
+                if let Some(hit) = wall_hit_for_pick(p) {
+                    let (level_id, pos, yaw_deg) = match hit {
+                        WallHitSurface::Face(wf) => {
+                            let a = wf.wall.start();
+                            let b = wf.wall.end();
+                            let px = a.x + (b.x - a.x) * wf.u;
+                            let py = a.y + (b.y - a.y) * wf.u;
+                            let offset = wf.wall.thickness_mm / 2.0 + depth_for_offset / 2.0;
+                            (
+                                wf.wall.level_id,
+                                [px + wf.outward_n[0] * offset, py + wf.outward_n[1] * offset],
+                                wf.yaw_deg,
+                            )
+                        }
+                        WallHitSurface::EndCap {
+                            wall,
+                            point_plan,
+                            outward_n,
+                            yaw_deg,
+                            ..
+                        } => {
+                            let offset = depth_for_offset / 2.0;
+                            (
+                                wall.level_id,
+                                [
+                                    point_plan[0] + outward_n[0] * offset,
+                                    point_plan[1] + outward_n[1] * offset,
+                                ],
+                                yaw_deg,
+                            )
+                        }
+                    };
                     return horizontal_result(
                         "againstWall",
-                        wf.wall.level_id,
+                        level_id,
                         pos,
                         0.0,
-                        wf.yaw_deg,
+                        yaw_deg,
                         None,
                         [0.0, 1.0, 0.0],
                         None,
@@ -1279,6 +1435,11 @@ fn resolve_placement_3d(
                                 None,
                                 [0.0, 1.0, 0.0],
                                 None,
+                            );
+                        }
+                        if p.hit.normal[1] < -0.5 {
+                            return Err(
+                                "Aim at the floor, a wall, or a surface to place this item".into(),
                             );
                         }
                         return horizontal_result(
@@ -2865,6 +3026,43 @@ fn paste_operations(
 /// request and the macOS renderer's direct load (issue 0101), so both see the
 /// same document, floors and model cache. The caller holds the plan's lease;
 /// the plan lock is taken only for short copies, never across decoding.
+/// Evicts preview-only ghost meshes that are no longer needed by the active
+/// placement ghost or any committed asset instance, and promotes any preview
+/// digest that has since been committed to the document.
+fn evict_unused_preview_models(plan: &mut Plan, keep_ghost: Option<&str>) -> Vec<String> {
+    let committed: std::collections::BTreeSet<&str> = plan
+        .session()
+        .document()
+        .asset_instances
+        .iter()
+        .map(|a| a.digest.as_str())
+        .collect();
+    let promoted: Vec<String> = plan
+        .scene_preview_models
+        .iter()
+        .filter(|d| committed.contains(d.as_str()))
+        .cloned()
+        .collect();
+    for key in promoted {
+        plan.scene_preview_models.remove(&key);
+    }
+    let stale: Vec<String> = plan
+        .scene_preview_models
+        .iter()
+        .filter(|d| keep_ghost != Some(d.as_str()))
+        .cloned()
+        .collect();
+    if !stale.is_empty() {
+        for key in &stale {
+            plan.scene_preview_models.remove(key);
+            plan.scene_models.remove(key);
+            plan.scene_model_bounds.remove(key);
+        }
+        plan.scene_preview_over_budget.clear();
+    }
+    stale
+}
+
 pub(crate) fn derive_scene(
     plan: &Arc<Mutex<Plan>>,
     level_ids: &[Uuid],
@@ -2879,6 +3077,12 @@ pub(crate) fn derive_scene(
     let selected = entity_set(selected_ids);
     if pose_only {
         let mut locked = plan.lock().unwrap_or_else(|e| e.into_inner());
+        let active_ghost_digest = locked
+            .active_placement_ghost()
+            .filter(|g| level_ids.contains(&g.level_id))
+            .and_then(|g| g.digest.as_deref())
+            .map(str::to_owned);
+        evict_unused_preview_models(&mut locked, active_ghost_digest.as_deref());
         if let Some(mut scene) =
             cached_pose_scene(&mut locked, level_ids, &ghosted_ids, scene_token)
         {
@@ -2900,7 +3104,15 @@ pub(crate) fn derive_scene(
     };
     // One lock acquisition captures the document, its retained per-level
     // floors and the model cache together, so all describe one revision.
-    let (mut doc, floors, mut models, missing, revision, (preview_ids, pose_version, ghost)) = {
+    let (
+        mut doc,
+        floors,
+        mut models,
+        committed_missing,
+        preview_missing,
+        revision,
+        (preview_ids, pose_version, ghost),
+    ) = {
         let mut guard = plan.lock().unwrap_or_else(|e| e.into_inner());
         let locked = &mut *guard;
         // Every Apply of a new palette makes a variant (a full mesh and texture
@@ -2922,18 +3134,23 @@ pub(crate) fn derive_scene(
             .difference(&used)
             .cloned()
             .collect();
-        for key in stale {
-            locked.scene_color_variants.remove(&key);
-            locked.scene_models.remove(&key);
-            locked.scene_model_bounds.remove(&key);
+        if !stale.is_empty() {
+            for key in stale {
+                locked.scene_color_variants.remove(&key);
+                locked.scene_models.remove(&key);
+                locked.scene_model_bounds.remove(&key);
+            }
+            locked.scene_preview_over_budget.clear();
         }
-        let mut doc = locked.session().document().clone();
-        let mut preview_ids = Vec::new();
-        let pose_version = locked.pose_version;
         let ghost = locked
             .active_placement_ghost()
             .filter(|g| level_ids.contains(&g.level_id))
             .cloned();
+        let active_ghost_digest = ghost.as_ref().and_then(|g| g.digest.as_deref());
+        evict_unused_preview_models(locked, active_ghost_digest);
+        let mut doc = locked.session().document().clone();
+        let mut preview_ids = Vec::new();
+        let pose_version = locked.pose_version;
         if let Some(previews) = locked.pose_previews() {
             for asset in &mut doc.asset_instances {
                 if let Some(preview) = previews.get(&asset.id) {
@@ -2948,7 +3165,7 @@ pub(crate) fn derive_scene(
             .filter(|l| level_ids.contains(&l.id))
             .map(|l| (l.id, locked.synced_snap(l.id).geometry().rooms()))
             .collect();
-        let mut missing = doc
+        let committed_missing = doc
             .asset_instances
             .iter()
             .filter(|a| {
@@ -2958,25 +3175,32 @@ pub(crate) fn derive_scene(
             })
             .map(|a| a.digest.clone())
             .collect::<std::collections::BTreeSet<_>>();
-        if let Some(ref g) = ghost {
-            if let Some(ref digest) = g.digest {
-                if !locked.scene_models.contains_key(digest)
-                    && !locked.scene_model_errors.contains_key(digest)
-                {
-                    missing.insert(digest.clone());
-                }
-            }
-        }
+        let preview_missing = ghost
+            .as_ref()
+            .and_then(|g| g.digest.as_ref())
+            .filter(|digest| {
+                !committed_missing.contains(*digest)
+                    && !locked.scene_models.contains_key(*digest)
+                    && !locked.scene_model_errors.contains_key(*digest)
+                    && !locked.scene_preview_over_budget.contains(*digest)
+            })
+            .cloned();
         (
             doc,
             floors,
             locked.scene_models.clone(),
-            missing,
+            committed_missing,
+            preview_missing,
             locked.content_revision(),
             (preview_ids, pose_version, ghost),
         )
     };
-    for digest in missing {
+    const MODEL_CACHE_LIMIT_BYTES: usize = 128 * 1024 * 1024;
+    let decode_queue = committed_missing
+        .into_iter()
+        .map(|d| (d, false))
+        .chain(preview_missing.into_iter().map(|d| (d, true)));
+    for (digest, requested_for_preview) in decode_queue {
         let bytes = {
             let locked = plan.lock().unwrap_or_else(|e| e.into_inner());
             locked
@@ -2992,22 +3216,61 @@ pub(crate) fn derive_scene(
                     let bounds = domowik_scene::pick::mesh_bounds(&mesh.vertices);
                     let mesh = std::sync::Arc::new(mesh);
                     let mut locked = plan.lock().unwrap_or_else(|e| e.into_inner());
-                    let total = locked
+                    let is_committed = !requested_for_preview
+                        || locked
+                            .session()
+                            .document()
+                            .asset_instances
+                            .iter()
+                            .any(|a| a.digest == digest);
+                    if !is_committed {
+                        let still_active_ghost = locked
+                            .active_placement_ghost()
+                            .and_then(|g| g.digest.as_deref())
+                            == Some(digest.as_str());
+                        if !still_active_ghost {
+                            // Ghost changed or cleared while decoding: do not retain in cache.
+                            continue;
+                        }
+                        for evicted in evict_unused_preview_models(&mut locked, Some(&digest)) {
+                            models.remove(&evicted);
+                        }
+                    }
+                    let mut total = locked
                         .scene_models
                         .values()
                         .map(|m| m.cache_bytes())
                         .sum::<usize>();
-                    if total + mesh.cache_bytes() <= 128 * 1024 * 1024 {
+                    if is_committed && total + mesh.cache_bytes() > MODEL_CACHE_LIMIT_BYTES {
+                        // Committed document assets always reclaim space from transient previews.
+                        for evicted in evict_unused_preview_models(&mut locked, None) {
+                            models.remove(&evicted);
+                        }
+                        total = locked
+                            .scene_models
+                            .values()
+                            .map(|m| m.cache_bytes())
+                            .sum::<usize>();
+                    }
+                    if total + mesh.cache_bytes() <= MODEL_CACHE_LIMIT_BYTES {
                         locked.scene_model_decodes += 1;
                         locked.scene_models.insert(digest.clone(), mesh.clone());
                         if let Some(bounds) = bounds {
                             locked.scene_model_bounds.insert(digest.clone(), bounds);
                         }
+                        if is_committed {
+                            locked.scene_preview_models.remove(&digest);
+                            locked.scene_preview_over_budget.remove(&digest);
+                        } else {
+                            locked.scene_preview_models.insert(digest.clone());
+                        }
                         models.insert(digest, mesh);
-                    } else {
+                    } else if is_committed {
                         locked
                             .scene_model_errors
                             .insert(digest, "Decoded 3D model cache exceeds 128 MiB".into());
+                    } else {
+                        locked.scene_preview_over_budget.insert(digest);
                     }
                 }
                 Err(error) => {
@@ -3047,14 +3310,18 @@ pub(crate) fn derive_scene(
                 asset.digest = key;
                 continue;
             }
-            let total: usize = locked.scene_models.values().map(|m| m.cache_bytes()).sum();
+            let mut total: usize = locked.scene_models.values().map(|m| m.cache_bytes()).sum();
             let size = mesh.cache_bytes();
+            if total + size > MODEL_CACHE_LIMIT_BYTES && !locked.scene_preview_models.is_empty() {
+                evict_unused_preview_models(&mut locked, None);
+                total = locked.scene_models.values().map(|m| m.cache_bytes()).sum();
+            }
             // Known limit, kept for simplicity: each variant copies its model's
             // texture, so many distinct palettes in use at once on large
             // textured models can still exceed the budget. Sharing texture
             // pixels between variants would lift it; plans are not that heavy.
             // The Linux presenter has the same limit for its GPU textures.
-            if total + size > 128 * 1024 * 1024 {
+            if total + size > MODEL_CACHE_LIMIT_BYTES {
                 return Err("Decoded 3D colour cache exceeds 128 MiB".into());
             }
             if let Some(bounds) = locked.scene_model_bounds.get(&asset.digest).copied() {
@@ -6007,8 +6274,10 @@ def Mesh "Lamp" {
             .as_array()
             .unwrap()
             .contains(&json!(digest)));
-        // Model stays decoded in cache (still 1 decode total!).
-        assert_eq!(reuploaded["modelDecodes"], decodes_after_first);
+        // Preview-only model was evicted from the shared cache on clear so
+        // cancelled previews cannot exhaust the 128 MiB budget; re-hovering
+        // cleanly re-decodes and re-uploads via full scene.
+        assert_eq!(reuploaded["modelDecodes"], decodes_after_first + 1);
 
         // 5. Scene wire frame (used by WebGPU/browser) also packs the ghost mesh cleanly.
         let frame = scene_frame_of(
@@ -6389,6 +6658,393 @@ def Mesh "Lamp" {
         assert!((ghost_plan_x - final_plan_x).abs() < 1e-2);
         assert!((ghost_plan_y - final_plan_y).abs() < 1e-2);
         assert!((ghost_matrix[13] - committed_matrix[13]).abs() < 1e-4);
+        assert_eq!(domowik_plan_close(h), status::OK);
+    }
+
+    #[test]
+    fn placement3d_slab_underside_end_cap_and_preview_cache_eviction() {
+        let (h, l0) = create();
+        let add_wall = |level_id: Uuid, start: [f64; 2], end: [f64; 2]| {
+            let edit = json!({
+                "kind": "addWall",
+                "levelId": level_id,
+                "start": start,
+                "end": end,
+                "thicknessMm": 200.0,
+                "heightMm": 2500.0,
+            });
+            let text = serde_json::to_vec(&edit).unwrap();
+            let mut buf = DomowikBuf {
+                data: std::ptr::null_mut(),
+                len: 0,
+                token: 0,
+            };
+            assert_eq!(
+                unsafe { domowik_plan_edit(h, text.as_ptr(), text.len() as u64, &mut buf) },
+                status::OK
+            );
+            assert_eq!(domowik_buffer_free(buf.token), status::OK);
+        };
+
+        // 1. Multi-storey ceiling placement: add upper storey L1 at 3000 mm with
+        //    200 mm floor slab (underside at y = 2.8 m) above L0 (0 mm, ceiling 2500 mm).
+        let l1 = Uuid::now_v7();
+        let exec = json!({
+            "operations": [{
+                "operationId": Uuid::now_v7(),
+                "entityId": l1,
+                "kind": "createEntity",
+                "entity": {
+                    "type": "level",
+                    "id": l1,
+                    "name": "Upper",
+                    "elevationMm": 3000.0,
+                    "floorThicknessMm": 200.0,
+                    "defaultWallHeightMm": 2500.0,
+                    "defaultCeilingHeightMm": 2500.0,
+                }
+            }]
+        });
+        let exec_bytes = serde_json::to_vec(&exec).unwrap();
+        let mut buf = DomowikBuf {
+            data: std::ptr::null_mut(),
+            len: 0,
+            token: 0,
+        };
+        assert_eq!(
+            unsafe {
+                domowik_plan_execute(h, exec_bytes.as_ptr(), exec_bytes.len() as u64, &mut buf)
+            },
+            status::OK
+        );
+        assert_eq!(domowik_buffer_free(buf.token), status::OK);
+
+        // Closed 4 m × 4 m room on L1 creates an upper floor slab at y = 2.8..3.0 m.
+        for (a, b) in [
+            ([0.0, 0.0], [4000.0, 0.0]),
+            ([4000.0, 0.0], [4000.0, 4000.0]),
+            ([4000.0, 4000.0], [0.0, 4000.0]),
+            ([0.0, 4000.0], [0.0, 0.0]),
+        ] {
+            add_wall(l1, a, b);
+        }
+
+        // Single open wall on L0 ([0,0]->[4000,0]) to also test exposed +X end cap.
+        add_wall(l0, [0.0, 0.0], [4000.0, 0.0]);
+
+        let scene = request(
+            h,
+            json!({"kind": "scene", "levelIds": [l0, l1], "ghostedIds": []}),
+        )
+        .unwrap();
+        let token = scene["sceneToken"].as_u64().unwrap();
+        let pose_version = scene["poseVersion"].as_u64().unwrap();
+        let origin = [
+            scene["originMm"][0].as_f64().unwrap(),
+            scene["originMm"][1].as_f64().unwrap(),
+        ];
+        // Center of L1 slab is plan [2000, 2000].
+        let center_world_x = (2000.0 - origin[0]) / 1000.0;
+        let center_world_z = -(2000.0 - origin[1]) / 1000.0;
+
+        // Looking UP from L0 hits L1's slab underside at y = 2.8 m: must attach
+        // to L0's ceiling (2.3 m for a 200 mm fixture), NOT L1's ceiling (5.3 m).
+        let underside_ceil = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [l0, l1],
+                "activeLevelId": l0,
+                "sceneToken": token,
+                "poseVersion": pose_version,
+                "originM": [center_world_x, 1.5, center_world_z],
+                "direction": [0.0, 1.0, 0.0],
+                "defaultAttachment": "ceiling",
+                "dimensionsMm": [400.0, 400.0, 200.0],
+            }),
+        )
+        .unwrap();
+        assert_eq!(underside_ceil["target"]["levelId"], json!(l0));
+        assert!((underside_ceil["target"]["elevationMm"].as_f64().unwrap() - 2300.0).abs() < 1e-3);
+        assert!((underside_ceil["target"]["pointM"][1].as_f64().unwrap() - 2.3).abs() < 1e-3);
+
+        // Looking DOWN onto L1's floor top at y = 3.0 m still targets L1's ceiling (5.3 m).
+        let top_ceil = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [l0, l1],
+                "activeLevelId": l0,
+                "sceneToken": token,
+                "poseVersion": pose_version,
+                "originM": [center_world_x, 4.5, center_world_z],
+                "direction": [0.0, -1.0, 0.0],
+                "defaultAttachment": "ceiling",
+                "dimensionsMm": [400.0, 400.0, 200.0],
+            }),
+        )
+        .unwrap();
+        assert_eq!(top_ceil["target"]["levelId"], json!(l1));
+        assert!((top_ceil["target"]["pointM"][1].as_f64().unwrap() - 5.3).abs() < 1e-3);
+
+        // Looking UP at L1's slab underside in FloorOrSurface mode refuses rather
+        // than teleporting furniture onto the upstairs floor.
+        let underside_floor = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [l0, l1],
+                "activeLevelId": l0,
+                "sceneToken": token,
+                "poseVersion": pose_version,
+                "originM": [center_world_x, 1.5, center_world_z],
+                "direction": [0.0, 1.0, 0.0],
+                "dimensionsMm": [1000.0, 500.0, 600.0],
+            }),
+        )
+        .unwrap();
+        assert!(underside_floor["target"].is_null());
+
+        // 2. Exposed wall end cap on L0 ([0,0]->[4000,0], +X cap at plan [4000, 0]):
+        //    ray from slightly +Y side aimed directly into the +X end cap.
+        let cap_ray_x = (6000.0 - origin[0]) / 1000.0;
+        let cap_ray_z = -(20.0 - origin[1]) / 1000.0;
+        let cap_furniture = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [l0, l1],
+                "activeLevelId": l0,
+                "sceneToken": token,
+                "poseVersion": pose_version,
+                "originM": [cap_ray_x, 1.0, cap_ray_z],
+                "direction": [-1.0, 0.0, 0.0],
+                "dimensionsMm": [1000.0, 500.0, 600.0],
+            }),
+        )
+        .unwrap();
+        assert_eq!(cap_furniture["target"]["surface"], "againstWall");
+        let cap_pos = cap_furniture["target"]["positionMm"].as_array().unwrap();
+        assert!(
+            (cap_pos[0].as_f64().unwrap() - 4250.0).abs() <= 2.0,
+            "expected +X cap offset at x=4250, got {:?}",
+            cap_pos
+        );
+        assert!(
+            (cap_pos[1].as_f64().unwrap() - 20.0).abs() <= 2.0,
+            "must stay aligned with clicked cap instead of jumping sideways, got {:?}",
+            cap_pos
+        );
+        assert!(
+            (cap_furniture["target"]["rotationDeg"].as_f64().unwrap() - 270.0).abs() < 1e-3,
+            "front must face +X away from the cap"
+        );
+
+        // Wall-mounted items refuse exposed end caps rather than silently
+        // jumping onto a longitudinal side.
+        let cap_wall_mount = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [l0, l1],
+                "activeLevelId": l0,
+                "sceneToken": token,
+                "poseVersion": pose_version,
+                "originM": [cap_ray_x, 1.0, cap_ray_z],
+                "direction": [-1.0, 0.0, 0.0],
+                "wallMount": true,
+                "dimensionsMm": [600.0, 100.0, 400.0],
+            }),
+        )
+        .unwrap();
+        assert!(cap_wall_mount["target"].is_null());
+
+        // 3. Preview-only decode cache eviction: hovering 9 distinct 2048x2048
+        //    textured models (~16 MiB decoded each = >144 MiB total > 128 MiB
+        //    budget) evicts previous preview meshes and never poisons
+        //    scene_model_errors.
+        let mut png_bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            2048,
+            2048,
+            image::Rgba([64, 128, 192, 255]),
+        ))
+        .write_to(&mut png_bytes, image::ImageFormat::Png)
+        .unwrap();
+        let png = png_bytes.into_inner();
+        let make_textured_glb = |idx: usize| -> Vec<u8> {
+            let w = 1.0 + idx as f32 * 0.02;
+            let positions: [[f32; 3]; 4] = [
+                [-w / 2.0, 0.0, -0.5],
+                [w / 2.0, 0.0, -0.5],
+                [w / 2.0, 0.5, 0.5],
+                [-w / 2.0, 0.5, 0.5],
+            ];
+            let uvs: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+            let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
+            let pos_bytes: Vec<u8> = positions
+                .iter()
+                .flatten()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            let uv_bytes: Vec<u8> = uvs.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+            let idx_bytes: Vec<u8> = indices.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut bin = Vec::new();
+            let mut views = Vec::new();
+            let mut push = |data: &[u8]| {
+                bin.resize(bin.len().next_multiple_of(4), 0);
+                let id = views.len();
+                views.push(json!({"buffer": 0, "byteOffset": bin.len(), "byteLength": data.len()}));
+                bin.extend_from_slice(data);
+                id
+            };
+            let v_pos = push(&pos_bytes);
+            let v_uv = push(&uv_bytes);
+            let v_idx = push(&idx_bytes);
+            let v_img = push(&png);
+            let j = json!({
+                "asset": {"version": "2.0"},
+                "buffers": [{"byteLength": bin.len()}],
+                "bufferViews": views,
+                "accessors": [
+                    {"bufferView": v_pos, "componentType": 5126, "count": 4, "type": "VEC3"},
+                    {"bufferView": v_uv, "componentType": 5126, "count": 4, "type": "VEC2"},
+                    {"bufferView": v_idx, "componentType": 5123, "count": 6, "type": "SCALAR"},
+                ],
+                "images": [{"bufferView": v_img, "mimeType": "image/png"}],
+                "textures": [{"source": 0}],
+                "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
+                "meshes": [{"primitives": [{
+                    "attributes": {"POSITION": 0, "TEXCOORD_0": 1},
+                    "indices": 2,
+                    "material": 0
+                }]}],
+                "nodes": [{"mesh": 0}],
+                "scenes": [{"nodes": [0]}],
+                "scene": 0,
+            });
+            crate::texture_fixture::pack(&j, &bin)
+        };
+
+        let mut digests = Vec::new();
+        for i in 0..9 {
+            let d = import(h, &format!("tex_{i}.glb"), &make_textured_glb(i)).unwrap()["digest"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            digests.push(d);
+        }
+        let s0 = request(
+            h,
+            json!({"kind": "scene", "levelIds": [l0], "ghostedIds": []}),
+        )
+        .unwrap();
+        let mut tok = s0["sceneToken"].as_u64().unwrap();
+        let pv = s0["poseVersion"].as_u64().unwrap();
+        for digest in &digests {
+            let _ = request(
+                h,
+                json!({
+                    "kind": "placement3d",
+                    "levelIds": [l0],
+                    "activeLevelId": l0,
+                    "sceneToken": tok,
+                    "poseVersion": pv,
+                    "originM": [0.0, 3.0, 2.0],
+                    "direction": [0.0, -1.0, 0.0],
+                    "dimensionsMm": [1000.0, 1000.0, 500.0],
+                    "digest": digest,
+                    "preview": true,
+                }),
+            )
+            .unwrap();
+            let gs = request(
+                h,
+                json!({
+                    "kind": "scene",
+                    "levelIds": [l0],
+                    "ghostedIds": [],
+                    "poseOnly": true,
+                    "sceneToken": tok,
+                }),
+            )
+            .unwrap();
+            tok = gs["sceneToken"].as_u64().unwrap();
+            let ghost_node = gs["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|n| n["id"] == "ghost:placement")
+                .expect("ghost node rendered");
+            assert_eq!(
+                ghost_node["mesh"],
+                json!(digest),
+                "every sequential preview must render its real textured mesh"
+            );
+            let (plan_arc, _lease) = resolve(h).unwrap();
+            let locked = plan_arc.lock().unwrap();
+            assert_eq!(locked.scene_models.len(), 1);
+            assert_eq!(locked.scene_preview_models.len(), 1);
+            assert!(locked.scene_model_errors.is_empty());
+        }
+
+        // Clearing preview + poseOnly scene evicts the last preview-only mesh.
+        assert_eq!(
+            request(h, json!({"kind": "clearPlacementPreview"})).unwrap()["changed"],
+            json!(true)
+        );
+        let _ = request(
+            h,
+            json!({
+                "kind": "scene",
+                "levelIds": [l0],
+                "ghostedIds": [],
+                "poseOnly": true,
+                "sceneToken": tok,
+            }),
+        )
+        .unwrap();
+        {
+            let (plan_arc, _lease) = resolve(h).unwrap();
+            let locked = plan_arc.lock().unwrap();
+            assert!(locked.scene_models.is_empty());
+            assert!(locked.scene_preview_models.is_empty());
+            assert!(locked.scene_model_errors.is_empty());
+        }
+
+        // Placing the 9th textured model afterwards renders its real mesh.
+        let last_digest = digests.last().unwrap();
+        let placed = request(
+            h,
+            json!({
+                "kind": "place",
+                "digest": last_digest,
+                "levelId": l0,
+                "positionMm": [1000.0, 2000.0],
+            }),
+        )
+        .unwrap();
+        let placed_id = placed["instanceId"].as_str().unwrap();
+        let committed_scene = request(
+            h,
+            json!({"kind": "scene", "levelIds": [l0], "ghostedIds": []}),
+        )
+        .unwrap();
+        let placed_node = committed_scene["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == placed_id)
+            .expect("committed node present");
+        assert_eq!(placed_node["mesh"], json!(last_digest));
+        {
+            let (plan_arc, _lease) = resolve(h).unwrap();
+            let locked = plan_arc.lock().unwrap();
+            assert_eq!(locked.scene_models.len(), 1);
+            assert!(locked.scene_preview_models.is_empty());
+            assert!(locked.scene_model_errors.is_empty());
+        }
+
         assert_eq!(domowik_plan_close(h), status::OK);
     }
 }
