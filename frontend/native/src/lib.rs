@@ -2440,6 +2440,13 @@ fn build_edit(doc: &Document, request: &EditRequest) -> Result<Vec<Operation>, S
                     return Err("mechanism incompatible with opening kind".to_owned());
                 }
                 o.mechanism = Some(*value);
+                if matches!(
+                    value,
+                    domowik_format::OpeningMechanism::DoorSliding
+                        | domowik_format::OpeningMechanism::DoorGarage
+                ) {
+                    o.swing_deg = 0.0;
+                }
             }
             if let Some(value) = hinge {
                 o.hinge = *value;
@@ -2505,6 +2512,18 @@ fn build_edit(doc: &Document, request: &EditRequest) -> Result<Vec<Operation>, S
                 }
                 if opening.effective_mechanism() != *value {
                     fields.insert("mechanism".to_owned(), serde_json::json!(value));
+                    if matches!(
+                        value,
+                        domowik_format::OpeningMechanism::DoorSliding
+                            | domowik_format::OpeningMechanism::DoorGarage
+                    ) && opening.swing_deg != 0.0
+                    {
+                        fields.insert("swingDeg".to_owned(), serde_json::json!(0.0));
+                    } else if *value == domowik_format::OpeningMechanism::DoorHinged
+                        && opening.swing_deg == 0.0
+                    {
+                        fields.insert("swingDeg".to_owned(), serde_json::json!(90.0));
+                    }
                 }
             }
             if let Some(value) = hinge.filter(|v| *v != opening.hinge) {
@@ -3596,6 +3615,22 @@ fn aperture_json(
                 offset(a, wall.thickness_mm / 2.0 + 30.0),
                 offset(b, wall.thickness_mm / 2.0 + 30.0),
             )],
+            Mechanism::DoorGarage => {
+                let half = (wall.thickness_mm * 0.22).max(28.0);
+                let sign = match opening.opens_toward {
+                    domowik_format::Side::Left => 1.0,
+                    domowik_format::Side::Right => -1.0,
+                };
+                let track = (length * 0.14).clamp(160.0, 320.0) * sign;
+                vec![
+                    (offset(a, -half), offset(b, -half)),
+                    (offset(a, half), offset(b, half)),
+                    (offset(a, -half), offset(a, half)),
+                    (offset(b, -half), offset(b, half)),
+                    (a, offset(a, track)),
+                    (b, offset(b, track)),
+                ]
+            }
             Mechanism::WindowSideHung => vec![(
                 if opening.hinge == domowik_format::Hinge::NearStart {
                     a

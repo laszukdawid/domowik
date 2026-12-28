@@ -13,7 +13,7 @@
 
 use crate::label::{self, LabelWarning};
 use crate::plan_on_level;
-use domowik_format::{Document, Hinge, Opening, OpeningKind, Point, Side};
+use domowik_format::{Document, Hinge, Opening, OpeningKind, OpeningMechanism, Point, Side};
 use domowik_geometry::cuts::{level_drawn_region, level_has_openings, Aperture};
 use domowik_geometry::polygon::Polygon;
 use domowik_geometry::rooms;
@@ -392,6 +392,76 @@ pub fn render_level_diagnostics(
 /// A closed leaf (`swingDeg == 0`) lies in the wall plane and is drawn without
 /// an arc, which is exactly what R4.0.4 says zero means.
 fn draw_swing(svg: &mut String, opening: &Opening, a: Point, b: Point) {
+    let color = domowik_format::appearance::door_plan_color(opening)
+        .ok()
+        .flatten()
+        .map(|c| c.hex())
+        .unwrap_or_else(|| "#8a6f3c".into());
+    match opening.effective_mechanism() {
+        OpeningMechanism::DoorSliding => {
+            let axis = (b.x - a.x, b.y - a.y);
+            let len = axis.0.hypot(axis.1);
+            if len <= 0.0 {
+                return;
+            }
+            let n = (-axis.1 / len, axis.0 / len);
+            let off = 60.0;
+            let _ = writeln!(
+                svg,
+                r##"<line x1="{}" y1="{}" x2="{}" y2="{}" stroke="{color}" stroke-width="26"/>"##,
+                fmt(a.x + n.0 * off),
+                fmt(a.y + n.1 * off),
+                fmt(b.x + n.0 * off),
+                fmt(b.y + n.1 * off),
+            );
+            return;
+        }
+        OpeningMechanism::DoorGarage => {
+            let axis = (b.x - a.x, b.y - a.y);
+            let len = axis.0.hypot(axis.1);
+            if len <= 0.0 {
+                return;
+            }
+            let n = (-axis.1 / len, axis.0 / len);
+            let sign = match opening.opens_toward {
+                Side::Left => 1.0,
+                Side::Right => -1.0,
+            };
+            let half = 36.0;
+            let track = (len * 0.14).clamp(160.0, 320.0) * sign;
+            for d in [-half, half] {
+                let _ = writeln!(
+                    svg,
+                    r##"<line x1="{}" y1="{}" x2="{}" y2="{}" stroke="{color}" stroke-width="24"/>"##,
+                    fmt(a.x + n.0 * d),
+                    fmt(a.y + n.1 * d),
+                    fmt(b.x + n.0 * d),
+                    fmt(b.y + n.1 * d),
+                );
+            }
+            for end in [a, b] {
+                let _ = writeln!(
+                    svg,
+                    r##"<line x1="{}" y1="{}" x2="{}" y2="{}" stroke="{color}" stroke-width="20"/>"##,
+                    fmt(end.x - n.0 * half),
+                    fmt(end.y - n.1 * half),
+                    fmt(end.x + n.0 * half),
+                    fmt(end.y + n.1 * half),
+                );
+                let _ = writeln!(
+                    svg,
+                    r##"<line x1="{}" y1="{}" x2="{}" y2="{}" stroke="{color}" stroke-width="14" stroke-dasharray="40 30"/>"##,
+                    fmt(end.x),
+                    fmt(end.y),
+                    fmt(end.x + n.0 * track),
+                    fmt(end.y + n.1 * track),
+                );
+            }
+            return;
+        }
+        _ => {}
+    }
+
     let (hinge, tip) = domowik_geometry::walls::leaf_endpoints(opening, a, b);
     let free = match opening.hinge {
         Hinge::NearStart => b,
@@ -402,11 +472,6 @@ fn draw_swing(svg: &mut String, opening: &Opening, a: Point, b: Point) {
         return;
     }
 
-    let color = domowik_format::appearance::door_plan_color(opening)
-        .ok()
-        .flatten()
-        .map(|c| c.hex())
-        .unwrap_or_else(|| "#8a6f3c".into());
     let _ = writeln!(
         svg,
         r##"<line x1="{}" y1="{}" x2="{}" y2="{}" stroke="{color}" stroke-width="30"/>"##,

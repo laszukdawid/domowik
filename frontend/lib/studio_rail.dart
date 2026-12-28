@@ -204,6 +204,7 @@ class StudioToolRail extends StatelessWidget {
               options: const [
                 ('doorHinged', 'Hinged door'),
                 ('doorSliding', 'Sliding door'),
+                ('doorGarage', 'Garage door'),
               ],
             ),
             const SizedBox(height: 2),

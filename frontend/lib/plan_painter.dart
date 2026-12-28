@@ -2656,6 +2656,43 @@ class PlanPainter extends CustomPainter {
               ..strokeWidth = 2.6
               ..strokeCap = StrokeCap.round,
           );
+        } else if (op.mechanism == 'doorGarage') {
+          final barHalf = math.max(3.0, thickPx * 0.24);
+          final trackLen = math.max(8.0, math.min(spanPx * 0.14, 24.0));
+          final barPaint = Paint()
+            ..color = accent
+            ..strokeWidth = 2.4
+            ..strokeCap = StrokeCap.round;
+          canvas.drawLine(
+            Offset(-half, -barHalf),
+            Offset(half, -barHalf),
+            barPaint,
+          );
+          canvas.drawLine(
+            Offset(-half, barHalf),
+            Offset(half, barHalf),
+            barPaint,
+          );
+          canvas.drawLine(
+            Offset(-half, -barHalf),
+            Offset(-half, barHalf),
+            barPaint,
+          );
+          canvas.drawLine(
+            Offset(half, -barHalf),
+            Offset(half, barHalf),
+            barPaint,
+          );
+          final trackPaint = Paint()
+            ..color = accent.withValues(alpha: 0.65)
+            ..strokeWidth = 1.6
+            ..strokeCap = StrokeCap.round;
+          canvas.drawLine(
+            Offset(-half, 0),
+            Offset(-half, trackLen),
+            trackPaint,
+          );
+          canvas.drawLine(Offset(half, 0), Offset(half, trackLen), trackPaint);
         } else {
           // Hinged leaf + 90-degree swing arc.
           canvas.drawLine(

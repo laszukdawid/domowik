@@ -290,6 +290,7 @@ class MobileBuildTray extends StatelessWidget {
                   options: const [
                     ('doorHinged', 'Hinged door'),
                     ('doorSliding', 'Sliding door'),
+                    ('doorGarage', 'Garage door'),
                   ],
                 ),
                 _MobileSplitToolChip(

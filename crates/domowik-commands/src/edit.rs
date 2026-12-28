@@ -541,6 +541,14 @@ pub fn add_opening(
             )));
         }
         opening.mechanism = Some(m);
+        if orientation.swing_deg.is_none()
+            && matches!(
+                m,
+                OpeningMechanism::DoorSliding | OpeningMechanism::DoorGarage
+            )
+        {
+            opening.swing_deg = 0.0;
+        }
     }
     if let Some(h) = orientation.hinge {
         opening.hinge = h;

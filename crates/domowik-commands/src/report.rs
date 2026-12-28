@@ -113,8 +113,8 @@ pub struct OpeningReport {
     pub centre_offset_mm: f64,
     /// The centre as a plan point.
     pub centre_mm: [f64; 2],
-    /// `doorHinged`, `doorSliding`, `windowSideHung`, `windowDoubleSwing` or
-    /// `windowLift`; the kind's default when the plan does not say.
+    /// `doorHinged`, `doorSliding`, `doorGarage`, `windowSideHung`,
+    /// `windowDoubleSwing` or `windowLift`; the kind's default when the plan does not say.
     pub mechanism: domowik_format::OpeningMechanism,
     /// `nearStart` or `nearEnd`: the hinged end of the host axis.
     pub hinge: domowik_format::Hinge,

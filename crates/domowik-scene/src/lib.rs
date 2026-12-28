@@ -888,15 +888,30 @@ pub fn build_with_floors_and_options(
                 }
                 if o.kind == domowik_format::OpeningKind::Door {
                     let style = domowik_format::appearance::door_style(o)?;
-                    let [red, green, blue] = domowik_format::appearance::door_color(o)?
-                        .unwrap_or_else(|| style.color())
-                        .rgb();
-                    let (hinge, tip) = if o.effective_mechanism()
-                        == domowik_format::OpeningMechanism::DoorSliding
-                    {
+                    let mech = o.effective_mechanism();
+                    let explicit_color = domowik_format::appearance::door_color(o)?;
+                    let [red, green, blue] = explicit_color.map(|c| c.rgb()).unwrap_or_else(|| {
+                        if mech == domowik_format::OpeningMechanism::DoorGarage
+                            && style == domowik_format::appearance::DoorStyle::Solid
+                        {
+                            [0.89, 0.88, 0.85]
+                        } else {
+                            style.color().rgb()
+                        }
+                    });
+                    let (hinge, tip) = if matches!(
+                        mech,
+                        domowik_format::OpeningMechanism::DoorSliding
+                            | domowik_format::OpeningMechanism::DoorGarage
+                    ) {
                         (left, right)
                     } else {
                         walls::leaf_endpoints(o, left, right)
+                    };
+                    let leaf_thickness = if mech == domowik_format::OpeningMechanism::DoorGarage {
+                        44.
+                    } else {
+                        35.
                     };
                     b.box_segment(
                         format!("door:{}", o.id),
@@ -904,9 +919,33 @@ pub fn build_with_floors_and_options(
                         tip,
                         bottom,
                         o.height_mm,
-                        35.,
+                        leaf_thickness,
                         [red, green, blue, style.opacity() * alpha],
                     );
+                    if mech == domowik_format::OpeningMechanism::DoorGarage && o.height_mm >= 800. {
+                        let seam_color = [0.42, 0.43, 0.45, alpha];
+                        for k in 1..=3 {
+                            let seam_z = bottom + o.height_mm * (k as f64 / 4.0) - 6.0;
+                            b.box_segment(
+                                format!("door:{}:seam:{k}", o.id),
+                                left,
+                                right,
+                                seam_z,
+                                12.,
+                                leaf_thickness + 6.,
+                                seam_color,
+                            );
+                        }
+                        b.box_segment(
+                            format!("door:{}:seal", o.id),
+                            left,
+                            right,
+                            bottom,
+                            22.,
+                            leaf_thickness + 4.,
+                            [0.18, 0.19, 0.21, alpha],
+                        );
+                    }
                 } else {
                     let (left, right) = if o.effective_mechanism()
                         == domowik_format::OpeningMechanism::WindowSideHung

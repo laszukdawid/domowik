@@ -279,6 +279,7 @@ pub enum OpeningKind {
 pub enum OpeningMechanism {
     DoorHinged,
     DoorSliding,
+    DoorGarage,
     WindowSideHung,
     WindowDoubleSwing,
     WindowLift,
@@ -288,11 +289,13 @@ impl OpeningMechanism {
     pub fn accepts(self, kind: OpeningKind) -> bool {
         matches!(
             (self, kind),
-            (Self::DoorHinged | Self::DoorSliding, OpeningKind::Door)
-                | (
-                    Self::WindowSideHung | Self::WindowDoubleSwing | Self::WindowLift,
-                    OpeningKind::Window
-                )
+            (
+                Self::DoorHinged | Self::DoorSliding | Self::DoorGarage,
+                OpeningKind::Door
+            ) | (
+                Self::WindowSideHung | Self::WindowDoubleSwing | Self::WindowLift,
+                OpeningKind::Window
+            )
         )
     }
 }
@@ -2575,9 +2578,23 @@ mod tests {
             serde_json::to_value(&decoded).unwrap()["mechanism"],
             "doorSliding"
         );
+        decoded.mechanism = Some(OpeningMechanism::DoorGarage);
+        assert_eq!(
+            serde_json::to_value(&decoded).unwrap()["mechanism"],
+            "doorGarage"
+        );
+        assert!(OpeningMechanism::DoorGarage.accepts(OpeningKind::Door));
+        assert!(!OpeningMechanism::DoorGarage.accepts(OpeningKind::Window));
         doc.openings.push(decoded.clone());
         assert!(doc.validate().is_empty());
         doc.openings[0].mechanism = Some(OpeningMechanism::WindowLift);
+        assert!(doc
+            .validate()
+            .iter()
+            .any(|e| matches!(e, ValidationError::InvalidOpeningMechanism { .. })));
+        let mut win = Opening::window(host, 0.5, 1200.0, 1200.0, 900.0, 120.0);
+        win.mechanism = Some(OpeningMechanism::DoorGarage);
+        doc.openings[0] = win;
         assert!(doc
             .validate()
             .iter()

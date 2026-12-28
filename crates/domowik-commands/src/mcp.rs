@@ -468,14 +468,16 @@ pub fn parse_opening_kind(raw: &str) -> Result<OpeningKind> {
 }
 
 /// Parses an opening mechanism, accepting both CLI spellings (`hinged`, `sliding`,
-/// `side-hung`, `double-swing`, `lift`) and format camelCase spellings
-/// (`doorHinged`, `doorSliding`, `windowSideHung`, `windowDoubleSwing`, `windowLift`).
+/// `garage`, `side-hung`, `double-swing`, `lift`) and format camelCase spellings
+/// (`doorHinged`, `doorSliding`, `doorGarage`, `windowSideHung`, `windowDoubleSwing`, `windowLift`).
 pub fn parse_mechanism(raw: &str) -> Result<OpeningMechanism> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "hinged" | "doorhinged" | "door-hinged" | "door_hinged" => Ok(OpeningMechanism::DoorHinged),
         "sliding" | "doorsliding" | "door-sliding" | "door_sliding" => {
             Ok(OpeningMechanism::DoorSliding)
         }
+        "garage" | "doorgarage" | "door-garage" | "door_garage" | "overhead" | "dooroverhead"
+        | "door-overhead" | "door_overhead" => Ok(OpeningMechanism::DoorGarage),
         "side-hung" | "sidehung" | "windowsidehung" | "window-side-hung" | "window_side_hung" => {
             Ok(OpeningMechanism::WindowSideHung)
         }
@@ -483,7 +485,7 @@ pub fn parse_mechanism(raw: &str) -> Result<OpeningMechanism> {
         | "window_double_swing" => Ok(OpeningMechanism::WindowDoubleSwing),
         "lift" | "windowlift" | "window-lift" | "window_lift" => Ok(OpeningMechanism::WindowLift),
         other => Err(CommandError::usage(format!(
-            "unknown mechanism {other:?}; expected hinged, sliding, side-hung, double-swing, or lift"
+            "unknown mechanism {other:?}; expected hinged, sliding, garage, side-hung, double-swing, or lift"
         ))),
     }
 }
@@ -1687,6 +1689,14 @@ mod tests {
         assert_eq!(
             parse_mechanism("doorSliding").unwrap(),
             OpeningMechanism::DoorSliding
+        );
+        assert_eq!(
+            parse_mechanism("garage").unwrap(),
+            OpeningMechanism::DoorGarage
+        );
+        assert_eq!(
+            parse_mechanism("doorGarage").unwrap(),
+            OpeningMechanism::DoorGarage
         );
         assert_eq!(
             parse_mechanism("side-hung").unwrap(),

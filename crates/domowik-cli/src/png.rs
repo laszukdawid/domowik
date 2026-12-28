@@ -54,7 +54,9 @@ use crate::label::{self, LabelWarning};
 use crate::refs;
 use crate::{plan_on_level, CliError};
 use domowik_format::layout::resolve_asset_pose;
-use domowik_format::{AssetAttachment, AssetInstance, AssetRole, Document, OpeningKind, Point};
+use domowik_format::{
+    AssetAttachment, AssetInstance, AssetRole, Document, OpeningKind, OpeningMechanism, Point, Side,
+};
 use domowik_geometry::cuts::{level_drawn_region, level_has_openings, Aperture};
 use domowik_geometry::polygon::Polygon;
 use domowik_geometry::rooms;
@@ -552,36 +554,104 @@ fn render(
                         );
                     }
 
-                    // The leaf, in the direction R4.0.4 says it opens.
-                    //
-                    // SVG has drawn this since the opening fields became
-                    // typed; PNG did not, so the two exports disagreed about
-                    // what the same document looks like. An export that omits
-                    // data the other shows is not a different style, it is a
-                    // different answer.
-                    let (hinge, tip) = domowik_geometry::walls::leaf_endpoints(opening, a, b);
-                    let mut leaf = PathBuilder::new();
-                    let (hx, hy) = to_px(hinge);
-                    let (tx, ty) = to_px(tip);
-                    leaf.move_to(hx, hy);
-                    leaf.line_to(tx, ty);
-                    if let Some(line) = leaf.finish() {
-                        let color = domowik_format::appearance::door_plan_color(opening)
-                            .ok()
-                            .flatten()
-                            .map(|c| c.0.into())
-                            .unwrap_or(DOOR_SILL);
-                        paint.set_color(rgb(color));
-                        pixmap.stroke_path(
-                            &line,
-                            &paint,
-                            &Stroke {
-                                width: (30.0 * scale) as f32,
-                                ..Stroke::default()
-                            },
-                            Transform::identity(),
-                            None,
-                        );
+                    let color = domowik_format::appearance::door_plan_color(opening)
+                        .ok()
+                        .flatten()
+                        .map(|c| c.0.into())
+                        .unwrap_or(DOOR_SILL);
+                    paint.set_color(rgb(color));
+                    match opening.effective_mechanism() {
+                        OpeningMechanism::DoorSliding => {
+                            let axis = (b.x - a.x, b.y - a.y);
+                            let len = axis.0.hypot(axis.1);
+                            if len > 0.0 {
+                                let n = (-axis.1 / len, axis.0 / len);
+                                let off = wall.thickness_mm * 0.5 + 30.0;
+                                let p0 = to_px(Point::new(a.x + n.0 * off, a.y + n.1 * off));
+                                let p1 = to_px(Point::new(b.x + n.0 * off, b.y + n.1 * off));
+                                let mut bar = PathBuilder::new();
+                                bar.move_to(p0.0, p0.1);
+                                bar.line_to(p1.0, p1.1);
+                                if let Some(line) = bar.finish() {
+                                    pixmap.stroke_path(
+                                        &line,
+                                        &paint,
+                                        &Stroke {
+                                            width: (26.0 * scale) as f32,
+                                            ..Stroke::default()
+                                        },
+                                        Transform::identity(),
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+                        OpeningMechanism::DoorGarage => {
+                            let axis = (b.x - a.x, b.y - a.y);
+                            let len = axis.0.hypot(axis.1);
+                            if len > 0.0 {
+                                let n = (-axis.1 / len, axis.0 / len);
+                                let half = (wall.thickness_mm * 0.22).max(28.0);
+                                let sign = match opening.opens_toward {
+                                    Side::Left => 1.0,
+                                    Side::Right => -1.0,
+                                };
+                                let track = (len * 0.14).clamp(160.0, 320.0) * sign;
+                                let mut pb = PathBuilder::new();
+                                for d in [-half, half] {
+                                    let p0 = to_px(Point::new(a.x + n.0 * d, a.y + n.1 * d));
+                                    let p1 = to_px(Point::new(b.x + n.0 * d, b.y + n.1 * d));
+                                    pb.move_to(p0.0, p0.1);
+                                    pb.line_to(p1.0, p1.1);
+                                }
+                                for end in [a, b] {
+                                    let c0 =
+                                        to_px(Point::new(end.x - n.0 * half, end.y - n.1 * half));
+                                    let c1 =
+                                        to_px(Point::new(end.x + n.0 * half, end.y + n.1 * half));
+                                    pb.move_to(c0.0, c0.1);
+                                    pb.line_to(c1.0, c1.1);
+                                    let t0 = to_px(end);
+                                    let t1 =
+                                        to_px(Point::new(end.x + n.0 * track, end.y + n.1 * track));
+                                    pb.move_to(t0.0, t0.1);
+                                    pb.line_to(t1.0, t1.1);
+                                }
+                                if let Some(lines) = pb.finish() {
+                                    pixmap.stroke_path(
+                                        &lines,
+                                        &paint,
+                                        &Stroke {
+                                            width: (24.0 * scale) as f32,
+                                            ..Stroke::default()
+                                        },
+                                        Transform::identity(),
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+                        _ => {
+                            let (hinge, tip) =
+                                domowik_geometry::walls::leaf_endpoints(opening, a, b);
+                            let mut leaf = PathBuilder::new();
+                            let (hx, hy) = to_px(hinge);
+                            let (tx, ty) = to_px(tip);
+                            leaf.move_to(hx, hy);
+                            leaf.line_to(tx, ty);
+                            if let Some(line) = leaf.finish() {
+                                pixmap.stroke_path(
+                                    &line,
+                                    &paint,
+                                    &Stroke {
+                                        width: (30.0 * scale) as f32,
+                                        ..Stroke::default()
+                                    },
+                                    Transform::identity(),
+                                    None,
+                                );
+                            }
+                        }
                     }
                 }
                 OpeningKind::Window => {}

@@ -2513,9 +2513,7 @@ class _PlanPageState extends State<PlanPage>
         _dragFrom != null &&
         _dragTo != null &&
         _dragWall != null) {
-      final dragged = _activeAssets
-          .where((a) => a.id == _dragWall)
-          .firstOrNull;
+      final dragged = _activeAssets.where((a) => a.id == _dragWall).firstOrNull;
       if (dragged != null) {
         final target = dragged.position + (_dragTo! - _dragFrom!);
         final cx = roundPositionMm(target.dx);
@@ -7520,6 +7518,7 @@ class _PlanPageState extends State<PlanPage>
                   value: 'doorSliding',
                   child: Text('Sliding door'),
                 ),
+                PopupMenuItem(value: 'doorGarage', child: Text('Garage door')),
               ],
             ),
             const SizedBox(width: 8),
@@ -9176,6 +9175,7 @@ class _PlanPageState extends State<PlanPage>
         .firstOrNull;
     if (selectedDoor != null &&
         selectedDoor.mechanism != 'doorSliding' &&
+        selectedDoor.mechanism != 'doorGarage' &&
         doorHost != null &&
         _screenDistanceToSegment(
               _view.toScreen(at),
@@ -9665,6 +9665,7 @@ class _PlanPageState extends State<PlanPage>
     final from = _dragFrom, to = _dragTo;
     if (opening == null ||
         opening.mechanism == 'doorSliding' ||
+        opening.mechanism == 'doorGarage' ||
         host == null ||
         from == null ||
         to == null ||
@@ -10181,11 +10182,23 @@ class _PlanPageState extends State<PlanPage>
   /// clicking a wall. Uses the exact same host lookup, projected `u`, and
   /// strict endpoint clearance rule as [_placeOpeningAt] so the preview never
   /// silently shifts or shrinks a placement that the core would refuse.
+  double _defaultOpeningWidthMm(String kind, String mechanism) {
+    if (kind != 'door') return 1200.0;
+    if (mechanism == 'doorGarage') return 2500.0;
+    return 900.0;
+  }
+
+  double _defaultOpeningHeightMm(String kind, String mechanism) {
+    if (kind != 'door') return 1400.0;
+    if (mechanism == 'doorGarage') return 2150.0;
+    return 2100.0;
+  }
+
   OpeningPlacementPreview? _computeOpeningPlacementPreview(Offset at) {
     final kind = _placing;
     if (kind == null || (kind != 'door' && kind != 'window')) return null;
-    final defaultWidth = kind == 'door' ? 900.0 : 1200.0;
     final mechanism = kind == 'door' ? _doorMechanism : _windowMechanism;
+    final defaultWidth = _defaultOpeningWidthMm(kind, mechanism);
     final hits = _hitsAt(at);
     final host = hits == null ? null : _openingHostIn(hits);
     if (host == null) {
@@ -10269,15 +10282,16 @@ class _PlanPageState extends State<PlanPage>
         ? 0.5
         : (((at - best.start).dx * ab.dx + (at - best.start).dy * ab.dy) / len2)
               .clamp(0.0, 1.0);
+    final mechanism = kind == 'door' ? _doorMechanism : _windowMechanism;
     _gesture({
       'kind': 'addOpening',
       'hostWallId': best.id,
       'opening': kind,
       'u': u,
-      'widthMm': kind == 'door' ? 900.0 : 1200.0,
-      'heightMm': kind == 'door' ? 2100.0 : 1400.0,
+      'widthMm': _defaultOpeningWidthMm(kind, mechanism),
+      'heightMm': _defaultOpeningHeightMm(kind, mechanism),
       'sillMm': kind == 'door' ? 0.0 : 900.0,
-      'mechanism': kind == 'door' ? _doorMechanism : _windowMechanism,
+      'mechanism': mechanism,
     }, 'place $kind');
     setState(() {
       _placing = null;
@@ -11469,6 +11483,7 @@ class _PlanPageState extends State<PlanPage>
                       ? [
                           ('doorHinged', 'Hinged door'),
                           ('doorSliding', 'Sliding door'),
+                          ('doorGarage', 'Garage door'),
                         ]
                       : [
                           ('windowSideHung', 'Side-hung window'),
@@ -11511,7 +11526,8 @@ class _PlanPageState extends State<PlanPage>
               },
             ),
           if (selectedOpening.isDoor &&
-              selectedOpening.mechanism != 'doorSliding')
+              selectedOpening.mechanism != 'doorSliding' &&
+              selectedOpening.mechanism != 'doorGarage')
             DropdownButtonFormField<String>(
               key: const ValueKey('opening-swing-side'),
               isExpanded: true,

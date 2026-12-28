@@ -1990,7 +1990,10 @@ fn place_room_operations_precomputed(
             )
         };
         let swing_deg = fop.swing_deg.unwrap_or(match fop.kind {
-            OpeningKind::Door => 90.0,
+            OpeningKind::Door => match fop.mechanism {
+                Some(OpeningMechanism::DoorSliding | OpeningMechanism::DoorGarage) => 0.0,
+                _ => 90.0,
+            },
             OpeningKind::Window => 0.0,
         });
         let opening_id = Uuid::now_v7();

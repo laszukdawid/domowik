@@ -1332,12 +1332,13 @@ exact; R4.0.7 states the numerical-policy boundary.
   defaults, and changing a level default never mutates an existing opening
   (section 2.1 handoff rule).
 - **R4.0.4a Operable mechanism (original GUI decision, issue 0069).** Door
-  mechanisms are `doorHinged` and `doorSliding`; window mechanisms are
+  mechanisms are `doorHinged`, `doorSliding`, and `doorGarage`; window mechanisms are
   `windowSideHung`, `windowDoubleSwing`, and `windowLift`. A mechanism of the
   wrong kind rejects. Absence means `doorHinged` for a door and
   `windowSideHung` for a window, without rewriting pre-existing files.
   The 2D editor displays `doorHinged` with the R4.0.4 swing, `doorSliding`
-  with a parallel track, `windowSideHung` with one hinged leaf,
+  with a parallel track, `doorGarage` with a sectional overhead panel bar
+  and short guide tracks, `windowSideHung` with one hinged leaf,
   `windowDoubleSwing` with two symmetric leaves, and `windowLift` with a
   parallel track and lift marker. Glyphs are derived; no persisted per-leaf
   opening fraction or actuator animation is inferred. Existing aperture fit

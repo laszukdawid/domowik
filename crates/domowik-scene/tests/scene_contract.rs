@@ -18,7 +18,11 @@ fn door_style_changes_only_leaf_finish_and_preserves_frames_geometry_and_picking
     let id = format!("door:{}", door.id);
     doc.walls.push(wall);
     doc.openings.push(door);
-    for mechanism in [OpeningMechanism::DoorHinged, OpeningMechanism::DoorSliding] {
+    for mechanism in [
+        OpeningMechanism::DoorHinged,
+        OpeningMechanism::DoorSliding,
+        OpeningMechanism::DoorGarage,
+    ] {
         doc.openings[0].mechanism = Some(mechanism);
         doc.openings[0].unknown.clear();
         let before =
