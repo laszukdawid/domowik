@@ -224,7 +224,9 @@ int32_t domowik_plan_execute(uint64_t handle, const uint8_t *req,
  * optional rotationDeg/elevationMm, and optional placement3d (ray-based 3D
  * surface pinning onto floor/ground, wall face, tabletop, or ceiling resolved
  * against the presented scene with the model's measured dimensions).
- * placement3d queries resolve the same 3D surface target read-only for preview.
+ * placement3d queries resolve the same 3D surface target read-only for preview,
+ * and with preview:true install a view-only 3D ghost mesh cleared by
+ * clearPlacementPreview or commit.
  * Without dimensionsMm it derives GLB metre dimensions or unitless proportions;
  * unreadable bounds use a labelled 1 m cube. Legacy explicit footprints remain
  * accepted. Size/placement decode is synchronous; import should use a worker.

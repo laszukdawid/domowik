@@ -14,6 +14,19 @@ use std::path::Path;
 pub(crate) type SceneModels =
     std::collections::BTreeMap<String, std::sync::Arc<domowik_models::ModelMesh>>;
 
+/// View-only 3D ghost preview for an armed model hovering over the 3D view.
+/// Never persisted, never in history, never pickable.
+#[derive(Clone, PartialEq)]
+pub(crate) struct PlacementGhost {
+    pub revision: ContentRevision,
+    pub digest: Option<String>,
+    pub level_id: Uuid,
+    pub position_mm: [f64; 2],
+    pub elevation_mm: f64,
+    pub rotation_deg: f64,
+    pub dimensions_mm: [f64; 3],
+}
+
 /// A renderer-view baseline, keyed by document/content revision and visibility.
 /// Stores nodes/framing and the scene's own small derived meshes (slabs, join
 /// patches, the unit cube) for picking, never another copy of decoded model
@@ -31,6 +44,10 @@ pub(super) struct CachedScene {
     nodes: Vec<domowik_scene::Node>,
     meshes: BTreeMap<String, Vec<f32>>,
     mesh_bounds: HashMap<String, domowik_scene::pick::Bounds>,
+    /// Mesh keys currently referenced by the last frame sent to the presenter,
+    /// matching `Renderer` / `scene_texture` mesh retention so warm pose updates
+    /// never reference a mesh that was retired.
+    resident_meshes: HashSet<String>,
 }
 
 fn update_pose_node(
@@ -85,32 +102,123 @@ fn update_shadow_node(
         domowik_scene::contact_shadow_matrices(&p, level.elevation_mm);
 }
 
+fn placement_ghost_node(
+    doc: &Document,
+    ghost: &PlacementGhost,
+    origin_mm: [f64; 2],
+    models: &SceneModels,
+) -> Option<(domowik_scene::Node, Option<String>)> {
+    let level = doc.level(ghost.level_id)?;
+    let [w, d, h] = ghost.dimensions_mm;
+    if ![w, d, h].iter().all(|v| v.is_finite() && *v > 0.0) {
+        return None;
+    }
+    let (mesh_key, height_ratio, required_digest) = match ghost.digest.as_deref() {
+        Some(digest) if models.contains_key(digest) => {
+            let ratio = models[digest].height_ratio;
+            (
+                digest.to_owned(),
+                if ratio > 0.0 { ratio } else { 0.001 },
+                Some(digest.to_owned()),
+            )
+        }
+        _ => ("builtin:cube".to_owned(), 1.0, None),
+    };
+    let pos_m = [
+        (ghost.position_mm[0] - origin_mm[0]) / 1000.0,
+        (level.elevation_mm + ghost.elevation_mm) / 1000.0,
+        -(ghost.position_mm[1] - origin_mm[1]) / 1000.0,
+    ];
+    let scale_m = [w / 1000.0, (h / height_ratio) / 1000.0, d / 1000.0];
+    let (matrix, normal_matrix) = domowik_scene::asset_pose::matrices(
+        pos_m,
+        scale_m,
+        [0.0, 0.0, ghost.rotation_deg],
+        height_ratio,
+    );
+    let node = domowik_scene::Node {
+        id: "ghost:placement".to_owned(),
+        mesh: mesh_key,
+        matrix,
+        normal_matrix,
+        // Subtle architectural emerald tint + 62% opacity: real geometry and
+        // textures stay legible while clearly reading as an uncommitted preview.
+        color: [0.84, 0.97, 0.92, 0.62],
+        transparent: true,
+    };
+    Some((node, required_digest))
+}
+
 fn cached_pose_scene(
-    plan: &Plan,
+    plan: &mut Plan,
     levels: &[Uuid],
     ghosted: &[Uuid],
     token: Option<u64>,
 ) -> Option<domowik_scene::Scene> {
-    let cache = plan.view_scene.as_ref()?;
-    if token != Some(cache.token)
-        || cache.revision != plan.content_revision()
-        || cache.levels != levels
-        || cache.ghosted != ghosted
-    {
-        return None;
+    let rev = plan.content_revision();
+    let ghost = plan
+        .active_placement_ghost()
+        .filter(|g| levels.contains(&g.level_id))
+        .cloned();
+    if let Some(ref g) = ghost {
+        if let Some(ref digest) = g.digest {
+            if !plan.scene_models.contains_key(digest)
+                && !plan.scene_model_errors.contains_key(digest)
+            {
+                // Decode + upload the ghost model once through the full scene path.
+                return None;
+            }
+        }
     }
-    let nodes = presented_nodes(plan, cache).into_owned();
+    let (nodes, origin, center, radius, diagnostics, cache_token) = {
+        let cache = plan.view_scene.as_ref()?;
+        if token != Some(cache.token)
+            || cache.revision != rev
+            || cache.levels != levels
+            || cache.ghosted != ghosted
+        {
+            return None;
+        }
+        let mut nodes = presented_nodes(plan, cache).into_owned();
+        if let Some(ref g) = ghost {
+            if let Some((g_node, _)) = placement_ghost_node(
+                plan.session().document(),
+                g,
+                cache.origin,
+                &plan.scene_models,
+            ) {
+                nodes.push(g_node);
+            }
+        }
+        if !nodes
+            .iter()
+            .all(|n| cache.resident_meshes.contains(&n.mesh))
+        {
+            return None;
+        }
+        (
+            nodes,
+            cache.origin,
+            cache.center,
+            cache.radius,
+            cache.diagnostics.clone(),
+            cache.token,
+        )
+    };
+    if let Some(cache) = plan.view_scene.as_mut() {
+        cache.resident_meshes = nodes.iter().map(|n| n.mesh.clone()).collect();
+    }
     // Names-only table: receivers must reuse resident mesh buffers. Keeping
     // names lets scene-wire retain its indexed-instance representation.
     let meshes = nodes.iter().map(|n| (n.mesh.clone(), Vec::new())).collect();
     Some(domowik_scene::Scene {
         instance_only: true,
-        scene_token: cache.token,
+        scene_token: cache_token,
         pose_version: plan.pose_version,
-        origin_mm: cache.origin,
-        center: cache.center,
-        radius: cache.radius,
-        diagnostics: cache.diagnostics.clone(),
+        origin_mm: origin,
+        center,
+        radius,
+        diagnostics,
         nodes,
         meshes,
         required_models: vec![],
@@ -1379,6 +1487,10 @@ struct Placement3dQuery {
     rotation_deg: f64,
     #[serde(default)]
     dimensions_mm: Option<[f64; 3]>,
+    #[serde(default)]
+    digest: Option<String>,
+    #[serde(default)]
+    preview: bool,
 }
 
 #[derive(Deserialize)]
@@ -1491,6 +1603,7 @@ enum Request {
         delta_mm: [f64; 2],
     },
     ClearPosePreview,
+    ClearPlacementPreview,
     #[serde(rename_all = "camelCase")]
     Pick3d {
         level_ids: Vec<Uuid>,
@@ -1856,6 +1969,10 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
         Request::ClearPosePreview => {
             plan.set_pose_preview(None);
         }
+        Request::ClearPlacementPreview => {
+            let changed = plan.placement_ghost.take().is_some();
+            return Ok(json!({"changed": changed}));
+        }
         Request::Pick3d {
             level_ids,
             ghosted_ids,
@@ -1880,18 +1997,52 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
             ));
         }
         Request::Placement3d(query) => {
-            let Some(cache) = current_view_scene(
-                plan,
-                &query.level_ids,
-                &query.ghosted_ids,
-                query.scene_token,
-                query.pose_version,
-            ) else {
-                return Ok(json!({"stale": true}));
+            let resolved = {
+                let Some(cache) = current_view_scene(
+                    plan,
+                    &query.level_ids,
+                    &query.ghosted_ids,
+                    query.scene_token,
+                    query.pose_version,
+                ) else {
+                    return Ok(json!({"stale": true}));
+                };
+                resolve_placement_3d(plan, cache, &query, None)
             };
-            return Ok(match resolve_placement_3d(plan, cache, &query, None) {
-                Ok(resolved) => json!({"target": placement_3d_json(&resolved)}),
-                Err(reason) => json!({"target": null, "reason": reason}),
+            let ghost_changed = if query.preview {
+                let next_ghost = match &resolved {
+                    Ok(res) => res.preview_footprint_mm.map(|dims| PlacementGhost {
+                        revision: plan.content_revision(),
+                        digest: query.digest.clone(),
+                        level_id: res.level_id,
+                        position_mm: res.position_mm,
+                        elevation_mm: res.elevation_mm,
+                        rotation_deg: res.rotation_deg,
+                        dimensions_mm: dims,
+                    }),
+                    Err(_) => None,
+                };
+                let changed = plan.placement_ghost != next_ghost;
+                plan.placement_ghost = next_ghost;
+                Some(changed)
+            } else {
+                None
+            };
+            return Ok(match resolved {
+                Ok(res) => {
+                    let mut out = json!({"target": placement_3d_json(&res)});
+                    if let Some(changed) = ghost_changed {
+                        out["ghostChanged"] = json!(changed);
+                    }
+                    out
+                }
+                Err(reason) => {
+                    let mut out = json!({"target": null, "reason": reason});
+                    if let Some(changed) = ghost_changed {
+                        out["ghostChanged"] = json!(changed);
+                    }
+                    out
+                }
             });
         }
         Request::Bounds3d {
@@ -2331,6 +2482,7 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
                 instance.transform.rotation_deg = pose.rotation_deg;
             }
             // Commit first: failure leaves package metadata and content untouched.
+            plan.placement_ghost = None;
             plan.session_mut()
                 .map_err(|e| e.to_string())?
                 .commit(vec![Operation::create(Entity::AssetInstance(instance))])
@@ -2655,7 +2807,9 @@ pub(crate) fn derive_scene(
     let selected = entity_set(selected_ids);
     if pose_only {
         let mut locked = plan.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(mut scene) = cached_pose_scene(&locked, level_ids, &ghosted_ids, scene_token) {
+        if let Some(mut scene) =
+            cached_pose_scene(&mut locked, level_ids, &ghosted_ids, scene_token)
+        {
             locked.pose_scene_updates += 1;
             domowik_scene::pick::highlight(&mut scene.nodes, &selected);
             return Ok((scene, SceneModels::new()));
@@ -2674,7 +2828,7 @@ pub(crate) fn derive_scene(
     };
     // One lock acquisition captures the document, its retained per-level
     // floors and the model cache together, so all describe one revision.
-    let (mut doc, floors, mut models, missing, revision, (preview_ids, pose_version)) = {
+    let (mut doc, floors, mut models, missing, revision, (preview_ids, pose_version, ghost)) = {
         let mut guard = plan.lock().unwrap_or_else(|e| e.into_inner());
         let locked = &mut *guard;
         // Every Apply of a new palette makes a variant (a full mesh and texture
@@ -2704,6 +2858,10 @@ pub(crate) fn derive_scene(
         let mut doc = locked.session().document().clone();
         let mut preview_ids = Vec::new();
         let pose_version = locked.pose_version;
+        let ghost = locked
+            .active_placement_ghost()
+            .filter(|g| level_ids.contains(&g.level_id))
+            .cloned();
         if let Some(previews) = locked.pose_previews() {
             for asset in &mut doc.asset_instances {
                 if let Some(preview) = previews.get(&asset.id) {
@@ -2718,7 +2876,7 @@ pub(crate) fn derive_scene(
             .filter(|l| level_ids.contains(&l.id))
             .map(|l| (l.id, locked.synced_snap(l.id).geometry().rooms()))
             .collect();
-        let missing = doc
+        let mut missing = doc
             .asset_instances
             .iter()
             .filter(|a| {
@@ -2728,13 +2886,22 @@ pub(crate) fn derive_scene(
             })
             .map(|a| a.digest.clone())
             .collect::<std::collections::BTreeSet<_>>();
+        if let Some(ref g) = ghost {
+            if let Some(ref digest) = g.digest {
+                if !locked.scene_models.contains_key(digest)
+                    && !locked.scene_model_errors.contains_key(digest)
+                {
+                    missing.insert(digest.clone());
+                }
+            }
+        }
         (
             doc,
             floors,
             locked.scene_models.clone(),
             missing,
             locked.content_revision(),
-            (preview_ids, pose_version),
+            (preview_ids, pose_version, ghost),
         )
     };
     for digest in missing {
@@ -2844,11 +3011,28 @@ pub(crate) fn derive_scene(
         .iter()
         .filter_map(|(k, v)| Some((k.clone(), domowik_scene::pick::mesh_bounds(v)?)))
         .collect();
+    let ghost_overlay = ghost
+        .as_ref()
+        .and_then(|g| placement_ghost_node(&doc, g, scene.origin_mm, &models));
     {
         let mut locked = plan.lock().unwrap_or_else(|e| e.into_inner());
         if locked.content_revision() == revision {
-            locked.scene_builds += 1;
-            scene.scene_token = locked.scene_builds;
+            let preserve_token = pose_only
+                && ghost_overlay.is_some()
+                && locked.view_scene.as_ref().is_some_and(|prev| {
+                    scene_token == Some(prev.token)
+                        && prev.revision == revision
+                        && prev.levels == level_ids
+                        && prev.ghosted == ghosted_ids
+                        && prev.origin == scene.origin_mm
+                });
+            let token = if preserve_token {
+                locked.view_scene.as_ref().unwrap().token
+            } else {
+                locked.scene_builds += 1;
+                locked.scene_builds
+            };
+            scene.scene_token = token;
             scene.pose_version = pose_version;
             let mut nodes = scene.nodes.clone();
             // The cache keeps committed poses; pose-only reads re-apply the overlay.
@@ -2860,6 +3044,11 @@ pub(crate) fn derive_scene(
                 ) {
                     update_pose_node(&locked, asset, scene.origin_mm, node);
                 }
+            }
+            let mut resident_meshes: HashSet<String> =
+                scene.nodes.iter().map(|n| n.mesh.clone()).collect();
+            if let Some((ref g_node, _)) = ghost_overlay {
+                resident_meshes.insert(g_node.mesh.clone());
             }
             locked.view_scene = Some(CachedScene {
                 token: scene.scene_token,
@@ -2873,8 +3062,17 @@ pub(crate) fn derive_scene(
                 nodes,
                 meshes: scene.meshes.clone(),
                 mesh_bounds,
+                resident_meshes,
             });
         }
+    }
+    if let Some((g_node, required_digest)) = ghost_overlay {
+        if let Some(digest) = required_digest {
+            if !scene.required_models.contains(&digest) {
+                scene.required_models.push(digest);
+            }
+        }
+        scene.nodes.push(g_node);
     }
     domowik_scene::pick::highlight(&mut scene.nodes, &selected);
     Ok((scene, models))
@@ -5520,6 +5718,235 @@ def Mesh "Lamp" {
         .unwrap();
         assert!(wall_miss["target"].is_null());
         assert!(wall_miss["reason"].as_str().unwrap().contains("wall"));
+
+        assert_eq!(domowik_plan_close(h), status::OK);
+    }
+
+    #[test]
+    fn placement3d_preview_renders_true_size_ghost_mesh_and_reuses_warm_updates() {
+        let (h, level) = create();
+        // Closed 4 m × 4 m room so floor slab and walls exist.
+        for (start, end) in [
+            ([0.0, 0.0], [4000.0, 0.0]),
+            ([4000.0, 0.0], [4000.0, 4000.0]),
+            ([4000.0, 4000.0], [0.0, 4000.0]),
+            ([0.0, 4000.0], [0.0, 0.0]),
+        ] {
+            let edit = json!({
+                "kind": "addWall",
+                "levelId": level,
+                "start": start,
+                "end": end,
+                "thicknessMm": 200.0,
+                "heightMm": 2500.0
+            });
+            let text = serde_json::to_vec(&edit).unwrap();
+            let mut buf = DomowikBuf {
+                data: std::ptr::null_mut(),
+                len: 0,
+                token: 0,
+            };
+            assert_eq!(
+                unsafe { domowik_plan_edit(h, text.as_ptr(), text.len() as u64, &mut buf) },
+                status::OK
+            );
+            assert_eq!(domowik_buffer_free(buf.token), status::OK);
+        }
+
+        // Embed a 1.6 m × 0.8 m × 0.8 m physical GLB without placing it yet.
+        let digest = import(h, "sofa.glb", &physical_glb(0.8)).unwrap()["digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let base = request(h, json!({"kind": "scene", "levelIds": [level]})).unwrap();
+        let base_token = base["sceneToken"].as_u64().unwrap();
+        let base_pose_version = base["poseVersion"].as_u64().unwrap();
+        let base_origin = base["originMm"].clone();
+
+        // 1. Hovering with preview:true installs the view-only 3D ghost mesh.
+        let hover1 = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [level],
+                "activeLevelId": level,
+                "sceneToken": base_token,
+                "poseVersion": base_pose_version,
+                "originM": [0.0, 5.0, 0.0],
+                "direction": [0.0, -1.0, 0.0],
+                "dimensionsMm": [1600.0, 800.0, 800.0],
+                "digest": digest,
+                "preview": true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(hover1["ghostChanged"], true);
+
+        // First poseOnly refresh sees the ghost mesh isn't resident yet and upgrades
+        // cleanly to a full scene carrying the real model mesh + translucent ghost node.
+        let first_ghost_scene = request(
+            h,
+            json!({
+                "kind": "scene",
+                "levelIds": [level],
+                "poseOnly": true,
+                "sceneToken": base_token,
+            }),
+        )
+        .unwrap();
+        assert_eq!(first_ghost_scene["instanceOnly"], false);
+        assert_eq!(first_ghost_scene["originMm"], base_origin);
+        assert!(first_ghost_scene["requiredModels"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(digest)));
+        let ghost_node = first_ghost_scene["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == "ghost:placement")
+            .expect("ghost node present");
+        assert_eq!(ghost_node["mesh"], digest);
+        assert_eq!(ghost_node["transparent"], true);
+        let ghost_token = first_ghost_scene["sceneToken"].as_u64().unwrap();
+        assert_eq!(
+            ghost_token, base_token,
+            "uploading a ghost mesh on the current baseline preserves sceneToken so clicks never go stale"
+        );
+        let ghost_pose_version = first_ghost_scene["poseVersion"].as_u64().unwrap();
+        assert_eq!(ghost_pose_version, base_pose_version);
+        let decodes_after_first = first_ghost_scene["modelDecodes"].as_u64().unwrap();
+        assert_eq!(decodes_after_first, 1);
+
+        // 2. Picking straight through the ghost still hits the floor underneath (ghost is unpickable).
+        let pick_through = request(
+            h,
+            json!({
+                "kind": "pick3d",
+                "levelIds": [level],
+                "sceneToken": ghost_token,
+                "poseVersion": ghost_pose_version,
+                "originM": [0.0, 5.0, 0.0],
+                "direction": [0.0, -1.0, 0.0],
+            }),
+        )
+        .unwrap();
+        assert_eq!(pick_through["hit"]["surface"], "floor");
+
+        // 3. Moving hover to another spot updates the ghost on the warm instanceOnly path.
+        let hover2 = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [level],
+                "activeLevelId": level,
+                "sceneToken": ghost_token,
+                "poseVersion": ghost_pose_version,
+                "originM": [0.5, 5.0, -0.5],
+                "direction": [0.0, -1.0, 0.0],
+                "dimensionsMm": [1600.0, 800.0, 800.0],
+                "digest": digest,
+                "preview": true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(hover2["ghostChanged"], true);
+        let warm_ghost_scene = request(
+            h,
+            json!({
+                "kind": "scene",
+                "levelIds": [level],
+                "poseOnly": true,
+                "sceneToken": ghost_token,
+            }),
+        )
+        .unwrap();
+        assert_eq!(warm_ghost_scene["instanceOnly"], true);
+        assert_eq!(warm_ghost_scene["modelDecodes"], decodes_after_first);
+        let moved_ghost = warm_ghost_scene["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == "ghost:placement")
+            .expect("ghost node moved");
+        assert_ne!(moved_ghost["matrix"], ghost_node["matrix"]);
+
+        // 4. Clearing the placement preview removes the ghost via warm update, and
+        //    re-hovering afterwards safely re-uploads the mesh rather than dangling.
+        let cleared = request(h, json!({"kind": "clearPlacementPreview"})).unwrap();
+        assert_eq!(cleared["changed"], true);
+        let after_clear = request(
+            h,
+            json!({
+                "kind": "scene",
+                "levelIds": [level],
+                "poseOnly": true,
+                "sceneToken": ghost_token,
+            }),
+        )
+        .unwrap();
+        assert_eq!(after_clear["instanceOnly"], true);
+        assert!(after_clear["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|n| n["id"] != "ghost:placement"));
+
+        let hover3 = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [level],
+                "activeLevelId": level,
+                "sceneToken": ghost_token,
+                "poseVersion": ghost_pose_version,
+                "originM": [0.0, 5.0, 0.0],
+                "direction": [0.0, -1.0, 0.0],
+                "dimensionsMm": [1600.0, 800.0, 800.0],
+                "digest": digest,
+                "preview": true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(hover3["ghostChanged"], true);
+        let reuploaded = request(
+            h,
+            json!({
+                "kind": "scene",
+                "levelIds": [level],
+                "poseOnly": true,
+                "sceneToken": ghost_token,
+            }),
+        )
+        .unwrap();
+        // Ghost mesh was retired on clear, so re-hovering re-uploads via full scene.
+        assert_eq!(reuploaded["instanceOnly"], false);
+        assert!(reuploaded["requiredModels"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(digest)));
+        // Model stays decoded in cache (still 1 decode total!).
+        assert_eq!(reuploaded["modelDecodes"], decodes_after_first);
+
+        // 5. Scene wire frame (used by WebGPU/browser) also packs the ghost mesh cleanly.
+        let frame = scene_frame_of(
+            h,
+            json!({
+                "levelIds": [level],
+                "poseOnly": true,
+                "sceneToken": reuploaded["sceneToken"],
+            }),
+        )
+        .unwrap();
+        assert_eq!(frame.header.extra["instanceOnly"], json!(true));
+        assert!(frame.meshes.iter().any(|(k, _)| k == &digest));
+
+        // 6. Document still has 0 committed asset instances.
+        assert!(request(h, json!({"kind": "list"})).unwrap()["instances"]
+            .as_array()
+            .unwrap()
+            .is_empty());
 
         assert_eq!(domowik_plan_close(h), status::OK);
     }

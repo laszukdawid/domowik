@@ -283,6 +283,9 @@ struct Plan {
     /// revision. Never serialized, saved, or applied to the authoritative
     /// session.
     asset_pose_preview: Option<(usize, HashMap<Uuid, domowik_format::AssetInstance>)>,
+    /// View-only 3D placement ghost (never persisted, never in history, never
+    /// pickable). Valid only for the captured content revision.
+    placement_ghost: Option<asset_library::PlacementGhost>,
     /// Bumped on every overlay change; see [`Plan::set_pose_preview`].
     pose_version: u64,
     /// Plan-session-local furniture clipboard (issue 0113): captured asset
@@ -353,6 +356,11 @@ impl Plan {
             .as_ref()
             .filter(|(revision, _)| *revision == document_revision(self.session()))
             .map(|(_, previews)| previews)
+    }
+    /// Active view-only 3D placement ghost when it still matches this revision.
+    pub(crate) fn active_placement_ghost(&self) -> Option<&asset_library::PlacementGhost> {
+        let rev = self.content_revision();
+        self.placement_ghost.as_ref().filter(|g| g.revision == rev)
     }
     /// The key for caches that depend on asset resolution as well as on the
     /// document: hit placeholders, footprints and resolutions.
@@ -1394,6 +1402,7 @@ unsafe fn register_plan(
             scene_model_errors: Default::default(),
             asset_hits: None,
             asset_pose_preview: None,
+            placement_ghost: None,
             pose_version: 0,
             asset_clipboard: None,
             view_scene: None,

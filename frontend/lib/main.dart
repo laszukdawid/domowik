@@ -1969,6 +1969,7 @@ class _PlanPageState extends State<PlanPage>
     return ThreeDPlacementSpec(
       name: choice.model.name,
       activeLevelId: _levelId!,
+      digest: choice.model.digest,
       defaultAttachment: defaultAttachment,
       defaultElevationMm: catalog?.defaultElevationMm?.toDouble(),
       wallMount: _assetPlaceWallMount,

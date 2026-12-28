@@ -64,6 +64,7 @@ class ThreeDPlacementSpec {
   const ThreeDPlacementSpec({
     required this.name,
     required this.activeLevelId,
+    this.digest,
     this.defaultAttachment,
     this.defaultElevationMm,
     this.wallMount = false,
@@ -74,6 +75,7 @@ class ThreeDPlacementSpec {
 
   final String name;
   final String activeLevelId;
+  final String? digest;
   final String? defaultAttachment;
   final double? defaultElevationMm;
   final bool wallMount;
@@ -97,6 +99,7 @@ class ThreeDPlacementSpec {
             [for (var i = 0; i < a.length; i++) a[i] == b[i]].every((v) => v));
     return name == other.name &&
         activeLevelId == other.activeLevelId &&
+        digest == other.digest &&
         defaultAttachment == other.defaultAttachment &&
         defaultElevationMm == other.defaultElevationMm &&
         wallMount == other.wallMount &&
@@ -109,6 +112,7 @@ class ThreeDPlacementSpec {
   int get hashCode => Object.hash(
     name,
     activeLevelId,
+    digest,
     defaultAttachment,
     defaultElevationMm,
     wallMount,
@@ -238,6 +242,7 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
   int _loadNumber = 0;
   bool _creating = false,
       _loading = false,
+      _loadingPoseOnly = false,
       _sceneDirty = true,
       _fitNext = true,
       _cameraScheduled = false,
@@ -272,9 +277,10 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
   Map<String, Object?>? _pendingCamera;
   int sceneRequests = 0, meshRequests = 0;
 
-  // Live 3D placement hover state (frame-coalesced, never mutates the scene).
+  // Live 3D placement hover state (frame-coalesced, never mutates the plan).
   Offset? _hoverAt, _pendingHoverAt;
   bool _hoverProbeScheduled = false;
+  bool _hasNativePlacementGhost = false;
   _ThreeDPlacementPreview? _placementPreview;
 
   /// Scene-load samples, recorded only while non-null (benchmarks).
@@ -370,6 +376,7 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
       if (old.handle != widget.handle) {
         _interrupt();
         _uploadedModels.clear();
+        _hasNativePlacementGhost = false;
         _resetSurface = true;
         _hasScene = false;
         _sceneToken = null;
@@ -393,6 +400,7 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
         _hoverAt = null;
         _pendingHoverAt = null;
         _placementPreview = null;
+        _clearNativePlacementGhost(refreshScene: true);
       } else if (_hoverAt != null) {
         _scheduleHoverProbe(_hoverAt!);
       }
@@ -404,6 +412,7 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
       _ticker.stop();
       _flight.stop();
       _focus.unfocus();
+      _clearNativePlacementGhost(refreshScene: false);
       if (old.active && session != null) {
         _releaseSurface();
       }
@@ -413,6 +422,7 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
   @override
   void dispose() {
     _generation++;
+    _clearNativePlacementGhost(refreshScene: false);
     _presenter.setMethodCallHandler(null);
     _ticker.dispose();
     _flight.dispose();
@@ -475,6 +485,7 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
     var installed = false;
     _poseOnly = false;
     _loading = true;
+    _loadingPoseOnly = poseOnly;
     _sceneDirty = false;
     setState(() => _error = null);
     bool current() =>
@@ -587,11 +598,17 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
           'nodes': packet.nodes,
         });
         // Some presenters retire unreferenced meshes at scene commit. A color
-        // undo must upload its former variant again rather than assume residency.
+        // undo or cleared placement ghost must upload its mesh again rather
+        // than assume residency.
         if (scene['instanceOnly'] != true) {
           _uploadedModels.retainAll(
             (scene['requiredModels'] as List).cast<String>(),
           );
+        } else {
+          _uploadedModels.retainAll({
+            for (final node in (scene['nodes'] as List))
+              if (node is Map && node['mesh'] is String) node['mesh'] as String,
+          });
         }
         // Even if a newer revision arrived during commit, this is the scene
         // now on screen. Adopt its origin before navigation or the next load.
@@ -627,6 +644,7 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
         ),
       );
       _loading = false;
+      _loadingPoseOnly = false;
       if (mounted) {
         setState(() {});
         if (_sceneDirty && widget.active) _loadScene();
@@ -808,8 +826,9 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
 
   Map<String, Object?>? _placementQueryPayload(
     Offset at,
-    ThreeDPlacementSpec spec,
-  ) {
+    ThreeDPlacementSpec spec, {
+    bool preview = false,
+  }) {
     final token = _sceneToken, poseVersion = _poseVersion;
     if (!_hasScene || token == null || poseVersion == null) return null;
     final ray = camera.ray(at.dx, at.dy, _size.width, _size.height);
@@ -830,15 +849,17 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
       'wallMount': spec.wallMount,
       'rotationDeg': spec.rotationDeg,
       if (spec.dimensionsMm != null) 'dimensionsMm': spec.dimensionsMm,
+      if (spec.digest != null) 'digest': spec.digest,
+      if (preview) 'preview': true,
     };
   }
 
   /// Resolves the 3D surface placement target under logical pixel [at], or
   /// null when placement is inactive or the presented scene is stale/unavailable.
-  Map<String, Object?>? placementAt(Offset at) {
+  Map<String, Object?>? placementAt(Offset at, {bool preview = false}) {
     final spec = widget.placement;
     if (spec == null) return null;
-    final payload = _placementQueryPayload(at, spec);
+    final payload = _placementQueryPayload(at, spec, preview: preview);
     if (payload == null) return null;
     final reply = widget.core.assets(
       widget.handle,
@@ -847,6 +868,27 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
     if (!reply.succeeded) return null;
     final result = jsonDecode(reply.text!) as Map<String, Object?>;
     return result['stale'] == true ? null : result;
+  }
+
+  void _requestGhostSceneUpdate() {
+    if (!mounted || !widget.active || session == null) return;
+    if (!_sceneDirty) _poseOnly = _hasScene || _loading;
+    _sceneDirty = true;
+    if (!_loading) _loadScene();
+  }
+
+  void _clearNativePlacementGhost({required bool refreshScene}) {
+    if (!_hasNativePlacementGhost) return;
+    _hasNativePlacementGhost = false;
+    final reply = widget.core.assets(
+      widget.handle,
+      jsonEncode(const {'kind': 'clearPlacementPreview'}),
+    );
+    if (!refreshScene || !reply.succeeded || reply.text == null) return;
+    final result = jsonDecode(reply.text!) as Map<String, Object?>;
+    if (result['changed'] == true) {
+      _requestGhostSceneUpdate();
+    }
   }
 
   void _scheduleHoverProbe(Offset at) {
@@ -860,8 +902,14 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
       final targetAt = _pendingHoverAt;
       _pendingHoverAt = null;
       if (targetAt == null) return;
-      final answer = placementAt(targetAt);
+      final answer = placementAt(targetAt, preview: true);
       if (answer == null) return;
+      final target = answer['target'] as Map<String, Object?>?;
+      _hasNativePlacementGhost =
+          target != null && target['previewFootprintMm'] != null;
+      if (answer['ghostChanged'] == true) {
+        _requestGhostSceneUpdate();
+      }
       final next = _ThreeDPlacementPreview.fromResponse(answer);
       if (_hoverAt != targetAt || _placementPreview != next) {
         setState(() {
@@ -875,6 +923,7 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
 
   void _clearPlacementHover() {
     _pendingHoverAt = null;
+    _clearNativePlacementGhost(refreshScene: true);
     if (_hoverAt != null || _placementPreview != null) {
       setState(() {
         _hoverAt = null;
@@ -894,6 +943,7 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
       final target = answer['target'] as Map<String, Object?>?;
       final reason = answer['reason'] as String?;
       if (target == null) {
+        _clearNativePlacementGhost(refreshScene: true);
         setState(() {
           _hoverAt = at;
           _placementPreview = _ThreeDPlacementPreview.fromResponse(answer);
@@ -1307,6 +1357,7 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
                               (e.localPosition - press).distance >
                                   (e.kind == PointerDeviceKind.mouse ? 4 : 10)) {
                             _pressMoved = true;
+                            _clearNativePlacementGhost(refreshScene: true);
                             if (_placementPreview != null) {
                               setState(() => _placementPreview = null);
                             }
@@ -1414,10 +1465,13 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
                                       preview: _placementPreview!,
                                       hoverAt: _hoverAt!,
                                       units: widget.units,
+                                      hasMeshGhost:
+                                          _hasNativePlacementGhost &&
+                                          widget.placement!.dimensionsMm != null,
                                     ),
                                   ),
                                 ),
-                              if (_loading && !_cleanView)
+                              if (_loading && !_loadingPoseOnly && !_cleanView)
                                 const Positioned(
                                   top: 8,
                                   right: 8,
@@ -1809,12 +1863,14 @@ class _ThreeDPlacementOverlayPainter extends CustomPainter {
     required this.preview,
     required this.hoverAt,
     required this.units,
+    this.hasMeshGhost = false,
   });
 
   final Camera3D camera;
   final _ThreeDPlacementPreview preview;
   final Offset hoverAt;
   final UnitSystem units;
+  final bool hasMeshGhost;
 
   String _badgeLabel() {
     if (!preview.valid) {
@@ -1881,15 +1937,15 @@ class _ThreeDPlacementOverlayPainter extends CustomPainter {
           canvas.drawPath(
             path,
             Paint()
-              ..color = color.withValues(alpha: 0.22)
+              ..color = color.withValues(alpha: hasMeshGhost ? 0.06 : 0.22)
               ..style = PaintingStyle.fill,
           );
           canvas.drawPath(
             path,
             Paint()
-              ..color = color
+              ..color = color.withValues(alpha: hasMeshGhost ? 0.72 : 1.0)
               ..style = PaintingStyle.stroke
-              ..strokeWidth = 2.0
+              ..strokeWidth = hasMeshGhost ? 1.5 : 2.0
               ..strokeJoin = StrokeJoin.round,
           );
           final frontTip = proj(preview.frontM);
@@ -1910,7 +1966,7 @@ class _ThreeDPlacementOverlayPainter extends CustomPainter {
                 quad[3],
                 Paint()
                   ..color = color
-                  ..strokeWidth = 3.2
+                  ..strokeWidth = hasMeshGhost ? 2.4 : 3.2
                   ..strokeCap = StrokeCap.round,
               );
             }
@@ -1919,30 +1975,32 @@ class _ThreeDPlacementOverlayPainter extends CustomPainter {
         }
       }
 
-      // Surface pin dot + halo.
-      final pinAt = pin ?? hoverAt;
-      canvas.drawCircle(
-        pinAt,
-        8.0,
-        Paint()
-          ..color = color.withValues(alpha: 0.22)
-          ..style = PaintingStyle.fill,
-      );
-      canvas.drawCircle(
-        pinAt,
-        8.0,
-        Paint()
-          ..color = color
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 1.6,
-      );
-      canvas.drawCircle(
-        pinAt,
-        3.0,
-        Paint()
-          ..color = color
-          ..style = PaintingStyle.fill,
-      );
+      // Surface pin dot + halo (shown when no 3D mesh ghost is drawn).
+      if (!hasMeshGhost) {
+        final pinAt = pin ?? hoverAt;
+        canvas.drawCircle(
+          pinAt,
+          8.0,
+          Paint()
+            ..color = color.withValues(alpha: 0.22)
+            ..style = PaintingStyle.fill,
+        );
+        canvas.drawCircle(
+          pinAt,
+          8.0,
+          Paint()
+            ..color = color
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1.6,
+        );
+        canvas.drawCircle(
+          pinAt,
+          3.0,
+          Paint()
+            ..color = color
+            ..style = PaintingStyle.fill,
+        );
+      }
     } else {
       // Muted invalid reticle.
       final p = Paint()
@@ -2039,6 +2097,7 @@ class _ThreeDPlacementOverlayPainter extends CustomPainter {
       old.preview != preview ||
       old.hoverAt != hoverAt ||
       old.units != units ||
+      old.hasMeshGhost != hasMeshGhost ||
       old.camera.yaw != camera.yaw ||
       old.camera.pitch != camera.pitch ||
       old.camera.distance != camera.distance ||

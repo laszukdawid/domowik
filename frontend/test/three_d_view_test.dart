@@ -1367,10 +1367,37 @@ void main() {
         isTrue,
       );
 
+      // Embed a minimal 3D model so hover previews render the actual 3D mesh ghost.
+      final imported = real.importModel(
+        handle,
+        'sofa.obj',
+        Uint8List.fromList(
+          utf8.encode(
+            'v -0.8 0 -0.4\n'
+            'v 0.8 0 -0.4\n'
+            'v 0.8 0.85 -0.4\n'
+            'v -0.8 0.85 -0.4\n'
+            'v -0.8 0 0.4\n'
+            'v 0.8 0 0.4\n'
+            'v 0.8 0.85 0.4\n'
+            'v -0.8 0.85 0.4\n'
+            'f 1 2 3 4\n'
+            'f 5 6 7 8\n',
+          ),
+        ),
+      );
+      expect(imported.succeeded, isTrue);
+      final digest = (jsonDecode(imported.text!) as Map)['digest'] as String;
+
+      final calls = <MethodCall>[];
       tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
         ThreeDViewState.channel,
-        (call) async =>
-            call.method == 'create' ? {'textureId': 88, 'session': 8} : null,
+        (call) async {
+          calls.add(call);
+          return call.method == 'create'
+              ? {'textureId': 88, 'session': 8}
+              : null;
+        },
       );
       addTearDown(
         () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
@@ -1405,6 +1432,7 @@ void main() {
                       ? ThreeDPlacementSpec(
                           name: 'Sofa',
                           activeLevelId: level,
+                          digest: digest,
                           wallMount: wallMount,
                           dimensionsMm: const [1600, 800, 850],
                           canToggleWallMount: true,
@@ -1431,16 +1459,38 @@ void main() {
       expect(find.byKey(const ValueKey('3d-placement-banner')), findsOneWidget);
       expect(find.text('Place Sofa'), findsOneWidget);
 
-      // Hover over the center (wall) shows the live placement overlay.
+      // Hover over the center (wall) shows the live placement overlay AND
+      // uploads + renders the real 3D model mesh as a translucent ghost node.
       final centre = tester.getCenter(find.byType(Texture));
       final hover = await tester.createGesture(kind: PointerDeviceKind.mouse);
       await hover.addPointer(location: Offset.zero);
-      await hover.moveTo(centre);
-      await tester.pump();
+      await tester.runAsync(() async {
+        await hover.moveTo(centre);
+        await tester.pump();
+        await tester.pump();
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+      });
       await tester.pump();
       expect(
         find.byKey(const ValueKey('3d-placement-overlay')),
         findsOneWidget,
+      );
+      expect(
+        calls.any(
+          (c) => c.method == 'mesh' && (c.arguments as Map)['id'] == digest,
+        ),
+        isTrue,
+        reason: 'hovering uploads the real 3D model mesh for the ghost preview',
+      );
+      final latestScene =
+          calls.lastWhere((c) => c.method == 'scene').arguments as Map;
+      final latestNodes = (latestScene['nodes'] as List).cast<Map>();
+      expect(
+        latestNodes.any(
+          (n) => n['mesh'] == digest && n['transparent'] == true,
+        ),
+        isTrue,
+        reason: 'scene includes the translucent 3D mesh ghost node',
       );
 
       // Dragging orbits the camera without triggering a placement click.
