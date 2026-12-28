@@ -278,7 +278,9 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
   int sceneRequests = 0, meshRequests = 0;
 
   // Live 3D placement hover state (frame-coalesced, never mutates the plan).
-  Offset? _hoverAt, _pendingHoverAt;
+  // `_lastHoverAt` tracks the latest cursor position independently of query
+  // staleness so `_finishScene` retries it once a new scene installs.
+  Offset? _hoverAt, _lastHoverAt, _pendingHoverAt;
   bool _hoverProbeScheduled = false;
   int? _nativePlacementGhostSeq;
   bool get _hasNativePlacementGhost => _nativePlacementGhostSeq != null;
@@ -295,7 +297,7 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
   bool get hasViewportFocus => _focus.hasFocus;
 
   /// Whether the pointer is currently hovering inside the 3D viewport during placement.
-  bool get isPlacementHoverActive => _hoverAt != null;
+  bool get isPlacementHoverActive => _lastHoverAt != null;
 
   /// The 3D viewport's logical size, as picks address it.
   Size get viewportSize => _size;
@@ -406,13 +408,14 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
     if (old.placement != widget.placement) {
       if (widget.placement == null) {
         _hoverAt = null;
+        _lastHoverAt = null;
         _pendingHoverAt = null;
         _placementPreview = null;
         // Clear asynchronously so disabling placement during a background
         // place/save worker never blocks the UI thread on the plan mutex.
         _clearNativePlacementGhostAsync(refreshScene: widget.active);
-      } else if (_hoverAt != null) {
-        _scheduleHoverProbe(_hoverAt!);
+      } else if (_lastHoverAt != null) {
+        _scheduleHoverProbe(_lastHoverAt!);
       }
     }
     if (widget.active) {
@@ -696,8 +699,11 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
       () => _diagnostics = (scene['diagnostics'] as List).cast<String>(),
     );
     _sendCamera();
-    if (widget.placement != null && _hoverAt != null) {
-      _scheduleHoverProbe(_hoverAt!);
+    if (widget.placement != null &&
+        _lastHoverAt != null &&
+        !_mouseDragging &&
+        _down.isEmpty) {
+      _scheduleHoverProbe(_lastHoverAt!);
     }
   }
 
@@ -745,10 +751,10 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
     _pendingCamera = _cameraPacket(camera);
     _notifyOverlayCameraChanged();
     if (widget.placement != null &&
-        _hoverAt != null &&
+        _lastHoverAt != null &&
         !_mouseDragging &&
         _down.isEmpty) {
-      _scheduleHoverProbe(_hoverAt!);
+      _scheduleHoverProbe(_lastHoverAt!);
     }
     if (_cameraScheduled) return;
     _cameraScheduled = true;
@@ -943,6 +949,7 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
   }
 
   void _scheduleHoverProbe(Offset at) {
+    _lastHoverAt = at;
     _pendingHoverAt = at;
     if (_hoverProbeScheduled) return;
     _hoverProbeScheduled = true;
@@ -975,6 +982,7 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
   }
 
   void _clearPlacementHover() {
+    _lastHoverAt = null;
     _pendingHoverAt = null;
     _clearNativePlacementGhost(refreshScene: true);
     if (_hoverAt != null || _placementPreview != null) {
@@ -1416,6 +1424,7 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
                                   (e.kind == PointerDeviceKind.mouse ? 4 : 10)) {
                             _pressMoved = true;
                             _hoverAt = null;
+                            _lastHoverAt = null;
                             _pendingHoverAt = null;
                             _clearNativePlacementGhost(refreshScene: true);
                             if (_placementPreview != null) {

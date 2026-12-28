@@ -3294,26 +3294,28 @@ pub(crate) fn derive_scene(
         let Some(base) = models.get(&asset.digest).cloned() else {
             continue;
         };
-        if let std::collections::btree_map::Entry::Vacant(entry) = models.entry(key.clone()) {
+        if !models.contains_key(&key) {
             let mesh = Arc::new(base.recolored(&colors));
             let mut locked = plan.lock().unwrap_or_else(|e| e.into_inner());
             // A stale derivation keeps its variant to itself: caching it would
             // spend the budget on a palette the document may no longer use.
             if locked.content_revision() != revision {
-                entry.insert(mesh);
+                models.insert(key.clone(), mesh);
                 asset.digest = key;
                 continue;
             }
             // A concurrent derivation of this revision may have cached it.
             if let Some(cached) = locked.scene_models.get(&key) {
-                entry.insert(cached.clone());
+                models.insert(key.clone(), cached.clone());
                 asset.digest = key;
                 continue;
             }
             let mut total: usize = locked.scene_models.values().map(|m| m.cache_bytes()).sum();
             let size = mesh.cache_bytes();
             if total + size > MODEL_CACHE_LIMIT_BYTES && !locked.scene_preview_models.is_empty() {
-                evict_unused_preview_models(&mut locked, None);
+                for evicted in evict_unused_preview_models(&mut locked, None) {
+                    models.remove(&evicted);
+                }
                 total = locked.scene_models.values().map(|m| m.cache_bytes()).sum();
             }
             // Known limit, kept for simplicity: each variant copies its model's
@@ -3329,7 +3331,7 @@ pub(crate) fn derive_scene(
             }
             locked.scene_color_variants.insert(key.clone());
             locked.scene_models.insert(key.clone(), mesh.clone());
-            entry.insert(mesh);
+            models.insert(key.clone(), mesh);
         }
         asset.digest = key;
     }
