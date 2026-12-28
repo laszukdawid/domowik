@@ -2786,3 +2786,56 @@ fn room_fragment_v2_oblique_transform_and_matched_window_sill_reconciliation() {
         .window_sill
         .is_none());
 }
+
+#[test]
+fn garage_door_fragment_preserves_surveyed_width_and_overhead_mechanism() {
+    use domowik_format::OpeningMechanism;
+
+    let tmp = tempdir().unwrap();
+    let (_path, mut plan) = new_temp_plan(tmp.path(), "garage.domo");
+
+    let garage = rect_fragment(
+        "Garage",
+        6000.0,
+        5500.0,
+        200.0,
+        vec![FragmentOpening {
+            kind: OpeningKind::Door,
+            wall_index: 0,
+            near_jamb_mm: 575.0,
+            width_mm: 4850.0,
+            height_mm: 2150.0,
+            sill_mm: 0.0,
+            hinge: None,
+            opens_toward: None,
+            swing_deg: None,
+            mechanism: Some(OpeningMechanism::DoorGarage),
+            window_sill: None,
+        }],
+    );
+
+    edit::place_room(
+        &mut plan,
+        garage,
+        None,
+        RoomPlacementTarget::Free {
+            x_mm: 0.0,
+            y_mm: 0.0,
+            rotation_deg: 0.0,
+            anchor: PlacementAnchor::Origin,
+        },
+        false,
+        "garage.domo",
+    )
+    .expect("wide garage door fragment places cleanly");
+
+    let doc = plan.document();
+    assert_eq!(doc.openings.len(), 1);
+    let door = &doc.openings[0];
+    assert_eq!(door.kind, OpeningKind::Door);
+    assert_eq!(door.mechanism, Some(OpeningMechanism::DoorGarage));
+    assert!((door.width_mm - 4850.0).abs() < 1e-6);
+    assert!((door.height_mm - 2150.0).abs() < 1e-6);
+    assert_eq!(door.swing_deg, 0.0);
+    assert!(doc.validate().is_empty());
+}

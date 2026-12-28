@@ -3556,4 +3556,42 @@ mod tests {
         assert_eq!(rep.door_swing_collisions.len(), MAX_WITNESSES_PER_ASSET);
         assert!(rep.truncated);
     }
+
+    #[test]
+    fn garage_door_does_not_emit_hinged_swing_collision() {
+        let mut doc = Document::with_ground_floor();
+        let level_id = doc.levels[0].id;
+        let wall = Wall::new(
+            level_id,
+            Point::new(0.0, 0.0),
+            Point::new(6000.0, 0.0),
+            200.0,
+            2700.0,
+        );
+        let wall_id = wall.id;
+        doc.walls.push(wall);
+        let mut garage = Opening::door(wall_id, 0.5, 4800.0, 2150.0, 200.0);
+        garage.mechanism = Some(OpeningMechanism::DoorGarage);
+        garage.swing_deg = 0.0;
+        doc.openings.push(garage);
+
+        let mut dims = HashMap::new();
+        let workbench = make_asset(
+            level_id,
+            "Parked Cart",
+            [3000.0, 1500.0],
+            [800.0, 600.0],
+            900.0,
+            0.0,
+            &mut dims,
+        );
+        let wid = workbench.id;
+        doc.asset_instances.push(workbench);
+
+        let lr = rooms::project_level(&doc, level_id);
+        let rep =
+            measure_asset_clearances(&doc, &lr, level_id, wid, 800.0, Some(&dims)).expect("report");
+        assert_eq!(rep.door_swing_collision_count, 0);
+        assert!(rep.door_swing_collisions.is_empty());
+    }
 }

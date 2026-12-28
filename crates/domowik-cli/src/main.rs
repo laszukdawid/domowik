@@ -134,8 +134,12 @@ enum Command {
         /// Swing angle in degrees, 0 to 180.
         #[arg(long)]
         swing: Option<f64>,
-        /// hinged or sliding (doors); side-hung, double-swing or lift (windows).
-        #[arg(long, value_parser = ["hinged", "sliding", "side-hung", "double-swing", "lift"])]
+        /// hinged, sliding or garage (doors); side-hung, double-swing or lift (windows).
+        #[arg(long, value_parser = [
+            "hinged", "sliding", "garage", "side-hung", "double-swing", "lift",
+            "doorHinged", "doorSliding", "doorGarage",
+            "windowSideHung", "windowDoubleSwing", "windowLift",
+        ])]
         mechanism: Option<String>,
     },
     /// Remove a wall and any openings it hosts.
@@ -303,8 +307,12 @@ enum Command {
         /// Swing angle in degrees, 0 to 180.
         #[arg(long)]
         swing: Option<f64>,
-        /// hinged or sliding (doors); side-hung, double-swing or lift (windows).
-        #[arg(long, value_parser = ["hinged", "sliding", "side-hung", "double-swing", "lift"])]
+        /// hinged, sliding or garage (doors); side-hung, double-swing or lift (windows).
+        #[arg(long, value_parser = [
+            "hinged", "sliding", "garage", "side-hung", "double-swing", "lift",
+            "doorHinged", "doorSliding", "doorGarage",
+            "windowSideHung", "windowDoubleSwing", "windowLift",
+        ])]
         mechanism: Option<String>,
     },
 
@@ -1612,10 +1620,11 @@ fn orientation(
         }),
         swing_deg: swing,
         mechanism: mechanism.as_deref().map(|m| match m {
-            "sliding" => M::DoorSliding,
-            "side-hung" => M::WindowSideHung,
-            "double-swing" => M::WindowDoubleSwing,
-            "lift" => M::WindowLift,
+            "sliding" | "doorSliding" => M::DoorSliding,
+            "garage" | "doorGarage" => M::DoorGarage,
+            "side-hung" | "windowSideHung" => M::WindowSideHung,
+            "double-swing" | "windowDoubleSwing" => M::WindowDoubleSwing,
+            "lift" | "windowLift" => M::WindowLift,
             _ => M::DoorHinged,
         }),
     }

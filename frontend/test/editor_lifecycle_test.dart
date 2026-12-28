@@ -1440,6 +1440,7 @@ void main() {
 
   for (final (menu, choice, expected, isDoor) in [
     ('door-type-menu', 'Sliding door', 'doorSliding', true),
+    ('door-type-menu', 'Garage door', 'doorGarage', true),
     ('window-type-menu', 'Double-swing window', 'windowDoubleSwing', false),
     ('window-type-menu', 'Lift window', 'windowLift', false),
     ('window-type-menu', 'Side-hung window', 'windowSideHung', false),
@@ -1448,25 +1449,45 @@ void main() {
       tester,
     ) async {
       await start(tester);
-      await draw(tester);
+      if (expected == 'doorGarage') {
+        await tester.tap(find.byKey(const ValueKey('wall-chain-tool')));
+        await tester.pumpAndSettle();
+        await tester.dragFrom(
+          tester.getTopLeft(getCanvas()) + const Offset(100, 150),
+          const Offset(400, 0),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(ChoiceChip, 'Select'));
+        await tester.pumpAndSettle();
+      } else {
+        await draw(tester);
+      }
       await tap(tester, find.byKey(ValueKey(menu)));
       await tap(tester, find.text(choice).last);
       final top = tester.getTopLeft(getCanvas());
       await clickAt(
         tester,
-        top + const Offset(225, 150),
+        top +
+            (expected == 'doorGarage'
+                ? const Offset(300, 150)
+                : const Offset(225, 150)),
         PointerDeviceKind.mouse,
       );
       final opening = painter(tester).derived.openings.single;
       expect(opening.isDoor, isDoor);
       expect(opening.mechanism, expected);
       expect(opening.glyphSegments, isNotEmpty);
+      if (expected == 'doorGarage') {
+        expect(opening.widthMm, 2500.0);
+        expect(opening.heightMm, 2150.0);
+        expect(opening.swingDeg, 0.0);
+      }
       await tap(tester, find.byTooltip('Undo'));
       expect(painter(tester).derived.openings, isEmpty);
       await tap(tester, find.byTooltip('Redo'));
       expect(painter(tester).derived.openings.single.mechanism, expected);
-      if (expected == 'doorSliding') {
-        final path = '${scratch.path}/sliding-door.domo';
+      if (expected == 'doorSliding' || expected == 'doorGarage') {
+        final path = '${scratch.path}/$expected.domo';
         dialog = (_) async => path;
         await tap(tester, find.text('Save'));
         await tap(tester, find.byKey(const ValueKey('plan-file-menu')));
