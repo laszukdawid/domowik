@@ -879,7 +879,7 @@ void main() {
       expect(lastSpec!['widthMm'], 1012.3);
       expect(lastSpec!['depthMm'], 2154.7);
 
-      // Dependent L-desk bounds: 1600 mm L-desk with 800 mm return requires W >= 1250 mm!
+      // Dependent L-desk bounds: 1600 mm L-desk with 800.1 mm return requires rounded W >= 1251 mm!
       lastSpec = null;
       final lDeskSpec = deskSpec(
         widthMm: 1600,
@@ -887,7 +887,7 @@ void main() {
         heightMm: 740,
         style: 'lReturn',
       );
-      lDeskSpec['returnWidthMm'] = 800.0;
+      lDeskSpec['returnWidthMm'] = 800.1;
       final lDeskAsset = AssetFootprint.fromJson({
         'id': '01950000-0000-7000-8000-000000000023',
         'levelId': '01950000-0000-7000-8000-000000000002',
@@ -934,12 +934,12 @@ void main() {
       );
       await tester.enterText(
         find.byKey(const ValueKey('parametric-width')),
-        '1100',
+        '1250.2',
       );
       await tester.testTextInput.receiveAction(TextInputAction.done);
       await tester.pump();
       expect(lastSpec, isNull);
-      expect(find.textContaining('W 1250'), findsOneWidget);
+      expect(find.textContaining('W 1251'), findsOneWidget);
     },
   );
 }

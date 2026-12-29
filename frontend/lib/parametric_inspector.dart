@@ -329,27 +329,35 @@ class _ParametricInspectorPanelState extends State<ParametricInspectorPanel> {
       setState(() => _dimError = 'Enter numeric dimensions.');
       return;
     }
-    if (w < minW || w > maxW || d < minD || d > maxD || h < minH || h > maxH) {
+    final wChanged = (w - curW).abs() >= 0.01;
+    final dChanged = (d - curD).abs() >= 0.01;
+    final hChanged = (h - curH).abs() >= 0.01;
+    final commitW = wChanged ? w.roundToDouble() : curW;
+    final commitD = dChanged ? d.roundToDouble() : curD;
+    final commitH = hChanged ? h.roundToDouble() : curH;
+    if (commitW < minW ||
+        commitW > maxW ||
+        commitD < minD ||
+        commitD > maxD ||
+        commitH < minH ||
+        commitH > maxH) {
       setState(
         () => _dimError =
-            'Bounds: W ${minW.toInt()}–${maxW.toInt()}, '
-            'D ${minD.toInt()}–${maxD.toInt()}, '
-            'H ${minH.toInt()}–${maxH.toInt()} mm.',
+            'Bounds: W ${minW.ceil()}–${maxW.floor()}, '
+            'D ${minD.ceil()}–${maxD.floor()}, '
+            'H ${minH.ceil()}–${maxH.floor()} mm.',
       );
       return;
     }
     setState(() => _dimError = null);
-    final wChanged = (w - curW).abs() >= 0.01;
-    final dChanged = (d - curD).abs() >= 0.01;
-    final hChanged = (h - curH).abs() >= 0.01;
     if (!wChanged && !dChanged && !hChanged) {
       return;
     }
     final next = _spec;
     // Only overwrite edited axes so untouched fractional scan dimensions stay exact.
-    if (wChanged) next['widthMm'] = w.roundToDouble();
-    if (dChanged) next['depthMm'] = d.roundToDouble();
-    if (hChanged) next['heightMm'] = h.roundToDouble();
+    if (wChanged) next['widthMm'] = commitW;
+    if (dChanged) next['depthMm'] = commitD;
+    if (hChanged) next['heightMm'] = commitH;
     next.remove('preset');
     widget.onUpdateSpec(next);
   }
