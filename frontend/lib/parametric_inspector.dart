@@ -30,12 +30,16 @@ export 'furnish_catalog.dart'
         deskSpec,
         dresserPresets,
         dresserSpec,
+        lightSwitchPresets,
+        lightSwitchSpec,
         nightstandPresets,
         nightstandSpec,
         ottomanPresets,
         ottomanSpec,
         parametricArchetypeMeta,
         parametricCatalogModels,
+        receptaclePresets,
+        receptacleSpec,
         rugPresets,
         rugSpec,
         sideboardPresets,
@@ -84,6 +88,9 @@ const List<ParametricFinishSwatch> parametricFinishSwatches = [
       'rug': '#C9B79C',
       'fabric': '#DDD2C2',
       'handles': '#423E3B',
+      'plate': '#DDD0BC',
+      'switch': '#D4C5AE',
+      'outlet': '#D4C5AE',
     },
   ),
   ParametricFinishSwatch(
@@ -103,6 +110,9 @@ const List<ParametricFinishSwatch> parametricFinishSwatches = [
       'rug': '#7B6757',
       'fabric': '#9A8778',
       'handles': '#B69358',
+      'plate': '#5B4638',
+      'switch': '#4C3A2E',
+      'outlet': '#4C3A2E',
     },
   ),
   ParametricFinishSwatch(
@@ -122,6 +132,9 @@ const List<ParametricFinishSwatch> parametricFinishSwatches = [
       'rug': '#EAE6DF',
       'fabric': '#F5F3EE',
       'handles': '#565A60',
+      'plate': '#F5F4F0',
+      'switch': '#EEEDE8',
+      'outlet': '#EEEDE8',
     },
   ),
   ParametricFinishSwatch(
@@ -141,6 +154,9 @@ const List<ParametricFinishSwatch> parametricFinishSwatches = [
       'rug': '#A6A29B',
       'fabric': '#C2BEB7',
       'handles': '#3F4247',
+      'plate': '#BEB9B0',
+      'switch': '#B2ADA4',
+      'outlet': '#B2ADA4',
     },
   ),
   ParametricFinishSwatch(
@@ -160,6 +176,9 @@ const List<ParametricFinishSwatch> parametricFinishSwatches = [
       'rug': '#4B5058',
       'fabric': '#5B616A',
       'handles': '#C4A267',
+      'plate': '#383C42',
+      'switch': '#2E3136',
+      'outlet': '#2E3136',
     },
   ),
 ];
@@ -302,6 +321,11 @@ class _ParametricInspectorPanelState extends State<ParametricInspectorPanel> {
             final depD = md.toDouble() + 300;
             if (depD > minD) minD = depD;
           }
+        }
+      case 'light-switch' || 'receptacle':
+        if (_spec['gangs'] case final num g) {
+          final depW = g.toInt() * 40.0;
+          if (depW > minW) minW = depW;
         }
     }
     return (
@@ -504,6 +528,24 @@ class _ParametricInspectorPanelState extends State<ParametricInspectorPanel> {
         final style = _spec['style'] == 'mirror' ? 'Mirror' : 'Framed art';
         final shape = _spec['shape'] == 'round' ? 'Round' : 'Rectangular';
         return '$shape $style';
+      case 'light-switch':
+        final gangs = _summaryInt('resolvedGangs', 1);
+        final style = switch (_spec['style']) {
+          'toggle' => 'Toggle (NA)',
+          'euRocker' => 'Rocker (EU)',
+          'dimmer' => 'Dimmer',
+          _ => 'Decora (NA)',
+        };
+        return [style, if (gangs > 1) '$gangs-gang'].join(' · ');
+      case 'receptacle':
+        final gangs = _summaryInt('resolvedGangs', 1);
+        final style = switch (_spec['style']) {
+          'gfciNa' => 'GFCI (NA)',
+          'schukoEu' => 'Schuko (EU)',
+          'usbNa' => 'USB (NA)',
+          _ => 'Standard (NA)',
+        };
+        return [style, if (gangs > 1) '$gangs-gang'].join(' · ');
       default:
         return _meta.name;
     }
@@ -1239,6 +1281,118 @@ class _ParametricInspectorPanelState extends State<ParametricInspectorPanel> {
             ],
             onChanged: (v) {
               if (v != null) _patchSpec({'shape': v});
+            },
+          ),
+          const SizedBox(height: 6),
+          detailDropdown(),
+        ];
+      case 'light-switch':
+        final style = (_spec['style'] as String?) ?? 'decora';
+        final isEu = style == 'euRocker';
+        final gangsRaw = _spec['gangs'] ?? 'auto';
+        final Object gangsVal = gangsRaw is num
+            ? gangsRaw.toInt().clamp(1, 4)
+            : 'auto';
+        final resolvedGangs = _summaryInt('resolvedGangs', 1);
+        return [
+          _dropdownRow<String>(
+            label: 'Style',
+            value: style,
+            disabled: widget.disabled,
+            items: const [
+              DropdownMenuItem(value: 'decora', child: Text('Decora (NA)')),
+              DropdownMenuItem(value: 'toggle', child: Text('Toggle (NA)')),
+              DropdownMenuItem(value: 'euRocker', child: Text('Rocker (EU)')),
+              DropdownMenuItem(value: 'dimmer', child: Text('Dimmer')),
+            ],
+            onChanged: (v) {
+              if (v != null) _patchSpec({'style': v});
+            },
+          ),
+          const SizedBox(height: 6),
+          _dropdownRow<Object>(
+            label: 'Gangs',
+            value: gangsVal,
+            disabled: widget.disabled,
+            items: [
+              DropdownMenuItem<Object>(
+                value: 'auto',
+                child: Text('Auto ($resolvedGangs)'),
+              ),
+              for (var n = 1; n <= 4; n++)
+                DropdownMenuItem<Object>(
+                  value: n,
+                  child: Text('$n ${n == 1 ? 'gang' : 'gangs'}'),
+                ),
+            ],
+            onChanged: (v) {
+              if (v == null) return;
+              final patch = <String, Object?>{'gangs': v};
+              if (v is int) {
+                final curW = _numField('widthMm', widget.asset.widthMm);
+                if (curW < v * 40.0) {
+                  patch['widthMm'] = isEu
+                      ? (86.0 + (v - 1) * 71.0)
+                      : (70.0 + (v - 1) * 46.0);
+                }
+              }
+              _patchSpec(patch);
+            },
+          ),
+          const SizedBox(height: 6),
+          detailDropdown(),
+        ];
+      case 'receptacle':
+        final style = (_spec['style'] as String?) ?? 'duplexNa';
+        final isEu = style == 'schukoEu';
+        final gangsRaw = _spec['gangs'] ?? 'auto';
+        final Object gangsVal = gangsRaw is num
+            ? gangsRaw.toInt().clamp(1, 4)
+            : 'auto';
+        final resolvedGangs = _summaryInt('resolvedGangs', 1);
+        return [
+          _dropdownRow<String>(
+            label: 'Type',
+            value: style,
+            disabled: widget.disabled,
+            items: const [
+              DropdownMenuItem(value: 'duplexNa', child: Text('Standard (NA)')),
+              DropdownMenuItem(value: 'gfciNa', child: Text('GFCI (NA)')),
+              DropdownMenuItem(value: 'schukoEu', child: Text('Schuko (EU)')),
+              DropdownMenuItem(value: 'usbNa', child: Text('USB (NA)')),
+            ],
+            onChanged: (v) {
+              if (v != null) _patchSpec({'style': v});
+            },
+          ),
+          const SizedBox(height: 6),
+          _dropdownRow<Object>(
+            label: 'Gangs',
+            value: gangsVal,
+            disabled: widget.disabled,
+            items: [
+              DropdownMenuItem<Object>(
+                value: 'auto',
+                child: Text('Auto ($resolvedGangs)'),
+              ),
+              for (var n = 1; n <= 4; n++)
+                DropdownMenuItem<Object>(
+                  value: n,
+                  child: Text('$n ${n == 1 ? 'gang' : 'gangs'}'),
+                ),
+            ],
+            onChanged: (v) {
+              if (v == null) return;
+              final patch = <String, Object?>{'gangs': v};
+              if (v is int) {
+                final curW = _numField('widthMm', widget.asset.widthMm);
+                if (curW < v * 40.0) {
+                  patch['widthMm'] = isEu
+                      ? (86.0 + (v - 1) * 71.0)
+                      : (70.0 + (v - 1) * 46.0);
+                }
+              }
+              _patchSpec(patch);
             },
           ),
           const SizedBox(height: 6),

@@ -1099,3 +1099,241 @@ impl WallDecorParams {
         Ok(())
     }
 }
+
+/// Actuator and faceplate style for a procedural wall light switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SwitchStyle {
+    #[default]
+    Decora,
+    Toggle,
+    EuRocker,
+    Dimmer,
+}
+
+impl SwitchStyle {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Decora => "decora",
+            Self::Toggle => "toggle",
+            Self::EuRocker => "euRocker",
+            Self::Dimmer => "dimmer",
+        }
+    }
+}
+
+/// Parameters for a procedural wall light switch (`archetype: "light-switch"`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LightSwitchParams {
+    pub width_mm: f64,
+    pub depth_mm: f64,
+    pub height_mm: f64,
+    #[serde(default)]
+    pub style: SwitchStyle,
+    #[serde(default)]
+    pub gangs: AutoCount,
+    #[serde(default)]
+    pub detail: DetailLevel,
+}
+
+impl Default for LightSwitchParams {
+    fn default() -> Self {
+        Self {
+            width_mm: 70.0,
+            depth_mm: 20.0,
+            height_mm: 115.0,
+            style: SwitchStyle::Decora,
+            gangs: AutoCount::Auto,
+            detail: DetailLevel::Standard,
+        }
+    }
+}
+
+impl LightSwitchParams {
+    pub const MIN_WIDTH_MM: f64 = 55.0;
+    pub const MAX_WIDTH_MM: f64 = 320.0;
+    pub const MIN_DEPTH_MM: f64 = 10.0;
+    pub const MAX_DEPTH_MM: f64 = 45.0;
+    pub const MIN_HEIGHT_MM: f64 = 55.0;
+    pub const MAX_HEIGHT_MM: f64 = 160.0;
+
+    /// Effective gang count driven by faceplate width when `gangs == Auto`.
+    pub fn resolved_gangs(&self) -> u8 {
+        match self.gangs {
+            AutoCount::Fixed(n) => n,
+            AutoCount::Auto => {
+                let max_fit = (self.width_mm / 40.0).floor().clamp(1.0, 4.0);
+                let natural = match self.style {
+                    SwitchStyle::EuRocker => {
+                        if self.width_mm >= 130.0 {
+                            ((self.width_mm - 14.0) / 72.0).round()
+                        } else {
+                            1.0
+                        }
+                    }
+                    _ => {
+                        if self.width_mm >= 100.0 {
+                            ((self.width_mm - 22.0) / 46.0).round()
+                        } else {
+                            1.0
+                        }
+                    }
+                };
+                natural.clamp(1.0, max_fit) as u8
+            }
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        check_range(
+            "widthMm",
+            self.width_mm,
+            Self::MIN_WIDTH_MM,
+            Self::MAX_WIDTH_MM,
+        )?;
+        check_range(
+            "depthMm",
+            self.depth_mm,
+            Self::MIN_DEPTH_MM,
+            Self::MAX_DEPTH_MM,
+        )?;
+        check_range(
+            "heightMm",
+            self.height_mm,
+            Self::MIN_HEIGHT_MM,
+            Self::MAX_HEIGHT_MM,
+        )?;
+        let gangs = self.resolved_gangs();
+        if !(1..=4).contains(&gangs) {
+            return Err(format!("light-switch gangs must be 1..=4, got {gangs}"));
+        }
+        if self.width_mm / f64::from(gangs) < 40.0 {
+            return Err(format!(
+                "{gangs} gangs are too narrow for a {:.0} mm light switch (minimum {:.0} mm)",
+                self.width_mm,
+                f64::from(gangs) * 40.0
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Socket standard and configuration for a procedural wall receptacle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReceptacleStyle {
+    #[default]
+    DuplexNa,
+    GfciNa,
+    SchukoEu,
+    UsbNa,
+}
+
+impl ReceptacleStyle {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DuplexNa => "duplexNa",
+            Self::GfciNa => "gfciNa",
+            Self::SchukoEu => "schukoEu",
+            Self::UsbNa => "usbNa",
+        }
+    }
+}
+
+/// Parameters for a procedural wall electrical receptacle (`archetype: "receptacle"`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReceptacleParams {
+    pub width_mm: f64,
+    pub depth_mm: f64,
+    pub height_mm: f64,
+    #[serde(default)]
+    pub style: ReceptacleStyle,
+    #[serde(default)]
+    pub gangs: AutoCount,
+    #[serde(default)]
+    pub detail: DetailLevel,
+}
+
+impl Default for ReceptacleParams {
+    fn default() -> Self {
+        Self {
+            width_mm: 70.0,
+            depth_mm: 18.0,
+            height_mm: 115.0,
+            style: ReceptacleStyle::DuplexNa,
+            gangs: AutoCount::Auto,
+            detail: DetailLevel::Standard,
+        }
+    }
+}
+
+impl ReceptacleParams {
+    pub const MIN_WIDTH_MM: f64 = 55.0;
+    pub const MAX_WIDTH_MM: f64 = 320.0;
+    pub const MIN_DEPTH_MM: f64 = 10.0;
+    pub const MAX_DEPTH_MM: f64 = 45.0;
+    pub const MIN_HEIGHT_MM: f64 = 55.0;
+    pub const MAX_HEIGHT_MM: f64 = 160.0;
+
+    /// Effective gang count driven by faceplate width when `gangs == Auto`.
+    pub fn resolved_gangs(&self) -> u8 {
+        match self.gangs {
+            AutoCount::Fixed(n) => n,
+            AutoCount::Auto => {
+                let max_fit = (self.width_mm / 40.0).floor().clamp(1.0, 4.0);
+                let natural = match self.style {
+                    ReceptacleStyle::SchukoEu => {
+                        if self.width_mm >= 130.0 {
+                            ((self.width_mm - 14.0) / 72.0).round()
+                        } else {
+                            1.0
+                        }
+                    }
+                    _ => {
+                        if self.width_mm >= 100.0 {
+                            ((self.width_mm - 22.0) / 46.0).round()
+                        } else {
+                            1.0
+                        }
+                    }
+                };
+                natural.clamp(1.0, max_fit) as u8
+            }
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        check_range(
+            "widthMm",
+            self.width_mm,
+            Self::MIN_WIDTH_MM,
+            Self::MAX_WIDTH_MM,
+        )?;
+        check_range(
+            "depthMm",
+            self.depth_mm,
+            Self::MIN_DEPTH_MM,
+            Self::MAX_DEPTH_MM,
+        )?;
+        check_range(
+            "heightMm",
+            self.height_mm,
+            Self::MIN_HEIGHT_MM,
+            Self::MAX_HEIGHT_MM,
+        )?;
+        let gangs = self.resolved_gangs();
+        if !(1..=4).contains(&gangs) {
+            return Err(format!("receptacle gangs must be 1..=4, got {gangs}"));
+        }
+        if self.width_mm / f64::from(gangs) < 40.0 {
+            return Err(format!(
+                "{gangs} gangs are too narrow for a {:.0} mm receptacle (minimum {:.0} mm)",
+                self.width_mm,
+                f64::from(gangs) * 40.0
+            ));
+        }
+        Ok(())
+    }
+}

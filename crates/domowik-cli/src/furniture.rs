@@ -11,8 +11,8 @@ use domowik_format::{
     describe_parametric_archetype, parametric_archetypes, AssetDigest, AutoCount, BaseStyle,
     BedStyle, BenchStyle, ChairStyle, ChaiseSide, CurtainPanels, DeskStyle, DetailLevel,
     DoorMechanism, FootprintShape, FrontStyle, Handing, HandleStyle, HeadboardStyle,
-    ParametricAsset, ParametricKind, SideboardLayout, SofaArmStyle, StoolStyle, TableLegStyle,
-    WallDecorStyle,
+    ParametricAsset, ParametricKind, ReceptacleStyle, SideboardLayout, SofaArmStyle, StoolStyle,
+    SwitchStyle, TableLegStyle, WallDecorStyle,
 };
 use serde_json::json;
 use std::io::Read;
@@ -63,6 +63,9 @@ pub struct ParametricPatch {
     pub border: Option<bool>,
     pub panels: Option<CurtainPanels>,
     pub wall_decor_style: Option<WallDecorStyle>,
+    pub switch_style: Option<SwitchStyle>,
+    pub receptacle_style: Option<ReceptacleStyle>,
+    pub gangs: Option<AutoCount>,
 }
 
 impl ParametricPatch {
@@ -106,6 +109,9 @@ impl ParametricPatch {
             || self.border.is_some()
             || self.panels.is_some()
             || self.wall_decor_style.is_some()
+            || self.switch_style.is_some()
+            || self.receptacle_style.is_some()
+            || self.gangs.is_some()
     }
 
     /// True when neither `preset` nor any parameter override is set.
@@ -175,8 +181,10 @@ pub fn apply_patch(spec: &mut ParametricAsset, patch: &ParametricPatch) -> Resul
         ParametricKind::Rug(_) => &["shape", "border"],
         ParametricKind::Curtain(_) => &["panels"],
         ParametricKind::WallDecor(_) => &["wall_decor_style", "shape"],
+        ParametricKind::LightSwitch(_) => &["switch_style", "gangs"],
+        ParametricKind::Receptacle(_) => &["receptacle_style", "gangs"],
     };
-    let checks: [(&str, bool); 34] = [
+    let checks: [(&str, bool); 37] = [
         ("doors", patch.doors.is_some()),
         ("door_mechanism", patch.door_mechanism.is_some()),
         ("bays", patch.bays.is_some()),
@@ -211,6 +219,9 @@ pub fn apply_patch(spec: &mut ParametricAsset, patch: &ParametricPatch) -> Resul
         ("border", patch.border.is_some()),
         ("panels", patch.panels.is_some()),
         ("wall_decor_style", patch.wall_decor_style.is_some()),
+        ("switch_style", patch.switch_style.is_some()),
+        ("receptacle_style", patch.receptacle_style.is_some()),
+        ("gangs", patch.gangs.is_some()),
     ];
     for (field, present) in checks {
         if present && !allowed.contains(&field) {
@@ -466,6 +477,28 @@ pub fn apply_patch(spec: &mut ParametricAsset, patch: &ParametricPatch) -> Resul
             }
             if let Some(v) = patch.detail {
                 w.detail = v;
+            }
+        }
+        ParametricKind::LightSwitch(s) => {
+            if let Some(v) = patch.switch_style {
+                s.style = v;
+            }
+            if let Some(v) = patch.gangs {
+                s.gangs = v;
+            }
+            if let Some(v) = patch.detail {
+                s.detail = v;
+            }
+        }
+        ParametricKind::Receptacle(r) => {
+            if let Some(v) = patch.receptacle_style {
+                r.style = v;
+            }
+            if let Some(v) = patch.gangs {
+                r.gangs = v;
+            }
+            if let Some(v) = patch.detail {
+                r.detail = v;
             }
         }
     }

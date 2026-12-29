@@ -1022,6 +1022,8 @@ pub enum ParametricKind {
     Rug(RugParams),
     Curtain(CurtainParams),
     WallDecor(WallDecorParams),
+    LightSwitch(LightSwitchParams),
+    Receptacle(ReceptacleParams),
 }
 
 /// Versioned parametric furniture specification stored inside `AssetSource::Parametric`.
@@ -1174,6 +1176,22 @@ impl ParametricAsset {
             revision: PARAMETRIC_REVISION_V1,
             preset,
             kind: ParametricKind::WallDecor(params),
+        }
+    }
+
+    pub fn light_switch(params: LightSwitchParams, preset: Option<String>) -> Self {
+        Self {
+            revision: PARAMETRIC_REVISION_V1,
+            preset,
+            kind: ParametricKind::LightSwitch(params),
+        }
+    }
+
+    pub fn receptacle(params: ReceptacleParams, preset: Option<String>) -> Self {
+        Self {
+            revision: PARAMETRIC_REVISION_V1,
+            preset,
+            kind: ParametricKind::Receptacle(params),
         }
     }
 
@@ -1949,6 +1967,92 @@ impl ParametricAsset {
                 };
                 Some(Self::wall_decor(params, preset_id))
             }
+            "light-switch" => {
+                let mut params = LightSwitchParams::default();
+                let preset_id = match preset {
+                    Some("decora-light-switch" | "decora") | None => {
+                        params.width_mm = 70.0;
+                        params.depth_mm = 20.0;
+                        params.height_mm = 115.0;
+                        params.style = SwitchStyle::Decora;
+                        Some("decora-light-switch".to_owned())
+                    }
+                    Some("us-light-switch" | "toggle") => {
+                        params.width_mm = 70.0;
+                        params.depth_mm = 24.0;
+                        params.height_mm = 115.0;
+                        params.style = SwitchStyle::Toggle;
+                        Some("us-light-switch".to_owned())
+                    }
+                    Some("eu-light-switch" | "eu") => {
+                        params.width_mm = 86.0;
+                        params.depth_mm = 22.0;
+                        params.height_mm = 86.0;
+                        params.style = SwitchStyle::EuRocker;
+                        Some("eu-light-switch".to_owned())
+                    }
+                    Some("dimmer-switch" | "dimmer") => {
+                        params.width_mm = 70.0;
+                        params.depth_mm = 24.0;
+                        params.height_mm = 115.0;
+                        params.style = SwitchStyle::Dimmer;
+                        Some("dimmer-switch".to_owned())
+                    }
+                    Some("double-light-switch" | "double") => {
+                        params.width_mm = 115.0;
+                        params.depth_mm = 20.0;
+                        params.height_mm = 115.0;
+                        params.style = SwitchStyle::Decora;
+                        params.gangs = AutoCount::Fixed(2);
+                        Some("double-light-switch".to_owned())
+                    }
+                    Some(_) => return None,
+                };
+                Some(Self::light_switch(params, preset_id))
+            }
+            "receptacle" => {
+                let mut params = ReceptacleParams::default();
+                let preset_id = match preset {
+                    Some("us-duplex-receptacle" | "duplex" | "standard") | None => {
+                        params.width_mm = 70.0;
+                        params.depth_mm = 18.0;
+                        params.height_mm = 115.0;
+                        params.style = ReceptacleStyle::DuplexNa;
+                        Some("us-duplex-receptacle".to_owned())
+                    }
+                    Some("gfci-receptacle" | "gfci") => {
+                        params.width_mm = 70.0;
+                        params.depth_mm = 20.0;
+                        params.height_mm = 115.0;
+                        params.style = ReceptacleStyle::GfciNa;
+                        Some("gfci-receptacle".to_owned())
+                    }
+                    Some("eu-wall-receptacle" | "eu" | "schuko") => {
+                        params.width_mm = 86.0;
+                        params.depth_mm = 20.0;
+                        params.height_mm = 86.0;
+                        params.style = ReceptacleStyle::SchukoEu;
+                        Some("eu-wall-receptacle".to_owned())
+                    }
+                    Some("usb-receptacle" | "usb") => {
+                        params.width_mm = 70.0;
+                        params.depth_mm = 20.0;
+                        params.height_mm = 115.0;
+                        params.style = ReceptacleStyle::UsbNa;
+                        Some("usb-receptacle".to_owned())
+                    }
+                    Some("double-receptacle" | "double") => {
+                        params.width_mm = 115.0;
+                        params.depth_mm = 18.0;
+                        params.height_mm = 115.0;
+                        params.style = ReceptacleStyle::DuplexNa;
+                        params.gangs = AutoCount::Fixed(2);
+                        Some("double-receptacle".to_owned())
+                    }
+                    Some(_) => return None,
+                };
+                Some(Self::receptacle(params, preset_id))
+            }
             _ => None,
         }
     }
@@ -2027,6 +2131,13 @@ impl ParametricAsset {
             "wall-mirror" | "framed-wall-art" => {
                 Self::from_archetype("wall-decor", Some(catalog_id))
             }
+            // Electrical wall switches & receptacles (6)
+            "decora-light-switch" | "us-light-switch" | "eu-light-switch" => {
+                Self::from_archetype("light-switch", Some(catalog_id))
+            }
+            "us-duplex-receptacle" | "gfci-receptacle" | "eu-wall-receptacle" => {
+                Self::from_archetype("receptacle", Some(catalog_id))
+            }
             _ => None,
         }
     }
@@ -2060,6 +2171,12 @@ impl ParametricAsset {
                 if d.style == DeskStyle::Straight && d.width_mm < 900.0 {
                     d.pedestal_drawers = false;
                 }
+            }
+            if let ParametricKind::LightSwitch(ref mut s) = spec.kind {
+                s.gangs = AutoCount::Auto;
+            }
+            if let ParametricKind::Receptacle(ref mut r) = spec.kind {
+                r.gangs = AutoCount::Auto;
             }
         }
         spec.validate().ok()?;
@@ -2097,6 +2214,12 @@ impl ParametricAsset {
                     d.pedestal_drawers = false;
                 }
             }
+            if let ParametricKind::LightSwitch(ref mut s) = spec.kind {
+                s.gangs = AutoCount::Auto;
+            }
+            if let ParametricKind::Receptacle(ref mut r) = spec.kind {
+                r.gangs = AutoCount::Auto;
+            }
         }
         spec.validate().ok()?;
         Some(spec)
@@ -2122,6 +2245,8 @@ impl ParametricAsset {
             ParametricKind::Rug(_) => "rug",
             ParametricKind::Curtain(_) => "curtain",
             ParametricKind::WallDecor(_) => "wall-decor",
+            ParametricKind::LightSwitch(_) => "light-switch",
+            ParametricKind::Receptacle(_) => "receptacle",
         }
     }
 
@@ -2183,6 +2308,15 @@ impl ParametricAsset {
                 WallDecorStyle::Mirror => "Wall Mirror",
                 WallDecorStyle::FramedArt => "Wall Art",
             },
+            ParametricKind::LightSwitch(s) => match s.style {
+                SwitchStyle::Dimmer => "Dimmer Switch",
+                _ => "Light Switch",
+            },
+            ParametricKind::Receptacle(r) => match r.style {
+                ReceptacleStyle::GfciNa => "GFCI Receptacle",
+                ReceptacleStyle::UsbNa => "USB Receptacle",
+                _ => "Receptacle",
+            },
         }
     }
 
@@ -2192,6 +2326,8 @@ impl ParametricAsset {
             ParametricKind::Rug(_) => AssetRole::Rug,
             ParametricKind::Curtain(_) => AssetRole::Curtain,
             ParametricKind::WallDecor(_) => AssetRole::Decor,
+            ParametricKind::LightSwitch(_) => AssetRole::Switch,
+            ParametricKind::Receptacle(_) => AssetRole::Receptacle,
             _ => AssetRole::Furniture,
         }
     }
@@ -2207,13 +2343,22 @@ impl ParametricAsset {
     }
 
     /// Suggested default wall-mount elevation in mm when placing near a wall
-    /// (used by curtains and wall decor).
+    /// (used by curtains, wall decor, light switches, and receptacles).
     pub fn default_wall_elevation_mm(&self) -> Option<f64> {
         match &self.kind {
             ParametricKind::Curtain(_) => Some(100.0),
             ParametricKind::WallDecor(w) => match w.style {
                 WallDecorStyle::Mirror => Some(1200.0),
                 WallDecorStyle::FramedArt => Some(1450.0),
+            },
+            ParametricKind::LightSwitch(s) => match s.style {
+                SwitchStyle::EuRocker => Some(1100.0),
+                _ => Some(1150.0),
+            },
+            ParametricKind::Receptacle(r) => match r.style {
+                ReceptacleStyle::GfciNa => Some(1100.0),
+                ReceptacleStyle::SchukoEu => Some(300.0),
+                _ => Some(350.0),
             },
             _ => None,
         }
@@ -2360,6 +2505,34 @@ impl ParametricAsset {
                     WallDecorParams::MAX_HEIGHT_MM,
                 ],
             ),
+            ParametricKind::LightSwitch(_) => (
+                [
+                    LightSwitchParams::MIN_WIDTH_MM,
+                    LightSwitchParams::MAX_WIDTH_MM,
+                ],
+                [
+                    LightSwitchParams::MIN_DEPTH_MM,
+                    LightSwitchParams::MAX_DEPTH_MM,
+                ],
+                [
+                    LightSwitchParams::MIN_HEIGHT_MM,
+                    LightSwitchParams::MAX_HEIGHT_MM,
+                ],
+            ),
+            ParametricKind::Receptacle(_) => (
+                [
+                    ReceptacleParams::MIN_WIDTH_MM,
+                    ReceptacleParams::MAX_WIDTH_MM,
+                ],
+                [
+                    ReceptacleParams::MIN_DEPTH_MM,
+                    ReceptacleParams::MAX_DEPTH_MM,
+                ],
+                [
+                    ReceptacleParams::MIN_HEIGHT_MM,
+                    ReceptacleParams::MAX_HEIGHT_MM,
+                ],
+            ),
         }
     }
 
@@ -2383,6 +2556,8 @@ impl ParametricAsset {
             ParametricKind::Rug(r) => [r.width_mm, r.depth_mm, r.height_mm],
             ParametricKind::Curtain(c) => [c.width_mm, c.depth_mm, c.height_mm],
             ParametricKind::WallDecor(w) => [w.width_mm, w.depth_mm, w.height_mm],
+            ParametricKind::LightSwitch(s) => [s.width_mm, s.depth_mm, s.height_mm],
+            ParametricKind::Receptacle(r) => [r.width_mm, r.depth_mm, r.height_mm],
         }
     }
 
@@ -2473,6 +2648,16 @@ impl ParametricAsset {
                 w.width_mm = width_mm;
                 w.depth_mm = depth_mm;
                 w.height_mm = height_mm;
+            }
+            ParametricKind::LightSwitch(s) => {
+                s.width_mm = width_mm;
+                s.depth_mm = depth_mm;
+                s.height_mm = height_mm;
+            }
+            ParametricKind::Receptacle(r) => {
+                r.width_mm = width_mm;
+                r.depth_mm = depth_mm;
+                r.height_mm = height_mm;
             }
         }
     }
@@ -2627,6 +2812,8 @@ impl ParametricAsset {
             ParametricKind::Rug(r) => r.validate(),
             ParametricKind::Curtain(c) => c.validate(),
             ParametricKind::WallDecor(w) => w.validate(),
+            ParametricKind::LightSwitch(s) => s.validate(),
+            ParametricKind::Receptacle(r) => r.validate(),
         }
     }
 
@@ -2883,6 +3070,38 @@ impl ParametricAsset {
                 w.shape.as_str(),
                 w.detail.as_str(),
             ),
+            ParametricKind::LightSwitch(s) => {
+                let gangs = match s.gangs {
+                    AutoCount::Auto => format!("a{}", s.resolved_gangs()),
+                    AutoCount::Fixed(n) => format!("f{n}"),
+                };
+                format!(
+                    "parametric:v{}:light-switch:w{}:d{}:h{}:st={}:gn={}:dt={}",
+                    self.revision,
+                    canon_mm(s.width_mm),
+                    canon_mm(s.depth_mm),
+                    canon_mm(s.height_mm),
+                    s.style.as_str(),
+                    gangs,
+                    s.detail.as_str(),
+                )
+            }
+            ParametricKind::Receptacle(r) => {
+                let gangs = match r.gangs {
+                    AutoCount::Auto => format!("a{}", r.resolved_gangs()),
+                    AutoCount::Fixed(n) => format!("f{n}"),
+                };
+                format!(
+                    "parametric:v{}:receptacle:w{}:d{}:h{}:st={}:gn={}:dt={}",
+                    self.revision,
+                    canon_mm(r.width_mm),
+                    canon_mm(r.depth_mm),
+                    canon_mm(r.height_mm),
+                    r.style.as_str(),
+                    gangs,
+                    r.detail.as_str(),
+                )
+            }
         }
     }
 
@@ -3058,6 +3277,24 @@ impl ParametricAsset {
                 "style": w.style,
                 "shape": w.shape,
                 "detail": w.detail,
+            }),
+            ParametricKind::LightSwitch(s) => serde_json::json!({
+                "archetype": "light-switch",
+                "revision": self.revision,
+                "dimensionsMm": [s.width_mm, s.depth_mm, s.height_mm],
+                "style": s.style,
+                "resolvedGangs": s.resolved_gangs(),
+                "gangsIsAuto": matches!(s.gangs, AutoCount::Auto),
+                "detail": s.detail,
+            }),
+            ParametricKind::Receptacle(r) => serde_json::json!({
+                "archetype": "receptacle",
+                "revision": self.revision,
+                "dimensionsMm": [r.width_mm, r.depth_mm, r.height_mm],
+                "style": r.style,
+                "resolvedGangs": r.resolved_gangs(),
+                "gangsIsAuto": matches!(r.gangs, AutoCount::Auto),
+                "detail": r.detail,
             }),
         }
     }
@@ -3893,6 +4130,92 @@ const WALL_DECOR_PRESETS: &[ParametricPresetInfo] = &[
     },
 ];
 
+const LIGHT_SWITCH_PRESETS: &[ParametricPresetInfo] = &[
+    ParametricPresetInfo {
+        id: "decora-light-switch",
+        label: "Decora (NA)",
+        width_mm: 70.0,
+        depth_mm: 20.0,
+        height_mm: 115.0,
+        legacy_catalog_id: Some("decora-light-switch"),
+    },
+    ParametricPresetInfo {
+        id: "us-light-switch",
+        label: "Toggle (NA)",
+        width_mm: 70.0,
+        depth_mm: 24.0,
+        height_mm: 115.0,
+        legacy_catalog_id: Some("us-light-switch"),
+    },
+    ParametricPresetInfo {
+        id: "eu-light-switch",
+        label: "Rocker (EU)",
+        width_mm: 86.0,
+        depth_mm: 22.0,
+        height_mm: 86.0,
+        legacy_catalog_id: Some("eu-light-switch"),
+    },
+    ParametricPresetInfo {
+        id: "dimmer-switch",
+        label: "Dimmer",
+        width_mm: 70.0,
+        depth_mm: 24.0,
+        height_mm: 115.0,
+        legacy_catalog_id: None,
+    },
+    ParametricPresetInfo {
+        id: "double-light-switch",
+        label: "2-Gang",
+        width_mm: 115.0,
+        depth_mm: 20.0,
+        height_mm: 115.0,
+        legacy_catalog_id: None,
+    },
+];
+
+const RECEPTACLE_PRESETS: &[ParametricPresetInfo] = &[
+    ParametricPresetInfo {
+        id: "us-duplex-receptacle",
+        label: "Standard (NA)",
+        width_mm: 70.0,
+        depth_mm: 18.0,
+        height_mm: 115.0,
+        legacy_catalog_id: Some("us-duplex-receptacle"),
+    },
+    ParametricPresetInfo {
+        id: "gfci-receptacle",
+        label: "GFCI (NA)",
+        width_mm: 70.0,
+        depth_mm: 20.0,
+        height_mm: 115.0,
+        legacy_catalog_id: Some("gfci-receptacle"),
+    },
+    ParametricPresetInfo {
+        id: "eu-wall-receptacle",
+        label: "Schuko (EU)",
+        width_mm: 86.0,
+        depth_mm: 20.0,
+        height_mm: 86.0,
+        legacy_catalog_id: Some("eu-wall-receptacle"),
+    },
+    ParametricPresetInfo {
+        id: "usb-receptacle",
+        label: "USB",
+        width_mm: 70.0,
+        depth_mm: 20.0,
+        height_mm: 115.0,
+        legacy_catalog_id: None,
+    },
+    ParametricPresetInfo {
+        id: "double-receptacle",
+        label: "2-Gang",
+        width_mm: 115.0,
+        depth_mm: 18.0,
+        height_mm: 115.0,
+        legacy_catalog_id: None,
+    },
+];
+
 /// Registry of all supported parametric furniture archetypes.
 pub fn parametric_archetypes() -> &'static [ParametricArchetypeInfo] {
     static ALL: &[ParametricArchetypeInfo] = &[
@@ -4257,6 +4580,75 @@ pub fn parametric_archetypes() -> &'static [ParametricArchetypeInfo] {
             ],
             presets: WALL_DECOR_PRESETS,
         },
+        ParametricArchetypeInfo {
+            id: "light-switch",
+            name: "Light switch",
+            category: "Electrical and HVAC",
+            revision: PARAMETRIC_REVISION_V1,
+            width_range_mm: [
+                LightSwitchParams::MIN_WIDTH_MM,
+                LightSwitchParams::MAX_WIDTH_MM,
+            ],
+            depth_range_mm: [
+                LightSwitchParams::MIN_DEPTH_MM,
+                LightSwitchParams::MAX_DEPTH_MM,
+            ],
+            height_range_mm: [
+                LightSwitchParams::MIN_HEIGHT_MM,
+                LightSwitchParams::MAX_HEIGHT_MM,
+            ],
+            material_slots: &["plate", "switch", "accent"],
+            search_aliases: &[
+                "light switch",
+                "switch",
+                "wall switch",
+                "decora",
+                "toggle switch",
+                "rocker switch",
+                "dimmer",
+                "eu switch",
+                "na switch",
+                "2-gang switch",
+                "electrical",
+            ],
+            presets: LIGHT_SWITCH_PRESETS,
+        },
+        ParametricArchetypeInfo {
+            id: "receptacle",
+            name: "Receptacle",
+            category: "Electrical and HVAC",
+            revision: PARAMETRIC_REVISION_V1,
+            width_range_mm: [
+                ReceptacleParams::MIN_WIDTH_MM,
+                ReceptacleParams::MAX_WIDTH_MM,
+            ],
+            depth_range_mm: [
+                ReceptacleParams::MIN_DEPTH_MM,
+                ReceptacleParams::MAX_DEPTH_MM,
+            ],
+            height_range_mm: [
+                ReceptacleParams::MIN_HEIGHT_MM,
+                ReceptacleParams::MAX_HEIGHT_MM,
+            ],
+            material_slots: &["plate", "outlet", "accent", "indicator"],
+            search_aliases: &[
+                "receptacle",
+                "outlet",
+                "wall outlet",
+                "socket",
+                "plug",
+                "power outlet",
+                "duplex receptacle",
+                "gfci",
+                "gfci receptacle",
+                "gfi",
+                "schuko",
+                "eu outlet",
+                "usb outlet",
+                "electrical",
+            ],
+            presets: RECEPTACLE_PRESETS,
+        },
     ];
     ALL
 }
@@ -4374,7 +4766,7 @@ mod tests {
     #[test]
     fn all_storage_archetypes_presets_and_legacy_aliases_validate_and_round_trip() {
         let archetypes = parametric_archetypes();
-        assert_eq!(archetypes.len(), 17);
+        assert_eq!(archetypes.len(), 19);
         for arch in archetypes {
             let def = ParametricAsset::from_archetype(arch.id, None).expect("default");
             def.validate().expect("default validates");

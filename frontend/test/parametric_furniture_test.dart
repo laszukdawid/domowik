@@ -205,10 +205,10 @@ void main() {
     },
   );
 
-  test('Furnish presentation exposes all 17 parametric cards (6 Storage), hides only first-party v1 aliases, and supports synonym search', () {
+  test('Furnish presentation exposes all 19 parametric cards (6 Storage, 2 Lighting & power), hides only first-party v1 aliases, and supports synonym search', () {
     final paramModels = parametricCatalogModels();
-    expect(paramModels.length, 17);
-    expect(hiddenFirstPartyCatalogAliasIds.length, 88);
+    expect(paramModels.length, 19);
+    expect(hiddenFirstPartyCatalogAliasIds.length, 94);
     expect(
       paramModels
           .where((m) => m.parametricCategory == 'Storage')
@@ -988,4 +988,138 @@ void main() {
     expect((nextItems[0] as Map)['digest'], isNull);
     expect((nextItems[1] as Map)['digest'], lampDigest);
   });
+
+  testWidgets(
+    'Unified Light switch and Receptacle cards surface in Lighting & power, expose GFCI/EU presets, and omit 2D resize handles',
+    (tester) async {
+      final paramModels = parametricCatalogModels();
+      final lightingView = buildFurnishPresentation(
+        embedded: const [],
+        catalogModels: paramModels,
+        bucket: furnishBucketById('lighting'),
+        rawQuery: '',
+        recentKeys: const [],
+        showClassicModels: false,
+      );
+      expect(
+        lightingView.filteredModels.map((m) => m.parametricArchetype).toList(),
+        equals(const ['light-switch', 'receptacle']),
+      );
+
+      // Searching "gfci" finds the unified Receptacle card.
+      final gfciSearch = buildFurnishPresentation(
+        embedded: const [],
+        catalogModels: paramModels,
+        bucket: furnishBucketById('all'),
+        rawQuery: 'gfci',
+        recentKeys: const [],
+        showClassicModels: false,
+      );
+      expect(
+        gfciSearch.filteredModels.map((m) => m.parametricArchetype),
+        equals(const ['receptacle']),
+      );
+
+      // Symbolic switch & receptacle assets must not expose overlapping 2D resize handles.
+      final view = PlanViewport(origin: Offset.zero, zoom: 0.1);
+      final receptacleAsset = AssetFootprint.fromJson({
+        'id': '01950000-0000-7000-8000-000000000031',
+        'levelId': '01950000-0000-7000-8000-000000000002',
+        'digest': null,
+        'sourceKind': 'parametric',
+        'renderKey': 'parametric:v1:receptacle:70:18:115',
+        'parametric': receptacleSpec(preset: 'us-duplex-receptacle'),
+        'parametricSummary': {'resolvedGangs': 1},
+        'role': 'receptacle',
+        'attachment': {
+          'kind': 'wall',
+          'hostWallId': '01950000-0000-7000-8000-000000000099',
+          'side': 'left',
+          'u': 0.5,
+          'elevationMm': 350.0,
+        },
+        'planSymbol': {'lines': []},
+        'materialColors': const <String, String>{},
+        'name': 'Receptacle',
+        'positionMm': [1500.0, 100.0],
+        'dimensionsMm': [70.0, 18.0],
+        'scaleUniform': 1.0,
+        'heightMm': 115.0,
+        'rotationDeg': 0.0,
+        'pose3d': [0.0, 0.0, 0.0],
+        'cornersMm': [
+          [1465.0, 91.0],
+          [1535.0, 91.0],
+          [1535.0, 109.0],
+          [1465.0, 109.0],
+        ],
+      });
+      expect(furnitureResizeHandles(receptacleAsset, view), isEmpty);
+
+      // Switching Receptacle from Standard (NA) to GFCI (NA) preset works in one click.
+      Map<String, Object?>? lastSpec;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: SizedBox(
+                width: 320,
+                child: ParametricInspectorPanel(
+                  asset: receptacleAsset,
+                  units: UnitSystem.metric,
+                  disabled: false,
+                  onUpdateSpec: (spec) => lastSpec = spec,
+                  onApplyFinish: (_) {},
+                  onEditCustomColors: () {},
+                  onReplaceModel: () {},
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      expect(find.textContaining('Standard (NA)'), findsAtLeastNWidgets(1));
+      await tester.tap(
+        find.byKey(const ValueKey('parametric-preset-gfci-receptacle')),
+      );
+      await tester.pump();
+      expect(lastSpec, isNotNull);
+      expect(lastSpec!['preset'], 'gfci-receptacle');
+      expect(lastSpec!['style'], 'gfciNa');
+
+      // RoomFragment v2 wall-mounted GFCI & EU light switch convert to parametric cleanly.
+      const gfciDigest =
+          'sha256:9999999999999999999999999999999999999999999999999999999999999999';
+      const euSwitchDigest =
+          'sha256:8888888888888888888888888888888888888888888888888888888888888888';
+      final frag = RoomFragmentSource(
+        fileName: 'bath.domo-room.json',
+        name: 'Bath',
+        vertexCount: 4,
+        openingCount: 1,
+        itemCount: 2,
+        json: {
+          'schemaVersion': 2,
+          'items': [
+            {
+              'catalogId': 'gfci-receptacle',
+              'digest': gfciDigest,
+              'dimensionsMm': [70, 20, 115],
+              'placement': {'kind': 'wall'},
+            },
+            {
+              'catalogId': 'eu-light-switch',
+              'digest': euSwitchDigest,
+              'dimensionsMm': [86, 22, 86],
+              'placement': {'kind': 'wall'},
+            },
+          ],
+        },
+      );
+      expect(
+        frag.modelDigestsExcluding(isRoomFragmentItemConvertibleToParametric),
+        isEmpty,
+      );
+    },
+  );
 }

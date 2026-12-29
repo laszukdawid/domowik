@@ -730,6 +730,15 @@ struct ParametricPatchArgs {
     /// Wall decor style: `framed-art` or `mirror`.
     #[arg(long, value_parser = ["framed-art", "mirror"])]
     wall_decor_style: Option<String>,
+    /// Light switch style: `decora`, `toggle`, `eu-rocker`, or `dimmer`.
+    #[arg(long, value_parser = ["decora", "toggle", "eu-rocker", "dimmer"])]
+    switch_style: Option<String>,
+    /// Receptacle style: `duplex-na`, `gfci-na`, `schuko-eu`, or `usb-na`.
+    #[arg(long, value_parser = ["duplex-na", "gfci-na", "schuko-eu", "usb-na"])]
+    receptacle_style: Option<String>,
+    /// Wall plate gang count: `auto` or `1..=4` (light-switch / receptacle).
+    #[arg(long)]
+    gangs: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -1946,7 +1955,8 @@ fn parse_parametric_patch(
     use domowik_format::{
         BaseStyle, BedStyle, BenchStyle, ChairStyle, ChaiseSide, CurtainPanels, DeskStyle,
         DetailLevel, DoorMechanism, FootprintShape, FrontStyle, Handing, HandleStyle,
-        HeadboardStyle, SideboardLayout, SofaArmStyle, StoolStyle, TableLegStyle, WallDecorStyle,
+        HeadboardStyle, ReceptacleStyle, SideboardLayout, SofaArmStyle, StoolStyle, SwitchStyle,
+        TableLegStyle, WallDecorStyle,
     };
     let doors = parse_auto_count("doors", args.doors.as_deref())?;
     let bays = parse_auto_count("bays", args.bays.as_deref())?;
@@ -1955,6 +1965,7 @@ fn parse_parametric_patch(
     let drawers = parse_auto_count("drawers", args.drawers.as_deref())?;
     let shelves = parse_auto_count("shelves", args.shelves.as_deref())?;
     let seats = parse_auto_count("seats", args.seats.as_deref())?;
+    let gangs = parse_auto_count("gangs", args.gangs.as_deref())?;
     let door_mechanism = args.door_style.as_deref().map(|s| match s {
         "sliding" => DoorMechanism::Sliding,
         _ => DoorMechanism::Hinged,
@@ -2052,6 +2063,18 @@ fn parse_parametric_patch(
         "mirror" => WallDecorStyle::Mirror,
         _ => WallDecorStyle::FramedArt,
     });
+    let switch_style = args.switch_style.as_deref().map(|s| match s {
+        "toggle" => SwitchStyle::Toggle,
+        "eu-rocker" => SwitchStyle::EuRocker,
+        "dimmer" => SwitchStyle::Dimmer,
+        _ => SwitchStyle::Decora,
+    });
+    let receptacle_style = args.receptacle_style.as_deref().map(|s| match s {
+        "gfci-na" => ReceptacleStyle::GfciNa,
+        "schuko-eu" => ReceptacleStyle::SchukoEu,
+        "usb-na" => ReceptacleStyle::UsbNa,
+        _ => ReceptacleStyle::DuplexNa,
+    });
     Ok(domowik_cli::furniture::ParametricPatch {
         preset: args.preset.clone(),
         width_mm: args.width,
@@ -2092,6 +2115,9 @@ fn parse_parametric_patch(
         border: args.border,
         panels,
         wall_decor_style,
+        switch_style,
+        receptacle_style,
+        gangs,
     })
 }
 

@@ -7,7 +7,7 @@ import 'user_config.dart' show SavedParametricPreset;
 const String firstPartyCatalogId = 'domowik-common-furniture-v1';
 const int firstPartyCatalogVersion = 1;
 
-/// Exact mapping of the 88 first-party `catalog/v1` static model IDs to their
+/// Exact mapping of the 94 first-party `catalog/v1` static model IDs to their
 /// superseding parametric archetype IDs.
 const Map<String, String> legacyCatalogIdToArchetype = {
   // Storage (20)
@@ -105,6 +105,13 @@ const Map<String, String> legacyCatalogIdToArchetype = {
   'window-curtains': 'curtain',
   'wall-mirror': 'wall-decor',
   'framed-wall-art': 'wall-decor',
+  // Electrical wall switches & receptacles (6)
+  'decora-light-switch': 'light-switch',
+  'us-light-switch': 'light-switch',
+  'eu-light-switch': 'light-switch',
+  'us-duplex-receptacle': 'receptacle',
+  'gfci-receptacle': 'receptacle',
+  'eu-wall-receptacle': 'receptacle',
 };
 
 /// Returns true iff a v2 `RoomFragment` item JSON entry will be converted to
@@ -174,9 +181,10 @@ bool isRoomFragmentItemConvertibleToParametric(Map<Object?, Object?> item) {
       h <= meta.maxHeightMm;
 }
 
-/// Exact 88 first-party catalog/v1 static model IDs superseded by parametric
+/// Exact 94 first-party catalog/v1 static model IDs superseded by parametric
 /// archetypes across Storage (20), Tables (16), Office Desks (6), Beds (9),
-/// Sofas & Sectionals (10), Seating (21), and Textiles & Decor (6).
+/// Sofas & Sectionals (10), Seating (21), Textiles & Decor (6), and Electrical
+/// switches & receptacles (6).
 /// All 128 catalog/v1 entries remain intact in the catalog manifest and Plan
 /// Asset Library; only the default Furnish list hides these duplicates unless
 /// the user enables "Show classic models".
@@ -276,6 +284,13 @@ const Set<String> hiddenFirstPartyCatalogAliasIds = {
   'window-curtains',
   'wall-mirror',
   'framed-wall-art',
+  // Electrical wall switches & receptacles (6)
+  'decora-light-switch',
+  'us-light-switch',
+  'eu-light-switch',
+  'us-duplex-receptacle',
+  'gfci-receptacle',
+  'eu-wall-receptacle',
 };
 
 /// Named preset definition for a parametric furniture archetype.
@@ -708,6 +723,46 @@ Map<String, Object?> wallDecorSpec({
   'heightMm': heightMm,
   'style': style,
   'shape': shape,
+  'detail': detail,
+};
+
+Map<String, Object?> lightSwitchSpec({
+  String? preset,
+  double widthMm = 70,
+  double depthMm = 20,
+  double heightMm = 115,
+  String style = 'decora',
+  Object gangs = 'auto',
+  String detail = 'standard',
+}) => {
+  'revision': 1,
+  if (preset != null) 'preset': preset,
+  'archetype': 'light-switch',
+  'widthMm': widthMm,
+  'depthMm': depthMm,
+  'heightMm': heightMm,
+  'style': style,
+  'gangs': gangs,
+  'detail': detail,
+};
+
+Map<String, Object?> receptacleSpec({
+  String? preset,
+  double widthMm = 70,
+  double depthMm = 18,
+  double heightMm = 115,
+  String style = 'duplexNa',
+  Object gangs = 'auto',
+  String detail = 'standard',
+}) => {
+  'revision': 1,
+  if (preset != null) 'preset': preset,
+  'archetype': 'receptacle',
+  'widthMm': widthMm,
+  'depthMm': depthMm,
+  'heightMm': heightMm,
+  'style': style,
+  'gangs': gangs,
   'detail': detail,
 };
 
@@ -1583,6 +1638,124 @@ final List<ParametricPresetOption> wallDecorPresets = [
   ),
 ];
 
+final List<ParametricPresetOption> lightSwitchPresets = [
+  ParametricPresetOption(
+    id: 'decora-light-switch',
+    label: 'Decora (NA)',
+    spec: lightSwitchSpec(
+      preset: 'decora-light-switch',
+      widthMm: 70,
+      depthMm: 20,
+      heightMm: 115,
+      style: 'decora',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'us-light-switch',
+    label: 'Toggle (NA)',
+    spec: lightSwitchSpec(
+      preset: 'us-light-switch',
+      widthMm: 70,
+      depthMm: 24,
+      heightMm: 115,
+      style: 'toggle',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'eu-light-switch',
+    label: 'Rocker (EU)',
+    spec: lightSwitchSpec(
+      preset: 'eu-light-switch',
+      widthMm: 86,
+      depthMm: 22,
+      heightMm: 86,
+      style: 'euRocker',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'dimmer-switch',
+    label: 'Dimmer',
+    spec: lightSwitchSpec(
+      preset: 'dimmer-switch',
+      widthMm: 70,
+      depthMm: 24,
+      heightMm: 115,
+      style: 'dimmer',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'double-light-switch',
+    label: '2-Gang',
+    spec: lightSwitchSpec(
+      preset: 'double-light-switch',
+      widthMm: 115,
+      depthMm: 20,
+      heightMm: 115,
+      style: 'decora',
+      gangs: 2,
+    ),
+  ),
+];
+
+final List<ParametricPresetOption> receptaclePresets = [
+  ParametricPresetOption(
+    id: 'us-duplex-receptacle',
+    label: 'Standard (NA)',
+    spec: receptacleSpec(
+      preset: 'us-duplex-receptacle',
+      widthMm: 70,
+      depthMm: 18,
+      heightMm: 115,
+      style: 'duplexNa',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'gfci-receptacle',
+    label: 'GFCI (NA)',
+    spec: receptacleSpec(
+      preset: 'gfci-receptacle',
+      widthMm: 70,
+      depthMm: 20,
+      heightMm: 115,
+      style: 'gfciNa',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'eu-wall-receptacle',
+    label: 'Schuko (EU)',
+    spec: receptacleSpec(
+      preset: 'eu-wall-receptacle',
+      widthMm: 86,
+      depthMm: 20,
+      heightMm: 86,
+      style: 'schukoEu',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'usb-receptacle',
+    label: 'USB',
+    spec: receptacleSpec(
+      preset: 'usb-receptacle',
+      widthMm: 70,
+      depthMm: 20,
+      heightMm: 115,
+      style: 'usbNa',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'double-receptacle',
+    label: '2-Gang',
+    spec: receptacleSpec(
+      preset: 'double-receptacle',
+      widthMm: 115,
+      depthMm: 18,
+      heightMm: 115,
+      style: 'duplexNa',
+      gangs: 2,
+    ),
+  ),
+];
+
 final Map<String, ParametricArchetypeUiMeta> parametricArchetypeMeta = {
   'wardrobe': ParametricArchetypeUiMeta(
     id: 'wardrobe',
@@ -1804,6 +1977,32 @@ final Map<String, ParametricArchetypeUiMeta> parametricArchetypeMeta = {
     maxHeightMm: 2400,
     defaultSpec: wallDecorSpec(preset: 'framed-wall-art'),
     presets: wallDecorPresets,
+  ),
+  'light-switch': ParametricArchetypeUiMeta(
+    id: 'light-switch',
+    name: 'Light switch',
+    category: 'Electrical and HVAC',
+    minWidthMm: 55,
+    maxWidthMm: 320,
+    minDepthMm: 10,
+    maxDepthMm: 45,
+    minHeightMm: 55,
+    maxHeightMm: 160,
+    defaultSpec: lightSwitchSpec(preset: 'decora-light-switch'),
+    presets: lightSwitchPresets,
+  ),
+  'receptacle': ParametricArchetypeUiMeta(
+    id: 'receptacle',
+    name: 'Receptacle',
+    category: 'Electrical and HVAC',
+    minWidthMm: 55,
+    maxWidthMm: 320,
+    minDepthMm: 10,
+    maxDepthMm: 45,
+    minHeightMm: 55,
+    maxHeightMm: 160,
+    defaultSpec: receptacleSpec(preset: 'us-duplex-receptacle'),
+    presets: receptaclePresets,
   ),
 };
 
@@ -2174,6 +2373,58 @@ List<LibraryModel> parametricCatalogModels() => [
       'poster',
       'picture frame',
       'decor',
+      'parametric',
+    ],
+  ),
+  LibraryModel(
+    name: 'Light switch',
+    sourceDescription:
+        'Parametric · Decora, toggle, EU rocker, dimmer & multi-gang',
+    parametricArchetype: 'light-switch',
+    parametricPreset: 'decora-light-switch',
+    parametricSpec: lightSwitchSpec(preset: 'decora-light-switch'),
+    parametricDimensionsMm: const [70, 20, 115],
+    parametricCategory: 'Electrical and HVAC',
+    searchTerms: const [
+      'light switch',
+      'switch',
+      'wall switch',
+      'decora',
+      'toggle switch',
+      'rocker switch',
+      'dimmer',
+      'eu switch',
+      'na switch',
+      '2-gang',
+      'electrical',
+      'lighting',
+      'parametric',
+    ],
+  ),
+  LibraryModel(
+    name: 'Receptacle',
+    sourceDescription: 'Parametric · Standard, GFCI, EU Schuko, USB & 2-gang',
+    parametricArchetype: 'receptacle',
+    parametricPreset: 'us-duplex-receptacle',
+    parametricSpec: receptacleSpec(preset: 'us-duplex-receptacle'),
+    parametricDimensionsMm: const [70, 18, 115],
+    parametricCategory: 'Electrical and HVAC',
+    searchTerms: const [
+      'receptacle',
+      'outlet',
+      'wall outlet',
+      'socket',
+      'plug',
+      'power outlet',
+      'duplex',
+      'gfci',
+      'gfi',
+      'schuko',
+      'eu outlet',
+      'usb outlet',
+      '2-gang',
+      'electrical',
+      'lighting',
       'parametric',
     ],
   ),

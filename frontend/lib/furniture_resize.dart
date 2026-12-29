@@ -50,6 +50,7 @@ List<FurnitureResizeHandle> furnitureResizeHandles(
   List<Offset>? overrideCornersMm,
 }) {
   if (!asset.isParametric) return const [];
+  if (asset.role == 'switch' || asset.role == 'receptacle') return const [];
   if (asset.rotationXDeg.abs() > 1e-3 || asset.rotationYDeg.abs() > 1e-3) {
     return const [];
   }

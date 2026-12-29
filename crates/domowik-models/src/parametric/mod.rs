@@ -81,6 +81,8 @@ pub(crate) fn build_triangles(spec: &ParametricAsset) -> Result<Vec<Triangle>, S
         ParametricKind::Rug(r) => decor::build_rug(r, &mut builder)?,
         ParametricKind::Curtain(ct) => decor::build_curtain(ct, &mut builder)?,
         ParametricKind::WallDecor(wd) => decor::build_wall_decor(wd, &mut builder)?,
+        ParametricKind::LightSwitch(ls) => decor::build_light_switch(ls, &mut builder)?,
+        ParametricKind::Receptacle(rc) => decor::build_receptacle(rc, &mut builder)?,
     }
     let triangles = builder.finish();
     if triangles.is_empty() {
@@ -204,6 +206,9 @@ pub fn resolve_slot_color(
             | "bedding"
             | "headboard"
             | "canvas"
+            | "plate"
+            | "switch"
+            | "outlet"
     ) {
         return colors.get("default").copied();
     }
@@ -232,9 +237,20 @@ pub fn preview(spec: &ParametricAsset, colors: &MaterialColors) -> Result<Previe
 }
 
 /// Angled 3D thumbnail PNG for Furnish drawer / preset cards.
+///
+/// Rotates parametric geometry 180 degrees around Y before projection because
+/// parametric furniture faces local `-Z` while the isometric thumbnail camera
+/// views from `(+1, +1, +1)` toward the origin; this displays the front doors,
+/// drawers, shelves, rockers, and sockets instead of the back panel.
 pub fn thumbnail(spec: &ParametricAsset, colors: &MaterialColors) -> Result<Preview, String> {
     let mut triangles = build_triangles(spec)?;
     apply_colors(&mut triangles, colors)?;
+    for tri in &mut triangles {
+        for pt in &mut tri.points {
+            pt[0] = -pt[0];
+            pt[2] = -pt[2];
+        }
+    }
     crate::render(&triangles, true)
 }
 
@@ -425,6 +441,23 @@ pub fn plan_symbol(spec: &ParametricAsset) -> PlanSymbol {
             lines.push([[-0.46, 0.0], [0.46, 0.0]]);
             if wd.style == WallDecorStyle::Mirror {
                 lines.push([[-0.18, -0.32], [0.18, 0.32]]);
+            }
+        }
+        ParametricKind::LightSwitch(ls) => {
+            let gangs = usize::from(ls.resolved_gangs());
+            lines.push([[-0.46, 0.0], [0.46, 0.0]]);
+            for i in 0..gangs {
+                let gx = -0.40 + 0.80 * ((i as f64) + 0.5) / (gangs as f64);
+                lines.push([[gx, 0.0], [gx + 0.08, 0.42]]);
+            }
+        }
+        ParametricKind::Receptacle(rc) => {
+            let gangs = usize::from(rc.resolved_gangs());
+            lines.push([[-0.46, 0.0], [0.46, 0.0]]);
+            for i in 0..gangs {
+                let gx = -0.40 + 0.80 * ((i as f64) + 0.5) / (gangs as f64);
+                lines.push([[gx - 0.05, -0.35], [gx - 0.05, 0.35]]);
+                lines.push([[gx + 0.05, -0.35], [gx + 0.05, 0.35]]);
             }
         }
     }
@@ -922,8 +955,9 @@ mod tests {
     fn phase3_living_archetypes_exhaustive_raw_bounds_sweep() {
         use domowik_format::{
             BedParams, BedStyle, BenchParams, ChairParams, ChairStyle, CurtainParams, DeskParams,
-            Handing, HeadboardStyle, OttomanParams, RugParams, SofaArmStyle, SofaParams,
-            StoolParams, StoolStyle, TableLegStyle, TableParams, WallDecorParams,
+            Handing, HeadboardStyle, LightSwitchParams, OttomanParams, ReceptacleParams,
+            ReceptacleStyle, RugParams, SofaArmStyle, SofaParams, StoolParams, StoolStyle,
+            SwitchStyle, TableLegStyle, TableParams, WallDecorParams,
         };
         let mut cases: Vec<ParametricAsset> = Vec::new();
         let vals = |lo: f64, hi: f64| [lo, (lo + hi) * 0.5, hi];
@@ -1192,6 +1226,76 @@ mod tests {
                                     depth_mm: d,
                                     height_mm: h,
                                     panels,
+                                    detail,
+                                },
+                                None,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        for style in [
+            SwitchStyle::Decora,
+            SwitchStyle::Toggle,
+            SwitchStyle::EuRocker,
+            SwitchStyle::Dimmer,
+        ] {
+            for w in vals(
+                LightSwitchParams::MIN_WIDTH_MM,
+                LightSwitchParams::MAX_WIDTH_MM,
+            ) {
+                for d in vals(
+                    LightSwitchParams::MIN_DEPTH_MM,
+                    LightSwitchParams::MAX_DEPTH_MM,
+                ) {
+                    for h in vals(
+                        LightSwitchParams::MIN_HEIGHT_MM,
+                        LightSwitchParams::MAX_HEIGHT_MM,
+                    ) {
+                        for detail in [DetailLevel::Simple, DetailLevel::Detailed] {
+                            cases.push(ParametricAsset::light_switch(
+                                LightSwitchParams {
+                                    width_mm: w,
+                                    depth_mm: d,
+                                    height_mm: h,
+                                    style,
+                                    gangs: AutoCount::Auto,
+                                    detail,
+                                },
+                                None,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        for style in [
+            ReceptacleStyle::DuplexNa,
+            ReceptacleStyle::GfciNa,
+            ReceptacleStyle::SchukoEu,
+            ReceptacleStyle::UsbNa,
+        ] {
+            for w in vals(
+                ReceptacleParams::MIN_WIDTH_MM,
+                ReceptacleParams::MAX_WIDTH_MM,
+            ) {
+                for d in vals(
+                    ReceptacleParams::MIN_DEPTH_MM,
+                    ReceptacleParams::MAX_DEPTH_MM,
+                ) {
+                    for h in vals(
+                        ReceptacleParams::MIN_HEIGHT_MM,
+                        ReceptacleParams::MAX_HEIGHT_MM,
+                    ) {
+                        for detail in [DetailLevel::Simple, DetailLevel::Detailed] {
+                            cases.push(ParametricAsset::receptacle(
+                                ReceptacleParams {
+                                    width_mm: w,
+                                    depth_mm: d,
+                                    height_mm: h,
+                                    style,
+                                    gangs: AutoCount::Auto,
                                     detail,
                                 },
                                 None,

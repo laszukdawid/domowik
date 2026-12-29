@@ -101,7 +101,7 @@ fn furniture_edit_properties() -> Value {
     let part_a = json!({
         "action": { "type": "string", "enum": ["types", "place", "place_parametric", "update_parametric", "replace", "move", "attach", "remove"] },
         "instance": { "type": "string", "description": "Instance UUID, 6-hex short ID, or unique name (for `update_parametric`, `replace`, `move`, `attach`, `remove`)." },
-        "archetype": { "type": "string", "description": "Parametric archetype ID (17 families: wardrobe, sideboard, dresser, nightstand, bookcase, cube-shelf, table, desk, bed, sofa, chair, bench, stool, ottoman, rug, curtain, wall-decor)." },
+        "archetype": { "type": "string", "description": "Parametric archetype ID (19 families: wardrobe, sideboard, dresser, nightstand, bookcase, cube-shelf, table, desk, bed, sofa, chair, bench, stool, ottoman, rug, curtain, wall-decor, light-switch, receptacle)." },
         "preset": { "type": "string", "description": "Optional parametric preset ID (run action:'types' to list presets)." },
         "spec": { "type": "object", "description": "Optional full ParametricAsset JSON spec (for `place_parametric`, `update_parametric`, or `replace`)." },
         "width_mm": { "type": "number", "description": "Parametric overall width in mm." },
@@ -143,7 +143,10 @@ fn furniture_edit_properties() -> Value {
         "tufted": { "type": "boolean", "description": "Ottoman tufted top toggle." },
         "border": { "type": "boolean", "description": "Area rug border toggle." },
         "panels": { "type": "string", "enum": ["double", "single"], "description": "Curtain panel grouping." },
-        "wall_decor_style": { "type": "string", "enum": ["framedArt", "mirror"], "description": "Wall decor style." }
+        "wall_decor_style": { "type": "string", "enum": ["framedArt", "mirror"], "description": "Wall decor style." },
+        "switch_style": { "type": "string", "enum": ["decora", "toggle", "euRocker", "dimmer"], "description": "Light switch actuator style." },
+        "receptacle_style": { "type": "string", "enum": ["duplexNa", "gfciNa", "schukoEu", "usbNa"], "description": "Receptacle standard/preset style." },
+        "gangs": auto_count_schema("Wall plate gang count: 'auto' or integer 1..=4 (light-switch, receptacle).", 1, 4)
     });
     let part_b = json!({
         "sizing": { "type": "string", "enum": ["keep_current", "use_model_size", "fit_within_current", "keepCurrent", "useModelSize", "fitWithinCurrent"], "description": "Sizing mode when replacing with a 3D model." },
@@ -877,6 +880,9 @@ struct FurnitureEditArgs {
     border: Option<bool>,
     panels: Option<String>,
     wall_decor_style: Option<String>,
+    switch_style: Option<String>,
+    receptacle_style: Option<String>,
+    gangs: Option<Value>,
     sizing: Option<String>,
     rotation_delta_deg: Option<f64>,
     digest: Option<String>,
@@ -933,6 +939,7 @@ fn parse_mcp_parametric_patch(
     let drawers = parse_mcp_auto_count("drawers", &a.drawers)?;
     let shelves = parse_mcp_auto_count("shelves", &a.shelves)?;
     let seats = parse_mcp_auto_count("seats", &a.seats)?;
+    let gangs = parse_mcp_auto_count("gangs", &a.gangs)?;
     let layout = match a.layout.as_deref() {
         None => None,
         Some("doors") => Some(domowik_format::SideboardLayout::Doors),
@@ -1146,6 +1153,28 @@ fn parse_mcp_parametric_patch(
             )))
         }
     };
+    let switch_style = match a.switch_style.as_deref() {
+        None => None,
+        Some("decora") => Some(domowik_format::SwitchStyle::Decora),
+        Some("toggle") => Some(domowik_format::SwitchStyle::Toggle),
+        Some("euRocker" | "eu-rocker") => Some(domowik_format::SwitchStyle::EuRocker),
+        Some("dimmer") => Some(domowik_format::SwitchStyle::Dimmer),
+        Some(other) => return Err(CommandError::usage(format!(
+            "unknown switch_style {other:?}; expected 'decora', 'toggle', 'euRocker', or 'dimmer'"
+        ))),
+    };
+    let receptacle_style = match a.receptacle_style.as_deref() {
+        None => None,
+        Some("duplexNa" | "duplex-na") => Some(domowik_format::ReceptacleStyle::DuplexNa),
+        Some("gfciNa" | "gfci-na") => Some(domowik_format::ReceptacleStyle::GfciNa),
+        Some("schukoEu" | "schuko-eu") => Some(domowik_format::ReceptacleStyle::SchukoEu),
+        Some("usbNa" | "usb-na") => Some(domowik_format::ReceptacleStyle::UsbNa),
+        Some(other) => {
+            return Err(CommandError::usage(format!(
+                "unknown receptacle_style {other:?}; expected 'duplexNa', 'gfciNa', 'schukoEu', or 'usbNa'"
+            )))
+        }
+    };
     Ok(crate::furniture::ParametricPatch {
         preset: a.preset.clone(),
         width_mm: a.width_mm,
@@ -1186,6 +1215,9 @@ fn parse_mcp_parametric_patch(
         border: a.border,
         panels,
         wall_decor_style,
+        switch_style,
+        receptacle_style,
+        gangs,
     })
 }
 

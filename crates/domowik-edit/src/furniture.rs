@@ -376,7 +376,18 @@ pub fn replace_asset_source(
                     );
                     preview.attachment = Some(next_att);
                 }
-                if asset.role == Some(AssetRole::Rug) {
+                if asset.role != Some(next_role)
+                    && (matches!(
+                        asset.role,
+                        Some(
+                            AssetRole::Rug
+                                | AssetRole::Switch
+                                | AssetRole::Receptacle
+                                | AssetRole::Curtain
+                                | AssetRole::Decor
+                        )
+                    ) || next_role != AssetRole::Furniture)
+                {
                     fields.insert(
                         "role".into(),
                         serde_json::to_value(next_role).map_err(|e| e.to_string())?,
@@ -532,6 +543,18 @@ fn relax_spec_for_edge_resize(spec: &mut ParametricAsset, is_width: bool) -> boo
                         adjusted = true;
                     }
                 }
+            }
+        }
+        ParametricKind::LightSwitch(s) => {
+            if is_width && !matches!(s.gangs, AutoCount::Auto) {
+                s.gangs = AutoCount::Auto;
+                adjusted = true;
+            }
+        }
+        ParametricKind::Receptacle(r) => {
+            if is_width && !matches!(r.gangs, AutoCount::Auto) {
+                r.gangs = AutoCount::Auto;
+                adjusted = true;
             }
         }
         ParametricKind::Nightstand(_)
