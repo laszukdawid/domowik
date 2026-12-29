@@ -2840,37 +2840,55 @@ pub unsafe extern "C" fn domowik_plan_assets(
             let input = if let Some(s) = spec {
                 ResolvedInput::Parametric(s.clone())
             } else if let Some(id) = instance_id {
-                let locked = plan.lock().unwrap_or_else(|e| e.into_inner());
-                let Some(inst) = locked.session().document().asset_instance(id) else {
-                    drop(locked);
-                    return fail(&plan, status::REJECTED, "Unknown asset instance");
-                };
-                if let Some(s) = inst.parametric() {
-                    ResolvedInput::Parametric(s.clone())
-                } else if let Some(d) = inst.model_digest() {
-                    if let Some(bytes) = locked.file.as_ref().and_then(|f| f.assets.get(d)) {
-                        if bytes.len() > 64 * 1024 * 1024 {
-                            drop(locked);
-                            return fail(
-                                &plan,
-                                status::REJECTED,
-                                "Model preview input exceeds 64 MiB",
-                            );
+                let mut locked = plan.lock().unwrap_or_else(|e| e.into_inner());
+                let lookup = match locked.session().document().asset_instance(id) {
+                    None => {
+                        drop(locked);
+                        return fail(&plan, status::REJECTED, "Unknown asset instance");
+                    }
+                    Some(inst) => {
+                        if let Some(s) = inst.parametric() {
+                            Ok(ResolvedInput::Parametric(s.clone()))
+                        } else if let Some(d) = inst.model_digest() {
+                            Err(Some(d.to_owned()))
+                        } else {
+                            Err(None)
                         }
-                        ResolvedInput::ModelBytes(bytes.clone())
-                    } else if is_materials_req {
-                        // Missing model bytes still render as a tintable placeholder cube
-                        // in 3D via `materialColors["default"]`.
-                        ResolvedInput::PlaceholderBox
-                    } else {
+                    }
+                };
+                match lookup {
+                    Ok(parametric) => parametric,
+                    Err(Some(d)) => {
+                        if let Some(bytes) = locked.file.as_ref().and_then(|f| f.assets.get(&d)) {
+                            if bytes.len() > 64 * 1024 * 1024 {
+                                drop(locked);
+                                return fail(
+                                    &plan,
+                                    status::REJECTED,
+                                    "Model preview input exceeds 64 MiB",
+                                );
+                            }
+                            ResolvedInput::ModelBytes(bytes.clone())
+                        } else if is_materials_req
+                            && !locked.resolutions().iter().any(|e| {
+                                e.digest == d
+                                    && e.state.is_degraded()
+                                    && e.requirement.blocks_editing()
+                            })
+                        {
+                            // Missing non-blocking model bytes still render as a tintable
+                            // placeholder cube in 3D via `materialColors["default"]`.
+                            ResolvedInput::PlaceholderBox
+                        } else {
+                            drop(locked);
+                            return fail(&plan, status::REJECTED, "Model bytes are unavailable");
+                        }
+                    }
+                    Err(None) if is_materials_req => ResolvedInput::PlaceholderBox,
+                    Err(None) => {
                         drop(locked);
                         return fail(&plan, status::REJECTED, "Model bytes are unavailable");
                     }
-                } else if is_materials_req {
-                    ResolvedInput::PlaceholderBox
-                } else {
-                    drop(locked);
-                    return fail(&plan, status::REJECTED, "Model bytes are unavailable");
                 }
             } else if let Some(digest) = digest {
                 // Copy a bounded blob while locked, then release the session for

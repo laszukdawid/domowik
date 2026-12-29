@@ -400,7 +400,19 @@ pub(crate) fn build_light_switch(p: &LightSwitchParams, b: &mut MeshBuilder) -> 
             SwitchStyle::Decora => {
                 let bezel_w = (slot_w * 0.68).clamp(0.016, 0.038);
                 let bezel_h = (h * 0.56).clamp(0.028, 0.068);
-                let bezel_d = avail_d * 0.48;
+                let pad_w = bezel_w * 0.84;
+                let pad_h = bezel_h * 0.88;
+                let pad_t = (avail_d * 0.36).clamp(0.0018, 0.006);
+                let sin_a = ((avail_d * 0.85 - pad_t) / pad_h).clamp(0.01, 0.16);
+                let cos_a = (1.0 - sin_a * sin_a).sqrt();
+                let rx_deg = sin_a.asin().to_degrees();
+                let z_half = 0.5 * (pad_h * sin_a + pad_t * cos_a);
+                let pad_cz = -d * 0.5 + z_half;
+                let pad_back_z = pad_cz + z_half;
+                // Size bezel depth from plate front past the tilted paddle's back face
+                // so the actuator never floats at deep/compact custom dimensions.
+                let bezel_d =
+                    (plate_front_z - pad_back_z + 0.001).clamp(avail_d * 0.48, avail_d * 0.92);
                 b.add_box(
                     gx,
                     h * 0.5,
@@ -410,14 +422,6 @@ pub(crate) fn build_light_switch(p: &LightSwitchParams, b: &mut MeshBuilder) -> 
                     bezel_d,
                     &accent_mat,
                 )?;
-                let pad_w = bezel_w * 0.84;
-                let pad_h = bezel_h * 0.88;
-                let pad_t = (avail_d * 0.36).clamp(0.0018, 0.006);
-                let sin_a = ((avail_d * 0.85 - pad_t) / pad_h).clamp(0.01, 0.16);
-                let cos_a = (1.0 - sin_a * sin_a).sqrt();
-                let rx_deg = sin_a.asin().to_degrees();
-                let z_half = 0.5 * (pad_h * sin_a + pad_t * cos_a);
-                let pad_cz = -d * 0.5 + z_half;
                 b.add_rot_box(
                     gx,
                     h * 0.5,
@@ -494,7 +498,16 @@ pub(crate) fn build_light_switch(p: &LightSwitchParams, b: &mut MeshBuilder) -> 
             }
             SwitchStyle::EuRocker => {
                 let outer_s = (slot_w * 0.78).min(h * 0.72).max(0.022);
-                let rim_d = avail_d * 0.55;
+                let rock_s = outer_s * 0.88;
+                let rock_t = (avail_d * 0.42).clamp(0.002, 0.007);
+                let sin_a = ((avail_d * 0.88 - rock_t) / rock_s).clamp(0.01, 0.14);
+                let cos_a = (1.0 - sin_a * sin_a).sqrt();
+                let rx_deg = sin_a.asin().to_degrees();
+                let z_half = 0.5 * (rock_s * sin_a + rock_t * cos_a);
+                let rock_cz = -d * 0.5 + z_half;
+                let rock_back_z = rock_cz + z_half;
+                let rim_d =
+                    (plate_front_z - rock_back_z + 0.001).clamp(avail_d * 0.55, avail_d * 0.92);
                 b.add_box(
                     gx,
                     h * 0.5,
@@ -504,13 +517,6 @@ pub(crate) fn build_light_switch(p: &LightSwitchParams, b: &mut MeshBuilder) -> 
                     rim_d,
                     &accent_mat,
                 )?;
-                let rock_s = outer_s * 0.88;
-                let rock_t = (avail_d * 0.42).clamp(0.002, 0.007);
-                let sin_a = ((avail_d * 0.88 - rock_t) / rock_s).clamp(0.01, 0.14);
-                let cos_a = (1.0 - sin_a * sin_a).sqrt();
-                let rx_deg = sin_a.asin().to_degrees();
-                let z_half = 0.5 * (rock_s * sin_a + rock_t * cos_a);
-                let rock_cz = -d * 0.5 + z_half;
                 b.add_rot_box(
                     gx,
                     h * 0.5,

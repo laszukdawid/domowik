@@ -369,7 +369,19 @@ pub fn replace_asset_source(
                     preview.role = Some(next_role);
                 }
             } else {
-                if matches!(asset.attachment, Some(AssetAttachment::FloorSurface { .. })) {
+                if matches!(asset.attachment, Some(AssetAttachment::FloorSurface { .. }))
+                    || (matches!(asset.attachment, Some(AssetAttachment::Wall { .. }))
+                        && spec.default_wall_elevation_mm().is_none()
+                        && matches!(
+                            asset.role,
+                            Some(
+                                AssetRole::Switch
+                                    | AssetRole::Receptacle
+                                    | AssetRole::Curtain
+                                    | AssetRole::Decor
+                            )
+                        ))
+                {
                     fields.insert(
                         "attachment".into(),
                         serde_json::to_value(&next_att).map_err(|e| e.to_string())?,

@@ -1330,10 +1330,11 @@ class _ParametricInspectorPanelState extends State<ParametricInspectorPanel> {
               final patch = <String, Object?>{'gangs': v};
               if (v is int) {
                 final curW = _numField('widthMm', widget.asset.widthMm);
-                if (curW < v * 40.0) {
+                final minComfortW = isEu ? (86.0 + (v - 1) * 55.0) : (v * 40.0);
+                if (curW < minComfortW) {
                   patch['widthMm'] = isEu
                       ? (86.0 + (v - 1) * 71.0)
-                      : (70.0 + (v - 1) * 46.0);
+                      : (70.0 + (v - 1) * 45.0);
                 }
               }
               _patchSpec(patch);
@@ -1386,10 +1387,11 @@ class _ParametricInspectorPanelState extends State<ParametricInspectorPanel> {
               final patch = <String, Object?>{'gangs': v};
               if (v is int) {
                 final curW = _numField('widthMm', widget.asset.widthMm);
-                if (curW < v * 40.0) {
+                final minComfortW = isEu ? (86.0 + (v - 1) * 55.0) : (v * 40.0);
+                if (curW < minComfortW) {
                   patch['widthMm'] = isEu
                       ? (86.0 + (v - 1) * 71.0)
-                      : (70.0 + (v - 1) * 46.0);
+                      : (70.0 + (v - 1) * 45.0);
                 }
               }
               _patchSpec(patch);

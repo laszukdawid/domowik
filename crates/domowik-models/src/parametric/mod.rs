@@ -1402,6 +1402,66 @@ mod tests {
                     }
                 }
             }
+            // Light switches must keep actuators Z-connected to their bezel/rim (no floating paddles).
+            if matches!(spec.kind, ParametricKind::LightSwitch(_)) {
+                let mut switch_z_max = f64::NEG_INFINITY;
+                let mut accent_z_min = f64::INFINITY;
+                for t in &tris {
+                    for p in t.points {
+                        if t.material.key == "switch" {
+                            switch_z_max = switch_z_max.max(p[2]);
+                        } else if t.material.key == "accent" {
+                            accent_z_min = accent_z_min.min(p[2]);
+                        }
+                    }
+                }
+                assert!(
+                    switch_z_max >= accent_z_min - 1e-4,
+                    "light-switch actuator floated in front of bezel for {spec:?}: switch_z_max={switch_z_max} accent_z_min={accent_z_min}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parametric_thumbnail_shows_front_facing_details() {
+        // Tint front-only slots (doors/switch/outlet) bright red while leaving body/plate dark blue;
+        // front-facing thumbnail must contain distinctly red pixels.
+        let cases = [
+            (
+                ParametricAsset::from_archetype("wardrobe", Some("double-wardrobe")).unwrap(),
+                "frame",
+                "doors",
+            ),
+            (
+                ParametricAsset::from_archetype("light-switch", Some("decora-light-switch"))
+                    .unwrap(),
+                "plate",
+                "switch",
+            ),
+            (
+                ParametricAsset::from_archetype("receptacle", Some("gfci-receptacle")).unwrap(),
+                "plate",
+                "outlet",
+            ),
+        ];
+        for (spec, back_slot, front_slot) in cases {
+            let mut colors = BTreeMap::new();
+            colors.insert(back_slot.to_owned(), RgbColor([0x10, 0x20, 0xA0]));
+            colors.insert(front_slot.to_owned(), RgbColor([0xF0, 0x20, 0x20]));
+            let thumb = thumbnail(&spec, &colors).expect("thumbnail renders");
+            let img = image::load_from_memory(&thumb.png)
+                .expect("valid png")
+                .to_rgba8();
+            let red_pixels = img
+                .pixels()
+                .filter(|px| px[3] > 200 && px[0] > 140 && px[0] > px[2].saturating_add(60))
+                .count();
+            assert!(
+                red_pixels > 20,
+                "expected front slot `{front_slot}` visible in {} thumbnail, got {red_pixels} red px",
+                spec.archetype_id()
+            );
         }
     }
 }

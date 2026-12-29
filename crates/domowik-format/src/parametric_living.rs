@@ -1150,6 +1150,64 @@ impl Default for LightSwitchParams {
     }
 }
 
+fn resolved_electrical_gangs(width_mm: f64, gangs: AutoCount, is_eu: bool) -> u8 {
+    match gangs {
+        AutoCount::Fixed(n) => n,
+        AutoCount::Auto => {
+            let max_fit = (width_mm / 40.0).floor().clamp(1.0, 4.0);
+            let natural = if is_eu {
+                if width_mm >= 130.0 {
+                    ((width_mm - 14.0) / 72.0).round()
+                } else {
+                    1.0
+                }
+            } else if width_mm >= 100.0 {
+                ((width_mm - 22.0) / 46.0).round()
+            } else {
+                1.0
+            };
+            natural.clamp(1.0, max_fit) as u8
+        }
+    }
+}
+
+fn validate_electrical_plate(
+    kind: &str,
+    width_mm: f64,
+    depth_mm: f64,
+    height_mm: f64,
+    gangs: u8,
+) -> Result<(), String> {
+    check_range(
+        "widthMm",
+        width_mm,
+        LightSwitchParams::MIN_WIDTH_MM,
+        LightSwitchParams::MAX_WIDTH_MM,
+    )?;
+    check_range(
+        "depthMm",
+        depth_mm,
+        LightSwitchParams::MIN_DEPTH_MM,
+        LightSwitchParams::MAX_DEPTH_MM,
+    )?;
+    check_range(
+        "heightMm",
+        height_mm,
+        LightSwitchParams::MIN_HEIGHT_MM,
+        LightSwitchParams::MAX_HEIGHT_MM,
+    )?;
+    if !(1..=4).contains(&gangs) {
+        return Err(format!("{kind} gangs must be 1..=4, got {gangs}"));
+    }
+    if width_mm / f64::from(gangs) < 40.0 {
+        return Err(format!(
+            "{gangs} gangs are too narrow for a {width_mm:.0} mm {kind} (minimum {:.0} mm)",
+            f64::from(gangs) * 40.0
+        ));
+    }
+    Ok(())
+}
+
 impl LightSwitchParams {
     pub const MIN_WIDTH_MM: f64 = 55.0;
     pub const MAX_WIDTH_MM: f64 = 320.0;
@@ -1160,62 +1218,21 @@ impl LightSwitchParams {
 
     /// Effective gang count driven by faceplate width when `gangs == Auto`.
     pub fn resolved_gangs(&self) -> u8 {
-        match self.gangs {
-            AutoCount::Fixed(n) => n,
-            AutoCount::Auto => {
-                let max_fit = (self.width_mm / 40.0).floor().clamp(1.0, 4.0);
-                let natural = match self.style {
-                    SwitchStyle::EuRocker => {
-                        if self.width_mm >= 130.0 {
-                            ((self.width_mm - 14.0) / 72.0).round()
-                        } else {
-                            1.0
-                        }
-                    }
-                    _ => {
-                        if self.width_mm >= 100.0 {
-                            ((self.width_mm - 22.0) / 46.0).round()
-                        } else {
-                            1.0
-                        }
-                    }
-                };
-                natural.clamp(1.0, max_fit) as u8
-            }
-        }
+        resolved_electrical_gangs(
+            self.width_mm,
+            self.gangs,
+            self.style == SwitchStyle::EuRocker,
+        )
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        check_range(
-            "widthMm",
+        validate_electrical_plate(
+            "light-switch",
             self.width_mm,
-            Self::MIN_WIDTH_MM,
-            Self::MAX_WIDTH_MM,
-        )?;
-        check_range(
-            "depthMm",
             self.depth_mm,
-            Self::MIN_DEPTH_MM,
-            Self::MAX_DEPTH_MM,
-        )?;
-        check_range(
-            "heightMm",
             self.height_mm,
-            Self::MIN_HEIGHT_MM,
-            Self::MAX_HEIGHT_MM,
-        )?;
-        let gangs = self.resolved_gangs();
-        if !(1..=4).contains(&gangs) {
-            return Err(format!("light-switch gangs must be 1..=4, got {gangs}"));
-        }
-        if self.width_mm / f64::from(gangs) < 40.0 {
-            return Err(format!(
-                "{gangs} gangs are too narrow for a {:.0} mm light switch (minimum {:.0} mm)",
-                self.width_mm,
-                f64::from(gangs) * 40.0
-            ));
-        }
-        Ok(())
+            self.resolved_gangs(),
+        )
     }
 }
 
@@ -1279,61 +1296,20 @@ impl ReceptacleParams {
 
     /// Effective gang count driven by faceplate width when `gangs == Auto`.
     pub fn resolved_gangs(&self) -> u8 {
-        match self.gangs {
-            AutoCount::Fixed(n) => n,
-            AutoCount::Auto => {
-                let max_fit = (self.width_mm / 40.0).floor().clamp(1.0, 4.0);
-                let natural = match self.style {
-                    ReceptacleStyle::SchukoEu => {
-                        if self.width_mm >= 130.0 {
-                            ((self.width_mm - 14.0) / 72.0).round()
-                        } else {
-                            1.0
-                        }
-                    }
-                    _ => {
-                        if self.width_mm >= 100.0 {
-                            ((self.width_mm - 22.0) / 46.0).round()
-                        } else {
-                            1.0
-                        }
-                    }
-                };
-                natural.clamp(1.0, max_fit) as u8
-            }
-        }
+        resolved_electrical_gangs(
+            self.width_mm,
+            self.gangs,
+            self.style == ReceptacleStyle::SchukoEu,
+        )
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        check_range(
-            "widthMm",
+        validate_electrical_plate(
+            "receptacle",
             self.width_mm,
-            Self::MIN_WIDTH_MM,
-            Self::MAX_WIDTH_MM,
-        )?;
-        check_range(
-            "depthMm",
             self.depth_mm,
-            Self::MIN_DEPTH_MM,
-            Self::MAX_DEPTH_MM,
-        )?;
-        check_range(
-            "heightMm",
             self.height_mm,
-            Self::MIN_HEIGHT_MM,
-            Self::MAX_HEIGHT_MM,
-        )?;
-        let gangs = self.resolved_gangs();
-        if !(1..=4).contains(&gangs) {
-            return Err(format!("receptacle gangs must be 1..=4, got {gangs}"));
-        }
-        if self.width_mm / f64::from(gangs) < 40.0 {
-            return Err(format!(
-                "{gangs} gangs are too narrow for a {:.0} mm receptacle (minimum {:.0} mm)",
-                self.width_mm,
-                f64::from(gangs) * 40.0
-            ));
-        }
-        Ok(())
+            self.resolved_gangs(),
+        )
     }
 }

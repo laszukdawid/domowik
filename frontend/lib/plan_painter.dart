@@ -1229,6 +1229,24 @@ class PlanPainter extends CustomPainter {
         center + const Offset(13, -7),
         ink,
       );
+      final gangs = (asset.parametricSummary?['resolvedGangs'] as num?)
+          ?.toInt();
+      if (gangs != null && gangs > 1) {
+        final tp = TextPainter(
+          text: TextSpan(
+            text: '$gangs',
+            style: TextStyle(
+              fontFamily: editorFontFamily,
+              fontSize: 8.5,
+              fontWeight: FontWeight.w700,
+              color: ink.color,
+            ),
+          ),
+          textDirection: TextDirection.ltr,
+        )..layout();
+        tp.paint(canvas, center + const Offset(6, 1));
+        tp.dispose();
+      }
       return true;
     }
     if (role == 'receptacle') {
@@ -1244,6 +1262,24 @@ class PlanPainter extends CustomPainter {
         center + const Offset(2.2, 5.5),
         ink,
       );
+      final gangs = (asset.parametricSummary?['resolvedGangs'] as num?)
+          ?.toInt();
+      if (gangs != null && gangs > 1) {
+        final tp = TextPainter(
+          text: TextSpan(
+            text: '$gangs',
+            style: TextStyle(
+              fontFamily: editorFontFamily,
+              fontSize: 8.5,
+              fontWeight: FontWeight.w700,
+              color: ink.color,
+            ),
+          ),
+          textDirection: TextDirection.ltr,
+        )..layout();
+        tp.paint(canvas, center + const Offset(6.5, 1));
+        tp.dispose();
+      }
       return true;
     }
     // Thermostat badge ("T")
