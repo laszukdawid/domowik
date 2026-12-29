@@ -273,6 +273,14 @@ class _ParametricInspectorPanelState extends State<ParametricInspectorPanel> {
         if (style == 'lReturn') {
           minW = 1100;
           minD = 900;
+          if (_spec['returnWidthMm'] case final num rw) {
+            final depW = rw.toDouble() + 450;
+            if (depW > minW) minW = depW;
+          }
+          if (_spec['mainDepthMm'] case final num md) {
+            final depD = md.toDouble() + 300;
+            if (depD > minD) minD = depD;
+          }
         } else if (style == 'straight' &&
             (_spec['pedestalDrawers'] as bool?) == true) {
           minW = 900;
@@ -286,6 +294,14 @@ class _ParametricInspectorPanelState extends State<ParametricInspectorPanel> {
         if (chaise != 'none') {
           minW = 1600;
           minD = 1200;
+          if (_spec['chaiseWidthMm'] case final num cw) {
+            final depW = cw.toDouble() + 650;
+            if (depW > minW) minW = depW;
+          }
+          if (_spec['mainDepthMm'] case final num md) {
+            final depD = md.toDouble() + 300;
+            if (depD > minD) minD = depD;
+          }
         }
     }
     return (

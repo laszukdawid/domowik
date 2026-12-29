@@ -536,6 +536,17 @@ fn required_schema_level(snapshot: &Document, batches: &[Batch]) -> SchemaLevel 
     }
 }
 
+/// Returns the effective `MAJOR.MINOR` format version that saving `snapshot`
+/// and `batches` against a manifest declaring `declared` would write.
+pub fn effective_format_version(declared: &str, snapshot: &Document, batches: &[Batch]) -> String {
+    if let Some(current) = SchemaLevel::parse(declared) {
+        let required = required_schema_level(snapshot, batches);
+        current.max(required).as_str().to_owned()
+    } else {
+        declared.to_owned()
+    }
+}
+
 /// Enumerates the referenced-blob universe `U(P)` (FORMAT-SPEC §7.4,
 /// ASSET-STRATEGY §10.5) from existing manifest roots, descriptor keys,
 /// level background images, and model-backed furniture instances.
@@ -2507,10 +2518,11 @@ fn prepare_archive_entries(
     let mut manifest = package.manifest.clone();
     // Essential construction/layout semantics must not be saved under an older
     // schema, even when the entities survive only in undo/replay history.
-    if let Some(current) = SchemaLevel::parse(&manifest.format_version) {
-        let required = required_schema_level(&package.snapshot, &package.batches);
-        manifest.format_version = current.max(required).as_str().into();
-    }
+    manifest.format_version = effective_format_version(
+        &manifest.format_version,
+        &package.snapshot,
+        &package.batches,
+    );
     manifest.entries = entries
         .iter()
         .map(|(name, bytes)| {

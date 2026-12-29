@@ -764,6 +764,13 @@ void main() {
             'dimensionsMm': [2000, 1400, 12],
             'placement': {'kind': 'floorSurface', 'thicknessMm': 15},
           },
+          // Valid FloorSurface rug omitting thicknessMm (defaults to 8 mm in Rust) -> SKIP
+          {
+            'catalogId': 'round-area-rug',
+            'digest': 'sha256:8888888888888888888888888888888888888888888888888888888888888888',
+            'dimensionsMm': [1800, 1800, 12],
+            'placement': {'kind': 'floorSurface'},
+          },
           // Shared digest: one convertible item + one private item -> KEEP!
           {
             'catalogId': 'dining-chair',
@@ -871,6 +878,68 @@ void main() {
       expect(lastSpec!['heightMm'], 1800.0);
       expect(lastSpec!['widthMm'], 1012.3);
       expect(lastSpec!['depthMm'], 2154.7);
+
+      // Dependent L-desk bounds: 1600 mm L-desk with 800 mm return requires W >= 1250 mm!
+      lastSpec = null;
+      final lDeskSpec = deskSpec(
+        widthMm: 1600,
+        depthMm: 1200,
+        heightMm: 740,
+        style: 'lReturn',
+      );
+      lDeskSpec['returnWidthMm'] = 800.0;
+      final lDeskAsset = AssetFootprint.fromJson({
+        'id': '01950000-0000-7000-8000-000000000023',
+        'levelId': '01950000-0000-7000-8000-000000000002',
+        'digest': null,
+        'sourceKind': 'parametric',
+        'renderKey': 'parametric:v1:desk:1600:1200:740',
+        'parametric': lDeskSpec,
+        'parametricSummary': const <String, Object?>{},
+        'planSymbol': {'lines': []},
+        'materialColors': const <String, String>{},
+        'name': 'L Desk',
+        'positionMm': [2000.0, 2000.0],
+        'dimensionsMm': [1600.0, 1200.0],
+        'scaleUniform': 1.0,
+        'heightMm': 740.0,
+        'rotationDeg': 0.0,
+        'pose3d': [0.0, 0.0, 0.0],
+        'cornersMm': [
+          [1200.0, 1400.0],
+          [2800.0, 1400.0],
+          [2800.0, 2600.0],
+          [1200.0, 2600.0],
+        ],
+      });
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: SizedBox(
+                width: 320,
+                child: ParametricInspectorPanel(
+                  asset: lDeskAsset,
+                  units: UnitSystem.metric,
+                  disabled: false,
+                  onUpdateSpec: (spec) => lastSpec = spec,
+                  onApplyFinish: (_) {},
+                  onEditCustomColors: () {},
+                  onReplaceModel: () {},
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('parametric-width')),
+        '1100',
+      );
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pump();
+      expect(lastSpec, isNull);
+      expect(find.textContaining('W 1250'), findsOneWidget);
     },
   );
 }

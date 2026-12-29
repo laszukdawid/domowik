@@ -116,8 +116,15 @@ pub fn update_parametric(
     let asset = doc
         .asset_instance(asset_id)
         .ok_or("unknown asset instance")?;
-    if !asset.is_parametric() {
-        return Err("asset instance is not parametric; use replace to convert its source".into());
+    let existing = asset
+        .parametric()
+        .ok_or("asset instance is not parametric; use replace to convert its source")?;
+    if existing.archetype_id() != spec.archetype_id() {
+        return Err(format!(
+            "cannot change parametric archetype from {:?} to {:?} via update; use replace to switch archetypes",
+            existing.archetype_id(),
+            spec.archetype_id()
+        ));
     }
     spec.validate()?;
     if let Some(ref name) = display_name {
@@ -1208,5 +1215,12 @@ mod tests {
             Some(AssetAttachment::FloorSurface { thickness_mm: 12.0 })
         );
         assert_eq!(now_rug.role, Some(AssetRole::Rug));
+
+        // Cross-archetype update_parametric MUST be rejected (callers must use replace).
+        let chair_again = ParametricAsset::from_archetype("chair", Some("dining-chair")).unwrap();
+        assert!(
+            update_parametric(session.document(), chair_id, chair_again, None).is_err(),
+            "update_parametric must reject switching rug into chair"
+        );
     }
 }

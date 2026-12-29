@@ -139,8 +139,14 @@ bool isRoomFragmentItemConvertibleToParametric(Map<Object?, Object?> item) {
     if (kind == 'floorSurface') {
       if (archetype != 'rug') return false;
       final tRaw = placement['thicknessMm'];
-      if (tRaw is! num) return false;
-      h = tRaw.toDouble();
+      if (tRaw == null) {
+        // Matches Rust `default_floor_surface_thickness_mm()` (8 mm).
+        h = 8.0;
+      } else if (tRaw is num) {
+        h = tRaw.toDouble();
+      } else {
+        return false;
+      }
       if (!h.isFinite || h <= 0) return false;
     } else if (kind == 'wall' && archetype == 'rug') {
       return false;
