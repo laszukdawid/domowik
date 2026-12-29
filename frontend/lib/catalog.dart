@@ -74,12 +74,16 @@ class CatalogModel {
     this.defaultAttachment,
     this.role,
     this.defaultElevationMm,
+    this.catalogId,
+    this.catalogVersion,
   });
   final String id, name, category;
   final List<int> dimensionsMm;
   final CatalogFile model, thumbnail;
   final String? defaultAttachment, role;
   final int? defaultElevationMm;
+  final String? catalogId;
+  final int? catalogVersion;
   String get digest => 'sha256:${model.sha256}';
   String get description =>
       'Domowik catalog / $category / ${dimensionsMm.join(' x ')} mm / Apache-2.0';
@@ -164,6 +168,8 @@ class CatalogClient {
       return CatalogFile(value['path'] as String, hash, size);
     }
 
+    final catalogId = value['id'] as String;
+    final catalogVersion = value['catalogVersion'] as int;
     return List.unmodifiable(
       entries.map((entry) {
         if (entry is! Map || entry['license'] != 'Apache-2.0')
@@ -199,6 +205,8 @@ class CatalogClient {
           defaultAttachment: defaultAttachment,
           role: role,
           defaultElevationMm: defaultElevationMm,
+          catalogId: catalogId,
+          catalogVersion: catalogVersion,
         );
       }),
     );

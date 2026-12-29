@@ -145,7 +145,7 @@ fn valid_document(rng: &mut Rng) -> Document {
         doc.asset_instances.push(AssetInstance {
             id: rng.uuid(),
             level_id: level,
-            digest: format!("sha256:{hex}"),
+            source: AssetSource::from_legacy_digest(format!("sha256:{hex}")),
             transform: InstanceTransform {
                 translation_mm: [rng.coord(), rng.coord()],
                 scale_uniform: 0.5 + rng.below(100) as f64 / 50.0,
@@ -327,7 +327,7 @@ fn defects() -> Vec<Defect> {
                 if doc.asset_instances.is_empty() {
                     return false;
                 }
-                doc.asset_instances[0].digest = "sha256:nope".to_owned();
+                doc.asset_instances[0].source = AssetSource::from_legacy_digest("sha256:nope");
                 true
             },
             |e| matches!(e, ValidationError::MalformedDigest { .. }),
@@ -472,7 +472,7 @@ fn validation_reports_every_violation_rather_than_the_first() {
             injected += 1;
         }
         if !doc.asset_instances.is_empty() {
-            doc.asset_instances[0].digest = "nope".to_owned();
+            doc.asset_instances[0].source = AssetSource::from_legacy_digest("nope");
             injected += 1;
         }
         if !doc.dimensions.is_empty() {

@@ -53,9 +53,9 @@
 use crate::label::{self, LabelWarning};
 use crate::refs;
 use crate::{plan_on_level, CliError};
-use domowik_format::layout::resolve_asset_pose;
+use domowik_format::layout::{resolve_asset_dimensions, resolve_asset_pose_with_dims};
 use domowik_format::{
-    AssetAttachment, AssetInstance, AssetRole, Document, OpeningKind, OpeningMechanism, Point, Side,
+    AssetInstance, AssetRole, Document, OpeningKind, OpeningMechanism, Point, Side,
 };
 use domowik_geometry::cuts::{level_drawn_region, level_has_openings, Aperture};
 use domowik_geometry::polygon::Polygon;
@@ -861,63 +861,30 @@ pub(crate) fn resolved_asset_2d_pose_cached(
     assets: &BTreeMap<String, Vec<u8>>,
     dim_cache: &mut HashMap<String, Option<[f64; 3]>>,
 ) -> ([f64; 2], f64, [f64; 2], f64) {
-    let explicit_footprint = asset
-        .unknown
-        .get("editorFootprintMm")
-        .and_then(|v| serde_json::from_value::<[f64; 2]>(v.clone()).ok())
-        .filter(|p| p.iter().all(|v| v.is_finite() && *v > 0.0));
-
-    let floor_surface_thickness = match asset.attachment {
-        Some(AssetAttachment::FloorSurface { thickness_mm })
-            if thickness_mm.is_finite() && thickness_mm > 0.0 =>
-        {
-            Some(thickness_mm)
-        }
-        _ => None,
-    };
-    let explicit_height = asset
-        .unknown
-        .get("editorHeightMm")
-        .and_then(serde_json::Value::as_f64)
-        .filter(|h| h.is_finite() && *h > 0.0 && *h <= 1_000_000.0);
-
+    let probe = resolve_asset_dimensions(asset, None, [1000.0, 1000.0], Some(1000.0));
     // Only decode the triangle mesh if metadata does not already supply both
     // footprint and height.
-    let decoded = if explicit_footprint.is_some()
-        && (floor_surface_thickness.is_some() || explicit_height.is_some())
-    {
+    let decoded = if !probe.footprint_approximate && !probe.height_approximate {
         None
-    } else {
-        *dim_cache.entry(asset.digest.clone()).or_insert_with(|| {
+    } else if let Some(digest) = asset.model_digest() {
+        *dim_cache.entry(digest.to_owned()).or_insert_with(|| {
             assets
-                .get(&asset.digest)
+                .get(digest)
                 .and_then(|bytes| domowik_models::dimensions(bytes).ok())
                 .map(|d| d.dimensions_mm)
         })
-    };
-
-    let raw_footprint = explicit_footprint
-        .or_else(|| decoded.map(|d| [d[0], d[1]]))
-        .unwrap_or([1000.0, 1000.0]);
-    let raw_height = floor_surface_thickness
-        .or(explicit_height)
-        .or_else(|| decoded.map(|d| d[2]))
-        .unwrap_or(1000.0);
-
-    let scale = if asset.transform.scale_uniform.is_finite() && asset.transform.scale_uniform > 0.0
-    {
-        asset.transform.scale_uniform
     } else {
-        1.0
+        None
     };
-    let footprint_mm = [raw_footprint[0] * scale, raw_footprint[1] * scale];
-    let height_mm = raw_height * scale;
 
-    // `resolve_asset_pose` multiplies its unscaled depth/height arguments by
-    // `asset.transform.scale_uniform` internally; pass raw dimensions so scale
-    // is applied once, matching `domowik-scene::asset_pose`.
+    let dims = resolve_asset_dimensions(asset, decoded, [1000.0, 1000.0], Some(1000.0));
+    let footprint_mm = [dims.scaled_mm[0], dims.scaled_mm[1]];
+    let height_mm = dims.scaled_mm[2];
+
+    // `resolve_asset_pose_with_dims` passes unscaled dimensions into
+    // `resolve_asset_pose`, matching `domowik-scene::asset_pose`.
     let (translation_mm, rotation_deg) = if asset.attachment.is_some() {
-        let p = resolve_asset_pose(doc, asset, raw_footprint[1], raw_height);
+        let p = resolve_asset_pose_with_dims(doc, asset, dims);
         (p.translation_mm, p.rotation_deg)
     } else {
         (asset.transform.translation_mm, asset.transform.rotation_deg)
@@ -1034,12 +1001,21 @@ fn paint_assets(
         }
         let hw = w / 2.0;
         let hd = d / 2.0;
-        let ring = [
-            rotate_local(center, -hw, -hd, rot_deg),
-            rotate_local(center, hw, -hd, rot_deg),
-            rotate_local(center, hw, hd, rot_deg),
-            rotate_local(center, -hw, hd, rot_deg),
-        ];
+        let symbol = inst
+            .parametric()
+            .map(domowik_models::parametric::plan_symbol);
+        let ring: Vec<Point> = match symbol.as_ref().and_then(|s| s.outline.as_ref()) {
+            Some(poly) if poly.len() >= 3 => poly
+                .iter()
+                .map(|p| rotate_local(center, p[0] * w, p[1] * d, rot_deg))
+                .collect(),
+            _ => vec![
+                rotate_local(center, -hw, -hd, rot_deg),
+                rotate_local(center, hw, -hd, rot_deg),
+                rotate_local(center, hw, hd, rot_deg),
+                rotate_local(center, -hw, hd, rot_deg),
+            ],
+        };
         if let Some(path) = ring_path(&ring, to_px) {
             let fill = if is_fixture_role(inst.role) {
                 FIXTURE_FILL
@@ -1067,26 +1043,52 @@ fn paint_assets(
             );
         }
 
-        // Front-edge orientation tick along local +Y so rotation is visible.
-        let front_mid = rotate_local(center, 0.0, hd, rot_deg);
-        let tick_inner = rotate_local(center, 0.0, hd - (d * 0.25).min(150.0), rot_deg);
-        let mut tick = PathBuilder::new();
-        let (x0, y0) = to_px(tick_inner);
-        let (x1, y1) = to_px(front_mid);
-        tick.move_to(x0, y0);
-        tick.line_to(x1, y1);
-        if let Some(line) = tick.finish() {
-            paint.set_color(rgb(FURNITURE_STROKE));
-            pixmap.stroke_path(
-                &line,
-                &paint,
-                &Stroke {
-                    width: stroke_w,
-                    ..Stroke::default()
-                },
-                Transform::identity(),
-                None,
-            );
+        // Architectural plan symbol for parametric furniture (doors, tracks,
+        // front orientation) or a clean front-edge orientation tick for models.
+        if let Some(symbol) = symbol {
+            for [a, b] in symbol.lines {
+                let p0 = rotate_local(center, a[0] * w, a[1] * d, rot_deg);
+                let p1 = rotate_local(center, b[0] * w, b[1] * d, rot_deg);
+                let mut seg = PathBuilder::new();
+                let (x0, y0) = to_px(p0);
+                let (x1, y1) = to_px(p1);
+                seg.move_to(x0, y0);
+                seg.line_to(x1, y1);
+                if let Some(line) = seg.finish() {
+                    paint.set_color(rgb(FURNITURE_STROKE));
+                    pixmap.stroke_path(
+                        &line,
+                        &paint,
+                        &Stroke {
+                            width: (stroke_w * 0.85).max(1.0),
+                            ..Stroke::default()
+                        },
+                        Transform::identity(),
+                        None,
+                    );
+                }
+            }
+        } else {
+            let front_mid = rotate_local(center, 0.0, hd, rot_deg);
+            let tick_inner = rotate_local(center, 0.0, hd - (d * 0.25).min(150.0), rot_deg);
+            let mut tick = PathBuilder::new();
+            let (x0, y0) = to_px(tick_inner);
+            let (x1, y1) = to_px(front_mid);
+            tick.move_to(x0, y0);
+            tick.line_to(x1, y1);
+            if let Some(line) = tick.finish() {
+                paint.set_color(rgb(FURNITURE_STROKE));
+                pixmap.stroke_path(
+                    &line,
+                    &paint,
+                    &Stroke {
+                        width: stroke_w,
+                        ..Stroke::default()
+                    },
+                    Transform::identity(),
+                    None,
+                );
+            }
         }
     }
 }

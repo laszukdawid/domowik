@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 
 import 'asset_library.dart';
 import 'asset_thumbnails.dart';
+import 'furnish_catalog.dart';
 import 'planner_theme.dart';
 import 'tool_shortcuts.dart';
 
@@ -32,7 +33,7 @@ class FurnishBucket {
   bool matches(LibraryModel model) {
     final cats = categories;
     if (cats == null) return true;
-    final cat = model.catalog?.category;
+    final cat = model.parametricCategory ?? model.catalog?.category;
     if (cat == null) return false;
     return cats.contains(cat);
   }
@@ -645,6 +646,7 @@ class StudioCatalogDrawer extends StatefulWidget {
     required this.onSelectModel,
     required this.onClose,
     this.onOpenFullLibrary,
+    this.onImportModel,
   });
 
   final String activeBucketId;
@@ -663,6 +665,7 @@ class StudioCatalogDrawer extends StatefulWidget {
   final ValueChanged<LibraryModel> onSelectModel;
   final VoidCallback onClose;
   final VoidCallback? onOpenFullLibrary;
+  final VoidCallback? onImportModel;
 
   @override
   State<StudioCatalogDrawer> createState() => _StudioCatalogDrawerState();
@@ -670,6 +673,7 @@ class StudioCatalogDrawer extends StatefulWidget {
 
 class _StudioCatalogDrawerState extends State<StudioCatalogDrawer> {
   final AssetThumbnailCache _thumbnails = AssetThumbnailCache();
+  bool _showClassicModels = false;
 
   @override
   void dispose() {
@@ -677,72 +681,29 @@ class _StudioCatalogDrawerState extends State<StudioCatalogDrawer> {
     super.dispose();
   }
 
-  List<LibraryModel> get _allModels {
-    final embeddedByDigest = {
-      for (final m in widget.embedded)
-        if (m.digest != null) m.digest!: m,
-    };
-    final catalogDigests = {
-      for (final m in widget.catalogModels)
-        if (m.digest != null) m.digest!,
-    };
-    // Keep catalog metadata (category & dimensions) even when already imported
-    // into the plan, and prepend any user-uploaded / non-catalog embedded models.
-    return [
-      for (final m in widget.embedded)
-        if (m.digest == null || !catalogDigests.contains(m.digest)) m,
-      for (final m in widget.catalogModels)
-        embeddedByDigest[m.digest] != null
-            ? LibraryModel(
-                name: m.name,
-                digest: m.digest,
-                sourceDescription: m.sourceDescription,
-                catalog: m.catalog,
-              )
-            : m,
-    ];
-  }
+  FurnishPresentation get _presentation => buildFurnishPresentation(
+    embedded: widget.embedded,
+    catalogModels: widget.catalogModels,
+    bucket: furnishBucketById(widget.activeBucketId),
+    rawQuery: widget.searchController.text,
+    recentKeys: widget.recentDigests,
+    showClassicModels: _showClassicModels,
+  );
 
-  List<LibraryModel> get _filteredModels {
-    final bucket = furnishBucketById(widget.activeBucketId);
-    final query = widget.searchController.text.trim().toLowerCase();
-    return [
-      for (final m in _allModels)
-        if ((query.isNotEmpty || bucket.matches(m)) &&
-            (query.isEmpty ||
-                m.name.toLowerCase().contains(query) ||
-                (m.catalog?.category.toLowerCase().contains(query) ?? false)))
-          m,
-    ];
-  }
+  String _assetKey(LibraryModel m) => m.selectionKey;
 
-  List<LibraryModel> get _recentModels {
-    if (widget.recentDigests.isEmpty) return const [];
-    final byDigest = {
-      for (final m in _allModels)
-        if (m.digest != null) m.digest!: m,
-    };
-    return [
-      for (final d in widget.recentDigests)
-        if (byDigest[d] != null) byDigest[d]!,
-    ];
-  }
-
-  String _assetKey(LibraryModel m) => m.digest ?? m.file ?? m.name;
-
-  String _dimsLabel(LibraryModel m) {
-    final dims = m.catalog?.dimensionsMm;
-    if (dims == null || dims.length < 2) return 'Custom model';
-    return '${(dims[0] / 1000).toStringAsFixed(2)} × ${(dims[1] / 1000).toStringAsFixed(2)} m';
-  }
+  String _dimsLabel(LibraryModel m) => formatFurnishDimsLabel(m);
 
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     final hairline = colors.outlineVariant.withValues(alpha: 0.75);
     final bucket = furnishBucketById(widget.activeBucketId);
-    final items = _filteredModels;
-    final recents = _recentModels;
+    final presentation = _presentation;
+    final items = presentation.filteredModels;
+    final recents = presentation.recentModels;
+    final hiddenClassicCount = presentation.hiddenClassicCount;
+    final classicInViewCount = presentation.classicInViewCount;
     final query = widget.searchController.text.trim();
 
     return Container(
@@ -934,7 +895,7 @@ class _StudioCatalogDrawerState extends State<StudioCatalogDrawer> {
                   final m = recents[index];
                   final active =
                       widget.activeDigest != null &&
-                      m.digest == widget.activeDigest;
+                      m.selectionKey == widget.activeDigest;
                   return ActionChip(
                     visualDensity: VisualDensity.compact,
                     backgroundColor: active
@@ -1049,7 +1010,7 @@ class _StudioCatalogDrawerState extends State<StudioCatalogDrawer> {
                       final model = items[index];
                       final active =
                           widget.activeDigest != null &&
-                          model.digest == widget.activeDigest;
+                          model.selectionKey == widget.activeDigest;
                       return _CatalogItemCard(
                         model: model,
                         dimsLabel: _dimsLabel(model),
@@ -1063,22 +1024,88 @@ class _StudioCatalogDrawerState extends State<StudioCatalogDrawer> {
                   ),
           ),
           Divider(height: 1, color: hairline),
+          if (classicInViewCount > 0) ...[
+            Container(
+              color: PlannerColors.canvas,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      _showClassicModels
+                          ? 'Showing classic static models'
+                          : '$hiddenClassicCount classic sizes merged into parametric items',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 10.5,
+                        color: PlannerColors.inkSecondary,
+                      ),
+                    ),
+                  ),
+                  TextButton(
+                    key: const ValueKey('furnish-show-classic-toggle'),
+                    onPressed: () => setState(
+                      () => _showClassicModels = !_showClassicModels,
+                    ),
+                    style: TextButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 2,
+                      ),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      textStyle: const TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    child: Text(
+                      _showClassicModels ? 'Hide classic' : 'Show classic',
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Divider(height: 1, color: hairline),
+          ],
           Container(
             color: PlannerColors.canvas,
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
             child: Row(
               children: [
-                const Expanded(
-                  child: Text(
-                    'Click item, then place on plan',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 11,
-                      color: PlannerColors.inkSecondary,
+                if (widget.onImportModel != null)
+                  TextButton.icon(
+                    key: const ValueKey('furnish-import-model'),
+                    onPressed: widget.onImportModel,
+                    icon: const Icon(Icons.upload_file_outlined, size: 14),
+                    label: const Text('Import 3D'),
+                    style: TextButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 4,
+                      ),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      textStyle: const TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  )
+                else
+                  const Expanded(
+                    child: Text(
+                      'Click item, then place on plan',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: PlannerColors.inkSecondary,
+                      ),
                     ),
                   ),
-                ),
+                if (widget.onImportModel != null) const Spacer(),
                 if (widget.onOpenFullLibrary != null)
                   TextButton(
                     onPressed: widget.onOpenFullLibrary,
@@ -1094,7 +1121,7 @@ class _StudioCatalogDrawerState extends State<StudioCatalogDrawer> {
                         fontWeight: FontWeight.w600,
                       ),
                     ),
-                    child: const Text('Library…'),
+                    child: const Text('My Models…'),
                   ),
               ],
             ),

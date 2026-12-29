@@ -32,11 +32,17 @@ pub fn list(path: &Path) -> Result<String> {
     let plan = Plan::open(path)?;
     let mut assets = vec![];
     for a in &plan.document().asset_instances {
-        let materials = plan
-            .assets
-            .get(&a.digest)
-            .ok_or_else(|| "model bytes unavailable".to_owned())
-            .and_then(|bytes| domowik_models::appearance::materials(bytes));
+        let materials = match &a.source {
+            domowik_format::AssetSource::Parametric { spec } => {
+                domowik_models::parametric::materials(spec)
+            }
+            domowik_format::AssetSource::Model { digest } => plan
+                .assets
+                .get(digest.as_str())
+                .ok_or_else(|| "model bytes unavailable".to_owned())
+                .and_then(|bytes| domowik_models::appearance::materials(bytes)),
+            domowik_format::AssetSource::Placeholder => Err("placeholder has no materials".into()),
+        };
         assets.push(json!({"id":a.id,"shortId":crate::refs::short_id(a.id),"name":a.display_name,"levelId":a.level_id,"materialColors":appearance::material_colors(a).map_err(CliError::Usage)?,"materials":materials.as_ref().ok(),"diagnostic":materials.as_ref().err()}));
     }
     let doors: Vec<_> = plan.document().openings.iter()
@@ -147,16 +153,29 @@ pub fn asset(path: &Path, reference: &str, entries: &[String], reset: bool) -> R
         colors.clear();
     }
     if !entries.is_empty() {
-        let bytes = plan
-            .assets
-            .get(&a.digest)
-            .ok_or_else(|| CliError::Failure("model bytes unavailable".into()))?;
-        let materials = domowik_models::appearance::materials(bytes).map_err(CliError::Failure)?;
+        let materials = match &a.source {
+            domowik_format::AssetSource::Parametric { spec } => {
+                domowik_models::parametric::materials(spec).map_err(CliError::Failure)?
+            }
+            domowik_format::AssetSource::Model { digest } => {
+                let bytes = plan
+                    .assets
+                    .get(digest.as_str())
+                    .ok_or_else(|| CliError::Failure("model bytes unavailable".into()))?;
+                domowik_models::appearance::materials(bytes).map_err(CliError::Failure)?
+            }
+            domowik_format::AssetSource::Placeholder => {
+                return Err(CliError::Failure("placeholder has no materials".into()));
+            }
+        };
+        let is_parametric = a.is_parametric();
         for entry in entries {
             let (key, value) = entry.rsplit_once('=').ok_or_else(|| {
                 CliError::Usage("use --material 'KEY=#RRGGBB' or 'KEY=original'".into())
             })?;
-            if !materials.iter().any(|m| m.key == key) {
+            let valid_key =
+                materials.iter().any(|m| m.key == key) || (is_parametric && key == "default");
+            if !valid_key {
                 return Err(CliError::Usage(format!(
                     "unknown material {key:?}; run color list"
                 )));

@@ -112,7 +112,7 @@ fn cli_palette_and_wall_colors_roundtrip_without_mutating_source_and_noops_do_no
     doc.asset_instances.push(AssetInstance {
         id,
         level_id: level,
-        digest: digest.clone(),
+        source: domowik_format::AssetSource::from_legacy_digest(digest.clone()),
         transform: InstanceTransform::default(),
         display_name: Some("Original cabinet".into()),
         attachment: None,

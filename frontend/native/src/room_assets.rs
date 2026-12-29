@@ -8,9 +8,11 @@
 
 use crate::Plan;
 use domowik_commands::room_assets::{
-    commit_room_assets, prepare_room_assets, RoomAssetReport, RoomAssetSource,
+    commit_room_assets, prepare_room_assets_with_options, RoomAssetReport, RoomAssetSource,
 };
-use domowik_edit::room_placement::{place_room_operations, RoomPlacementRequest};
+use domowik_edit::room_placement::{
+    place_room_operations_with_options, RoomPlacementOptions, RoomPlacementRequest,
+};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
@@ -22,6 +24,7 @@ pub(crate) fn place_room(
     plan: &mut Plan,
     request: RoomPlacementRequest,
     assets: &BTreeMap<String, String>,
+    prefer_parametric: bool,
 ) -> Result<(Uuid, RoomAssetReport), String> {
     // The editability gate first, so a read-only plan decodes no models.
     plan.session_mut().map_err(|e| e.to_string())?;
@@ -36,22 +39,27 @@ pub(crate) fn place_room(
             .as_ref()
             .is_some_and(|f| f.assets.contains_key(digest))
     };
-    let prepared = prepare_room_assets(
+    let prepared = prepare_room_assets_with_options(
         request.fragment,
         &embedded,
         Some(RoomAssetSource {
             resolve: &mut resolve,
             inspect: &domowik_models::inspect_glb,
         }),
+        prefer_parametric,
     )
     .map_err(|e| e.message)?;
     let request = RoomPlacementRequest {
         fragment: prepared.fragment,
         ..request
     };
-    let operations = place_room_operations(plan.session().document(), &request)
-        .map_err(|e| e.to_string())?
-        .operations;
+    let operations = place_room_operations_with_options(
+        plan.session().document(),
+        &request,
+        RoomPlacementOptions { prefer_parametric },
+    )
+    .map_err(|e| e.to_string())?
+    .operations;
     let rejected = |detail: String| {
         format!(
             "command rejected: {}",
@@ -338,6 +346,59 @@ mod tests {
         );
         assert_eq!(code, status::REJECTED);
         assert!(library(h)["models"].as_array().unwrap().is_empty());
+        assert_eq!(domowik_plan_close(h), status::OK);
+    }
+
+    #[test]
+    fn place_room_prefer_parametric_converts_catalog_items_and_keeps_private_glbs() {
+        let (h, level) = plan_with_a_level();
+        let private_bytes = glb();
+        let private_digest = domowik_container::digest_of(&private_bytes);
+        let catalog_digest = domowik_container::digest_of(b"unused-catalog-glb");
+
+        let req = json!({
+            "kind": "placeRoom",
+            "preferParametric": true,
+            "request": {
+                "levelId": level,
+                "fragment": den(json!([
+                    {
+                        "name": "Living Sectional",
+                        "catalogId": "left-sectional",
+                        "digest": catalog_digest,
+                        "dimensionsMm": [2500.0, 1550.0, 860.0],
+                        "placement": {"kind": "floor", "positionMm": [1800.0, 1500.0]}
+                    },
+                    chair("Private Armchair", &private_digest, 3100.0)
+                ])),
+                "placement": {"mode": "free", "positionMm": [0.0, 0.0], "rotationDeg": 0.0}
+            },
+            "assets": { private_digest.clone(): encode_base64(&private_bytes) }
+        });
+        let (code, body) = edit_json(h, &req);
+        assert_eq!(code, status::OK, "{}", last_error(h));
+        let body = body.unwrap();
+        assert_eq!(body["roomAssets"]["parametric"], 1);
+        assert_eq!(body["roomAssets"]["embedded"], 1);
+        assert_eq!(body["roomAssets"]["fallback"], 0);
+
+        let listed = library(h);
+        let instances = listed["instances"].as_array().unwrap();
+        let sofa = instances
+            .iter()
+            .find(|i| i["name"] == "Living Sectional")
+            .unwrap();
+        assert_eq!(sofa["sourceKind"], "parametric");
+        assert_eq!(sofa["parametric"]["archetype"], "sofa");
+        assert_eq!(sofa["dimensionsMm"], json!([2500.0, 1550.0]));
+        assert!(sofa["planSymbol"]["outline"].as_array().unwrap().len() == 6);
+
+        let private_inst = instances
+            .iter()
+            .find(|i| i["name"] == "Private Armchair")
+            .unwrap();
+        assert_eq!(private_inst["sourceKind"], "model");
+        assert_eq!(private_inst["digest"], private_digest);
         assert_eq!(domowik_plan_close(h), status::OK);
     }
 }

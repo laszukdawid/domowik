@@ -262,6 +262,9 @@ struct Plan {
     /// Keys in `scene_models` that are instance colour variants rather than
     /// decoded source models. Variants the document no longer uses are evicted.
     scene_color_variants: std::collections::BTreeSet<String>,
+    /// Keys in `scene_models` synthesized procedurally from parametric specs.
+    /// Unused keys are evicted so parametric edits never exhaust the model cache.
+    scene_parametric_keys: std::collections::BTreeSet<String>,
     scene_model_decodes: u64,
     scene_model_errors: std::collections::BTreeMap<String, String>,
     resolutions: Option<(
@@ -283,6 +286,10 @@ struct Plan {
     /// revision. Never serialized, saved, or applied to the authoritative
     /// session.
     asset_pose_preview: Option<(usize, HashMap<Uuid, domowik_format::AssetInstance>)>,
+    /// Optional transform-only 3D mesh key override for an active parametric
+    /// edge-resize drag (`(revision, instance_id, committed_base_mesh_key)`),
+    /// ensuring zero procedural mesh churn during interactive dragging.
+    parametric_resize_mesh_override: Option<(usize, Uuid, String)>,
     /// Bumped on every overlay change; see [`Plan::set_pose_preview`].
     pose_version: u64,
     /// Plan-session-local furniture clipboard (issue 0113): captured asset
@@ -344,8 +351,19 @@ impl Plan {
         &mut self,
         preview: Option<(usize, HashMap<Uuid, domowik_format::AssetInstance>)>,
     ) {
+        if preview.is_none() {
+            self.parametric_resize_mesh_override = None;
+        }
         self.asset_pose_preview = preview;
         self.pose_version += 1;
+    }
+    /// Active committed base mesh key override for transform-only 3D preview
+    /// during parametric edge resize, valid only for the current document revision.
+    fn parametric_resize_override(&self) -> Option<(Uuid, &str)> {
+        self.parametric_resize_mesh_override
+            .as_ref()
+            .filter(|(revision, _, _)| *revision == document_revision(self.session()))
+            .map(|(_, id, key)| (*id, key.as_str()))
     }
     /// The pose overlay when it still describes the current document revision.
     fn pose_previews(&self) -> Option<&HashMap<Uuid, domowik_format::AssetInstance>> {
@@ -493,19 +511,16 @@ impl Plan {
                 .document()
                 .asset_instances
                 .iter()
-                .map(|a| InstanceRef {
-                    instance_id: a.id,
-                    level_id: a.level_id,
-                    digest: a.digest.clone(),
+                .filter_map(|a| {
+                    a.legacy_wire_digest().map(|digest| InstanceRef {
+                        instance_id: a.id,
+                        level_id: a.level_id,
+                        digest: digest.to_owned(),
+                    })
                 })
                 .collect();
-            let media = MediaSupport::new([
-                "model/gltf-binary",
-                "model/obj",
-                "application/zip",
-                "model/vnd.usdz+zip",
-                "model/vnd.pixar.usd",
-            ]);
+            let media =
+                MediaSupport::new(domowik_assets::SUPPORTED_MODEL_MEDIA_TYPES.iter().copied());
             let policy = RetrievalPolicy::default();
             let snapshot = resolve::resolve(
                 &instances,
@@ -530,6 +545,29 @@ impl Plan {
                         && !descriptors.contains_key(&entry.digest)
                     {
                         entry.requirement = domowik_assets::Requirement::Optional;
+                    }
+                    // Compatibility with legacy local-MCP imports that emitted
+                    // `purpose: "model"` and `mediaType: "application/octet-stream"`:
+                    // if the embedded bytes decode cleanly as a 3D model, accept them.
+                    if matches!(
+                        entry.state,
+                        ResolutionState::Degraded(DegradedReason::UnsupportedMediaType { .. })
+                    ) {
+                        let legacy_model = table.get(&entry.digest).is_some_and(|d| {
+                            domowik_assets::is_furniture_model_purpose(&d.purpose)
+                                && d.media_type == "application/octet-stream"
+                        });
+                        if legacy_model {
+                            if let Some(bytes) = embedded.get(&entry.digest) {
+                                let usable =
+                                    *decoded.entry(entry.digest.clone()).or_insert_with(|| {
+                                        domowik_models::mesh_with_budget(bytes, 5000).is_ok()
+                                    });
+                                if usable {
+                                    entry.state = ResolutionState::Resolved;
+                                }
+                            }
+                        }
                     }
                     if !entry.state.is_degraded() {
                         if let Some(bytes) = embedded.get(&entry.digest) {
@@ -1390,10 +1428,12 @@ unsafe fn register_plan(
             scene_models: Default::default(),
             scene_model_bounds: Default::default(),
             scene_color_variants: Default::default(),
+            scene_parametric_keys: Default::default(),
             scene_model_decodes: 0,
             scene_model_errors: Default::default(),
             asset_hits: None,
             asset_pose_preview: None,
+            parametric_resize_mesh_override: None,
             pose_version: 0,
             asset_clipboard: None,
             view_scene: None,
@@ -1737,8 +1777,13 @@ pub unsafe extern "C" fn domowik_plan_edit(
         };
         let mut plan = plan.lock().unwrap_or_else(|e| e.into_inner());
 
-        if let EditRequest::PlaceRoom { request, assets } = request {
-            return match room_assets::place_room(&mut plan, request, &assets) {
+        if let EditRequest::PlaceRoom {
+            request,
+            assets,
+            prefer_parametric,
+        } = request
+        {
+            return match room_assets::place_room(&mut plan, request, &assets, prefer_parametric) {
                 Ok((batch, report)) => {
                     let mut body =
                         serde_json::to_value(mutation_response(&mut plan, batch.to_string()))
@@ -1995,6 +2040,8 @@ enum EditRequest {
         request: domowik_edit::room_placement::RoomPlacementRequest,
         #[serde(default)]
         assets: std::collections::BTreeMap<String, String>,
+        #[serde(default, rename = "preferParametric")]
+        prefer_parametric: bool,
     },
     #[serde(rename_all = "camelCase")]
     AddStaircase {
@@ -3316,18 +3363,21 @@ fn clearance_dims_for_level(
         };
         let explicit_h = domowik_format::layout::editor_height_mm(asset);
 
-        if floor_surface_h.is_some() || explicit_h.is_some() {
+        if floor_surface_h.is_some() || explicit_h.is_some() || asset.is_parametric() {
             continue;
         }
+        let Some(digest) = asset.model_digest() else {
+            continue;
+        };
 
-        let ratio = *ratio_cache.entry(asset.digest.as_str()).or_insert_with(|| {
+        let ratio = *ratio_cache.entry(digest).or_insert_with(|| {
             plan.scene_models
-                .get(&asset.digest)
+                .get(digest)
                 .map(|m| m.height_ratio)
                 .or_else(|| {
                     plan.file
                         .as_ref()
-                        .and_then(|f| f.assets.get(&asset.digest))
+                        .and_then(|f| f.assets.get(digest))
                         .and_then(|bytes| domowik_models::dimensions(bytes).ok())
                         .map(|d| d.height_ratio)
                 })
@@ -8988,7 +9038,7 @@ mod tests {
         let mut instance = domowik_format::AssetInstance {
             id: Uuid::now_v7(),
             level_id: level,
-            digest: digest.clone(),
+            source: domowik_format::AssetSource::from_legacy_digest(digest.clone()),
             transform: domowik_format::InstanceTransform {
                 translation_mm: [2000.0, 0.0],
                 ..Default::default()
@@ -10416,7 +10466,7 @@ mod tests {
                 domowik_format::AssetInstance {
                     id: wardrobe_id,
                     level_id: level_uuid,
-                    digest: digest.clone(),
+                    source: domowik_format::AssetSource::from_legacy_digest(digest.clone()),
                     transform: domowik_format::InstanceTransform {
                         translation_mm: [2000.0, 1500.0],
                         scale_uniform: 2.0,
@@ -10433,7 +10483,7 @@ mod tests {
                 domowik_format::AssetInstance {
                     id: upper_id,
                     level_id: level_uuid,
-                    digest: digest.clone(),
+                    source: domowik_format::AssetSource::from_legacy_digest(digest.clone()),
                     transform: domowik_format::InstanceTransform {
                         translation_mm: [2000.0, 1500.0],
                         scale_uniform: 1.0,

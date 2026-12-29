@@ -13,13 +13,13 @@ use crate::error::{CommandError, Result};
 use crate::levels::{level_list, resolve_level, resolve_room};
 use crate::refs;
 use crate::room_assets::{
-    commit_room_assets, prepare_room_assets, RoomAssetReport, RoomAssetSource,
+    commit_room_assets, prepare_room_assets_with_options, RoomAssetReport, RoomAssetSource,
 };
 use domowik_container::Plan;
 use domowik_document::operation::{Operation, OperationKind};
 use domowik_edit::room_placement::{
-    place_room_operations, PlacementAnchor, RoomFragment, RoomPlacementMode, RoomPlacementReport,
-    RoomPlacementRequest, WallAlign,
+    place_room_operations_with_options, PlacementAnchor, RoomFragment, RoomPlacementMode,
+    RoomPlacementOptions, RoomPlacementReport, RoomPlacementRequest, WallAlign,
 };
 use domowik_edit::{FieldEdit, LevelFields, RoomFields};
 use domowik_format::{
@@ -903,6 +903,20 @@ pub fn place_room_with_assets(
     label: &str,
     assets: Option<RoomAssetSource<'_>>,
 ) -> Result<RoomPlaced> {
+    place_room_with_assets_and_options(plan, fragment, level, target, dry_run, label, assets, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn place_room_with_assets_and_options(
+    plan: &mut Plan,
+    fragment: RoomFragment,
+    level: Option<&str>,
+    target: RoomPlacementTarget,
+    dry_run: bool,
+    label: &str,
+    assets: Option<RoomAssetSource<'_>>,
+    prefer_parametric: bool,
+) -> Result<RoomPlaced> {
     if level.is_none() && plan.document().levels.len() > 1 {
         let candidates = crate::levels::display_levels(plan.document())
             .into_iter()
@@ -979,13 +993,22 @@ pub fn place_room_with_assets(
         }
     };
 
-    let prepared = prepare_room_assets(fragment, &|d| plan.assets.contains_key(d), assets)?;
+    let prepared = prepare_room_assets_with_options(
+        fragment,
+        &|d| plan.assets.contains_key(d),
+        assets,
+        prefer_parametric,
+    )?;
     let req = RoomPlacementRequest {
         level_id,
         fragment: prepared.fragment,
         placement,
     };
-    let planned = place_room_operations(plan.document(), &req)?;
+    let planned = place_room_operations_with_options(
+        plan.document(),
+        &req,
+        RoomPlacementOptions { prefer_parametric },
+    )?;
     let batch_id = if dry_run {
         // Run the exact same authoritative Session::commit admission (including editability
         // checks) via zero-clone rollback validation without mutating the document or history.

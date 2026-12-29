@@ -912,6 +912,59 @@ pub fn validate_room_fragment(fragment: &RoomFragment) -> PlacementResult<()> {
     Ok(())
 }
 
+/// Capability-controlled placement options for [`place_room_operations_with_options`].
+///
+/// The `RoomFragment` v2 wire schema stays unchanged (`deny_unknown_fields`).
+/// Callers opt into converting recognized first-party `catalogId` items into
+/// parametric furniture via `prefer_parametric: true`; private/generated GLBs
+/// without a recognized first-party `catalogId` are always preserved verbatim.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RoomPlacementOptions {
+    pub prefer_parametric: bool,
+}
+
+/// Resolves a v2 [`FragmentItem`] into a [`domowik_format::ParametricAsset`] at
+/// its exact measured `dimensions_mm` when `catalog_id` names a recognized
+/// first-party parametric catalog item and its dimensions lie within valid
+/// structural bounds. Private/custom GLB items (`catalog_id: None`) and
+/// unrecognized static catalog items always return `None`.
+pub fn resolve_parametric_fragment_item(
+    item: &FragmentItem,
+) -> Option<domowik_format::ParametricAsset> {
+    let cat_id = item.catalog_id.as_deref()?;
+    match item.placement {
+        FragmentItemPlacement::FloorSurface { thickness_mm, .. } => {
+            // Only floor-surface parametric archetypes (rugs) may replace a
+            // FloorSurface fragment item, and the parametric height must equal
+            // the fragment's physical surface thickness (never turning an 8 mm
+            // floor surface into a 500 mm table or bypassing the 40 mm rug max).
+            let dims = [item.dimensions_mm[0], item.dimensions_mm[1], thickness_mm];
+            let spec = domowik_format::ParametricAsset::from_legacy_catalog_id_exact(cat_id, dims)?;
+            if !spec.default_attachment().is_floor_surface() {
+                return None;
+            }
+            Some(spec)
+        }
+        FragmentItemPlacement::Ceiling { .. } => None,
+        FragmentItemPlacement::Wall { .. } => {
+            let spec = domowik_format::ParametricAsset::from_legacy_catalog_id_exact(
+                cat_id,
+                item.dimensions_mm,
+            )?;
+            if spec.default_attachment().is_floor_surface() {
+                return None;
+            }
+            Some(spec)
+        }
+        FragmentItemPlacement::Floor { .. } => {
+            domowik_format::ParametricAsset::from_legacy_catalog_id_exact(
+                cat_id,
+                item.dimensions_mm,
+            )
+        }
+    }
+}
+
 /// Plan a read-only preview of placing `request` into `doc`.
 ///
 /// Runs the exact same validation, host matching, scratch splitting, opening
@@ -931,13 +984,24 @@ pub fn place_room_operations(
     doc: &Document,
     request: &RoomPlacementRequest,
 ) -> PlacementResult<RoomPlacementEdit> {
+    place_room_operations_with_options(doc, request, RoomPlacementOptions::default())
+}
+
+/// Like [`place_room_operations`], with explicit capability-controlled options
+/// (such as converting recognized first-party `catalogId` items to parametric
+/// furniture during placement while preserving custom/private GLBs verbatim).
+pub fn place_room_operations_with_options(
+    doc: &Document,
+    request: &RoomPlacementRequest,
+    options: RoomPlacementOptions,
+) -> PlacementResult<RoomPlacementEdit> {
     validate_room_fragment(&request.fragment)?;
     let level = doc
         .level(request.level_id)
         .ok_or(RoomPlacementError::UnknownLevel(request.level_id))?;
     let level_id = level.id;
     let before_rooms = rooms::project_level(doc, level_id);
-    place_room_operations_precomputed(doc, level_id, &before_rooms, request)
+    place_room_operations_precomputed(doc, level_id, &before_rooms, request, options)
 }
 
 fn place_room_operations_precomputed(
@@ -945,6 +1009,7 @@ fn place_room_operations_precomputed(
     level_id: Uuid,
     before_rooms: &rooms::LevelRooms,
     request: &RoomPlacementRequest,
+    options: RoomPlacementOptions,
 ) -> PlacementResult<RoomPlacementEdit> {
     let level = doc
         .level(level_id)
@@ -2260,10 +2325,19 @@ fn place_room_operations_precomputed(
 
         for (item_idx, item) in fragment.items.iter().enumerate() {
             let [w_mm, d_mm, h_mm] = item.dimensions_mm;
-            let mut unknown = serde_json::Map::from_iter([
-                ("editorFootprintMm".into(), serde_json::json!([w_mm, d_mm])),
-                ("editorHeightMm".into(), serde_json::json!(h_mm)),
-            ]);
+            let parametric_spec = if options.prefer_parametric {
+                resolve_parametric_fragment_item(item)
+            } else {
+                None
+            };
+            let mut unknown = if parametric_spec.is_some() {
+                serde_json::Map::new()
+            } else {
+                serde_json::Map::from_iter([
+                    ("editorFootprintMm".into(), serde_json::json!([w_mm, d_mm])),
+                    ("editorHeightMm".into(), serde_json::json!(h_mm)),
+                ])
+            };
             if let Some(ref cat) = item.catalog_id {
                 unknown.insert("catalogId".into(), serde_json::json!(cat));
             }
@@ -2364,10 +2438,25 @@ fn place_room_operations_precomputed(
             };
 
             let item_id = Uuid::now_v7();
+            let (source, resolved_role) = match parametric_spec {
+                Some(spec) => {
+                    let role = item.role.or_else(|| Some(spec.default_role()));
+                    (
+                        domowik_format::AssetSource::Parametric {
+                            spec: Box::new(spec),
+                        },
+                        role,
+                    )
+                }
+                None => (
+                    domowik_format::AssetSource::from_legacy_digest(digest),
+                    item.role,
+                ),
+            };
             let mut asset = AssetInstance {
                 id: item_id,
                 level_id,
-                digest,
+                source,
                 transform: InstanceTransform {
                     translation_mm,
                     scale_uniform: 1.0,
@@ -2376,7 +2465,7 @@ fn place_room_operations_precomputed(
                 },
                 display_name: Some(item.name.clone()),
                 attachment,
-                role: item.role,
+                role: resolved_role,
                 unknown,
             };
             if matches!(asset.attachment, Some(AssetAttachment::Wall { .. })) {
@@ -3503,8 +3592,14 @@ where
             fragment: fragment.clone(),
             placement: mode.clone(),
         };
-        let planned = place_room_operations_precomputed(doc, level_id, &before_rooms, &req)
-            .map_err(|e| e.to_string())?;
+        let planned = place_room_operations_precomputed(
+            doc,
+            level_id,
+            &before_rooms,
+            &req,
+            RoomPlacementOptions::default(),
+        )
+        .map_err(|e| e.to_string())?;
         validate_ops(&planned.operations)?;
         Ok(planned.report)
     };

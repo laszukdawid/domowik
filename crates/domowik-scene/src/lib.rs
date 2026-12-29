@@ -682,6 +682,18 @@ pub fn build_with_floors(
     )
 }
 
+/// Resolves the base 3D mesh cache key for an [`domowik_format::AssetInstance`],
+/// returning `None` for placeholders without mesh geometry.
+pub fn asset_base_mesh_key(asset: &domowik_format::AssetInstance) -> Option<String> {
+    match &asset.source {
+        domowik_format::AssetSource::Model { digest } => Some(digest.as_str().to_owned()),
+        domowik_format::AssetSource::Parametric { spec } => {
+            Some(domowik_models::parametric::geometry_key(spec))
+        }
+        domowik_format::AssetSource::Placeholder => None,
+    }
+}
+
 /// [`build_with_floors`] with explicit [`BuildOptions`].
 pub fn build_with_floors_and_options(
     doc: &Document,
@@ -690,6 +702,29 @@ pub fn build_with_floors_and_options(
     models: &BTreeMap<String, f64>,
     floors: &BTreeMap<Uuid, Vec<Polygon>>,
     options: BuildOptions,
+) -> Result<Scene, String> {
+    build_with_floors_options_and_overrides(
+        doc,
+        levels,
+        ghosted,
+        models,
+        floors,
+        options,
+        &BTreeMap::new(),
+    )
+}
+
+/// [`build_with_floors_and_options`] with optional per-instance mesh key
+/// overrides (for example recolored appearance variants), keeping the document's
+/// authoritative `AssetSource` untouched.
+pub fn build_with_floors_options_and_overrides(
+    doc: &Document,
+    levels: &[Uuid],
+    ghosted: &BTreeSet<Uuid>,
+    models: &BTreeMap<String, f64>,
+    floors: &BTreeMap<Uuid, Vec<Polygon>>,
+    options: BuildOptions,
+    instance_mesh_overrides: &BTreeMap<Uuid, String>,
 ) -> Result<Scene, String> {
     let ids: BTreeSet<_> = levels.iter().copied().collect();
     let mut low = [f64::INFINITY; 2];
@@ -1080,18 +1115,18 @@ pub fn build_with_floors_and_options(
         }
         let mut pending_shadows: Vec<Node> = Vec::new();
         for a in doc.asset_instances_on_level(level.id) {
-            let is_placeholder = a.digest == domowik_format::PLACEHOLDER_ASSET_DIGEST;
-            let model = if is_placeholder {
-                None
-            } else {
-                models.get(&a.digest)
-            };
-            let (key, height_ratio, color) = if let Some(m) = model {
-                required.insert(a.digest.clone());
+            let is_placeholder = a.is_placeholder();
+            let mesh_key = instance_mesh_overrides
+                .get(&a.id)
+                .cloned()
+                .or_else(|| asset_base_mesh_key(a));
+            let model = mesh_key.as_deref().and_then(|k| models.get(k));
+            let (key, height_ratio, color) = if let (Some(mesh_key), Some(m)) = (mesh_key, model) {
+                required.insert(mesh_key.clone());
                 // Positive model proportions must remain exact even for thin
                 // objects. A zero-height surface needs only a bounds divisor.
                 (
-                    a.digest.clone(),
+                    mesh_key,
                     if *m > 0. { *m } else { 0.001 },
                     [1., 1., 1., alpha],
                 )

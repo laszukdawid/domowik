@@ -44,6 +44,9 @@ enum Command {
     /// List or change solid wall and placed-model colors without modifying models.
     #[command(subcommand)]
     Color(ColorCommand),
+    /// Discover, place, customize, and replace parametric furniture.
+    #[command(subcommand)]
+    Furniture(Box<FurnitureCommand>),
     /// Author reusable construction bodies, hosted cuts and bare connections.
     #[command(subcommand)]
     Construction(ConstructionCommand),
@@ -572,6 +575,10 @@ enum Command {
         /// in the plan; items without a usable model become placeholders.
         #[arg(long, value_name = "DIR")]
         assets: Option<PathBuf>,
+        /// Convert recognized first-party catalogId items into parametric furniture
+        /// at exact measured dimensions (preserving custom/private GLBs verbatim).
+        #[arg(long)]
+        prefer_parametric: bool,
     },
     /// Start a local Model Context Protocol (MCP) server over stdio.
     Mcp {
@@ -602,6 +609,227 @@ fn parse_point(s: &str) -> std::result::Result<(f64, f64), String> {
         .parse()
         .map_err(|_| format!("{:?} is not a number", y.trim()))?;
     Ok((x, y))
+}
+
+#[derive(clap::Args, Debug, Clone)]
+struct ParametricPatchArgs {
+    /// Named preset (e.g. `double-wardrobe`, `compact-tv-stand`, `tall-drawer-chest`, `eight-cube-shelf`).
+    #[arg(long)]
+    preset: Option<String>,
+    /// Overall width in millimetres.
+    #[arg(long)]
+    width: Option<f64>,
+    /// Overall depth in millimetres.
+    #[arg(long)]
+    depth: Option<f64>,
+    /// Overall height in millimetres.
+    #[arg(long)]
+    height: Option<f64>,
+    /// Door count: `auto` or an integer `1..=6` (wardrobe).
+    #[arg(long)]
+    doors: Option<String>,
+    /// Door mechanism: `hinged` or `sliding` (wardrobe).
+    #[arg(long, value_parser = ["hinged", "sliding"])]
+    door_style: Option<String>,
+    /// Bay count: `auto` or an integer (sideboard / bookcase).
+    #[arg(long)]
+    bays: Option<String>,
+    /// Sideboard layout: `doors`, `center-open`, or `drawers-and-doors`.
+    #[arg(long, value_parser = ["doors", "center-open", "drawers-and-doors"])]
+    layout: Option<String>,
+    /// Row count: `auto` or an integer (dresser / cube-shelf).
+    #[arg(long)]
+    rows: Option<String>,
+    /// Column count: `auto` or an integer (dresser / cube-shelf).
+    #[arg(long)]
+    columns: Option<String>,
+    /// Drawer count: `auto` or an integer `1..=3` (nightstand).
+    #[arg(long)]
+    drawers: Option<String>,
+    /// Include top open shelf (`true`/`false`, nightstand).
+    #[arg(long)]
+    open_shelf: Option<bool>,
+    /// Shelf compartment count: `auto` or `2..=8` (bookcase).
+    #[arg(long)]
+    shelves: Option<String>,
+    /// Include solid back panel (`true`/`false`, bookcase / cube-shelf).
+    #[arg(long)]
+    back_panel: Option<bool>,
+    /// Show decorative books on shelves (`true`/`false`, bookcase).
+    #[arg(long)]
+    decor: Option<bool>,
+    /// Door/drawer front style: `shaker`, `flat`, or `louvered`.
+    #[arg(long, value_parser = ["shaker", "flat", "louvered"])]
+    front: Option<String>,
+    /// Handle hardware style: `bar`, `knob`, `recessed`, or `none`.
+    #[arg(long, value_parser = ["bar", "knob", "recessed", "none"])]
+    handles: Option<String>,
+    /// Base style: `plinth`, `legs`, or `floor`.
+    #[arg(long, value_parser = ["plinth", "legs", "floor"])]
+    base: Option<String>,
+    /// Number of bottom drawers (`0..=3`, wardrobe).
+    #[arg(long)]
+    bottom_drawers: Option<u8>,
+    /// Geometry detail level: `simple`, `standard`, or `detailed`.
+    #[arg(long, value_parser = ["simple", "standard", "detailed"])]
+    detail: Option<String>,
+    /// Footprint or frame shape: `rectangular` or `round` (table / ottoman / rug / wall-decor).
+    #[arg(long, value_parser = ["rectangular", "round"])]
+    shape: Option<String>,
+    /// Table leg style: `tapered`, `straight`, `pedestal`, or `trestle`.
+    #[arg(long, value_parser = ["tapered", "straight", "pedestal", "trestle"])]
+    leg_style: Option<String>,
+    /// Include lower shelf (`true`/`false`, table).
+    #[arg(long)]
+    lower_shelf: Option<bool>,
+    /// Desk style: `straight`, `standing`, or `l-return`.
+    #[arg(long, value_parser = ["straight", "standing", "l-return"])]
+    desk_style: Option<String>,
+    /// Left/right wing handedness: `left` or `right` (L-return desk).
+    #[arg(long, value_parser = ["left", "right"])]
+    handing: Option<String>,
+    /// Include under-desk drawer pedestal (`true`/`false`, desk).
+    #[arg(long)]
+    pedestal_drawers: Option<bool>,
+    /// Bed style: `standard`, `daybed`, or `bunk`.
+    #[arg(long, value_parser = ["standard", "daybed", "bunk"])]
+    bed_style: Option<String>,
+    /// Bed headboard style: `panel`, `slatted`, `upholstered`, or `none`.
+    #[arg(long, value_parser = ["panel", "slatted", "upholstered", "none"])]
+    headboard: Option<String>,
+    /// Under-bed storage drawers (`true`/`false`, bed).
+    #[arg(long)]
+    storage_drawers: Option<bool>,
+    /// Sofa seat cushion count: `auto` or `1..=5`.
+    #[arg(long)]
+    seats: Option<String>,
+    /// Sofa chaise side: `none`, `left`, or `right`.
+    #[arg(long, value_parser = ["none", "left", "right"])]
+    chaise: Option<String>,
+    /// Sofa arm style: `track`, `rolled`, or `armless`.
+    #[arg(long, value_parser = ["track", "rolled", "armless"])]
+    arm_style: Option<String>,
+    /// Chair style: `dining`, `slat-back`, `upholstered`, `armchair`, `lounge`, `bar`, or `task`.
+    #[arg(long, value_parser = ["dining", "slat-back", "upholstered", "armchair", "lounge", "bar", "task"])]
+    chair_style: Option<String>,
+    /// Bench style: `plain`, `upholstered`, or `backrest`.
+    #[arg(long, value_parser = ["plain", "upholstered", "backrest"])]
+    bench_style: Option<String>,
+    /// Stool style: `wood`, `counter`, or `footstool`.
+    #[arg(long, value_parser = ["wood", "counter", "footstool"])]
+    stool_style: Option<String>,
+    /// Tufted top (`true`/`false`, ottoman).
+    #[arg(long)]
+    tufted: Option<bool>,
+    /// Contrasting woven border (`true`/`false`, rug).
+    #[arg(long)]
+    border: Option<bool>,
+    /// Curtain panel grouping: `double` or `single`.
+    #[arg(long, value_parser = ["double", "single"])]
+    panels: Option<String>,
+    /// Wall decor style: `framed-art` or `mirror`.
+    #[arg(long, value_parser = ["framed-art", "mirror"])]
+    wall_decor_style: Option<String>,
+    /// Light switch style: `decora`, `toggle`, `eu-rocker`, or `dimmer`.
+    #[arg(long, value_parser = ["decora", "toggle", "eu-rocker", "dimmer"])]
+    switch_style: Option<String>,
+    /// Receptacle style: `duplex-na`, `gfci-na`, `schuko-eu`, or `usb-na`.
+    #[arg(long, value_parser = ["duplex-na", "gfci-na", "schuko-eu", "usb-na"])]
+    receptacle_style: Option<String>,
+    /// Wall plate gang count: `auto` or `1..=4` (light-switch / receptacle).
+    #[arg(long)]
+    gangs: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum FurnitureCommand {
+    /// List available parametric furniture archetypes and presets.
+    Types {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show bounds, defaults, presets, and material slots for an archetype.
+    Describe {
+        /// Archetype identifier (e.g. `wardrobe`, `sideboard`, `dresser`, `nightstand`, `bookcase`, `cube-shelf`).
+        archetype: String,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Place a parametric furniture item onto a level.
+    #[command(allow_negative_numbers = true)]
+    Place {
+        /// Plan file.
+        path: PathBuf,
+        /// Archetype identifier (e.g. `wardrobe`, `sideboard`, `dresser`, `nightstand`, `bookcase`, `cube-shelf`).
+        archetype: String,
+        /// Centre X in millimetres.
+        x: f64,
+        /// Centre Y in millimetres.
+        y: f64,
+        /// CCW rotation in degrees.
+        #[arg(long, default_value_t = 0.0)]
+        rotation: f64,
+        /// Level to place on (defaults to the first).
+        #[arg(long)]
+        level: Option<String>,
+        /// Optional display name.
+        #[arg(long)]
+        name: Option<String>,
+        #[command(flatten)]
+        patch: ParametricPatchArgs,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update parameters of an existing parametric furniture instance.
+    #[command(allow_negative_numbers = true)]
+    Update {
+        /// Plan file.
+        path: PathBuf,
+        /// Instance UUID, 6-hex short ID, or unique display name.
+        instance: String,
+        /// Optional new display name.
+        #[arg(long)]
+        name: Option<String>,
+        #[command(flatten)]
+        patch: ParametricPatchArgs,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Replace a furniture instance's source atomically (parametric ↔ GLB/USD/OBJ).
+    #[command(allow_negative_numbers = true)]
+    Replace {
+        /// Plan file.
+        path: PathBuf,
+        /// Instance UUID, 6-hex short ID, or unique display name.
+        instance: String,
+        /// Replace with a local 3D model file (.glb/.usdz/.usd/.obj/.zip).
+        #[arg(long, conflicts_with_all = ["digest", "archetype"])]
+        model: Option<PathBuf>,
+        /// Replace with an already-embedded model digest (`sha256:...`).
+        #[arg(long, conflicts_with_all = ["model", "archetype"])]
+        digest: Option<String>,
+        /// Replace with a parametric archetype (e.g. `wardrobe`, `sideboard`).
+        #[arg(long = "type", conflicts_with_all = ["model", "digest"])]
+        archetype: Option<String>,
+        /// Sizing mode when replacing with a 3D model: `keep-current`, `use-model-size`, `fit-within-current`.
+        #[arg(long, value_parser = ["keep-current", "use-model-size", "fit-within-current"], default_value = "keep-current")]
+        sizing: String,
+        /// Optional rotation adjustment in degrees (e.g. `90` or `-90`).
+        #[arg(long, default_value_t = 0.0)]
+        rotate_delta: f64,
+        /// Optional new display name.
+        #[arg(long)]
+        name: Option<String>,
+        #[command(flatten)]
+        patch: ParametricPatchArgs,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1083,6 +1311,77 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Command::Furniture(cmd) => match cmd.as_ref() {
+            FurnitureCommand::Types { json } => domowik_cli::furniture::types(*json),
+            FurnitureCommand::Describe { archetype, json } => {
+                domowik_cli::furniture::describe(archetype, *json)
+            }
+            FurnitureCommand::Place {
+                path,
+                archetype,
+                x,
+                y,
+                rotation,
+                level,
+                name,
+                patch,
+                json,
+            } => parse_parametric_patch(patch).and_then(|parsed| {
+                domowik_cli::furniture::place(
+                    path,
+                    archetype,
+                    [*x, *y],
+                    *rotation,
+                    level.as_deref(),
+                    name.clone(),
+                    &parsed,
+                    *json,
+                )
+            }),
+            FurnitureCommand::Update {
+                path,
+                instance,
+                name,
+                patch,
+                json,
+            } => parse_parametric_patch(patch).and_then(|parsed| {
+                domowik_cli::furniture::update(path, instance, name.clone(), &parsed, *json)
+            }),
+            FurnitureCommand::Replace {
+                path,
+                instance,
+                model,
+                digest,
+                archetype,
+                sizing,
+                rotate_delta,
+                name,
+                patch,
+                json,
+            } => {
+                let sizing_mode = match sizing.as_str() {
+                    "use-model-size" => domowik_edit::furniture::ReplaceSizingMode::UseModelSize,
+                    "fit-within-current" => {
+                        domowik_edit::furniture::ReplaceSizingMode::FitWithinCurrent
+                    }
+                    _ => domowik_edit::furniture::ReplaceSizingMode::KeepCurrent,
+                };
+                parse_parametric_patch(patch).and_then(|parsed| {
+                    domowik_cli::furniture::replace(
+                        path,
+                        instance,
+                        model.as_deref(),
+                        digest.as_deref(),
+                        archetype.as_deref(),
+                        &parsed,
+                        sizing_mode,
+                        *rotate_delta,
+                        name.clone(),
+                        *json,
+                    )
+                })
+            }
+        },
         Command::Stair(command) => match command {
             StairCommand::Add {
                 path,
@@ -1487,6 +1786,7 @@ fn main() -> ExitCode {
             dry_run,
             json,
             assets,
+            prefer_parametric,
         } => {
             let parsed_side = match host_side.as_deref() {
                 Some("left") => Some(domowik_format::Side::Left),
@@ -1534,6 +1834,7 @@ fn main() -> ExitCode {
                     dry_run: *dry_run,
                     json: *json,
                     assets: assets.clone(),
+                    prefer_parametric: *prefer_parametric,
                 },
             )
         }
@@ -1628,6 +1929,196 @@ fn orientation(
             _ => M::DoorHinged,
         }),
     }
+}
+
+fn parse_auto_count(
+    flag: &str,
+    raw: Option<&str>,
+) -> std::result::Result<Option<domowik_format::AutoCount>, CliError> {
+    match raw {
+        None => Ok(None),
+        Some("auto") => Ok(Some(domowik_format::AutoCount::Auto)),
+        Some(v) => {
+            let n: u8 = v.parse().map_err(|_| {
+                CliError::Usage(format!(
+                    "invalid --{flag} value {v:?}; use `auto` or a positive integer"
+                ))
+            })?;
+            Ok(Some(domowik_format::AutoCount::Fixed(n)))
+        }
+    }
+}
+
+fn parse_parametric_patch(
+    args: &ParametricPatchArgs,
+) -> std::result::Result<domowik_cli::furniture::ParametricPatch, CliError> {
+    use domowik_format::{
+        BaseStyle, BedStyle, BenchStyle, ChairStyle, ChaiseSide, CurtainPanels, DeskStyle,
+        DetailLevel, DoorMechanism, FootprintShape, FrontStyle, Handing, HandleStyle,
+        HeadboardStyle, ReceptacleStyle, SideboardLayout, SofaArmStyle, StoolStyle, SwitchStyle,
+        TableLegStyle, WallDecorStyle,
+    };
+    let doors = parse_auto_count("doors", args.doors.as_deref())?;
+    let bays = parse_auto_count("bays", args.bays.as_deref())?;
+    let rows = parse_auto_count("rows", args.rows.as_deref())?;
+    let columns = parse_auto_count("columns", args.columns.as_deref())?;
+    let drawers = parse_auto_count("drawers", args.drawers.as_deref())?;
+    let shelves = parse_auto_count("shelves", args.shelves.as_deref())?;
+    let seats = parse_auto_count("seats", args.seats.as_deref())?;
+    let gangs = parse_auto_count("gangs", args.gangs.as_deref())?;
+    let door_mechanism = args.door_style.as_deref().map(|s| match s {
+        "sliding" => DoorMechanism::Sliding,
+        _ => DoorMechanism::Hinged,
+    });
+    let layout = args.layout.as_deref().map(|s| match s {
+        "center-open" => SideboardLayout::CenterOpen,
+        "drawers-and-doors" => SideboardLayout::DrawersAndDoors,
+        _ => SideboardLayout::Doors,
+    });
+    let front_style = args.front.as_deref().map(|s| match s {
+        "flat" => FrontStyle::Flat,
+        "louvered" => FrontStyle::Louvered,
+        _ => FrontStyle::Shaker,
+    });
+    let handle_style = args.handles.as_deref().map(|s| match s {
+        "knob" => HandleStyle::Knob,
+        "recessed" => HandleStyle::Recessed,
+        "none" => HandleStyle::None,
+        _ => HandleStyle::Bar,
+    });
+    let base_style = args.base.as_deref().map(|s| match s {
+        "legs" => BaseStyle::Legs,
+        "floor" => BaseStyle::Floor,
+        _ => BaseStyle::Plinth,
+    });
+    let detail_level = args.detail.as_deref().map(|s| match s {
+        "simple" => DetailLevel::Simple,
+        "detailed" => DetailLevel::Detailed,
+        _ => DetailLevel::Standard,
+    });
+    let shape = args.shape.as_deref().map(|s| match s {
+        "round" => FootprintShape::Round,
+        _ => FootprintShape::Rectangular,
+    });
+    let leg_style = args.leg_style.as_deref().map(|s| match s {
+        "straight" => TableLegStyle::Straight,
+        "pedestal" => TableLegStyle::Pedestal,
+        "trestle" => TableLegStyle::Trestle,
+        _ => TableLegStyle::Tapered,
+    });
+    let desk_style = args.desk_style.as_deref().map(|s| match s {
+        "standing" => DeskStyle::Standing,
+        "l-return" => DeskStyle::LReturn,
+        _ => DeskStyle::Straight,
+    });
+    let handing = args.handing.as_deref().map(|s| match s {
+        "right" => Handing::Right,
+        _ => Handing::Left,
+    });
+    let bed_style = args.bed_style.as_deref().map(|s| match s {
+        "daybed" => BedStyle::Daybed,
+        "bunk" => BedStyle::Bunk,
+        _ => BedStyle::Standard,
+    });
+    let headboard = args.headboard.as_deref().map(|s| match s {
+        "slatted" => HeadboardStyle::Slatted,
+        "upholstered" => HeadboardStyle::Upholstered,
+        "none" => HeadboardStyle::None,
+        _ => HeadboardStyle::Panel,
+    });
+    let chaise = args.chaise.as_deref().map(|s| match s {
+        "left" => ChaiseSide::Left,
+        "right" => ChaiseSide::Right,
+        _ => ChaiseSide::None,
+    });
+    let arm_style = args.arm_style.as_deref().map(|s| match s {
+        "rolled" => SofaArmStyle::Rolled,
+        "armless" => SofaArmStyle::Armless,
+        _ => SofaArmStyle::Track,
+    });
+    let chair_style = args.chair_style.as_deref().map(|s| match s {
+        "slat-back" => ChairStyle::SlatBack,
+        "upholstered" => ChairStyle::Upholstered,
+        "armchair" => ChairStyle::Armchair,
+        "lounge" => ChairStyle::Lounge,
+        "bar" => ChairStyle::Bar,
+        "task" => ChairStyle::Task,
+        _ => ChairStyle::Dining,
+    });
+    let bench_style = args.bench_style.as_deref().map(|s| match s {
+        "upholstered" => BenchStyle::Upholstered,
+        "backrest" => BenchStyle::Backrest,
+        _ => BenchStyle::Plain,
+    });
+    let stool_style = args.stool_style.as_deref().map(|s| match s {
+        "counter" => StoolStyle::Counter,
+        "footstool" => StoolStyle::Footstool,
+        _ => StoolStyle::Wood,
+    });
+    let panels = args.panels.as_deref().map(|s| match s {
+        "single" => CurtainPanels::Single,
+        _ => CurtainPanels::Double,
+    });
+    let wall_decor_style = args.wall_decor_style.as_deref().map(|s| match s {
+        "mirror" => WallDecorStyle::Mirror,
+        _ => WallDecorStyle::FramedArt,
+    });
+    let switch_style = args.switch_style.as_deref().map(|s| match s {
+        "toggle" => SwitchStyle::Toggle,
+        "eu-rocker" => SwitchStyle::EuRocker,
+        "dimmer" => SwitchStyle::Dimmer,
+        _ => SwitchStyle::Decora,
+    });
+    let receptacle_style = args.receptacle_style.as_deref().map(|s| match s {
+        "gfci-na" => ReceptacleStyle::GfciNa,
+        "schuko-eu" => ReceptacleStyle::SchukoEu,
+        "usb-na" => ReceptacleStyle::UsbNa,
+        _ => ReceptacleStyle::DuplexNa,
+    });
+    Ok(domowik_cli::furniture::ParametricPatch {
+        preset: args.preset.clone(),
+        width_mm: args.width,
+        depth_mm: args.depth,
+        height_mm: args.height,
+        doors,
+        door_mechanism,
+        bays,
+        layout,
+        rows,
+        columns,
+        drawers,
+        open_shelf: args.open_shelf,
+        shelves,
+        back_panel: args.back_panel,
+        decor: args.decor,
+        front_style,
+        handle_style,
+        base_style,
+        bottom_drawers: args.bottom_drawers,
+        detail: detail_level,
+        shape,
+        leg_style,
+        lower_shelf: args.lower_shelf,
+        desk_style,
+        handing,
+        pedestal_drawers: args.pedestal_drawers,
+        bed_style,
+        headboard,
+        storage_drawers: args.storage_drawers,
+        seats,
+        chaise,
+        arm_style,
+        chair_style,
+        bench_style,
+        stool_style,
+        tufted: args.tufted,
+        border: args.border,
+        panels,
+        wall_decor_style,
+        switch_style,
+        receptacle_style,
+        gangs,
+    })
 }
 
 /// `--at` or `--offset`, which clap already made mutually exclusive.

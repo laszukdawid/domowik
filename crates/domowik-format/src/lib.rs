@@ -21,6 +21,10 @@ pub use architecture::*;
 pub mod appearance;
 pub mod layout;
 pub use layout::*;
+pub mod parametric;
+pub mod parametric_living;
+pub use parametric::*;
+pub use parametric_living::*;
 
 /// Ceiling on any coordinate magnitude, in millimetres.
 ///
@@ -933,38 +937,214 @@ impl Default for InstanceTransform {
     }
 }
 
-/// A placed instance of a content asset. FORMAT-SPEC §2.3 `assetInstance`.
+/// A placed instance of a content asset or procedural furniture assembly.
+/// FORMAT-SPEC §2.3 `assetInstance`, extended in schema `0.4` with explicit
+/// [`AssetSource`].
 ///
-/// **Tier B: a structural envelope, not a behaviour.** Furniture and catalogue
-/// scope belong to BEHAVIOR-SPEC §10, which is still "To define", and no
-/// placement semantics are implied here. What the structure DOES enable is
-/// BEHAVIOR-SPEC §9.6: an instance whose blob is missing still has an
-/// identity, a level and an origin, which is what a deterministic placeholder
-/// and a degraded-but-selectable entity need.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// Model-backed and placeholder instances serialize with `"digest"` (100%
+/// wire-compatible with `0.1`–`0.3`); parametric instances serialize with
+/// `"source": {"kind": "parametric", ...}` and no `"digest"` field. Carrying
+/// both `"source"` and `"digest"` simultaneously is refused on deserialisation.
+#[derive(Debug, Clone, PartialEq)]
 pub struct AssetInstance {
     pub id: Uuid,
     pub level_id: Uuid,
-    /// Content identity: `sha256:<64 lowercase hex>` (ASSET-STRATEGY §10.1).
-    pub digest: String,
+    /// Authoritative asset content source (imported model digest, parametric
+    /// specification, or placeholder).
+    pub source: AssetSource,
     pub transform: InstanceTransform,
     /// A human name for the instance. Bounded by L19 only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     /// Optional authoritative mounting relationship (floor, rug/floor surface,
     /// wall-hosted, or ceiling-hosted). Absent behaves as standard floor placement.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachment: Option<AssetAttachment>,
     /// Optional semantic role driving 2D technical drafting symbols and visibility layers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<AssetRole>,
     /// Optional fields this version does not interpret, kept verbatim (§8 U2).
-    #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub unknown: serde_json::Map<String, serde_json::Value>,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AssetInstanceWire {
+    id: Uuid,
+    level_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    digest: Option<String>,
+    transform: InstanceTransform,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attachment: Option<AssetAttachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    role: Option<AssetRole>,
+    #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
+    unknown: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Serialize for AssetInstance {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut unknown = self.unknown.clone();
+        let digest = match &self.source {
+            AssetSource::Model { digest } => Some(digest.as_str().to_owned()),
+            AssetSource::Placeholder => Some(PLACEHOLDER_ASSET_DIGEST.to_owned()),
+            AssetSource::Parametric { spec } => {
+                let wire_source =
+                    serde_json::to_value(AssetSourceWire::Parametric { spec: spec.clone() })
+                        .map_err(serde::ser::Error::custom)?;
+                unknown.insert("source".to_owned(), wire_source);
+                None
+            }
+        };
+        AssetInstanceWire {
+            id: self.id,
+            level_id: self.level_id,
+            digest,
+            transform: self.transform.clone(),
+            display_name: self.display_name.clone(),
+            attachment: self.attachment.clone(),
+            role: self.role,
+            unknown,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for AssetInstance {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut wire = AssetInstanceWire::deserialize(deserializer)?;
+        let source = match wire.digest {
+            Some(digest) => {
+                // Preserve any opaque or null legacy `source` extension field on
+                // 0.1-0.3 model instances, while rejecting conflicting active
+                // parametric `source` objects alongside `digest`.
+                if let Some(raw_source) = wire.unknown.get("source") {
+                    if serde_json::from_value::<AssetSourceWire>(raw_source.clone()).is_ok() {
+                        return Err(serde::de::Error::custom(
+                            "assetInstance cannot specify both `source` and `digest`",
+                        ));
+                    }
+                }
+                AssetSource::from_legacy_digest(digest)
+            }
+            None => {
+                let Some(raw_source) = wire.unknown.remove("source") else {
+                    return Err(serde::de::Error::custom(
+                        "assetInstance requires either `digest` or `source`",
+                    ));
+                };
+                let parsed = serde_json::from_value::<AssetSourceWire>(raw_source)
+                    .map_err(serde::de::Error::custom)?;
+                AssetSource::from(parsed)
+            }
+        };
+        Ok(Self {
+            id: wire.id,
+            level_id: wire.level_id,
+            source,
+            transform: wire.transform,
+            display_name: wire.display_name,
+            attachment: wire.attachment,
+            role: wire.role,
+            unknown: wire.unknown,
+        })
+    }
+}
+
 impl AssetInstance {
+    /// Constructs a model-backed instance from a legacy/raw digest string.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_model_digest(
+        id: Uuid,
+        level_id: Uuid,
+        digest: impl Into<String>,
+        transform: InstanceTransform,
+        display_name: Option<String>,
+        attachment: Option<AssetAttachment>,
+        role: Option<AssetRole>,
+        unknown: serde_json::Map<String, serde_json::Value>,
+    ) -> Self {
+        Self {
+            id,
+            level_id,
+            source: AssetSource::from_legacy_digest(digest),
+            transform,
+            display_name,
+            attachment,
+            role,
+            unknown,
+        }
+    }
+
+    /// Constructs a parametric furniture instance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parametric(
+        id: Uuid,
+        level_id: Uuid,
+        spec: ParametricAsset,
+        translation_mm: [f64; 2],
+        rotation_deg: f64,
+        display_name: Option<String>,
+        attachment: Option<AssetAttachment>,
+        role: Option<AssetRole>,
+    ) -> Self {
+        let default_name = spec.default_display_name().to_owned();
+        let default_role = spec.default_role();
+        let default_att = spec.default_attachment();
+        let resolved_attachment = attachment.or_else(|| {
+            if default_att.is_floor_surface() {
+                Some(default_att)
+            } else {
+                None
+            }
+        });
+        Self {
+            id,
+            level_id,
+            source: AssetSource::Parametric {
+                spec: Box::new(spec),
+            },
+            transform: InstanceTransform {
+                translation_mm,
+                scale_uniform: 1.0,
+                rotation_deg,
+                unknown: Default::default(),
+            },
+            display_name: display_name.or(Some(default_name)),
+            attachment: resolved_attachment,
+            role: role.or(Some(default_role)),
+            unknown: Default::default(),
+        }
+    }
+
+    /// Returns the content blob digest when backed by an imported/catalog file.
+    pub fn model_digest(&self) -> Option<&str> {
+        self.source.model_digest()
+    }
+
+    /// Returns the parametric specification when procedurally generated.
+    pub fn parametric(&self) -> Option<&ParametricAsset> {
+        self.source.parametric()
+    }
+
+    pub fn is_parametric(&self) -> bool {
+        self.source.is_parametric()
+    }
+
+    pub fn is_placeholder(&self) -> bool {
+        self.source.is_placeholder()
+    }
+
+    /// Returns the legacy wire digest string for model/placeholder instances,
+    /// or `None` for parametric instances.
+    pub fn legacy_wire_digest(&self) -> Option<&str> {
+        match &self.source {
+            AssetSource::Model { digest } => Some(digest.as_str()),
+            AssetSource::Placeholder => Some(PLACEHOLDER_ASSET_DIGEST),
+            AssetSource::Parametric { .. } => None,
+        }
+    }
+
     /// The instance origin, as a point.
     ///
     /// Mirrors [`Wall::start`]: stored coordinates are `[f64; 2]` throughout
@@ -1226,6 +1406,8 @@ pub enum ValidationError {
     Architecture { id: Uuid, reason: String },
     #[error("layout {id}: {reason}")]
     Layout { id: Uuid, reason: String },
+    #[error("parametric {id}: {reason}")]
+    Parametric { id: Uuid, reason: String },
     /// A materialized user plan, unlike an internal builder, needs a level.
     #[error("a plan must contain at least one level; create a level before saving")]
     NoLevels,
@@ -1933,11 +2115,33 @@ impl Document {
             }
         }
         for instance in &self.asset_instances {
-            if !is_well_formed_digest(&instance.digest) {
-                errors.push(ValidationError::MalformedDigest {
-                    id: instance.id,
-                    digest: instance.digest.clone(),
-                });
+            match &instance.source {
+                AssetSource::Model { digest } => {
+                    if !is_well_formed_digest(digest.as_str()) {
+                        errors.push(ValidationError::MalformedDigest {
+                            id: instance.id,
+                            digest: digest.as_str().to_owned(),
+                        });
+                    }
+                }
+                AssetSource::Parametric { spec } => {
+                    if let Err(reason) = spec.validate() {
+                        errors.push(ValidationError::Parametric {
+                            id: instance.id,
+                            reason,
+                        });
+                    }
+                    if (instance.transform.scale_uniform - 1.0).abs() > 1e-9 {
+                        errors.push(ValidationError::InvalidInstanceTransform {
+                            id: instance.id,
+                            field: "scaleUniform",
+                            value: instance.transform.scale_uniform,
+                            requirement:
+                                "equal to 1.0 for parametric assets (edit dimensions in source)",
+                        });
+                    }
+                }
+                AssetSource::Placeholder => {}
             }
             if !instance.origin().is_within_bounds() {
                 errors.push(ValidationError::TierBCoordinateOutOfBounds {

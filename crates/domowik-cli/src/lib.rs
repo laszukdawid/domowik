@@ -19,6 +19,7 @@
 pub mod appearance;
 pub mod architecture;
 pub mod check;
+pub mod furniture;
 pub mod label;
 pub mod mcp;
 pub mod png;
@@ -139,7 +140,7 @@ impl From<CommandError> for CliError {
     }
 }
 
-type Result<T> = std::result::Result<T, CliError>;
+pub(crate) type Result<T> = std::result::Result<T, CliError>;
 
 /// An open plan file: a package, and the session that edits it.
 ///
@@ -1107,20 +1108,13 @@ pub fn cmd_pack(
     let pkg = read_package(path)?;
     let doc = pkg.project().map_err(CliError::from)?.document;
 
-    // U(P): the asset-root table plus anything the document references. The
-    // table alone is not enough — a reference this version understands might
-    // predate the table — and the document alone is not enough either, which
-    // is invariant I2's whole point.
-    // A SET, not main's `Vec`: `plan_pack` takes `&BTreeSet` because U(P) is a
-    // set in §10.5 and the profiles quantify over it. Sourced from main's
-    // `asset_digests()`, which is now the only way to read the table.
-    let mut universe: std::collections::BTreeSet<String> =
-        pkg.manifest.asset_digests().into_iter().collect();
-    for level in &doc.levels {
-        for image in &level.background_images {
-            universe.insert(image.digest.clone());
-        }
-    }
+    // U(P): unified referenced-blob universe across manifest roots,
+    // descriptors, background images, and model-backed furniture instances.
+    let universe = domowik_container::referenced_blob_digests(
+        &doc,
+        &pkg.descriptors,
+        &pkg.manifest.asset_root,
+    );
 
     let store = match cache_root {
         Some(root) => Some(CacheStore::open(root, AdmissionLimits::default())?),
@@ -1141,13 +1135,24 @@ pub fn cmd_pack(
             ));
         };
         let mut meta = MetaStore::open(cache_root.expect("cache root, checked above"))?;
-        let mut roots = Vec::new();
+        let mut pinned: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for (digest, bytes) in &pkg.assets {
             if store.admit_bytes(digest, bytes)? == domowik_assets::Admission::Stored {
                 admitted += 1;
             }
-            roots.push((digest.clone(), RootKind::RootTable));
+            pinned.insert(digest.clone());
         }
+        // Also pin any referenced digest already living only in the cache so
+        // cache GC cannot collect dependencies of the newly written thin file.
+        for digest in &universe {
+            if store.contains(digest) {
+                pinned.insert(digest.clone());
+            }
+        }
+        let roots: Vec<(String, RootKind)> = pinned
+            .into_iter()
+            .map(|d| (d, RootKind::RootTable))
+            .collect();
         // Pin what is about to leave the package, under the output path, as
         // ONE registration. Without the pins the next collection would take
         // the blobs the new thin package depends on, because nothing else
@@ -1156,7 +1161,8 @@ pub fn cmd_pack(
         meta.register_document(&out.display().to_string(), &roots, &rfc3339_now())?;
     }
 
-    let descriptors: Vec<domowik_assets::AssetDescriptor> = Vec::new();
+    let (table, _) = domowik_assets::DescriptorTable::from_object(&pkg.descriptors);
+    let descriptors = table.as_vec();
     let inputs = domowik_assets::PackInputs {
         universe: &universe,
         embedded: &pkg.assets,
@@ -1282,8 +1288,17 @@ pub fn cmd_asset_list(path: &Path, cache_root: Option<&Path>) -> Result<String> 
     let pkg = read_package(path)?;
     let doc = pkg.project().map_err(CliError::from)?.document;
 
+    let mut listed = domowik_container::referenced_blob_digests(
+        &doc,
+        &pkg.descriptors,
+        &pkg.manifest.asset_root,
+    );
+    for digest in pkg.assets.keys() {
+        listed.insert(digest.clone());
+    }
+
     let mut out = format!("{}\n", path.display());
-    if pkg.assets.is_empty() && pkg.manifest.asset_root.is_empty() {
+    if pkg.assets.is_empty() && listed.is_empty() {
         out.push_str("  no assets\n");
         return Ok(out);
     }
@@ -1294,14 +1309,23 @@ pub fn cmd_asset_list(path: &Path, cache_root: Option<&Path>) -> Result<String> 
     ));
     out.push_str(&asset_size_report(&pkg, cache_root)?);
     out.push('\n');
-    for digest in &pkg.manifest.asset_digests() {
+    for digest in &listed {
         let bytes = pkg.assets.get(digest);
-        let users: Vec<&str> = doc
+        let mut users: Vec<String> = doc
             .levels
             .iter()
             .filter(|l| l.background_images.iter().any(|b| &b.digest == digest))
-            .map(|l| l.name.as_str())
+            .map(|l| l.name.clone())
             .collect();
+        for inst in &doc.asset_instances {
+            if inst.model_digest() == Some(digest.as_str()) {
+                users.push(
+                    inst.display_name
+                        .clone()
+                        .unwrap_or_else(|| format!("asset {}", inst.id)),
+                );
+            }
+        }
         out.push_str(&format!(
             "  {digest}\n    {}\n    referenced by: {}\n",
             match bytes {
@@ -1327,14 +1351,13 @@ pub fn cmd_asset_verify(path: &Path) -> Result<String> {
     let pkg = read_package(path)?;
     let doc = pkg.project().map_err(CliError::from)?.document;
 
-    let mut referenced: Vec<String> = pkg.manifest.asset_digests();
-    for level in &doc.levels {
-        for image in &level.background_images {
-            if !referenced.contains(&image.digest) {
-                referenced.push(image.digest.clone());
-            }
-        }
-    }
+    let referenced: Vec<String> = domowik_container::referenced_blob_digests(
+        &doc,
+        &pkg.descriptors,
+        &pkg.manifest.asset_root,
+    )
+    .into_iter()
+    .collect();
 
     let dangling: Vec<&String> = referenced
         .iter()
@@ -1401,11 +1424,17 @@ pub fn cmd_asset_remove(path: &Path, digest: &str) -> Result<String> {
     // could never be removed, because the two checks below would both miss it.
     if !plan.assets.contains_key(digest)
         && !plan.descriptors().contains_key(digest)
+        && !plan.manifest.asset_root.iter().any(|r| r.digest == digest)
         && !plan
             .document()
             .levels
             .iter()
             .any(|l| l.background_images.iter().any(|b| b.digest == digest))
+        && !plan
+            .document()
+            .asset_instances
+            .iter()
+            .any(|a| a.model_digest() == Some(digest))
     {
         return Err(CliError::Failure(format!(
             "{} holds no asset {digest}",
@@ -1433,19 +1462,23 @@ pub fn cmd_asset_remove(path: &Path, digest: &str) -> Result<String> {
             serde_json::to_value(&remaining).expect("images serialise"),
         ));
     }
+    let asset_ids: Vec<_> = plan
+        .document()
+        .asset_instances
+        .iter()
+        .filter(|a| a.model_digest() == Some(digest))
+        .map(|a| a.id)
+        .collect();
+    for asset_id in asset_ids {
+        ops.push(Operation::delete(asset_id));
+    }
 
     // The descriptor goes with the blob. Leaving it behind would describe
     // bytes the package no longer holds, and §10.5's `U(P)` is built partly
     // from descriptor digests — so a stale one would keep resurrecting a
-    // reference the user asked to remove.
-    let had_descriptor = plan.remove_descriptor(digest).is_some();
-    plan.assets.remove(digest);
-    plan.manifest.asset_root.retain(|r| r.digest != *digest);
-    if ops.is_empty() {
-        plan.save()?;
-    } else {
-        plan.commit_and_save(ops)?;
-    }
+    // reference the user asked to remove. `remove_asset_and_save` also permits
+    // §9.6 recovery when `digest` was the missing required asset blocking edits.
+    let had_descriptor = plan.remove_asset_and_save(digest, ops)?;
     let mut msg = format!("Removed {digest}. The reference is undoable; the bytes are not.");
     if had_descriptor {
         msg.push_str(" Its descriptor went with it.");
@@ -2671,6 +2704,9 @@ pub struct PlaceRoomArgs {
     pub json: bool,
     /// Directory of item models named `<64 lowercase hex>.glb`.
     pub assets: Option<std::path::PathBuf>,
+    /// Convert recognized first-party `catalogId` items to parametric furniture
+    /// at exact measured dimensions (preserving private/custom GLBs verbatim).
+    pub prefer_parametric: bool,
 }
 
 /// Places a `.domo-room.json` [`domowik_edit::room_placement::RoomFragment`]
@@ -2713,7 +2749,7 @@ pub fn cmd_place_room(path: &Path, fragment_path: &Path, args: &PlaceRoomArgs) -
         Some(dir) => read_room_asset(dir, digest),
         None => Err("no --assets directory was given".to_owned()),
     };
-    let placed = edit::place_room_with_assets(
+    let placed = edit::place_room_with_assets_and_options(
         &mut plan,
         fragment,
         args.level.as_deref(),
@@ -2724,6 +2760,7 @@ pub fn cmd_place_room(path: &Path, fragment_path: &Path, args: &PlaceRoomArgs) -
             resolve: &mut resolve,
             inspect: &domowik_models::inspect_glb,
         }),
+        args.prefer_parametric,
     )?;
     if !args.dry_run {
         plan.save()?;
