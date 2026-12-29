@@ -125,6 +125,13 @@ pub fn update_parametric(
         }
     }
 
+    if asset.parametric() == Some(&spec)
+        && (display_name.is_none() || asset.display_name == display_name)
+        && (asset.transform.scale_uniform - 1.0).abs() <= 1e-9
+    {
+        return Ok(Vec::new());
+    }
+
     let mut preview = asset.clone();
     preview.source = AssetSource::Parametric {
         spec: Box::new(spec.clone()),
@@ -387,9 +394,15 @@ mod tests {
             .unwrap()
             .is_parametric());
 
+        // No-op update must emit zero operations so undo/redo stack stays untouched.
+        let noop_ops = update_parametric(session.document(), id, spec.clone(), None).unwrap();
+        assert!(noop_ops.is_empty());
+
         // Customize width & doors.
         let mut updated_spec = spec.clone();
-        let domowik_format::ParametricKind::Wardrobe(ref mut w) = updated_spec.kind;
+        let domowik_format::ParametricKind::Wardrobe(ref mut w) = updated_spec.kind else {
+            panic!("expected wardrobe");
+        };
         w.width_mm = 2200.0;
         w.bottom_drawers = 2;
         let upd_ops =

@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 
 import 'asset_library.dart';
 import 'asset_thumbnails.dart';
+import 'furnish_catalog.dart';
 import 'planner_theme.dart';
 import 'studio_rail.dart';
 
@@ -667,6 +668,7 @@ class MobileFurnishSheet extends StatefulWidget {
     required this.onSelectModel,
     required this.onClose,
     this.onOpenFullLibrary,
+    this.onImportModel,
   });
 
   final String activeBucketId;
@@ -685,6 +687,7 @@ class MobileFurnishSheet extends StatefulWidget {
   final ValueChanged<LibraryModel> onSelectModel;
   final VoidCallback onClose;
   final VoidCallback? onOpenFullLibrary;
+  final VoidCallback? onImportModel;
 
   @override
   State<MobileFurnishSheet> createState() => _MobileFurnishSheetState();
@@ -692,6 +695,7 @@ class MobileFurnishSheet extends StatefulWidget {
 
 class _MobileFurnishSheetState extends State<MobileFurnishSheet> {
   final AssetThumbnailCache _thumbnails = AssetThumbnailCache();
+  bool _showClassicModels = false;
 
   @override
   void dispose() {
@@ -699,75 +703,29 @@ class _MobileFurnishSheetState extends State<MobileFurnishSheet> {
     super.dispose();
   }
 
-  List<LibraryModel> get _allModels {
-    final embeddedByDigest = {
-      for (final m in widget.embedded)
-        if (m.digest != null) m.digest!: m,
-    };
-    final catalogDigests = {
-      for (final m in widget.catalogModels)
-        if (m.digest != null) m.digest!,
-    };
-    return [
-      for (final m in widget.embedded)
-        if (m.digest == null || !catalogDigests.contains(m.digest)) m,
-      for (final m in widget.catalogModels)
-        embeddedByDigest[m.digest] != null
-            ? LibraryModel(
-                name: m.name,
-                digest: m.digest,
-                sourceDescription: m.sourceDescription,
-                catalog: m.catalog,
-              )
-            : m,
-    ];
-  }
-
-  List<LibraryModel> get _filteredModels {
-    final bucket = furnishBucketById(widget.activeBucketId);
-    final query = widget.searchController.text.trim().toLowerCase();
-    return [
-      for (final m in _allModels)
-        if ((query.isNotEmpty || bucket.matches(m)) &&
-            (query.isEmpty ||
-                m.name.toLowerCase().contains(query) ||
-                (m.parametricCategory?.toLowerCase().contains(query) ?? false) ||
-                (m.catalog?.category.toLowerCase().contains(query) ?? false) ||
-                m.searchTerms.any((t) => t.toLowerCase().contains(query))))
-          m,
-    ];
-  }
-
-  List<LibraryModel> get _recentModels {
-    if (widget.recentDigests.isEmpty) return const [];
-    final byKey = {
-      for (final m in _allModels) m.selectionKey: m,
-    };
-    return [
-      for (final d in widget.recentDigests)
-        if (byKey[d] != null) byKey[d]!,
-    ];
-  }
+  FurnishPresentation get _presentation => buildFurnishPresentation(
+    embedded: widget.embedded,
+    catalogModels: widget.catalogModels,
+    bucket: furnishBucketById(widget.activeBucketId),
+    rawQuery: widget.searchController.text,
+    recentKeys: widget.recentDigests,
+    showClassicModels: _showClassicModels,
+  );
 
   String _assetKey(LibraryModel m) => m.selectionKey;
 
-  String _dimsLabel(LibraryModel m) {
-    final pDims = m.parametricDimensionsMm;
-    if (pDims != null && pDims.length >= 2) {
-      return 'Parametric · ${(pDims[0] / 1000).toStringAsFixed(2)} × ${(pDims[1] / 1000).toStringAsFixed(2)} m';
-    }
-    final dims = m.catalog?.dimensionsMm;
-    if (dims == null || dims.length < 2) return 'Custom model';
-    return '${(dims[0] / 1000).toStringAsFixed(2)} × ${(dims[1] / 1000).toStringAsFixed(2)} m';
-  }
+  String _dimsLabel(LibraryModel m) => formatFurnishDimsLabel(m);
 
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     final hairline = colors.outlineVariant.withValues(alpha: 0.75);
     final bucket = furnishBucketById(widget.activeBucketId);
-    final items = _filteredModels;
-    final recents = _recentModels;
+    final presentation = _presentation;
+    final items = presentation.filteredModels;
+    final recents = presentation.recentModels;
+    final hiddenClassicCount = presentation.hiddenClassicCount;
+    final classicInViewCount = presentation.classicInViewCount;
     final query = widget.searchController.text.trim();
     final viewportHeight = MediaQuery.sizeOf(context).height;
 
@@ -1023,6 +981,98 @@ class _MobileFurnishSheetState extends State<MobileFurnishSheet> {
                                       onPressed: () => widget.onSelectModel(m),
                                     );
                                   },
+                                ),
+                              ),
+                              Divider(height: 1, color: hairline),
+                            ],
+                            if (classicInViewCount > 0) ...[
+                              Container(
+                                color: PlannerColors.canvas,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 4,
+                                ),
+                                child: Row(
+                                  children: [
+                                    Expanded(
+                                      child: Text(
+                                        _showClassicModels
+                                            ? 'Showing classic static models'
+                                            : '$hiddenClassicCount classic sizes merged into parametric items',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontSize: 11,
+                                          color: PlannerColors.inkSecondary,
+                                        ),
+                                      ),
+                                    ),
+                                    TextButton(
+                                      key: const ValueKey(
+                                        'furnish-show-classic-toggle',
+                                      ),
+                                      onPressed: () => setState(
+                                        () => _showClassicModels =
+                                            !_showClassicModels,
+                                      ),
+                                      style: TextButton.styleFrom(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 6,
+                                          vertical: 2,
+                                        ),
+                                        minimumSize: Size.zero,
+                                        tapTargetSize:
+                                            MaterialTapTargetSize.shrinkWrap,
+                                        textStyle: const TextStyle(
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                      child: Text(
+                                        _showClassicModels
+                                            ? 'Hide classic'
+                                            : 'Show classic',
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              Divider(height: 1, color: hairline),
+                            ],
+                            if (widget.onImportModel != null) ...[
+                              Container(
+                                color: PlannerColors.canvas,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 4,
+                                ),
+                                child: Row(
+                                  children: [
+                                    TextButton.icon(
+                                      key: const ValueKey(
+                                        'furnish-import-model',
+                                      ),
+                                      onPressed: widget.onImportModel,
+                                      icon: const Icon(
+                                        Icons.upload_file_outlined,
+                                        size: 15,
+                                      ),
+                                      label: const Text('Import 3D model'),
+                                      style: TextButton.styleFrom(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 8,
+                                          vertical: 4,
+                                        ),
+                                        minimumSize: Size.zero,
+                                        tapTargetSize:
+                                            MaterialTapTargetSize.shrinkWrap,
+                                        textStyle: const TextStyle(
+                                          fontSize: 11.5,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ),
                               Divider(height: 1, color: hairline),

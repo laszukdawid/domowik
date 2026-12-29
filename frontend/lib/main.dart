@@ -2173,6 +2173,54 @@ class _PlanPageState extends State<PlanPage>
   /// returns the plan's embedded models, or null if nothing was added.
   bool get _modelUploads => widget.modelUploads ?? !hostHasFilesystem;
 
+  Future<void> _quickImportModel({bool closeMobileSheet = false}) async {
+    final handle = _handle;
+    if (closeMobileSheet) {
+      setState(() {
+        _mobilePanel = MobileStudioPanel.none;
+        _catalogDrawerOpen = false;
+      });
+    }
+    if (!_modelUploads) {
+      if (modelDirectoryImportAvailable) {
+        await _uploadModelDirectory(handle);
+      } else {
+        await _openAssetLibrary();
+      }
+      return;
+    }
+    try {
+      final picked = await (widget.modelPicker ?? pickModelFile)();
+      final core = _bridge;
+      if (picked == null || core == null || !mounted || _handle != handle) {
+        return;
+      }
+      final (name, bytes) = picked;
+      final reply = core.importModel(handle, name, bytes);
+      if (!reply.succeeded) {
+        throw CoreException(reply.code, _lastError(core));
+      }
+      final importedDigest =
+          (jsonDecode(reply.text!) as Map<String, Object?>)['digest']
+              as String?;
+      _refresh();
+      if (!mounted || _embeddedModels.isEmpty) return;
+      final target = importedDigest == null
+          ? _embeddedModels.last
+          : _embeddedModels.firstWhere(
+              (m) => m.digest == importedDigest,
+              orElse: () => _embeddedModels.last,
+            );
+      await _armLibraryModel(target, closeMobileSheet: closeMobileSheet);
+    } catch (e) {
+      if (mounted) {
+        setState(
+          () => _setStatus('Could not import 3D model: $e', isError: true),
+        );
+      }
+    }
+  }
+
   Future<List<LibraryModel>?> _uploadModel(int handle) async {
     final picked = await (widget.modelPicker ?? pickModelFile)();
     final core = _bridge;
@@ -3312,10 +3360,7 @@ class _PlanPageState extends State<PlanPage>
       _setAsset(asset, values: values);
   }
 
-  void _updateParametricAsset(
-    AssetFootprint asset,
-    Map<String, Object?> spec,
-  ) {
+  void _updateParametricAsset(AssetFootprint asset, Map<String, Object?> spec) {
     _cancelAssetPose();
     _assetMutation({
       'kind': 'updateParametric',
@@ -7656,6 +7701,9 @@ class _PlanPageState extends State<PlanPage>
                   }
                 }),
                 onOpenFullLibrary: _openAssetLibrary,
+                onImportModel: (_modelUploads || modelDirectoryImportAvailable)
+                    ? _quickImportModel
+                    : null,
               )
             : null,
         floatingBottomLeft: _viewOptions(context),
@@ -7943,6 +7991,9 @@ class _PlanPageState extends State<PlanPage>
             });
             _openAssetLibrary();
           },
+          onImportModel: (_modelUploads || modelDirectoryImportAvailable)
+              ? () => _quickImportModel(closeMobileSheet: true)
+              : null,
         );
       case MobileStudioPanel.view:
         return MobileViewTray(

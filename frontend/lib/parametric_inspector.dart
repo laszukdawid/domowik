@@ -5,21 +5,28 @@ import 'package:flutter/material.dart';
 
 import 'asset_library.dart';
 import 'catalog.dart';
+import 'furnish_catalog.dart';
 import 'measurement_units.dart';
 import 'planner_theme.dart';
 
-/// Named preset definition for a parametric furniture archetype.
-class ParametricPresetOption {
-  const ParametricPresetOption({
-    required this.id,
-    required this.label,
-    required this.spec,
-  });
-
-  final String id;
-  final String label;
-  final Map<String, Object?> spec;
-}
+export 'furnish_catalog.dart'
+    show
+        ParametricArchetypeUiMeta,
+        ParametricPresetOption,
+        bookcasePresets,
+        bookcaseSpec,
+        cubeShelfPresets,
+        cubeShelfSpec,
+        dresserPresets,
+        dresserSpec,
+        nightstandPresets,
+        nightstandSpec,
+        parametricArchetypeMeta,
+        parametricCatalogModels,
+        sideboardPresets,
+        sideboardSpec,
+        wardrobePresets,
+        wardrobeSpec;
 
 /// Curated one-click finish swatch for parametric furniture.
 class ParametricFinishSwatch {
@@ -45,6 +52,7 @@ const List<ParametricFinishSwatch> parametricFinishSwatches = [
       'frame': '#B88D5C',
       'doors': '#C9A172',
       'drawers': '#C49A6A',
+      'shelves': '#C49A6A',
       'handles': '#423E3B',
     },
   ),
@@ -56,6 +64,7 @@ const List<ParametricFinishSwatch> parametricFinishSwatches = [
       'frame': '#5D402C',
       'doors': '#704E36',
       'drawers': '#684730',
+      'shelves': '#684730',
       'handles': '#B69358',
     },
   ),
@@ -67,6 +76,7 @@ const List<ParametricFinishSwatch> parametricFinishSwatches = [
       'frame': '#EFECE6',
       'doors': '#F5F3EE',
       'drawers': '#F2EFE9',
+      'shelves': '#F2EFE9',
       'handles': '#565A60',
     },
   ),
@@ -78,6 +88,7 @@ const List<ParametricFinishSwatch> parametricFinishSwatches = [
       'frame': '#A8A298',
       'doors': '#BDB8AE',
       'drawers': '#B3AEA4',
+      'shelves': '#B3AEA4',
       'handles': '#3F4247',
     },
   ),
@@ -89,117 +100,9 @@ const List<ParametricFinishSwatch> parametricFinishSwatches = [
       'frame': '#35383E',
       'doors': '#43474E',
       'drawers': '#3E4248',
+      'shelves': '#3E4248',
       'handles': '#C4A267',
     },
-  ),
-];
-
-Map<String, Object?> wardrobeSpec({
-  String? preset,
-  double widthMm = 1200,
-  double depthMm = 600,
-  double heightMm = 2100,
-  Object doors = 'auto',
-  String doorMechanism = 'hinged',
-  String frontStyle = 'shaker',
-  String handleStyle = 'bar',
-  String baseStyle = 'plinth',
-  int bottomDrawers = 0,
-  String detail = 'standard',
-}) => {
-  'revision': 1,
-  if (preset != null) 'preset': preset,
-  'archetype': 'wardrobe',
-  'widthMm': widthMm,
-  'depthMm': depthMm,
-  'heightMm': heightMm,
-  'doors': doors,
-  'doorMechanism': doorMechanism,
-  'frontStyle': frontStyle,
-  'handleStyle': handleStyle,
-  'baseStyle': baseStyle,
-  'bottomDrawers': bottomDrawers,
-  'detail': detail,
-};
-
-final List<ParametricPresetOption> wardrobePresets = [
-  ParametricPresetOption(
-    id: 'single-wardrobe',
-    label: 'Single',
-    spec: wardrobeSpec(
-      preset: 'single-wardrobe',
-      widthMm: 600,
-      depthMm: 600,
-      heightMm: 2000,
-    ),
-  ),
-  ParametricPresetOption(
-    id: 'double-wardrobe',
-    label: 'Double',
-    spec: wardrobeSpec(
-      preset: 'double-wardrobe',
-      widthMm: 1200,
-      depthMm: 600,
-      heightMm: 2100,
-    ),
-  ),
-  ParametricPresetOption(
-    id: 'triple-wardrobe',
-    label: 'Triple',
-    spec: wardrobeSpec(
-      preset: 'triple-wardrobe',
-      widthMm: 1800,
-      depthMm: 600,
-      heightMm: 2100,
-    ),
-  ),
-  ParametricPresetOption(
-    id: 'low-wardrobe',
-    label: 'Low',
-    spec: wardrobeSpec(
-      preset: 'low-wardrobe',
-      widthMm: 1000,
-      depthMm: 550,
-      heightMm: 1500,
-    ),
-  ),
-  ParametricPresetOption(
-    id: 'sliding-wardrobe',
-    label: 'Sliding',
-    spec: wardrobeSpec(
-      preset: 'sliding-wardrobe',
-      widthMm: 1800,
-      depthMm: 620,
-      heightMm: 2150,
-      doorMechanism: 'sliding',
-      frontStyle: 'shaker',
-      handleStyle: 'recessed',
-    ),
-  ),
-];
-
-/// Built-in parametric cards shown in the Furnish catalog.
-List<LibraryModel> parametricCatalogModels() => [
-  LibraryModel(
-    name: 'Wardrobe',
-    sourceDescription: 'Parametric · Adjustable size, doors, drawers & style',
-    parametricArchetype: 'wardrobe',
-    parametricPreset: 'double-wardrobe',
-    parametricSpec: wardrobeSpec(preset: 'double-wardrobe'),
-    parametricDimensionsMm: const [1200, 600, 2100],
-    parametricCategory: 'Storage',
-    searchTerms: const [
-      'wardrobe',
-      'closet',
-      'armoire',
-      'cupboard',
-      'single wardrobe',
-      'double wardrobe',
-      'triple wardrobe',
-      'sliding wardrobe',
-      'storage',
-      'parametric',
-    ],
   ),
 ];
 
@@ -234,13 +137,23 @@ class _ParametricInspectorPanelState extends State<ParametricInspectorPanel> {
   final _depthController = TextEditingController();
   final _heightController = TextEditingController();
   bool _customizeExpanded = false;
+  int _dropdownRevision = 0;
   String? _dimError;
 
   Map<String, Object?> get _spec =>
       Map<String, Object?>.from(widget.asset.parametric ?? const {});
 
+  String get _archetype => (_spec['archetype'] as String?) ?? 'wardrobe';
+
+  ParametricArchetypeUiMeta get _meta =>
+      parametricArchetypeMeta[_archetype] ??
+      parametricArchetypeMeta['wardrobe']!;
+
   double _numField(String key, double fallback) =>
       (_spec[key] as num?)?.toDouble() ?? fallback;
+
+  int _summaryInt(String key, int fallback) =>
+      (widget.asset.parametricSummary?[key] as num?)?.toInt() ?? fallback;
 
   @override
   void initState() {
@@ -266,7 +179,7 @@ class _ParametricInspectorPanelState extends State<ParametricInspectorPanel> {
       _numField('depthMm', widget.asset.depthMm),
     );
     _heightController.text = widget.units.editLength(
-      _numField('heightMm', widget.asset.heightMm ?? 2100),
+      _numField('heightMm', widget.asset.heightMm ?? 1000),
     );
     _dimError = null;
   }
@@ -280,9 +193,10 @@ class _ParametricInspectorPanelState extends State<ParametricInspectorPanel> {
   }
 
   void _commitDimensions() {
+    final meta = _meta;
     final curW = _numField('widthMm', widget.asset.widthMm);
     final curD = _numField('depthMm', widget.asset.depthMm);
-    final curH = _numField('heightMm', widget.asset.heightMm ?? 2100);
+    final curH = _numField('heightMm', widget.asset.heightMm ?? 1000);
     final w = widget.units.parseLength(_widthController.text, originalMm: curW);
     final d = widget.units.parseLength(_depthController.text, originalMm: curD);
     final h = widget.units.parseLength(
@@ -293,10 +207,17 @@ class _ParametricInspectorPanelState extends State<ParametricInspectorPanel> {
       setState(() => _dimError = 'Enter numeric dimensions.');
       return;
     }
-    if (w < 350 || w > 4200 || d < 300 || d > 900 || h < 900 || h > 3000) {
+    if (w < meta.minWidthMm ||
+        w > meta.maxWidthMm ||
+        d < meta.minDepthMm ||
+        d > meta.maxDepthMm ||
+        h < meta.minHeightMm ||
+        h > meta.maxHeightMm) {
       setState(
         () => _dimError =
-            'Bounds: W 350–4200, D 300–900, H 900–3000 mm.',
+            'Bounds: W ${meta.minWidthMm.toInt()}–${meta.maxWidthMm.toInt()}, '
+            'D ${meta.minDepthMm.toInt()}–${meta.maxDepthMm.toInt()}, '
+            'H ${meta.minHeightMm.toInt()}–${meta.maxHeightMm.toInt()} mm.',
       );
       return;
     }
@@ -319,36 +240,408 @@ class _ParametricInspectorPanelState extends State<ParametricInspectorPanel> {
     if (clearPreset) next.remove('preset');
     next.addAll(changes);
     widget.onUpdateSpec(next);
+    // Force dropdown form fields to rebuild from authoritative persisted state
+    // if the backend rejects this mutation (e.g. narrow sliding wardrobe).
+    setState(() => _dropdownRevision++);
   }
 
   String _summaryLine() {
-    final summary = widget.asset.parametricSummary;
-    final doors = summary?['resolvedDoors'];
-    final mech = _spec['doorMechanism'] == 'sliding' ? 'Sliding' : 'Hinged';
-    final drawers = (_spec['bottomDrawers'] as num?)?.toInt() ?? 0;
-    final parts = <String>[
-      if (doors != null) '$doors ${doors == 1 ? 'door' : 'doors'}',
-      mech,
-      if (drawers > 0) '$drawers ${drawers == 1 ? 'drawer' : 'drawers'}',
-    ];
-    return parts.join(' · ');
+    switch (_archetype) {
+      case 'wardrobe':
+        final doors = widget.asset.parametricSummary?['resolvedDoors'];
+        final mech = _spec['doorMechanism'] == 'sliding' ? 'Sliding' : 'Hinged';
+        final drawers = (_spec['bottomDrawers'] as num?)?.toInt() ?? 0;
+        return [
+          if (doors != null) '$doors ${doors == 1 ? 'door' : 'doors'}',
+          mech,
+          if (drawers > 0) '$drawers ${drawers == 1 ? 'drawer' : 'drawers'}',
+        ].join(' · ');
+      case 'sideboard':
+        final bays = _summaryInt('resolvedBays', 3);
+        final layout = switch (_spec['layout']) {
+          'centerOpen' => 'Center open',
+          'drawersAndDoors' => 'Drawers & doors',
+          _ => 'Doors',
+        };
+        return '$bays bays · $layout';
+      case 'dresser':
+        final rows = _summaryInt('resolvedRows', 3);
+        final cols = _summaryInt('resolvedColumns', 1);
+        final total = rows * cols;
+        return '$total ${total == 1 ? 'drawer' : 'drawers'} ($rows × $cols)';
+      case 'nightstand':
+        final drawers = _summaryInt('resolvedDrawers', 1);
+        final openShelf = (_spec['openShelf'] as bool?) ?? true;
+        return [
+          '$drawers ${drawers == 1 ? 'drawer' : 'drawers'}',
+          if (openShelf) 'Open shelf',
+        ].join(' · ');
+      case 'bookcase':
+        final shelves = _summaryInt('resolvedShelves', 5);
+        final bays = _summaryInt('resolvedBays', 1);
+        return '$shelves shelves · $bays ${bays == 1 ? 'bay' : 'bays'}';
+      case 'cube-shelf':
+        final cols = _summaryInt('resolvedColumns', 3);
+        final rows = _summaryInt('resolvedRows', 2);
+        return '$cols × $rows cubes';
+      default:
+        return _meta.name;
+    }
+  }
+
+  List<Widget> _buildArchetypeControls() {
+    final frontStyle = (_spec['frontStyle'] as String?) ?? 'shaker';
+    final handleStyle = (_spec['handleStyle'] as String?) ?? 'bar';
+    final baseStyle = (_spec['baseStyle'] as String?) ?? 'plinth';
+    final detail = (_spec['detail'] as String?) ?? 'standard';
+
+    Widget frontDropdown() => _dropdownRow<String>(
+      label: 'Front style',
+      value: frontStyle,
+      disabled: widget.disabled,
+      items: const [
+        DropdownMenuItem(value: 'shaker', child: Text('Shaker')),
+        DropdownMenuItem(value: 'flat', child: Text('Flat')),
+        DropdownMenuItem(value: 'louvered', child: Text('Louvered')),
+      ],
+      onChanged: (v) {
+        if (v != null) _patchSpec({'frontStyle': v});
+      },
+    );
+
+    Widget handleDropdown() => _dropdownRow<String>(
+      label: 'Handles',
+      value: handleStyle,
+      disabled: widget.disabled,
+      items: const [
+        DropdownMenuItem(value: 'bar', child: Text('Bar')),
+        DropdownMenuItem(value: 'knob', child: Text('Knob')),
+        DropdownMenuItem(value: 'recessed', child: Text('Recessed')),
+        DropdownMenuItem(value: 'none', child: Text('None')),
+      ],
+      onChanged: (v) {
+        if (v != null) _patchSpec({'handleStyle': v});
+      },
+    );
+
+    Widget baseDropdown() => _dropdownRow<String>(
+      label: 'Base',
+      value: baseStyle,
+      disabled: widget.disabled,
+      items: const [
+        DropdownMenuItem(value: 'plinth', child: Text('Plinth')),
+        DropdownMenuItem(value: 'legs', child: Text('Legs')),
+        DropdownMenuItem(value: 'floor', child: Text('Floor')),
+      ],
+      onChanged: (v) {
+        if (v != null) _patchSpec({'baseStyle': v});
+      },
+    );
+
+    Widget detailDropdown() => _dropdownRow<String>(
+      label: 'Detail',
+      value: detail,
+      disabled: widget.disabled,
+      items: const [
+        DropdownMenuItem(value: 'simple', child: Text('Simple')),
+        DropdownMenuItem(value: 'standard', child: Text('Standard')),
+        DropdownMenuItem(value: 'detailed', child: Text('Detailed')),
+      ],
+      onChanged: (v) {
+        if (v != null) _patchSpec({'detail': v});
+      },
+    );
+
+    Widget autoCountDropdown({
+      required String field,
+      required String label,
+      required int resolved,
+      required int min,
+      required int max,
+      required String singular,
+      required String plural,
+    }) {
+      final raw = _spec[field] ?? 'auto';
+      final Object value = raw is num ? raw.toInt().clamp(min, max) : 'auto';
+      return _dropdownRow<Object>(
+        label: label,
+        value: value,
+        disabled: widget.disabled,
+        items: [
+          DropdownMenuItem<Object>(
+            value: 'auto',
+            child: Text('Auto ($resolved)'),
+          ),
+          for (var n = min; n <= max; n++)
+            DropdownMenuItem<Object>(
+              value: n,
+              child: Text('$n ${n == 1 ? singular : plural}'),
+            ),
+        ],
+        onChanged: (v) {
+          if (v != null) _patchSpec({field: v});
+        },
+      );
+    }
+
+    Widget toggleRow({
+      required String keyName,
+      required String label,
+      required bool value,
+      required ValueChanged<bool> onChanged,
+    }) {
+      return SwitchListTile(
+        key: ValueKey(keyName),
+        contentPadding: EdgeInsets.zero,
+        dense: true,
+        visualDensity: VisualDensity.compact,
+        title: Text(label, style: const TextStyle(fontSize: 12.5)),
+        value: value,
+        onChanged: widget.disabled ? null : onChanged,
+      );
+    }
+
+    switch (_archetype) {
+      case 'wardrobe':
+        final doorsRaw = _spec['doors'] ?? 'auto';
+        final doorMechanism = (_spec['doorMechanism'] as String?) ?? 'hinged';
+        final bottomDrawers = (_spec['bottomDrawers'] as num?)?.toInt() ?? 0;
+        return [
+          autoCountDropdown(
+            field: 'doors',
+            label: 'Doors',
+            resolved: _summaryInt('resolvedDoors', 2),
+            min: doorMechanism == 'sliding' ? 2 : 1,
+            max: doorMechanism == 'sliding' ? 4 : 6,
+            singular: 'door',
+            plural: 'doors',
+          ),
+          const SizedBox(height: 6),
+          _dropdownRow<String>(
+            label: 'Door style',
+            value: doorMechanism,
+            disabled: widget.disabled,
+            items: const [
+              DropdownMenuItem(value: 'hinged', child: Text('Hinged')),
+              DropdownMenuItem(value: 'sliding', child: Text('Sliding')),
+            ],
+            onChanged: (v) {
+              if (v == null) return;
+              final patch = <String, Object?>{'doorMechanism': v};
+              if (v == 'sliding' &&
+                  doorsRaw is num &&
+                  (doorsRaw.toInt() < 2 || doorsRaw.toInt() > 4)) {
+                patch['doors'] = 'auto';
+              }
+              _patchSpec(patch);
+            },
+          ),
+          const SizedBox(height: 6),
+          frontDropdown(),
+          const SizedBox(height: 6),
+          handleDropdown(),
+          const SizedBox(height: 6),
+          baseDropdown(),
+          const SizedBox(height: 6),
+          _dropdownRow<int>(
+            label: 'Bottom drawers',
+            value: bottomDrawers,
+            disabled: widget.disabled,
+            items: const [
+              DropdownMenuItem(value: 0, child: Text('None')),
+              DropdownMenuItem(value: 1, child: Text('1 drawer')),
+              DropdownMenuItem(value: 2, child: Text('2 drawers')),
+              DropdownMenuItem(value: 3, child: Text('3 drawers')),
+            ],
+            onChanged: (v) {
+              if (v != null) _patchSpec({'bottomDrawers': v});
+            },
+          ),
+          const SizedBox(height: 6),
+          detailDropdown(),
+        ];
+      case 'sideboard':
+        final layout = (_spec['layout'] as String?) ?? 'doors';
+        return [
+          autoCountDropdown(
+            field: 'bays',
+            label: 'Bays',
+            resolved: _summaryInt('resolvedBays', 3),
+            min: 2,
+            max: 5,
+            singular: 'bay',
+            plural: 'bays',
+          ),
+          const SizedBox(height: 6),
+          _dropdownRow<String>(
+            label: 'Layout',
+            value: layout,
+            disabled: widget.disabled,
+            items: const [
+              DropdownMenuItem(value: 'doors', child: Text('All doors')),
+              DropdownMenuItem(
+                value: 'centerOpen',
+                child: Text('Open media center'),
+              ),
+              DropdownMenuItem(
+                value: 'drawersAndDoors',
+                child: Text('Drawers & doors'),
+              ),
+            ],
+            onChanged: (v) {
+              if (v != null) _patchSpec({'layout': v});
+            },
+          ),
+          const SizedBox(height: 6),
+          frontDropdown(),
+          const SizedBox(height: 6),
+          handleDropdown(),
+          const SizedBox(height: 6),
+          baseDropdown(),
+          const SizedBox(height: 6),
+          detailDropdown(),
+        ];
+      case 'dresser':
+        return [
+          autoCountDropdown(
+            field: 'rows',
+            label: 'Drawer rows',
+            resolved: _summaryInt('resolvedRows', 3),
+            min: 1,
+            max: 6,
+            singular: 'row',
+            plural: 'rows',
+          ),
+          const SizedBox(height: 6),
+          autoCountDropdown(
+            field: 'columns',
+            label: 'Columns',
+            resolved: _summaryInt('resolvedColumns', 1),
+            min: 1,
+            max: 3,
+            singular: 'column',
+            plural: 'columns',
+          ),
+          const SizedBox(height: 6),
+          frontDropdown(),
+          const SizedBox(height: 6),
+          handleDropdown(),
+          const SizedBox(height: 6),
+          baseDropdown(),
+          const SizedBox(height: 6),
+          detailDropdown(),
+        ];
+      case 'nightstand':
+        final openShelf = (_spec['openShelf'] as bool?) ?? true;
+        return [
+          autoCountDropdown(
+            field: 'drawers',
+            label: 'Drawers',
+            resolved: _summaryInt('resolvedDrawers', 1),
+            min: 1,
+            max: 3,
+            singular: 'drawer',
+            plural: 'drawers',
+          ),
+          toggleRow(
+            keyName: 'parametric-open-shelf',
+            label: 'Open top shelf',
+            value: openShelf,
+            onChanged: (v) => _patchSpec({'openShelf': v}),
+          ),
+          const SizedBox(height: 4),
+          frontDropdown(),
+          const SizedBox(height: 6),
+          handleDropdown(),
+          const SizedBox(height: 6),
+          baseDropdown(),
+          const SizedBox(height: 6),
+          detailDropdown(),
+        ];
+      case 'bookcase':
+        final backPanel = (_spec['backPanel'] as bool?) ?? true;
+        final decor = (_spec['decor'] as bool?) ?? true;
+        return [
+          autoCountDropdown(
+            field: 'shelves',
+            label: 'Shelves',
+            resolved: _summaryInt('resolvedShelves', 5),
+            min: 2,
+            max: 8,
+            singular: 'shelf',
+            plural: 'shelves',
+          ),
+          const SizedBox(height: 6),
+          autoCountDropdown(
+            field: 'bays',
+            label: 'Vertical bays',
+            resolved: _summaryInt('resolvedBays', 1),
+            min: 1,
+            max: 4,
+            singular: 'bay',
+            plural: 'bays',
+          ),
+          toggleRow(
+            keyName: 'parametric-back-panel',
+            label: 'Back panel',
+            value: backPanel,
+            onChanged: (v) => _patchSpec({'backPanel': v}),
+          ),
+          toggleRow(
+            keyName: 'parametric-decor',
+            label: 'Decorative books',
+            value: decor,
+            onChanged: (v) => _patchSpec({'decor': v}),
+          ),
+          const SizedBox(height: 4),
+          baseDropdown(),
+          const SizedBox(height: 6),
+          detailDropdown(),
+        ];
+      case 'cube-shelf':
+        final backPanel = (_spec['backPanel'] as bool?) ?? false;
+        return [
+          autoCountDropdown(
+            field: 'columns',
+            label: 'Columns',
+            resolved: _summaryInt('resolvedColumns', 3),
+            min: 1,
+            max: 6,
+            singular: 'column',
+            plural: 'columns',
+          ),
+          const SizedBox(height: 6),
+          autoCountDropdown(
+            field: 'rows',
+            label: 'Rows',
+            resolved: _summaryInt('resolvedRows', 2),
+            min: 1,
+            max: 6,
+            singular: 'row',
+            plural: 'rows',
+          ),
+          toggleRow(
+            keyName: 'parametric-back-panel',
+            label: 'Back panel',
+            value: backPanel,
+            onChanged: (v) => _patchSpec({'backPanel': v}),
+          ),
+          const SizedBox(height: 4),
+          baseDropdown(),
+          const SizedBox(height: 6),
+          detailDropdown(),
+        ];
+      default:
+        return [detailDropdown()];
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final preset = _spec['preset'] as String?;
-    final resolvedDoors =
-        (widget.asset.parametricSummary?['resolvedDoors'] as num?)?.toInt() ??
-        2;
-    final doorsRaw = _spec['doors'] ?? 'auto';
-    final doorMechanism = (_spec['doorMechanism'] as String?) ?? 'hinged';
-    final frontStyle = (_spec['frontStyle'] as String?) ?? 'shaker';
-    final handleStyle = (_spec['handleStyle'] as String?) ?? 'bar';
-    final baseStyle = (_spec['baseStyle'] as String?) ?? 'plinth';
-    final bottomDrawers = (_spec['bottomDrawers'] as num?)?.toInt() ?? 0;
-    final detail = (_spec['detail'] as String?) ?? 'standard';
     final unitSym = widget.units.lengthSymbol;
+    final meta = _meta;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -388,7 +681,7 @@ class _ParametricInspectorPanelState extends State<ParametricInspectorPanel> {
           spacing: 4,
           runSpacing: 4,
           children: [
-            for (final p in wardrobePresets)
+            for (final p in meta.presets)
               ChoiceChip(
                 key: ValueKey('parametric-preset-${p.id}'),
                 label: Text(p.label, style: const TextStyle(fontSize: 11.5)),
@@ -396,7 +689,9 @@ class _ParametricInspectorPanelState extends State<ParametricInspectorPanel> {
                 visualDensity: VisualDensity.compact,
                 onSelected: widget.disabled
                     ? null
-                    : (_) => widget.onUpdateSpec(Map<String, Object?>.from(p.spec)),
+                    : (_) => widget.onUpdateSpec(
+                        Map<String, Object?>.from(p.spec),
+                      ),
               ),
           ],
         ),
@@ -507,16 +802,13 @@ class _ParametricInspectorPanelState extends State<ParametricInspectorPanel> {
         InkWell(
           key: const ValueKey('parametric-customize-toggle'),
           borderRadius: BorderRadius.circular(6),
-          onTap: () =>
-              setState(() => _customizeExpanded = !_customizeExpanded),
+          onTap: () => setState(() => _customizeExpanded = !_customizeExpanded),
           child: Padding(
             padding: const EdgeInsets.symmetric(vertical: 6),
             child: Row(
               children: [
                 Icon(
-                  _customizeExpanded
-                      ? Icons.expand_less
-                      : Icons.expand_more,
+                  _customizeExpanded ? Icons.expand_less : Icons.expand_more,
                   size: 18,
                 ),
                 const SizedBox(width: 4),
@@ -532,115 +824,7 @@ class _ParametricInspectorPanelState extends State<ParametricInspectorPanel> {
         ),
         if (_customizeExpanded) ...[
           const SizedBox(height: 4),
-          _dropdownRow<Object>(
-            label: 'Doors',
-            value: doorsRaw is num ? doorsRaw.toInt() : 'auto',
-            disabled: widget.disabled,
-            items: [
-              DropdownMenuItem<Object>(
-                value: 'auto',
-                child: Text('Auto ($resolvedDoors)'),
-              ),
-              for (var n = 1; n <= 6; n++)
-                DropdownMenuItem<Object>(
-                  value: n,
-                  child: Text('$n ${n == 1 ? 'door' : 'doors'}'),
-                ),
-            ],
-            onChanged: (v) {
-              if (v != null) _patchSpec({'doors': v});
-            },
-          ),
-          const SizedBox(height: 6),
-          _dropdownRow<String>(
-            label: 'Door style',
-            value: doorMechanism,
-            disabled: widget.disabled,
-            items: const [
-              DropdownMenuItem(value: 'hinged', child: Text('Hinged')),
-              DropdownMenuItem(value: 'sliding', child: Text('Sliding')),
-            ],
-            onChanged: (v) {
-              if (v == null) return;
-              final patch = <String, Object?>{'doorMechanism': v};
-              if (v == 'sliding' && doorsRaw is num && doorsRaw.toInt() < 2) {
-                patch['doors'] = 'auto';
-              }
-              _patchSpec(patch);
-            },
-          ),
-          const SizedBox(height: 6),
-          _dropdownRow<String>(
-            label: 'Front style',
-            value: frontStyle,
-            disabled: widget.disabled,
-            items: const [
-              DropdownMenuItem(value: 'shaker', child: Text('Shaker')),
-              DropdownMenuItem(value: 'flat', child: Text('Flat')),
-              DropdownMenuItem(value: 'louvered', child: Text('Louvered')),
-            ],
-            onChanged: (v) {
-              if (v != null) _patchSpec({'frontStyle': v});
-            },
-          ),
-          const SizedBox(height: 6),
-          _dropdownRow<String>(
-            label: 'Handles',
-            value: handleStyle,
-            disabled: widget.disabled,
-            items: const [
-              DropdownMenuItem(value: 'bar', child: Text('Bar')),
-              DropdownMenuItem(value: 'knob', child: Text('Knob')),
-              DropdownMenuItem(value: 'recessed', child: Text('Recessed')),
-              DropdownMenuItem(value: 'none', child: Text('None')),
-            ],
-            onChanged: (v) {
-              if (v != null) _patchSpec({'handleStyle': v});
-            },
-          ),
-          const SizedBox(height: 6),
-          _dropdownRow<String>(
-            label: 'Base',
-            value: baseStyle,
-            disabled: widget.disabled,
-            items: const [
-              DropdownMenuItem(value: 'plinth', child: Text('Plinth')),
-              DropdownMenuItem(value: 'legs', child: Text('Legs')),
-              DropdownMenuItem(value: 'floor', child: Text('Floor')),
-            ],
-            onChanged: (v) {
-              if (v != null) _patchSpec({'baseStyle': v});
-            },
-          ),
-          const SizedBox(height: 6),
-          _dropdownRow<int>(
-            label: 'Bottom drawers',
-            value: bottomDrawers,
-            disabled: widget.disabled,
-            items: const [
-              DropdownMenuItem(value: 0, child: Text('None')),
-              DropdownMenuItem(value: 1, child: Text('1 drawer')),
-              DropdownMenuItem(value: 2, child: Text('2 drawers')),
-              DropdownMenuItem(value: 3, child: Text('3 drawers')),
-            ],
-            onChanged: (v) {
-              if (v != null) _patchSpec({'bottomDrawers': v});
-            },
-          ),
-          const SizedBox(height: 6),
-          _dropdownRow<String>(
-            label: 'Detail',
-            value: detail,
-            disabled: widget.disabled,
-            items: const [
-              DropdownMenuItem(value: 'simple', child: Text('Simple')),
-              DropdownMenuItem(value: 'standard', child: Text('Standard')),
-              DropdownMenuItem(value: 'detailed', child: Text('Detailed')),
-            ],
-            onChanged: (v) {
-              if (v != null) _patchSpec({'detail': v});
-            },
-          ),
+          ..._buildArchetypeControls(),
         ],
         const SizedBox(height: 8),
         OutlinedButton.icon(
@@ -684,8 +868,14 @@ class _ParametricInspectorPanelState extends State<ParametricInspectorPanel> {
     required List<DropdownMenuItem<T>> items,
     required ValueChanged<T?> onChanged,
   }) {
+    final safeValue = items.any((item) => item.value == value)
+        ? value
+        : items.first.value;
     return DropdownButtonFormField<T>(
-      initialValue: value,
+      key: ValueKey(
+        'parametric-dropdown-$_archetype-$label-$safeValue-$_dropdownRevision',
+      ),
+      initialValue: safeValue,
       isExpanded: true,
       decoration: InputDecoration(
         labelText: label,
@@ -760,6 +950,7 @@ class ReplaceAssetDialog extends StatefulWidget {
 
 class _ReplaceAssetDialogState extends State<ReplaceAssetDialog> {
   late String _tab;
+  String _selectedArchetype = 'wardrobe';
   List<LibraryModel> _directoryModels = const [];
   bool _scanningDirs = false;
   LibraryModel? _selectedModel;
@@ -792,6 +983,11 @@ class _ReplaceAssetDialogState extends State<ReplaceAssetDialog> {
   void initState() {
     super.initState();
     _tab = widget.asset.isParametric ? 'model' : 'parametric';
+    final currentArchetype = widget.asset.parametric?['archetype'] as String?;
+    if (currentArchetype != null &&
+        parametricArchetypeMeta.containsKey(currentArchetype)) {
+      _selectedArchetype = currentArchetype;
+    }
     final initial = _availableModels;
     if (initial.isNotEmpty) {
       _selectedModel = initial.first;
@@ -840,13 +1036,18 @@ class _ReplaceAssetDialogState extends State<ReplaceAssetDialog> {
     }
   }
 
-  Map<String, Object?> _matchedWardrobeSpec() {
-    final w = widget.asset.widthMm.clamp(350.0, 4200.0).roundToDouble();
-    final d = widget.asset.depthMm.clamp(300.0, 900.0).roundToDouble();
-    final h = (widget.asset.heightMm ?? 2100.0)
-        .clamp(900.0, 3000.0)
-        .roundToDouble();
-    return wardrobeSpec(widthMm: w, depthMm: d, heightMm: h);
+  ParametricArchetypeUiMeta get _selectedMeta =>
+      parametricArchetypeMeta[_selectedArchetype] ??
+      parametricArchetypeMeta['wardrobe']!;
+
+  Map<String, Object?> _matchedParametricSpec() {
+    final meta = _selectedMeta;
+    return meta.specMatchedToDimensions(
+      widget.asset.widthMm,
+      widget.asset.depthMm,
+      widget.asset.heightMm ??
+          ((meta.defaultSpec['heightMm'] as num?)?.toDouble() ?? 1000.0),
+    );
   }
 
   @override
@@ -858,6 +1059,7 @@ class _ReplaceAssetDialogState extends State<ReplaceAssetDialog> {
     final currentSize =
         '${units.length(widget.asset.widthMm)} × ${units.length(widget.asset.depthMm)}'
         '${widget.asset.heightMm != null ? ' × ${units.length(widget.asset.heightMm!)}' : ''}';
+    final matchedSpec = _matchedParametricSpec();
 
     return AlertDialog(
       title: Text('Replace ${widget.asset.name}'),
@@ -1012,15 +1214,30 @@ class _ReplaceAssetDialogState extends State<ReplaceAssetDialog> {
                   },
                 ),
               ] else ...[
-                ListTile(
-                  dense: true,
-                  leading: const Icon(Icons.door_sliding_outlined),
-                  title: const Text('Parametric Wardrobe'),
-                  subtitle: Text(
-                    'Pre-sized to ${units.length(widget.asset.widthMm.clamp(350.0, 4200.0))} × '
-                    '${units.length(widget.asset.depthMm.clamp(300.0, 900.0))} × '
-                    '${units.length((widget.asset.heightMm ?? 2100.0).clamp(900.0, 3000.0))}',
+                DropdownButtonFormField<String>(
+                  key: const ValueKey('replace-parametric-archetype'),
+                  initialValue: _selectedArchetype,
+                  isExpanded: true,
+                  decoration: const InputDecoration(
+                    labelText: 'Parametric type',
+                    isDense: true,
+                    border: OutlineInputBorder(),
                   ),
+                  items: [
+                    for (final meta in parametricArchetypeMeta.values)
+                      DropdownMenuItem(value: meta.id, child: Text(meta.name)),
+                  ],
+                  onChanged: (v) {
+                    if (v != null) setState(() => _selectedArchetype = v);
+                  },
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  'Pre-sized to '
+                  '${units.length((matchedSpec['widthMm'] as num).toDouble())} × '
+                  '${units.length((matchedSpec['depthMm'] as num).toDouble())} × '
+                  '${units.length((matchedSpec['heightMm'] as num).toDouble())}',
+                  style: Theme.of(context).textTheme.bodySmall,
                 ),
               ],
               if (!_isWallAttached) ...[
@@ -1101,9 +1318,9 @@ class _ReplaceAssetDialogState extends State<ReplaceAssetDialog> {
                       context,
                       ReplaceAssetRequest(
                         targetKind: 'parametric',
-                        spec: _matchedWardrobeSpec(),
+                        spec: matchedSpec,
                         rotationDeltaDeg: rot,
-                        displayName: 'Wardrobe',
+                        displayName: _selectedMeta.name,
                       ),
                     );
                   }

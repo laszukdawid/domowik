@@ -55,6 +55,11 @@ pub(crate) fn build_triangles(spec: &ParametricAsset) -> Result<Vec<Triangle>, S
     let mut builder = primitives::MeshBuilder::new();
     match &spec.kind {
         ParametricKind::Wardrobe(w) => storage::build_wardrobe(w, &mut builder)?,
+        ParametricKind::Sideboard(s) => storage::build_sideboard(s, &mut builder)?,
+        ParametricKind::Dresser(d) => storage::build_dresser(d, &mut builder)?,
+        ParametricKind::Nightstand(n) => storage::build_nightstand(n, &mut builder)?,
+        ParametricKind::Bookcase(bk) => storage::build_bookcase(bk, &mut builder)?,
+        ParametricKind::CubeShelf(cs) => storage::build_cube_shelf(cs, &mut builder)?,
     }
     let triangles = builder.finish();
     if triangles.is_empty() {
@@ -225,6 +230,50 @@ pub fn plan_symbol(spec: &ParametricAsset) -> PlanSymbol {
                 lines.push([[0.0, 0.46], [0.08, 0.36]]);
             }
         }
+        ParametricKind::Sideboard(s) => {
+            let bays = usize::from(s.resolved_bays());
+            lines.push([[-0.46, 0.34], [0.46, 0.34]]);
+            for i in 1..bays {
+                let x = -0.5 + (i as f64) / (bays as f64);
+                lines.push([[x, 0.34], [x, 0.5]]);
+            }
+        }
+        ParametricKind::Dresser(d) => {
+            let cols = usize::from(d.resolved_columns());
+            // Drawer-pull band near +Y front
+            lines.push([[-0.44, 0.36], [0.44, 0.36]]);
+            for i in 1..cols {
+                let x = -0.5 + (i as f64) / (cols as f64);
+                lines.push([[x, -0.44], [x, 0.5]]);
+            }
+            // Centered front handle tick per column
+            for i in 0..cols {
+                let cx = -0.5 + ((i as f64) + 0.5) / (cols as f64);
+                let hw = (0.14 / (cols as f64)).min(0.12);
+                lines.push([[cx - hw, 0.44], [cx + hw, 0.44]]);
+            }
+        }
+        ParametricKind::Nightstand(_) => {
+            lines.push([[-0.38, 0.34], [0.38, 0.34]]);
+            lines.push([[-0.12, 0.44], [0.12, 0.44]]);
+        }
+        ParametricKind::Bookcase(bk) => {
+            let bays = usize::from(bk.resolved_bays());
+            // Architectural shelf inset outline
+            lines.push([[-0.44, -0.36], [0.44, -0.36]]);
+            for i in 1..bays {
+                let x = -0.5 + (i as f64) / (bays as f64);
+                lines.push([[x, -0.48], [x, 0.48]]);
+            }
+        }
+        ParametricKind::CubeShelf(cs) => {
+            let cols = usize::from(cs.resolved_columns());
+            lines.push([[-0.44, 0.34], [0.44, 0.34]]);
+            for i in 1..cols {
+                let x = -0.5 + (i as f64) / (cols as f64);
+                lines.push([[x, -0.48], [x, 0.48]]);
+            }
+        }
     }
     PlanSymbol {
         lines,
@@ -376,12 +425,243 @@ mod tests {
                         "raw Z bounds exceeded [-0.3, 0.3] for {mech:?}/{front:?}/{handle:?}: [{z_min}, {z_max}]"
                     );
                     assert!(
-                        (z_max - z_min) <= 0.600_002,
-                        "raw depth exceeded 0.600 m for {mech:?}/{front:?}/{handle:?}: {}",
+                        (z_max - z_min - 0.600).abs() <= 0.002,
+                        "raw depth drifted from 0.600 m for {mech:?}/{front:?}/{handle:?}: {} ([{z_min}, {z_max}])",
                         z_max - z_min
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn all_storage_archetypes_and_presets_respect_exact_raw_bounds_and_render() {
+        for arch in domowik_format::parametric_archetypes() {
+            for preset in arch.presets {
+                let spec = ParametricAsset::from_archetype(arch.id, Some(preset.id))
+                    .expect("preset exists");
+                let [w_mm, d_mm, h_mm] = spec.dimensions_mm();
+                let tris = build_triangles(&spec)
+                    .unwrap_or_else(|e| panic!("build failed for {}:{}: {e}", arch.id, preset.id));
+                assert!(
+                    tris.len() >= 12,
+                    "{}:{} produced too few triangles",
+                    arch.id,
+                    preset.id
+                );
+                let mut lo = [f64::INFINITY; 3];
+                let mut hi = [f64::NEG_INFINITY; 3];
+                for t in &tris {
+                    for p in t.points {
+                        for k in 0..3 {
+                            lo[k] = lo[k].min(p[k]);
+                            hi[k] = hi[k].max(p[k]);
+                        }
+                    }
+                }
+                let w_m = w_mm / 1000.0;
+                let d_m = d_mm / 1000.0;
+                let h_m = h_mm / 1000.0;
+                assert!(
+                    lo[1].abs() < 1e-4,
+                    "{}:{} not grounded: y_min={}",
+                    arch.id,
+                    preset.id,
+                    lo[1]
+                );
+                assert!(
+                    (hi[0] - lo[0] - w_m).abs() < 0.015,
+                    "{}:{} width mismatch: got {} vs {}",
+                    arch.id,
+                    preset.id,
+                    hi[0] - lo[0],
+                    w_m
+                );
+                assert!(
+                    (hi[1] - lo[1] - h_m).abs() < 0.015,
+                    "{}:{} height mismatch: got {} vs {}",
+                    arch.id,
+                    preset.id,
+                    hi[1] - lo[1],
+                    h_m
+                );
+                assert!(
+                    lo[2] >= -d_m * 0.5 - 1e-4 && hi[2] <= d_m * 0.5 + 1e-4,
+                    "{}:{} exceeds raw depth [{}, {}]: got [{}, {}]",
+                    arch.id,
+                    preset.id,
+                    -d_m * 0.5,
+                    d_m * 0.5,
+                    lo[2],
+                    hi[2]
+                );
+                let m = mesh(&spec).expect("mesh");
+                assert!(!m.materials.is_empty());
+                let sym = plan_symbol(&spec);
+                assert!(
+                    !sym.lines.is_empty(),
+                    "{}:{} plan_symbol empty",
+                    arch.id,
+                    preset.id
+                );
+                let prev = preview(&spec, &BTreeMap::new()).expect("preview");
+                assert!(prev.covered_pixels > 20);
+                let thumb = thumbnail(&spec, &BTreeMap::new()).expect("thumbnail");
+                assert!(thumb.covered_pixels > 20);
+            }
+        }
+    }
+
+    #[test]
+    fn all_storage_archetypes_stay_valid_and_within_raw_bounds_across_extremes_and_styles() {
+        use domowik_format::{
+            BookcaseParams, CubeShelfParams, DresserParams, NightstandParams, SideboardLayout,
+            SideboardParams,
+        };
+        let mut cases: Vec<ParametricAsset> = Vec::new();
+        for front in [FrontStyle::Flat, FrontStyle::Shaker, FrontStyle::Louvered] {
+            for handle in [
+                HandleStyle::Bar,
+                HandleStyle::Knob,
+                HandleStyle::Recessed,
+                HandleStyle::None,
+            ] {
+                for base in [BaseStyle::Plinth, BaseStyle::Legs, BaseStyle::Floor] {
+                    for detail in [
+                        DetailLevel::Simple,
+                        DetailLevel::Standard,
+                        DetailLevel::Detailed,
+                    ] {
+                        for layout in [
+                            SideboardLayout::Doors,
+                            SideboardLayout::CenterOpen,
+                            SideboardLayout::DrawersAndDoors,
+                        ] {
+                            cases.push(ParametricAsset::sideboard(
+                                SideboardParams {
+                                    width_mm: SideboardParams::MIN_WIDTH_MM,
+                                    depth_mm: SideboardParams::MIN_DEPTH_MM,
+                                    height_mm: SideboardParams::MIN_HEIGHT_MM,
+                                    layout,
+                                    front_style: front,
+                                    handle_style: handle,
+                                    base_style: base,
+                                    detail,
+                                    ..Default::default()
+                                },
+                                None,
+                            ));
+                        }
+                        cases.push(ParametricAsset::dresser(
+                            DresserParams {
+                                width_mm: DresserParams::MIN_WIDTH_MM,
+                                depth_mm: DresserParams::MIN_DEPTH_MM,
+                                height_mm: DresserParams::MIN_HEIGHT_MM,
+                                front_style: front,
+                                handle_style: handle,
+                                base_style: base,
+                                detail,
+                                ..Default::default()
+                            },
+                            None,
+                        ));
+                        cases.push(ParametricAsset::nightstand(
+                            NightstandParams {
+                                width_mm: NightstandParams::MIN_WIDTH_MM,
+                                depth_mm: NightstandParams::MIN_DEPTH_MM,
+                                height_mm: NightstandParams::MIN_HEIGHT_MM,
+                                front_style: front,
+                                handle_style: handle,
+                                base_style: base,
+                                detail,
+                                ..Default::default()
+                            },
+                            None,
+                        ));
+                    }
+                }
+            }
+        }
+        for base in [BaseStyle::Plinth, BaseStyle::Legs, BaseStyle::Floor] {
+            for detail in [
+                DetailLevel::Simple,
+                DetailLevel::Standard,
+                DetailLevel::Detailed,
+            ] {
+                for back_panel in [false, true] {
+                    cases.push(ParametricAsset::bookcase(
+                        BookcaseParams {
+                            width_mm: BookcaseParams::MIN_WIDTH_MM,
+                            depth_mm: BookcaseParams::MIN_DEPTH_MM,
+                            height_mm: BookcaseParams::MIN_HEIGHT_MM,
+                            back_panel,
+                            base_style: base,
+                            decor: true,
+                            detail,
+                            ..Default::default()
+                        },
+                        None,
+                    ));
+                    cases.push(ParametricAsset::cube_shelf(
+                        CubeShelfParams {
+                            width_mm: CubeShelfParams::MIN_WIDTH_MM,
+                            depth_mm: CubeShelfParams::MIN_DEPTH_MM,
+                            height_mm: CubeShelfParams::MIN_HEIGHT_MM,
+                            back_panel,
+                            base_style: base,
+                            detail,
+                            ..Default::default()
+                        },
+                        None,
+                    ));
+                }
+            }
+        }
+        for spec in cases {
+            spec.validate()
+                .unwrap_or_else(|e| panic!("auto spec invalid: {spec:?}: {e}"));
+            let [w_mm, d_mm, h_mm] = spec.dimensions_mm();
+            let tris = build_triangles(&spec).unwrap();
+            let mut lo = [f64::INFINITY; 3];
+            let mut hi = [f64::NEG_INFINITY; 3];
+            for t in &tris {
+                for p in t.points {
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(p[k]);
+                        hi[k] = hi[k].max(p[k]);
+                    }
+                }
+            }
+            let w_m = w_mm / 1000.0;
+            let d_m = d_mm / 1000.0;
+            let h_m = h_mm / 1000.0;
+            assert!(
+                lo[0] >= -w_m * 0.5 - 1e-4 && hi[0] <= w_m * 0.5 + 1e-4,
+                "X exceeded for {spec:?}: [{}, {}] vs +/-{}",
+                lo[0],
+                hi[0],
+                w_m * 0.5
+            );
+            assert!(
+                lo[1] >= -1e-4 && hi[1] <= h_m + 1e-4,
+                "Y exceeded for {spec:?}: [{}, {}] vs [0, {}]",
+                lo[1],
+                hi[1],
+                h_m
+            );
+            assert!(
+                lo[2] >= -d_m * 0.5 - 1e-4 && hi[2] <= d_m * 0.5 + 1e-4,
+                "Z exceeded for {spec:?}: [{}, {}] vs +/-{}",
+                lo[2],
+                hi[2],
+                d_m * 0.5
+            );
+            assert!(
+                (hi[2] - lo[2] - d_m).abs() <= 0.0025,
+                "Z underfilled for {spec:?}: {} vs {}",
+                hi[2] - lo[2],
+                d_m
+            );
         }
     }
 }

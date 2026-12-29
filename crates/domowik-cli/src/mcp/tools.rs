@@ -86,6 +86,76 @@ fn point_schema(description: &str) -> Value {
     })
 }
 
+fn auto_count_schema(description: &str, min: u8, max: u8) -> Value {
+    json!({
+        "description": description,
+        "oneOf": [
+            { "type": "string", "const": "auto" },
+            { "type": "integer", "minimum": min, "maximum": max }
+        ]
+    })
+}
+
+fn furniture_edit_properties() -> Value {
+    let mut props = Map::new();
+    let part_a = json!({
+        "action": { "type": "string", "enum": ["types", "place", "place_parametric", "update_parametric", "replace", "move", "attach", "remove"] },
+        "instance": { "type": "string", "description": "Instance UUID, 6-hex short ID, or unique name (for `update_parametric`, `replace`, `move`, `attach`, `remove`)." },
+        "archetype": { "type": "string", "description": "Parametric archetype ID (e.g. 'wardrobe', 'sideboard', 'dresser', 'nightstand', 'bookcase', 'cube-shelf')." },
+        "preset": { "type": "string", "description": "Optional parametric preset ID (run action:'types' to list presets)." },
+        "spec": { "type": "object", "description": "Optional full ParametricAsset JSON spec (for `place_parametric`, `update_parametric`, or `replace`)." },
+        "width_mm": { "type": "number", "description": "Parametric overall width in mm." },
+        "depth_mm": { "type": "number", "description": "Parametric overall depth in mm." },
+        "height_mm": { "type": "number", "description": "Parametric overall height in mm." },
+        "doors": auto_count_schema("Wardrobe door count: 'auto' or integer 1..=6.", 1, 6),
+        "door_mechanism": { "type": "string", "enum": ["hinged", "sliding"], "description": "Wardrobe door mechanism." },
+        "bays": auto_count_schema("Sideboard/bookcase bay count: 'auto' or integer 1..=5.", 1, 5),
+        "layout": { "type": "string", "enum": ["doors", "centerOpen", "drawersAndDoors"], "description": "Sideboard bay layout." },
+        "rows": auto_count_schema("Dresser/cube-shelf row count: 'auto' or integer 1..=6.", 1, 6),
+        "columns": auto_count_schema("Dresser/cube-shelf column count: 'auto' or integer 1..=6.", 1, 6),
+        "drawers": auto_count_schema("Nightstand drawer count: 'auto' or integer 1..=3.", 1, 3),
+        "open_shelf": { "type": "boolean", "description": "Nightstand top open shelf toggle." },
+        "shelves": auto_count_schema("Bookcase shelf count: 'auto' or integer 2..=8.", 2, 8),
+        "back_panel": { "type": "boolean", "description": "Bookcase/cube-shelf back panel toggle." },
+        "decor": { "type": "boolean", "description": "Bookcase decorative books toggle." },
+        "front_style": { "type": "string", "enum": ["shaker", "flat", "louvered"], "description": "Door/drawer front style." },
+        "handle_style": { "type": "string", "enum": ["bar", "knob", "recessed", "none"], "description": "Hardware handle style." },
+        "base_style": { "type": "string", "enum": ["plinth", "legs", "floor"], "description": "Cabinet base style." },
+        "bottom_drawers": { "type": "integer", "minimum": 0, "maximum": 3, "description": "Number of wardrobe bottom drawers." },
+        "detail": { "type": "string", "enum": ["simple", "standard", "detailed"], "description": "Parametric geometry detail level." }
+    });
+    let part_b = json!({
+        "sizing": { "type": "string", "enum": ["keep_current", "use_model_size", "fit_within_current", "keepCurrent", "useModelSize", "fitWithinCurrent"], "description": "Sizing mode when replacing with a 3D model." },
+        "rotation_delta_deg": { "type": "number", "description": "Optional rotation adjustment in degrees for `replace`." },
+        "digest": { "type": "string", "description": "Embedded asset digest `sha256:...` (for `place` or `replace`)." },
+        "model_path": { "type": "string", "description": "Local .glb/.usdz/.usd/.obj/.zip model file to import and place or replace with." },
+        "position_mm": point_schema("Plan [x, y] in mm (required for `place`/`place_parametric`, optional for `move`)."),
+        "footprint_mm": point_schema("Optional [width, depth] footprint override in mm (for `place`)."),
+        "rotation_deg": { "type": "number", "description": "CCW rotation in degrees (default 0 on `place`/`place_parametric`)." },
+        "scale": { "type": "number", "description": "Positive uniform scale factor (model instances only; default 1.0 on `place`)." },
+        "name": { "type": ["string", "null"], "description": "Display name (null clears on `move`)." },
+        "role": { "type": "string", "description": "Role: furniture, rug, switch, receptacle, lamp-ceiling/wall/floor/table, radiator, thermostat, curtain, decor." },
+        "level": { "type": "string", "description": "Target level name for `place`/`place_parametric`." },
+        "mount": { "type": "string", "enum": ["floor", "floor_surface", "wall", "ceiling", "none"], "description": "Attachment kind for `attach`." },
+        "wall": { "type": "string", "description": "Host wall ref (point/short ID/UUID) for `mount:'wall'`." },
+        "u": { "type": "number", "description": "Fractional position 0..1 along host wall (for `mount:'wall'`)." },
+        "offset_mm": { "type": "number", "description": "Distance in mm from host wall start (for `mount:'wall'`)." },
+        "side": { "type": "string", "enum": ["left", "right"], "description": "Host wall face (default 'left')." },
+        "elevation_mm": { "type": "number", "description": "Height above floor in mm (for `mount:'wall'`, default 0)." },
+        "inset_mm": { "type": "number", "description": "Recess into wall in mm (for `mount:'wall'`, default 0)." },
+        "thickness_mm": { "type": "number", "description": "Thickness in mm (for `mount:'floor_surface'`, default 10)." },
+        "drop_mm": { "type": "number", "description": "Drop below ceiling in mm (for `mount:'ceiling'`, default 0)." },
+        "ceiling_height_mm": { "type": "number", "description": "Optional ceiling height override (for `mount:'ceiling'`)." }
+    });
+    if let Value::Object(m) = part_a {
+        props.extend(m);
+    }
+    if let Value::Object(m) = part_b {
+        props.extend(m);
+    }
+    Value::Object(props)
+}
+
 /// Returns the compact 10-tool catalog advertised by `tools/list`.
 pub fn list_tools(has_default_plan: bool) -> Vec<Tool> {
     vec![
@@ -160,48 +230,7 @@ pub fn list_tools(has_default_plan: bool) -> Vec<Tool> {
             name: "furniture_edit".to_owned(),
             description: "Discover parametric furniture (`types`), place/customize parametric items (`place_parametric`, `update_parametric`), place 3D models (`place`), replace sources atomically (`replace`), move/rotate/scale (`move`), mount (`attach`), or remove (`remove`). Use `plan_inspect(kind:'furniture')` to list placed instances, parametric specs, and embedded model digests."
                 .to_owned(),
-            input_schema: schema_with_path(
-                has_default_plan,
-                json!({
-                    "action": { "type": "string", "enum": ["types", "place", "place_parametric", "update_parametric", "replace", "move", "attach", "remove"] },
-                    "instance": { "type": "string", "description": "Instance UUID, 6-hex short ID, or unique name (for `update_parametric`, `replace`, `move`, `attach`, `remove`)." },
-                    "archetype": { "type": "string", "description": "Parametric archetype ID (e.g. 'wardrobe') for `place_parametric` or `replace`." },
-                    "preset": { "type": "string", "description": "Optional parametric preset ID (e.g. 'single', 'double', 'triple', 'low', 'sliding')." },
-                    "spec": { "type": "object", "description": "Optional full ParametricAsset JSON spec (for `place_parametric`, `update_parametric`, or `replace`)." },
-                    "width_mm": { "type": "number", "description": "Parametric overall width in mm." },
-                    "depth_mm": { "type": "number", "description": "Parametric overall depth in mm." },
-                    "height_mm": { "type": "number", "description": "Parametric overall height in mm." },
-                    "doors": { "description": "Wardrobe door count: 'auto' or integer 1..=6." },
-                    "door_mechanism": { "type": "string", "enum": ["hinged", "sliding"], "description": "Wardrobe door mechanism." },
-                    "front_style": { "type": "string", "enum": ["shaker", "flat", "louvered"], "description": "Door/drawer front style." },
-                    "handle_style": { "type": "string", "enum": ["bar", "knob", "recessed", "none"], "description": "Hardware handle style." },
-                    "base_style": { "type": "string", "enum": ["plinth", "legs", "floor"], "description": "Cabinet base style." },
-                    "bottom_drawers": { "type": "integer", "minimum": 0, "maximum": 3, "description": "Number of wardrobe bottom drawers." },
-                    "detail": { "type": "string", "enum": ["simple", "standard", "detailed"], "description": "Parametric geometry detail level." },
-                    "sizing": { "type": "string", "enum": ["keep_current", "use_model_size", "fit_within_current", "keepCurrent", "useModelSize", "fitWithinCurrent"], "description": "Sizing mode when replacing with a 3D model." },
-                    "rotation_delta_deg": { "type": "number", "description": "Optional rotation adjustment in degrees for `replace`." },
-                    "digest": { "type": "string", "description": "Embedded asset digest `sha256:...` (for `place` or `replace`)." },
-                    "model_path": { "type": "string", "description": "Local .glb/.usdz/.usd/.obj/.zip model file to import and place or replace with." },
-                    "position_mm": point_schema("Plan [x, y] in mm (required for `place`/`place_parametric`, optional for `move`)."),
-                    "footprint_mm": point_schema("Optional [width, depth] footprint override in mm (for `place`)."),
-                    "rotation_deg": { "type": "number", "description": "CCW rotation in degrees (default 0 on `place`/`place_parametric`)." },
-                    "scale": { "type": "number", "description": "Positive uniform scale factor (model instances only; default 1.0 on `place`)." },
-                    "name": { "type": ["string", "null"], "description": "Display name (null clears on `move`)." },
-                    "role": { "type": "string", "description": "Role: furniture, rug, switch, receptacle, lamp-ceiling/wall/floor/table, radiator, thermostat, curtain, decor." },
-                    "level": { "type": "string", "description": "Target level name for `place`/`place_parametric`." },
-                    "mount": { "type": "string", "enum": ["floor", "floor_surface", "wall", "ceiling", "none"], "description": "Attachment kind for `attach`." },
-                    "wall": { "type": "string", "description": "Host wall ref (point/short ID/UUID) for `mount:'wall'`." },
-                    "u": { "type": "number", "description": "Fractional position 0..1 along host wall (for `mount:'wall'`)." },
-                    "offset_mm": { "type": "number", "description": "Distance in mm from host wall start (for `mount:'wall'`)." },
-                    "side": { "type": "string", "enum": ["left", "right"], "description": "Host wall face (default 'left')." },
-                    "elevation_mm": { "type": "number", "description": "Height above floor in mm (for `mount:'wall'`, default 0)." },
-                    "inset_mm": { "type": "number", "description": "Recess into wall in mm (for `mount:'wall'`, default 0)." },
-                    "thickness_mm": { "type": "number", "description": "Thickness in mm (for `mount:'floor_surface'`, default 10)." },
-                    "drop_mm": { "type": "number", "description": "Drop below ceiling in mm (for `mount:'ceiling'`, default 0)." },
-                    "ceiling_height_mm": { "type": "number", "description": "Optional ceiling height override (for `mount:'ceiling'`)." }
-                }),
-                &["action"],
-            ),
+            input_schema: schema_with_path(has_default_plan, furniture_edit_properties(), &["action"]),
             annotations: Some(ToolAnnotations::destructive()),
         },
         Tool {
@@ -790,6 +819,15 @@ struct FurnitureEditArgs {
     height_mm: Option<f64>,
     doors: Option<Value>,
     door_mechanism: Option<String>,
+    bays: Option<Value>,
+    layout: Option<String>,
+    rows: Option<Value>,
+    columns: Option<Value>,
+    drawers: Option<Value>,
+    open_shelf: Option<bool>,
+    shelves: Option<Value>,
+    back_panel: Option<bool>,
+    decor: Option<bool>,
     front_style: Option<String>,
     handle_style: Option<String>,
     base_style: Option<String>,
@@ -819,23 +857,48 @@ struct FurnitureEditArgs {
     ceiling_height_mm: Option<f64>,
 }
 
-fn parse_mcp_parametric_patch(
-    a: &FurnitureEditArgs,
-) -> std::result::Result<crate::furniture::ParametricPatch, CommandError> {
-    let doors = match &a.doors {
-        None => None,
-        Some(Value::String(s)) if s == "auto" => Some(AutoCount::Auto),
+fn parse_mcp_auto_count(
+    field: &str,
+    raw: &Option<Value>,
+) -> std::result::Result<Option<AutoCount>, CommandError> {
+    match raw {
+        None => Ok(None),
+        Some(Value::String(s)) if s == "auto" => Ok(Some(AutoCount::Auto)),
         Some(Value::Number(n)) => {
             let v = n
                 .as_u64()
                 .and_then(|u| u8::try_from(u).ok())
-                .ok_or_else(|| CommandError::usage("`doors` must be 'auto' or integer 1..=6"))?;
-            Some(AutoCount::Fixed(v))
+                .ok_or_else(|| {
+                    CommandError::usage(format!("`{field}` must be 'auto' or a positive integer"))
+                })?;
+            Ok(Some(AutoCount::Fixed(v)))
         }
-        Some(_) => {
-            return Err(CommandError::usage(
-                "`doors` must be 'auto' or integer 1..=6",
-            ));
+        Some(_) => Err(CommandError::usage(format!(
+            "`{field}` must be 'auto' or a positive integer"
+        ))),
+    }
+}
+
+fn parse_mcp_parametric_patch(
+    a: &FurnitureEditArgs,
+) -> std::result::Result<crate::furniture::ParametricPatch, CommandError> {
+    let doors = parse_mcp_auto_count("doors", &a.doors)?;
+    let bays = parse_mcp_auto_count("bays", &a.bays)?;
+    let rows = parse_mcp_auto_count("rows", &a.rows)?;
+    let columns = parse_mcp_auto_count("columns", &a.columns)?;
+    let drawers = parse_mcp_auto_count("drawers", &a.drawers)?;
+    let shelves = parse_mcp_auto_count("shelves", &a.shelves)?;
+    let layout = match a.layout.as_deref() {
+        None => None,
+        Some("doors") => Some(domowik_format::SideboardLayout::Doors),
+        Some("centerOpen" | "center-open") => Some(domowik_format::SideboardLayout::CenterOpen),
+        Some("drawersAndDoors" | "drawers-and-doors") => {
+            Some(domowik_format::SideboardLayout::DrawersAndDoors)
+        }
+        Some(other) => {
+            return Err(CommandError::usage(format!(
+                "unknown layout {other:?}; expected 'doors', 'centerOpen', or 'drawersAndDoors'"
+            )))
         }
     };
     let door_mechanism = match a.door_mechanism.as_deref() {
@@ -900,6 +963,15 @@ fn parse_mcp_parametric_patch(
         height_mm: a.height_mm,
         doors,
         door_mechanism,
+        bays,
+        layout,
+        rows,
+        columns,
+        drawers,
+        open_shelf: a.open_shelf,
+        shelves,
+        back_panel: a.back_panel,
+        decor: a.decor,
         front_style,
         handle_style,
         base_style,
@@ -1044,6 +1116,12 @@ fn tool_furniture_edit(config: &McpConfig, args: Value) -> Result<CallToolResult
                 Ok(p) => p,
                 Err(e) => return Ok(CallToolResult::command_error(&e)),
             };
+            if a.spec.is_some() && (a.archetype.is_some() || a.preset.is_some()) {
+                return Err(DispatchError::InvalidArguments(
+                    "`furniture_edit(action:'place_parametric')`: pass either `spec` or `archetype`/`preset`, not both"
+                        .to_owned(),
+                ));
+            }
             let mut spec = if let Some(ref spec_val) = a.spec {
                 match serde_json::from_value::<ParametricAsset>(spec_val.clone()) {
                     Ok(s) => s,
@@ -1143,6 +1221,12 @@ fn tool_furniture_edit(config: &McpConfig, args: Value) -> Result<CallToolResult
                 Ok(p) => p,
                 Err(e) => return Ok(CallToolResult::command_error(&e)),
             };
+            if a.spec.is_some() && a.preset.is_some() {
+                return Err(DispatchError::InvalidArguments(
+                    "`furniture_edit(action:'update_parametric')`: pass either `spec` or `preset`, not both"
+                        .to_owned(),
+                ));
+            }
             let mut plan = match open_plan(&path) {
                 Ok(p) => p,
                 Err(r) => return Ok(r),
@@ -1266,6 +1350,28 @@ fn tool_furniture_edit(config: &McpConfig, args: Value) -> Result<CallToolResult
                         .to_owned(),
                 ));
             }
+            let patch = match parse_mcp_parametric_patch(&a) {
+                Ok(p) => p,
+                Err(e) => return Ok(CallToolResult::command_error(&e)),
+            };
+            if (has_model || has_digest) && !patch.is_empty() {
+                return Err(DispatchError::InvalidArguments(
+                    "parametric options (`preset`, `width_mm`, `rows`, etc.) cannot be combined with `model_path` or `digest`"
+                        .to_owned(),
+                ));
+            }
+            if has_param && a.sizing.is_some() {
+                return Err(DispatchError::InvalidArguments(
+                    "`sizing` is only valid when replacing with `model_path` or `digest`"
+                        .to_owned(),
+                ));
+            }
+            if has_param && a.spec.is_some() && (a.archetype.is_some() || a.preset.is_some()) {
+                return Err(DispatchError::InvalidArguments(
+                    "`furniture_edit(action:'replace')`: pass either `spec` or `archetype`/`preset`, not both"
+                        .to_owned(),
+                ));
+            }
             let target = if let Some(raw_model_path) = a.model_path.as_deref() {
                 let mpath = match resolve_explicit_path(config, raw_model_path) {
                     Ok(p) => p,
@@ -1384,10 +1490,6 @@ fn tool_furniture_edit(config: &McpConfig, args: Value) -> Result<CallToolResult
                     display_name,
                 }
             } else {
-                let patch = match parse_mcp_parametric_patch(&a) {
-                    Ok(p) => p,
-                    Err(e) => return Ok(CallToolResult::command_error(&e)),
-                };
                 let mut spec = if let Some(ref spec_val) = a.spec {
                     match serde_json::from_value::<ParametricAsset>(spec_val.clone()) {
                         Ok(s) => s,
