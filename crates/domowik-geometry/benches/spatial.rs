@@ -401,7 +401,7 @@ fn declared_placeholder(c: &mut Criterion) {
     let mut instance = domowik_format::AssetInstance {
         id: Uuid::now_v7(),
         level_id: Uuid::now_v7(),
-        digest: format!("sha256:{}", "0".repeat(64)),
+        source: domowik_format::AssetSource::Placeholder,
         transform: domowik_format::InstanceTransform {
             translation_mm: [2000.0, 0.0],
             ..Default::default()

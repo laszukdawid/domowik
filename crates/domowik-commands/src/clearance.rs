@@ -505,7 +505,10 @@ mod tests {
         let asset = AssetInstance {
             id: Uuid::now_v7(),
             level_id,
-            digest: format!("sha256:{}", "b".repeat(64)),
+            source: domowik_format::AssetSource::from_legacy_digest(format!(
+                "sha256:{}",
+                "b".repeat(64)
+            )),
             transform: InstanceTransform {
                 translation_mm: pos,
                 scale_uniform: 1.0,
@@ -605,7 +608,10 @@ mod tests {
         doc.asset_instances.push(AssetInstance {
             id: Uuid::now_v7(),
             level_id,
-            digest: format!("sha256:{}", "c".repeat(64)),
+            source: domowik_format::AssetSource::from_legacy_digest(format!(
+                "sha256:{}",
+                "c".repeat(64)
+            )),
             transform: InstanceTransform {
                 translation_mm: [3000.0, 1500.0],
                 scale_uniform: 1.0,

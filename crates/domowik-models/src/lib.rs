@@ -9,6 +9,7 @@
 pub mod appearance;
 mod glb;
 mod obj;
+pub mod parametric;
 mod texture;
 mod usd;
 use serde::Serialize;

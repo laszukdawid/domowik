@@ -262,6 +262,9 @@ struct Plan {
     /// Keys in `scene_models` that are instance colour variants rather than
     /// decoded source models. Variants the document no longer uses are evicted.
     scene_color_variants: std::collections::BTreeSet<String>,
+    /// Keys in `scene_models` synthesized procedurally from parametric specs.
+    /// Unused keys are evicted so parametric edits never exhaust the model cache.
+    scene_parametric_keys: std::collections::BTreeSet<String>,
     scene_model_decodes: u64,
     scene_model_errors: std::collections::BTreeMap<String, String>,
     resolutions: Option<(
@@ -493,10 +496,12 @@ impl Plan {
                 .document()
                 .asset_instances
                 .iter()
-                .map(|a| InstanceRef {
-                    instance_id: a.id,
-                    level_id: a.level_id,
-                    digest: a.digest.clone(),
+                .filter_map(|a| {
+                    a.legacy_wire_digest().map(|digest| InstanceRef {
+                        instance_id: a.id,
+                        level_id: a.level_id,
+                        digest: digest.to_owned(),
+                    })
                 })
                 .collect();
             let media =
@@ -1408,6 +1413,7 @@ unsafe fn register_plan(
             scene_models: Default::default(),
             scene_model_bounds: Default::default(),
             scene_color_variants: Default::default(),
+            scene_parametric_keys: Default::default(),
             scene_model_decodes: 0,
             scene_model_errors: Default::default(),
             asset_hits: None,
@@ -3334,18 +3340,21 @@ fn clearance_dims_for_level(
         };
         let explicit_h = domowik_format::layout::editor_height_mm(asset);
 
-        if floor_surface_h.is_some() || explicit_h.is_some() {
+        if floor_surface_h.is_some() || explicit_h.is_some() || asset.is_parametric() {
             continue;
         }
+        let Some(digest) = asset.model_digest() else {
+            continue;
+        };
 
-        let ratio = *ratio_cache.entry(asset.digest.as_str()).or_insert_with(|| {
+        let ratio = *ratio_cache.entry(digest).or_insert_with(|| {
             plan.scene_models
-                .get(&asset.digest)
+                .get(digest)
                 .map(|m| m.height_ratio)
                 .or_else(|| {
                     plan.file
                         .as_ref()
-                        .and_then(|f| f.assets.get(&asset.digest))
+                        .and_then(|f| f.assets.get(digest))
                         .and_then(|bytes| domowik_models::dimensions(bytes).ok())
                         .map(|d| d.height_ratio)
                 })
@@ -9006,7 +9015,7 @@ mod tests {
         let mut instance = domowik_format::AssetInstance {
             id: Uuid::now_v7(),
             level_id: level,
-            digest: digest.clone(),
+            source: domowik_format::AssetSource::from_legacy_digest(digest.clone()),
             transform: domowik_format::InstanceTransform {
                 translation_mm: [2000.0, 0.0],
                 ..Default::default()
@@ -10434,7 +10443,7 @@ mod tests {
                 domowik_format::AssetInstance {
                     id: wardrobe_id,
                     level_id: level_uuid,
-                    digest: digest.clone(),
+                    source: domowik_format::AssetSource::from_legacy_digest(digest.clone()),
                     transform: domowik_format::InstanceTransform {
                         translation_mm: [2000.0, 1500.0],
                         scale_uniform: 2.0,
@@ -10451,7 +10460,7 @@ mod tests {
                 domowik_format::AssetInstance {
                     id: upper_id,
                     level_id: level_uuid,
-                    digest: digest.clone(),
+                    source: domowik_format::AssetSource::from_legacy_digest(digest.clone()),
                     transform: domowik_format::InstanceTransform {
                         translation_mm: [2000.0, 1500.0],
                         scale_uniform: 1.0,

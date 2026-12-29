@@ -29,8 +29,9 @@ use domowik_edit::room_placement::{
 use domowik_format::appearance::{self as fmt_appearance, RgbColor};
 use domowik_format::layout::AssetAttachment;
 use domowik_format::{
-    AssetInstance, Document, Entity, InstanceTransform, Point, Side, COORD_BOUND_MM,
-    DISPLAY_STRING_CAP_BYTES,
+    AssetDigest, AssetInstance, AssetSource, AutoCount, BaseStyle, DetailLevel, Document,
+    DoorMechanism, Entity, FrontStyle, HandleStyle, InstanceTransform, ParametricAsset, Point,
+    Side, COORD_BOUND_MM, DISPLAY_STRING_CAP_BYTES,
 };
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Map, Value};
@@ -157,22 +158,37 @@ pub fn list_tools(has_default_plan: bool) -> Vec<Tool> {
         },
         Tool {
             name: "furniture_edit".to_owned(),
-            description: "Place, move/rotate/scale, mount (floor/rug/wall/ceiling), or remove furniture, appliances, and fixtures. Use `plan_inspect(kind:'furniture')` to list placed instances and embedded model digests."
+            description: "Discover parametric furniture (`types`), place/customize parametric items (`place_parametric`, `update_parametric`), place 3D models (`place`), replace sources atomically (`replace`), move/rotate/scale (`move`), mount (`attach`), or remove (`remove`). Use `plan_inspect(kind:'furniture')` to list placed instances, parametric specs, and embedded model digests."
                 .to_owned(),
             input_schema: schema_with_path(
                 has_default_plan,
                 json!({
-                    "action": { "type": "string", "enum": ["place", "move", "attach", "remove"] },
-                    "instance": { "type": "string", "description": "Instance UUID, 6-hex short ID, or unique name (for `move`, `attach`, `remove`)." },
-                    "digest": { "type": "string", "description": "Embedded asset digest `sha256:...` (for `place`, mutually exclusive with `model_path`)." },
-                    "model_path": { "type": "string", "description": "Local .glb/.usdz model file to import and place (for `place`, mutually exclusive with `digest`)." },
-                    "position_mm": point_schema("Plan [x, y] in mm (required for `place`, optional for `move`)."),
+                    "action": { "type": "string", "enum": ["types", "place", "place_parametric", "update_parametric", "replace", "move", "attach", "remove"] },
+                    "instance": { "type": "string", "description": "Instance UUID, 6-hex short ID, or unique name (for `update_parametric`, `replace`, `move`, `attach`, `remove`)." },
+                    "archetype": { "type": "string", "description": "Parametric archetype ID (e.g. 'wardrobe') for `place_parametric` or `replace`." },
+                    "preset": { "type": "string", "description": "Optional parametric preset ID (e.g. 'single', 'double', 'triple', 'low', 'sliding')." },
+                    "spec": { "type": "object", "description": "Optional full ParametricAsset JSON spec (for `place_parametric`, `update_parametric`, or `replace`)." },
+                    "width_mm": { "type": "number", "description": "Parametric overall width in mm." },
+                    "depth_mm": { "type": "number", "description": "Parametric overall depth in mm." },
+                    "height_mm": { "type": "number", "description": "Parametric overall height in mm." },
+                    "doors": { "description": "Wardrobe door count: 'auto' or integer 1..=6." },
+                    "door_mechanism": { "type": "string", "enum": ["hinged", "sliding"], "description": "Wardrobe door mechanism." },
+                    "front_style": { "type": "string", "enum": ["shaker", "flat", "louvered"], "description": "Door/drawer front style." },
+                    "handle_style": { "type": "string", "enum": ["bar", "knob", "recessed", "none"], "description": "Hardware handle style." },
+                    "base_style": { "type": "string", "enum": ["plinth", "legs", "floor"], "description": "Cabinet base style." },
+                    "bottom_drawers": { "type": "integer", "minimum": 0, "maximum": 3, "description": "Number of wardrobe bottom drawers." },
+                    "detail": { "type": "string", "enum": ["simple", "standard", "detailed"], "description": "Parametric geometry detail level." },
+                    "sizing": { "type": "string", "enum": ["keep_current", "use_model_size", "fit_within_current", "keepCurrent", "useModelSize", "fitWithinCurrent"], "description": "Sizing mode when replacing with a 3D model." },
+                    "rotation_delta_deg": { "type": "number", "description": "Optional rotation adjustment in degrees for `replace`." },
+                    "digest": { "type": "string", "description": "Embedded asset digest `sha256:...` (for `place` or `replace`)." },
+                    "model_path": { "type": "string", "description": "Local .glb/.usdz/.usd/.obj/.zip model file to import and place or replace with." },
+                    "position_mm": point_schema("Plan [x, y] in mm (required for `place`/`place_parametric`, optional for `move`)."),
                     "footprint_mm": point_schema("Optional [width, depth] footprint override in mm (for `place`)."),
-                    "rotation_deg": { "type": "number", "description": "CCW rotation in degrees (default 0 on `place`)." },
-                    "scale": { "type": "number", "description": "Positive uniform scale factor (default 1.0 on `place`)." },
+                    "rotation_deg": { "type": "number", "description": "CCW rotation in degrees (default 0 on `place`/`place_parametric`)." },
+                    "scale": { "type": "number", "description": "Positive uniform scale factor (model instances only; default 1.0 on `place`)." },
                     "name": { "type": ["string", "null"], "description": "Display name (null clears on `move`)." },
                     "role": { "type": "string", "description": "Role: furniture, rug, switch, receptacle, lamp-ceiling/wall/floor/table, radiator, thermostat, curtain, decor." },
-                    "level": { "type": "string", "description": "Target level name for `place`." },
+                    "level": { "type": "string", "description": "Target level name for `place`/`place_parametric`." },
                     "mount": { "type": "string", "enum": ["floor", "floor_surface", "wall", "ceiling", "none"], "description": "Attachment kind for `attach`." },
                     "wall": { "type": "string", "description": "Host wall ref (point/short ID/UUID) for `mount:'wall'`." },
                     "u": { "type": "number", "description": "Fractional position 0..1 along host wall (for `mount:'wall'`)." },
@@ -482,13 +498,21 @@ fn tool_plan_inspect(config: &McpConfig, args: Value) -> Result<CallToolResult, 
                     let level_name = doc.level(inst.level_id).map(|l| l.name.as_str());
                     let (pos_mm, rot_deg, footprint_mm, height_mm) =
                         png::resolved_asset_2d_pose_cached(doc, inst, &plan.assets, &mut dim_cache);
+                    let source_kind = match &inst.source {
+                        AssetSource::Parametric { .. } => "parametric",
+                        AssetSource::Model { .. } => "model",
+                        AssetSource::Placeholder => "placeholder",
+                    };
                     json!({
                         "id": inst.id,
                         "shortId": refs::short_id(inst.id),
                         "name": inst.display_name,
                         "levelId": inst.level_id,
                         "level": level_name,
-                        "digest": inst.digest,
+                        "sourceKind": source_kind,
+                        "digest": inst.model_digest(),
+                        "parametric": inst.parametric(),
+                        "resolved": inst.parametric().map(|s| s.resolved_summary()),
                         "translationMm": pos_mm,
                         "rotationDeg": rot_deg,
                         "footprintMm": footprint_mm,
@@ -522,6 +546,7 @@ fn tool_plan_inspect(config: &McpConfig, args: Value) -> Result<CallToolResult, 
             Ok(CallToolResult::json(&json!({
                 "instances": instances,
                 "embeddedAssets": embedded_assets,
+                "parametricArchetypes": domowik_format::parametric_archetypes(),
             })))
         }
         other => Err(DispatchError::InvalidArguments(format!(
@@ -757,6 +782,21 @@ struct FurnitureEditArgs {
     path: Option<String>,
     action: String,
     instance: Option<String>,
+    archetype: Option<String>,
+    preset: Option<String>,
+    spec: Option<Value>,
+    width_mm: Option<f64>,
+    depth_mm: Option<f64>,
+    height_mm: Option<f64>,
+    doors: Option<Value>,
+    door_mechanism: Option<String>,
+    front_style: Option<String>,
+    handle_style: Option<String>,
+    base_style: Option<String>,
+    bottom_drawers: Option<u8>,
+    detail: Option<String>,
+    sizing: Option<String>,
+    rotation_delta_deg: Option<f64>,
     digest: Option<String>,
     model_path: Option<String>,
     position_mm: Option<[f64; 2]>,
@@ -777,6 +817,111 @@ struct FurnitureEditArgs {
     thickness_mm: Option<f64>,
     drop_mm: Option<f64>,
     ceiling_height_mm: Option<f64>,
+}
+
+fn parse_mcp_parametric_patch(
+    a: &FurnitureEditArgs,
+) -> std::result::Result<crate::furniture::ParametricPatch, CommandError> {
+    let doors = match &a.doors {
+        None => None,
+        Some(Value::String(s)) if s == "auto" => Some(AutoCount::Auto),
+        Some(Value::Number(n)) => {
+            let v = n
+                .as_u64()
+                .and_then(|u| u8::try_from(u).ok())
+                .ok_or_else(|| CommandError::usage("`doors` must be 'auto' or integer 1..=6"))?;
+            Some(AutoCount::Fixed(v))
+        }
+        Some(_) => {
+            return Err(CommandError::usage(
+                "`doors` must be 'auto' or integer 1..=6",
+            ));
+        }
+    };
+    let door_mechanism = match a.door_mechanism.as_deref() {
+        None => None,
+        Some("hinged") => Some(DoorMechanism::Hinged),
+        Some("sliding") => Some(DoorMechanism::Sliding),
+        Some(other) => {
+            return Err(CommandError::usage(format!(
+                "unknown door_mechanism {other:?}; expected 'hinged' or 'sliding'"
+            )))
+        }
+    };
+    let front_style = match a.front_style.as_deref() {
+        None => None,
+        Some("shaker") => Some(FrontStyle::Shaker),
+        Some("flat") => Some(FrontStyle::Flat),
+        Some("louvered") => Some(FrontStyle::Louvered),
+        Some(other) => {
+            return Err(CommandError::usage(format!(
+                "unknown front_style {other:?}; expected 'shaker', 'flat', or 'louvered'"
+            )))
+        }
+    };
+    let handle_style = match a.handle_style.as_deref() {
+        None => None,
+        Some("bar") => Some(HandleStyle::Bar),
+        Some("knob") => Some(HandleStyle::Knob),
+        Some("recessed") => Some(HandleStyle::Recessed),
+        Some("none") => Some(HandleStyle::None),
+        Some(other) => {
+            return Err(CommandError::usage(format!(
+                "unknown handle_style {other:?}; expected 'bar', 'knob', 'recessed', or 'none'"
+            )))
+        }
+    };
+    let base_style = match a.base_style.as_deref() {
+        None => None,
+        Some("plinth") => Some(BaseStyle::Plinth),
+        Some("legs") => Some(BaseStyle::Legs),
+        Some("floor") => Some(BaseStyle::Floor),
+        Some(other) => {
+            return Err(CommandError::usage(format!(
+                "unknown base_style {other:?}; expected 'plinth', 'legs', or 'floor'"
+            )))
+        }
+    };
+    let detail = match a.detail.as_deref() {
+        None => None,
+        Some("simple") => Some(DetailLevel::Simple),
+        Some("standard") => Some(DetailLevel::Standard),
+        Some("detailed") => Some(DetailLevel::Detailed),
+        Some(other) => {
+            return Err(CommandError::usage(format!(
+                "unknown detail {other:?}; expected 'simple', 'standard', or 'detailed'"
+            )))
+        }
+    };
+    Ok(crate::furniture::ParametricPatch {
+        preset: a.preset.clone(),
+        width_mm: a.width_mm,
+        depth_mm: a.depth_mm,
+        height_mm: a.height_mm,
+        doors,
+        door_mechanism,
+        front_style,
+        handle_style,
+        base_style,
+        bottom_drawers: a.bottom_drawers,
+        detail,
+    })
+}
+
+fn parse_mcp_sizing(
+    raw: Option<&str>,
+) -> std::result::Result<domowik_edit::furniture::ReplaceSizingMode, CommandError> {
+    use domowik_edit::furniture::ReplaceSizingMode;
+    match raw {
+        None | Some("keep_current") | Some("keepCurrent") => Ok(ReplaceSizingMode::KeepCurrent),
+        Some("use_model_size") | Some("useModelSize") => Ok(ReplaceSizingMode::UseModelSize),
+        Some("fit_within_current") | Some("fitWithinCurrent") => {
+            Ok(ReplaceSizingMode::FitWithinCurrent)
+        }
+        Some(other) => Err(CommandError::usage(format!(
+            "unknown sizing {other:?}; expected keep_current, use_model_size, or fit_within_current"
+        ))),
+    }
 }
 
 fn resolve_asset_instance<'a>(
@@ -856,6 +1001,11 @@ fn validate_display_name(name: &str) -> std::result::Result<(), CommandError> {
 
 fn tool_furniture_edit(config: &McpConfig, args: Value) -> Result<CallToolResult, DispatchError> {
     let a: FurnitureEditArgs = parse_args(args)?;
+    if a.action == "types" {
+        return Ok(CallToolResult::json(&json!({
+            "archetypes": domowik_format::parametric_archetypes(),
+        })));
+    }
     let path = match resolve_plan_path(config, a.path.as_deref()) {
         Ok(p) => p,
         Err(r) => return Ok(r),
@@ -863,6 +1013,457 @@ fn tool_furniture_edit(config: &McpConfig, args: Value) -> Result<CallToolResult
     let label = crate::label(&path);
 
     match a.action.as_str() {
+        "place_parametric" => {
+            let Some(pos) = a.position_mm else {
+                return Err(DispatchError::InvalidArguments(
+                    "`furniture_edit(action:'place_parametric')` requires `position_mm` and `archetype` (or `spec`)"
+                        .to_owned(),
+                ));
+            };
+            if let Err(e) = validate_point(pos, "position_mm") {
+                return Ok(CallToolResult::command_error(&e));
+            }
+            let rotation_deg = a.rotation_deg.unwrap_or(0.0);
+            if let Err(e) = validate_rotation(rotation_deg) {
+                return Ok(CallToolResult::command_error(&e));
+            }
+            let role = match a.role.as_deref().map(parse_asset_role).transpose() {
+                Ok(r) => r,
+                Err(e) => return Ok(CallToolResult::command_error(&e)),
+            };
+            let display_name = match a.name {
+                Some(Some(ref n)) => {
+                    if let Err(e) = validate_display_name(n) {
+                        return Ok(CallToolResult::command_error(&e));
+                    }
+                    Some(n.clone())
+                }
+                _ => None,
+            };
+            let patch = match parse_mcp_parametric_patch(&a) {
+                Ok(p) => p,
+                Err(e) => return Ok(CallToolResult::command_error(&e)),
+            };
+            let mut spec = if let Some(ref spec_val) = a.spec {
+                match serde_json::from_value::<ParametricAsset>(spec_val.clone()) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return Ok(CallToolResult::error(format!("invalid parametric `spec`: {e}")))
+                    }
+                }
+            } else if let Some(arch) = a.archetype.as_deref() {
+                match ParametricAsset::from_archetype(arch, patch.preset.as_deref()) {
+                    Some(s) => s,
+                    None => {
+                        return Ok(CallToolResult::error(format!(
+                            "unknown parametric archetype {arch:?} or preset {:?}",
+                            patch.preset
+                        )))
+                    }
+                }
+            } else {
+                return Err(DispatchError::InvalidArguments(
+                    "`furniture_edit(action:'place_parametric')` requires `archetype` or `spec`"
+                        .to_owned(),
+                ));
+            };
+            if let Err(e) = crate::furniture::apply_patch(&mut spec, &patch) {
+                return Ok(cli_err_result(e));
+            }
+
+            let mut plan = match open_plan(&path) {
+                Ok(p) => p,
+                Err(r) => return Ok(r),
+            };
+            let level_id = match levels::resolve_level(plan.document(), a.level.as_deref(), &label)
+            {
+                Ok(id) => id,
+                Err(e) => return Ok(CallToolResult::command_error(&e)),
+            };
+            let (id, ops) = match domowik_edit::furniture::place_parametric(
+                plan.document(),
+                level_id,
+                spec.clone(),
+                pos,
+                rotation_deg,
+                display_name,
+                None,
+                role,
+            ) {
+                Ok(v) => v,
+                Err(e) => return Ok(CallToolResult::error(e)),
+            };
+            let batch_id = match plan.session().map_err(|e| e.to_string()).and_then(|s| {
+                s.commit(ops).map_err(|e| e.to_string())
+            }) {
+                Ok(b) => b,
+                Err(e) => return Ok(CallToolResult::error(e)),
+            };
+            if let Err(r) = save_plan(&mut plan) {
+                return Ok(r);
+            }
+            let placed = plan.document().asset_instance(id).expect("placed");
+            let (resolved_pos, resolved_rot, resolved_fp, resolved_h) =
+                png::resolved_asset_2d_pose(plan.document(), placed, &plan.assets);
+            Ok(with_warnings(
+                json!({
+                    "batchId": batch_id,
+                    "instanceId": id,
+                    "shortId": refs::short_id(id),
+                    "name": placed.display_name,
+                    "sourceKind": "parametric",
+                    "parametric": spec,
+                    "resolved": spec.resolved_summary(),
+                    "geometryKey": spec.geometry_key(),
+                    "translationMm": resolved_pos,
+                    "rotationDeg": resolved_rot,
+                    "footprintMm": resolved_fp,
+                    "heightMm": resolved_h,
+                    "role": placed.role,
+                }),
+                &plan,
+            ))
+        }
+        "update_parametric" => {
+            let Some(inst_ref) = a.instance.as_deref() else {
+                return Err(DispatchError::InvalidArguments(
+                    "`furniture_edit(action:'update_parametric')` requires `instance`".to_owned(),
+                ));
+            };
+            let display_name = match a.name {
+                Some(Some(ref n)) => {
+                    if let Err(e) = validate_display_name(n) {
+                        return Ok(CallToolResult::command_error(&e));
+                    }
+                    Some(n.clone())
+                }
+                _ => None,
+            };
+            let patch = match parse_mcp_parametric_patch(&a) {
+                Ok(p) => p,
+                Err(e) => return Ok(CallToolResult::command_error(&e)),
+            };
+            let mut plan = match open_plan(&path) {
+                Ok(p) => p,
+                Err(r) => return Ok(r),
+            };
+            let inst = match resolve_asset_instance(plan.document(), inst_ref) {
+                Ok(i) => i.clone(),
+                Err(e) => return Ok(CallToolResult::command_error(&e)),
+            };
+            let Some(existing) = inst.parametric() else {
+                return Ok(CallToolResult::error(
+                    "instance is not parametric; use `furniture_edit(action:'replace')` to convert it",
+                ));
+            };
+            let mut spec = if let Some(ref spec_val) = a.spec {
+                match serde_json::from_value::<ParametricAsset>(spec_val.clone()) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return Ok(CallToolResult::error(format!("invalid parametric `spec`: {e}")))
+                    }
+                }
+            } else if let Some(ref preset) = patch.preset {
+                match ParametricAsset::from_archetype(existing.archetype_id(), Some(preset)) {
+                    Some(s) => s,
+                    None => {
+                        return Ok(CallToolResult::error(format!(
+                            "unknown preset {preset:?} for {}",
+                            existing.archetype_id()
+                        )))
+                    }
+                }
+            } else {
+                existing.clone()
+            };
+            if let Err(e) = crate::furniture::apply_patch(&mut spec, &patch) {
+                return Ok(cli_err_result(e));
+            }
+            let ops = match domowik_edit::furniture::update_parametric(
+                plan.document(),
+                inst.id,
+                spec.clone(),
+                display_name,
+            ) {
+                Ok(o) => o,
+                Err(e) => return Ok(CallToolResult::error(e)),
+            };
+            let batch_id = if ops.is_empty() {
+                None
+            } else {
+                let id = match plan
+                    .session()
+                    .map_err(|e| e.to_string())
+                    .and_then(|s| s.commit(ops).map_err(|e| e.to_string()))
+                {
+                    Ok(b) => b,
+                    Err(e) => return Ok(CallToolResult::error(e)),
+                };
+                if let Err(r) = save_plan(&mut plan) {
+                    return Ok(r);
+                }
+                Some(id)
+            };
+            let updated = plan.document().asset_instance(inst.id).unwrap_or(&inst);
+            let (resolved_pos, resolved_rot, resolved_fp, resolved_h) =
+                png::resolved_asset_2d_pose(plan.document(), updated, &plan.assets);
+            Ok(with_warnings(
+                json!({
+                    "batchId": batch_id,
+                    "instanceId": updated.id,
+                    "shortId": refs::short_id(updated.id),
+                    "name": updated.display_name,
+                    "sourceKind": "parametric",
+                    "parametric": spec,
+                    "resolved": spec.resolved_summary(),
+                    "geometryKey": spec.geometry_key(),
+                    "translationMm": resolved_pos,
+                    "rotationDeg": resolved_rot,
+                    "footprintMm": resolved_fp,
+                    "heightMm": resolved_h,
+                }),
+                &plan,
+            ))
+        }
+        "replace" => {
+            const MAX_MODEL_IMPORT_BYTES: u64 = 32 * 1024 * 1024;
+            let Some(inst_ref) = a.instance.as_deref() else {
+                return Err(DispatchError::InvalidArguments(
+                    "`furniture_edit(action:'replace')` requires `instance`".to_owned(),
+                ));
+            };
+            let sizing = match parse_mcp_sizing(a.sizing.as_deref()) {
+                Ok(s) => s,
+                Err(e) => return Ok(CallToolResult::command_error(&e)),
+            };
+            let rotation_delta_deg = a.rotation_delta_deg.unwrap_or(0.0);
+            if let Err(e) = validate_rotation(rotation_delta_deg) {
+                return Ok(CallToolResult::command_error(&e));
+            }
+            let display_name = match a.name {
+                Some(Some(ref n)) => {
+                    if let Err(e) = validate_display_name(n) {
+                        return Ok(CallToolResult::command_error(&e));
+                    }
+                    Some(n.clone())
+                }
+                _ => None,
+            };
+            let mut plan = match open_plan(&path) {
+                Ok(p) => p,
+                Err(r) => return Ok(r),
+            };
+            let inst = match resolve_asset_instance(plan.document(), inst_ref) {
+                Ok(i) => i.clone(),
+                Err(e) => return Ok(CallToolResult::command_error(&e)),
+            };
+            let has_model = a.model_path.is_some();
+            let has_digest = a.digest.is_some();
+            let has_param = a.archetype.is_some() || a.spec.is_some();
+            if usize::from(has_model) + usize::from(has_digest) + usize::from(has_param) != 1 {
+                return Err(DispatchError::InvalidArguments(
+                    "`furniture_edit(action:'replace')` requires exactly one of `model_path`, `digest`, or `archetype`/`spec`"
+                        .to_owned(),
+                ));
+            }
+            let target = if let Some(raw_model_path) = a.model_path.as_deref() {
+                let mpath = match resolve_explicit_path(config, raw_model_path) {
+                    Ok(p) => p,
+                    Err(r) => return Ok(r),
+                };
+                let file = match std::fs::File::open(&mpath) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        return Ok(CallToolResult::error(format!(
+                            "cannot open model {}: {e}",
+                            mpath.display()
+                        )));
+                    }
+                };
+                let mut bytes = Vec::new();
+                if let Err(e) = file
+                    .take(MAX_MODEL_IMPORT_BYTES + 1)
+                    .read_to_end(&mut bytes)
+                {
+                    return Ok(CallToolResult::error(format!(
+                        "cannot read model {}: {e}",
+                        mpath.display()
+                    )));
+                }
+                if bytes.is_empty() || bytes.len() as u64 > MAX_MODEL_IMPORT_BYTES {
+                    return Ok(CallToolResult::error(format!(
+                        "model {} is empty or exceeds {MAX_MODEL_IMPORT_BYTES} bytes",
+                        mpath.display()
+                    )));
+                }
+                let dims = match domowik_models::dimensions(&bytes) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        return Ok(CallToolResult::error(format!(
+                            "invalid or unsupported 3D model {}: {e}",
+                            mpath.display()
+                        )));
+                    }
+                };
+                let digest = domowik_container::digest_of(&bytes);
+                let file_name = mpath.file_name().map(|n| n.to_string_lossy().into_owned());
+                let stem_name = mpath.file_stem().map(|n| n.to_string_lossy().into_owned());
+                if !plan.descriptors().contains_key(&digest) {
+                    let glb_asset = domowik_models::inspect_glb(&bytes).ok();
+                    let Some(descriptor) = domowik_assets::AssetDescriptor::for_model_import(
+                        digest.clone(),
+                        &bytes,
+                        file_name.as_deref(),
+                        stem_name.clone().or(file_name.clone()),
+                        Some("user import".to_owned()),
+                        Some(crate::rfc3339_now()),
+                        glb_asset.as_ref(),
+                    ) else {
+                        return Ok(CallToolResult::error(format!(
+                            "unsupported 3D model format for {}",
+                            mpath.display()
+                        )));
+                    };
+                    let desc_val =
+                        serde_json::to_value(&descriptor).expect("asset descriptor serializes");
+                    if let Err(e) = plan.insert_descriptor(&digest, desc_val) {
+                        return Ok(CallToolResult::error(e.to_string()));
+                    }
+                }
+                plan.assets.entry(digest.clone()).or_insert(bytes);
+                if !plan.manifest.asset_root.iter().any(|r| r.digest == digest) {
+                    plan.manifest
+                        .asset_root
+                        .push(AssetRoot::new(digest.clone()));
+                    plan.manifest
+                        .asset_root
+                        .sort_by(|a, b| a.digest.cmp(&b.digest));
+                }
+                let parsed_digest = match AssetDigest::new(digest) {
+                    Ok(d) => d,
+                    Err(e) => return Ok(CallToolResult::error(e)),
+                };
+                domowik_edit::furniture::ReplaceSourceTarget::Model {
+                    digest: parsed_digest,
+                    model_dimensions_mm: dims.dimensions_mm,
+                    sizing,
+                    rotation_delta_deg,
+                    display_name: display_name.or(stem_name),
+                }
+            } else if let Some(digest) = a.digest.clone() {
+                let Some(bytes) = plan.assets.get(&digest) else {
+                    return Ok(CallToolResult::error(format!(
+                        "asset digest {digest:?} has no embedded model bytes in this plan"
+                    )));
+                };
+                let dims = match domowik_models::dimensions(bytes) {
+                    Ok(d) => d.dimensions_mm,
+                    Err(e) => {
+                        return Ok(CallToolResult::error(format!(
+                            "embedded asset {digest:?} is not a supported 3D model: {e}"
+                        )));
+                    }
+                };
+                if !plan.manifest.asset_root.iter().any(|r| r.digest == digest) {
+                    plan.manifest
+                        .asset_root
+                        .push(AssetRoot::new(digest.clone()));
+                    plan.manifest
+                        .asset_root
+                        .sort_by(|a, b| a.digest.cmp(&b.digest));
+                }
+                let parsed_digest = match AssetDigest::new(digest) {
+                    Ok(d) => d,
+                    Err(e) => return Ok(CallToolResult::error(e)),
+                };
+                domowik_edit::furniture::ReplaceSourceTarget::Model {
+                    digest: parsed_digest,
+                    model_dimensions_mm: dims,
+                    sizing,
+                    rotation_delta_deg,
+                    display_name,
+                }
+            } else {
+                let patch = match parse_mcp_parametric_patch(&a) {
+                    Ok(p) => p,
+                    Err(e) => return Ok(CallToolResult::command_error(&e)),
+                };
+                let mut spec = if let Some(ref spec_val) = a.spec {
+                    match serde_json::from_value::<ParametricAsset>(spec_val.clone()) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            return Ok(CallToolResult::error(format!(
+                                "invalid parametric `spec`: {e}"
+                            )))
+                        }
+                    }
+                } else {
+                    let arch = a.archetype.as_deref().expect("checked above");
+                    match ParametricAsset::from_archetype(arch, patch.preset.as_deref()) {
+                        Some(s) => s,
+                        None => {
+                            return Ok(CallToolResult::error(format!(
+                                "unknown parametric archetype {arch:?} or preset {:?}",
+                                patch.preset
+                            )))
+                        }
+                    }
+                };
+                if let Err(e) = crate::furniture::apply_patch(&mut spec, &patch) {
+                    return Ok(cli_err_result(e));
+                }
+                domowik_edit::furniture::ReplaceSourceTarget::Parametric {
+                    spec,
+                    rotation_delta_deg,
+                    display_name,
+                }
+            };
+
+            let current_measured = inst
+                .model_digest()
+                .and_then(|d| plan.assets.get(d))
+                .and_then(|bytes| domowik_models::dimensions(bytes).ok())
+                .map(|d| d.dimensions_mm);
+            let ops = match domowik_edit::furniture::replace_asset_source(
+                plan.document(),
+                inst.id,
+                current_measured,
+                target,
+            ) {
+                Ok(o) => o,
+                Err(e) => return Ok(CallToolResult::error(e)),
+            };
+            let batch_id = match plan
+                .session()
+                .map_err(|e| e.to_string())
+                .and_then(|s| s.commit(ops).map_err(|e| e.to_string()))
+            {
+                Ok(b) => b,
+                Err(e) => return Ok(CallToolResult::error(e)),
+            };
+            if let Err(r) = save_plan(&mut plan) {
+                return Ok(r);
+            }
+            let updated = plan.document().asset_instance(inst.id).unwrap_or(&inst);
+            let (resolved_pos, resolved_rot, resolved_fp, resolved_h) =
+                png::resolved_asset_2d_pose(plan.document(), updated, &plan.assets);
+            Ok(with_warnings(
+                json!({
+                    "batchId": batch_id,
+                    "instanceId": updated.id,
+                    "shortId": refs::short_id(updated.id),
+                    "name": updated.display_name,
+                    "isParametric": updated.is_parametric(),
+                    "digest": updated.model_digest(),
+                    "parametric": updated.parametric(),
+                    "translationMm": resolved_pos,
+                    "rotationDeg": resolved_rot,
+                    "footprintMm": resolved_fp,
+                    "heightMm": resolved_h,
+                }),
+                &plan,
+            ))
+        }
         "place" => {
             const MAX_MODEL_IMPORT_BYTES: u64 = 32 * 1024 * 1024;
             let Some(pos) = a.position_mm else {
@@ -1051,7 +1652,7 @@ fn tool_furniture_edit(config: &McpConfig, args: Value) -> Result<CallToolResult
             let instance = AssetInstance {
                 id,
                 level_id,
-                digest: digest.clone(),
+                source: AssetSource::from_legacy_digest(digest.clone()),
                 transform: InstanceTransform {
                     translation_mm: pos,
                     scale_uniform,
@@ -1140,6 +1741,11 @@ fn tool_furniture_edit(config: &McpConfig, args: Value) -> Result<CallToolResult
             if let Some(sc) = a.scale {
                 if let Err(e) = validate_scale(sc) {
                     return Ok(CallToolResult::command_error(&e));
+                }
+                if inst.is_parametric() && (sc - 1.0).abs() > 1e-9 {
+                    return Ok(CallToolResult::error(
+                        "parametric furniture cannot use uniform `scale`; resize via `furniture_edit(action:'update_parametric', width_mm, depth_mm, height_mm)`",
+                    ));
                 }
                 if transform.scale_uniform != sc {
                     transform.scale_uniform = sc;
@@ -1368,7 +1974,7 @@ fn tool_furniture_edit(config: &McpConfig, args: Value) -> Result<CallToolResult
             ))
         }
         other => Err(DispatchError::InvalidArguments(format!(
-            "unknown furniture_edit action {other:?}; expected place, move, attach, or remove"
+            "unknown furniture_edit action {other:?}; expected types, place, place_parametric, update_parametric, replace, move, attach, or remove"
         ))),
     }
 }
@@ -1402,17 +2008,26 @@ fn execute_color_asset(
         colors.clear();
     }
     if !cmd.materials.is_empty() {
-        let bytes = plan
-            .assets
-            .get(&inst.digest)
-            .ok_or_else(|| CommandError::refused("model bytes unavailable"))?;
-        let materials =
-            domowik_models::appearance::materials(bytes).map_err(CommandError::refused)?;
+        let materials = if let Some(spec) = inst.parametric() {
+            domowik_models::parametric::materials(spec).map_err(CommandError::refused)?
+        } else {
+            let digest = inst
+                .model_digest()
+                .ok_or_else(|| CommandError::refused("model bytes unavailable"))?;
+            let bytes = plan
+                .assets
+                .get(digest)
+                .ok_or_else(|| CommandError::refused("model bytes unavailable"))?;
+            domowik_models::appearance::materials(bytes).map_err(CommandError::refused)?
+        };
+        let is_parametric = inst.is_parametric();
         for entry in &cmd.materials {
             let (key, value) = entry.rsplit_once('=').ok_or_else(|| {
                 CommandError::usage("each material entry must be 'KEY=#RRGGBB' or 'KEY=original'")
             })?;
-            if !materials.iter().any(|m| m.key == key) {
+            let valid_key =
+                materials.iter().any(|m| m.key == key) || (is_parametric && key == "default");
+            if !valid_key {
                 return Err(CommandError::usage(format!(
                     "unknown material {key:?}; run plan_inspect(kind:'colors')"
                 )));

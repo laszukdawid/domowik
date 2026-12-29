@@ -39,7 +39,6 @@ use crate::{orientation, Orientation};
 use domowik_format::layout::{
     asset_provenance_hint, document_provenance_hint, editor_footprint_mm, level_provenance_hint,
     resolve_asset_pose, room_provenance_hint, wall_provenance_hint, AssetAttachment, AssetRole,
-    PLACEHOLDER_ASSET_DIGEST,
 };
 use domowik_format::{
     AssetInstance, Document, Hinge, Opening, OpeningKind, OpeningMechanism, Point, Role, Side,
@@ -917,7 +916,7 @@ fn asset_own_provenance(
         .and_then(MeasurementProvenance::parse)
         .unwrap_or(MeasurementProvenance::Manual);
     let (_, _, _, used_fallback) = resolve_asset_dimensions(asset, dims_overrides);
-    let placeholder_without_explicit_dims = asset.digest == PLACEHOLDER_ASSET_DIGEST
+    let placeholder_without_explicit_dims = asset.is_placeholder()
         && editor_footprint_mm(asset).is_none()
         && dims_overrides
             .and_then(|m| m.get(&asset.id))
@@ -2424,7 +2423,7 @@ mod tests {
         AssetInstance {
             id,
             level_id,
-            digest: dummy_digest(),
+            source: domowik_format::AssetSource::from_legacy_digest(dummy_digest()),
             transform: InstanceTransform {
                 translation_mm: pos,
                 scale_uniform: 1.0,
@@ -2872,7 +2871,7 @@ mod tests {
         let cabinet_no_fp = AssetInstance {
             id: Uuid::now_v7(),
             level_id,
-            digest: dummy_digest(),
+            source: domowik_format::AssetSource::from_legacy_digest(dummy_digest()),
             transform: InstanceTransform {
                 translation_mm: [3050.0, 1500.0],
                 scale_uniform: 1.0,
@@ -3293,7 +3292,7 @@ mod tests {
         let push = |id: Uuid, name: &str, pos: [f64; 2]| AssetInstance {
             id,
             level_id,
-            digest: dummy_digest(),
+            source: domowik_format::AssetSource::from_legacy_digest(dummy_digest()),
             transform: InstanceTransform {
                 translation_mm: pos,
                 scale_uniform: 1.0,

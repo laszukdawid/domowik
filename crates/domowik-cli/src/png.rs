@@ -866,13 +866,15 @@ pub(crate) fn resolved_asset_2d_pose_cached(
     // footprint and height.
     let decoded = if !probe.footprint_approximate && !probe.height_approximate {
         None
-    } else {
-        *dim_cache.entry(asset.digest.clone()).or_insert_with(|| {
+    } else if let Some(digest) = asset.model_digest() {
+        *dim_cache.entry(digest.to_owned()).or_insert_with(|| {
             assets
-                .get(&asset.digest)
+                .get(digest)
                 .and_then(|bytes| domowik_models::dimensions(bytes).ok())
                 .map(|d| d.dimensions_mm)
         })
+    } else {
+        None
     };
 
     let dims = resolve_asset_dimensions(asset, decoded, [1000.0, 1000.0], Some(1000.0));
@@ -1032,26 +1034,53 @@ fn paint_assets(
             );
         }
 
-        // Front-edge orientation tick along local +Y so rotation is visible.
-        let front_mid = rotate_local(center, 0.0, hd, rot_deg);
-        let tick_inner = rotate_local(center, 0.0, hd - (d * 0.25).min(150.0), rot_deg);
-        let mut tick = PathBuilder::new();
-        let (x0, y0) = to_px(tick_inner);
-        let (x1, y1) = to_px(front_mid);
-        tick.move_to(x0, y0);
-        tick.line_to(x1, y1);
-        if let Some(line) = tick.finish() {
-            paint.set_color(rgb(FURNITURE_STROKE));
-            pixmap.stroke_path(
-                &line,
-                &paint,
-                &Stroke {
-                    width: stroke_w,
-                    ..Stroke::default()
-                },
-                Transform::identity(),
-                None,
-            );
+        // Architectural plan symbol for parametric furniture (doors, tracks,
+        // front orientation) or a clean front-edge orientation tick for models.
+        if let Some(spec) = inst.parametric() {
+            let symbol = domowik_models::parametric::plan_symbol(spec);
+            for [a, b] in symbol.lines {
+                let p0 = rotate_local(center, a[0] * w, a[1] * d, rot_deg);
+                let p1 = rotate_local(center, b[0] * w, b[1] * d, rot_deg);
+                let mut seg = PathBuilder::new();
+                let (x0, y0) = to_px(p0);
+                let (x1, y1) = to_px(p1);
+                seg.move_to(x0, y0);
+                seg.line_to(x1, y1);
+                if let Some(line) = seg.finish() {
+                    paint.set_color(rgb(FURNITURE_STROKE));
+                    pixmap.stroke_path(
+                        &line,
+                        &paint,
+                        &Stroke {
+                            width: (stroke_w * 0.85).max(1.0),
+                            ..Stroke::default()
+                        },
+                        Transform::identity(),
+                        None,
+                    );
+                }
+            }
+        } else {
+            let front_mid = rotate_local(center, 0.0, hd, rot_deg);
+            let tick_inner = rotate_local(center, 0.0, hd - (d * 0.25).min(150.0), rot_deg);
+            let mut tick = PathBuilder::new();
+            let (x0, y0) = to_px(tick_inner);
+            let (x1, y1) = to_px(front_mid);
+            tick.move_to(x0, y0);
+            tick.line_to(x1, y1);
+            if let Some(line) = tick.finish() {
+                paint.set_color(rgb(FURNITURE_STROKE));
+                pixmap.stroke_path(
+                    &line,
+                    &paint,
+                    &Stroke {
+                        width: stroke_w,
+                        ..Stroke::default()
+                    },
+                    Transform::identity(),
+                    None,
+                );
+            }
         }
     }
 }

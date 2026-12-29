@@ -731,26 +731,31 @@ class _MobileFurnishSheetState extends State<MobileFurnishSheet> {
         if ((query.isNotEmpty || bucket.matches(m)) &&
             (query.isEmpty ||
                 m.name.toLowerCase().contains(query) ||
-                (m.catalog?.category.toLowerCase().contains(query) ?? false)))
+                (m.parametricCategory?.toLowerCase().contains(query) ?? false) ||
+                (m.catalog?.category.toLowerCase().contains(query) ?? false) ||
+                m.searchTerms.any((t) => t.toLowerCase().contains(query))))
           m,
     ];
   }
 
   List<LibraryModel> get _recentModels {
     if (widget.recentDigests.isEmpty) return const [];
-    final byDigest = {
-      for (final m in _allModels)
-        if (m.digest != null) m.digest!: m,
+    final byKey = {
+      for (final m in _allModels) m.selectionKey: m,
     };
     return [
       for (final d in widget.recentDigests)
-        if (byDigest[d] != null) byDigest[d]!,
+        if (byKey[d] != null) byKey[d]!,
     ];
   }
 
-  String _assetKey(LibraryModel m) => m.digest ?? m.file ?? m.name;
+  String _assetKey(LibraryModel m) => m.selectionKey;
 
   String _dimsLabel(LibraryModel m) {
+    final pDims = m.parametricDimensionsMm;
+    if (pDims != null && pDims.length >= 2) {
+      return 'Parametric · ${(pDims[0] / 1000).toStringAsFixed(2)} × ${(pDims[1] / 1000).toStringAsFixed(2)} m';
+    }
     final dims = m.catalog?.dimensionsMm;
     if (dims == null || dims.length < 2) return 'Custom model';
     return '${(dims[0] / 1000).toStringAsFixed(2)} × ${(dims[1] / 1000).toStringAsFixed(2)} m';
@@ -992,7 +997,7 @@ class _MobileFurnishSheetState extends State<MobileFurnishSheet> {
                                     final m = recents[index];
                                     final active =
                                         widget.activeDigest != null &&
-                                        m.digest == widget.activeDigest;
+                                        m.selectionKey == widget.activeDigest;
                                     return ActionChip(
                                       visualDensity: VisualDensity.compact,
                                       backgroundColor: active
@@ -1126,7 +1131,7 @@ class _MobileFurnishSheetState extends State<MobileFurnishSheet> {
                               final model = items[index];
                               final active =
                                   widget.activeDigest != null &&
-                                  model.digest == widget.activeDigest;
+                                  model.selectionKey == widget.activeDigest;
                               return _MobileCatalogCard(
                                 model: model,
                                 dimsLabel: _dimsLabel(model),

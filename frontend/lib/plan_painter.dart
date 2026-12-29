@@ -934,6 +934,7 @@ class PlanPainter extends CustomPainter {
             ..style = PaintingStyle.stroke
             ..strokeWidth = chosen ? 2 : 1,
         );
+      _paintParametricPlanSymbol(canvas, asset, points, opacity, chosen);
       final center = image == null
           ? toScreen(asset.position + delta)
           : Offset(
@@ -959,6 +960,50 @@ class PlanPainter extends CustomPainter {
       )..layout(maxWidth: 180);
       label.paint(canvas, center - Offset(label.width / 2, label.height / 2));
       label.dispose();
+    }
+  }
+
+  /// Paints shared Rust-authored architectural 2D schematic lines for parametric
+  /// furniture (`planSymbol.lines` in normalized `[-0.5, 0.5]` local space).
+  void _paintParametricPlanSymbol(
+    Canvas canvas,
+    AssetFootprint asset,
+    List<Offset> points,
+    double opacity,
+    bool chosen,
+  ) {
+    final symbol = asset.planSymbol;
+    if (symbol == null || points.length != 4) return;
+    final lines = symbol['lines'] as List?;
+    if (lines == null || lines.isEmpty) return;
+    final p0 = points[0];
+    final ux = points[1] - p0;
+    final uy = points[3] - p0;
+    // Skip fine schematic ticks when footprint is very small on screen.
+    if (ux.distance < 14 && uy.distance < 14) return;
+    Offset mapLocal(double nx, double ny) => p0 + ux * (nx + 0.5) + uy * (ny + 0.5);
+    final paint = Paint()
+      ..color = _fade(
+        chosen ? const Color(0xFF1F6358) : const Color(0xFF4F473D),
+        opacity * 0.72,
+      )
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = chosen ? 1.3 : 1.0
+      ..strokeCap = StrokeCap.round;
+    for (final raw in lines) {
+      List? a;
+      List? b;
+      if (raw is List && raw.length >= 2) {
+        a = raw[0] as List?;
+        b = raw[1] as List?;
+      } else if (raw is Map) {
+        a = raw['a'] as List?;
+        b = raw['b'] as List?;
+      }
+      if (a == null || b == null || a.length < 2 || b.length < 2) continue;
+      final start = mapLocal((a[0] as num).toDouble(), (a[1] as num).toDouble());
+      final end = mapLocal((b[0] as num).toDouble(), (b[1] as num).toDouble());
+      canvas.drawLine(start, end, paint);
     }
   }
 

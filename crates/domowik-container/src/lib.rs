@@ -425,7 +425,13 @@ pub const EMITTED_SCHEMA: &str = "0.1";
 /// ED-0051; the Rust reader keeps them apart from the start.
 pub const ARCHITECTURE_SCHEMA: &str = "0.2";
 pub const LAYOUT_SCHEMA: &str = "0.3";
-pub const SUPPORTED_SCHEMAS: &[&str] = &[EMITTED_SCHEMA, ARCHITECTURE_SCHEMA, LAYOUT_SCHEMA];
+pub const PARAMETRIC_SCHEMA: &str = "0.4";
+pub const SUPPORTED_SCHEMAS: &[&str] = &[
+    EMITTED_SCHEMA,
+    ARCHITECTURE_SCHEMA,
+    LAYOUT_SCHEMA,
+    PARAMETRIC_SCHEMA,
+];
 
 /// Cumulative capability tiers for supported development core schemas.
 ///
@@ -437,16 +443,18 @@ pub enum SchemaLevel {
     V0_1,
     V0_2,
     V0_3,
+    V0_4,
 }
 
 impl SchemaLevel {
-    pub const ALL: &'static [Self] = &[Self::V0_1, Self::V0_2, Self::V0_3];
+    pub const ALL: &'static [Self] = &[Self::V0_1, Self::V0_2, Self::V0_3, Self::V0_4];
 
     pub fn parse(label: &str) -> Option<Self> {
         match label {
             EMITTED_SCHEMA => Some(Self::V0_1),
             ARCHITECTURE_SCHEMA => Some(Self::V0_2),
             LAYOUT_SCHEMA => Some(Self::V0_3),
+            PARAMETRIC_SCHEMA => Some(Self::V0_4),
             _ => None,
         }
     }
@@ -456,6 +464,7 @@ impl SchemaLevel {
             Self::V0_1 => EMITTED_SCHEMA,
             Self::V0_2 => ARCHITECTURE_SCHEMA,
             Self::V0_3 => LAYOUT_SCHEMA,
+            Self::V0_4 => PARAMETRIC_SCHEMA,
         }
     }
 
@@ -465,6 +474,10 @@ impl SchemaLevel {
 
     pub fn supports_layout(self) -> bool {
         self >= Self::V0_3
+    }
+
+    pub fn supports_parametric(self) -> bool {
+        self >= Self::V0_4
     }
 
     fn supported_labels_where(pred: impl Fn(Self) -> bool) -> String {
@@ -478,8 +491,43 @@ impl SchemaLevel {
     }
 }
 
+fn parametric_used(snapshot: &Document, batches: &[Batch]) -> bool {
+    if domowik_format::has_parametric_assets(snapshot) {
+        return true;
+    }
+    let mut assets: std::collections::HashSet<Uuid> =
+        snapshot.asset_instances.iter().map(|a| a.id).collect();
+    for batch in batches {
+        for op in &batch.operations {
+            match &op.kind {
+                domowik_document::operation::OperationKind::CreateEntity {
+                    entity: domowik_format::Entity::AssetInstance(a),
+                } => {
+                    assets.insert(a.id);
+                    if a.is_parametric() {
+                        return true;
+                    }
+                }
+                domowik_document::operation::OperationKind::SetFields { fields }
+                    if assets.contains(&op.entity_id)
+                        && (fields.get("source").is_some_and(|v| {
+                            serde_json::from_value::<domowik_format::AssetSourceWire>(v.clone())
+                                .is_ok()
+                        }) || fields.get("digest").is_some_and(serde_json::Value::is_null)) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 fn required_schema_level(snapshot: &Document, batches: &[Batch]) -> SchemaLevel {
-    if layout_used(snapshot, batches) {
+    if parametric_used(snapshot, batches) {
+        SchemaLevel::V0_4
+    } else if layout_used(snapshot, batches) {
         SchemaLevel::V0_3
     } else if architecture_used(snapshot, batches) {
         SchemaLevel::V0_2
@@ -520,8 +568,8 @@ pub fn referenced_blob_digests(
         }
     }
     for inst in &doc.asset_instances {
-        if inst.digest != domowik_format::PLACEHOLDER_ASSET_DIGEST {
-            universe.insert(inst.digest.clone());
+        if let Some(digest) = inst.model_digest() {
+            universe.insert(digest.to_owned());
         }
     }
     universe
@@ -1564,8 +1612,8 @@ impl Package {
             }
         }
         for inst in &active_doc.asset_instances {
-            if inst.digest != domowik_format::PLACEHOLDER_ASSET_DIGEST {
-                users.entry(inst.digest.clone()).or_default().push(
+            if let Some(digest) = inst.model_digest() {
+                users.entry(digest.to_owned()).or_default().push(
                     inst.display_name
                         .clone()
                         .unwrap_or_else(|| format!("asset {}", inst.id)),
@@ -2942,6 +2990,13 @@ fn read_package_from<R: Read + Seek>(
             supported: SchemaLevel::supported_labels_where(SchemaLevel::supports_layout),
         });
     }
+    if !level.supports_parametric() && parametric_used(&snapshot_section.document, &batches) {
+        return Err(ContainerError::UnsupportedVersion {
+            path: display,
+            found: format!("{} with parametric asset sources", manifest.format_version),
+            supported: SchemaLevel::supported_labels_where(SchemaLevel::supports_parametric),
+        });
+    }
     Ok(Package {
         manifest,
         snapshot: snapshot_section.document,
@@ -3824,7 +3879,7 @@ mod tests {
             Err(ContainerError::UnsupportedVersion { .. })
         ));
         let mut future = pkg.clone();
-        future.manifest.format_version = "0.4".into();
+        future.manifest.format_version = "0.5".into();
         let original = std::fs::read(&path).unwrap();
         assert!(write_package(&path, &future).is_err());
         assert_eq!(
@@ -4023,7 +4078,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("future.domo");
         let mut pkg = sample();
-        pkg.manifest.format_version = "0.4".to_owned();
+        pkg.manifest.format_version = "0.5".to_owned();
 
         // Written by hand: `write_package` now REFUSES to produce a package
         // its own reader cannot read (§9.7 S2), so the artifact this test
@@ -4037,7 +4092,7 @@ mod tests {
                 // §8.2 V3 requires the diagnostic to name BOTH versions, so
                 // both are asserted; a message naming only one leaves its
                 // reader unable to tell which end is wrong.
-                assert_eq!(found, "0.4");
+                assert_eq!(found, "0.5");
                 assert_eq!(supported, SUPPORTED_SCHEMAS.join(", "));
             }
             other => panic!("expected UnsupportedVersion, got {other:?}"),
@@ -4362,7 +4417,7 @@ mod tests {
         write_package(&path, &Package::new(Document::with_ground_floor())).expect("write");
 
         let mut future = Package::new(Document::default());
-        future.manifest.format_version = "0.4".to_owned();
+        future.manifest.format_version = "0.5".to_owned();
         let err = write_package(&path, &future).expect_err("must refuse");
         assert!(
             matches!(err, ContainerError::CandidateInvalid { .. }),
@@ -5092,7 +5147,7 @@ mod snapshot_metadata_l23 {
         doc.asset_instances.push(domowik_format::AssetInstance {
             id: Uuid::now_v7(),
             level_id,
-            digest: model_digest.clone(),
+            source: domowik_format::AssetSource::from_legacy_digest(model_digest.clone()),
             transform: domowik_format::InstanceTransform::default(),
             display_name: Some("Chair".into()),
             attachment: None,
@@ -5102,7 +5157,7 @@ mod snapshot_metadata_l23 {
         doc.asset_instances.push(domowik_format::AssetInstance {
             id: Uuid::now_v7(),
             level_id,
-            digest: domowik_format::PLACEHOLDER_ASSET_DIGEST.to_owned(),
+            source: domowik_format::AssetSource::Placeholder,
             transform: domowik_format::InstanceTransform::default(),
             display_name: Some("Placeholder".into()),
             attachment: None,
@@ -5187,7 +5242,7 @@ mod snapshot_metadata_l23 {
         doc.asset_instances.push(domowik_format::AssetInstance {
             id: inst_id,
             level_id,
-            digest: missing.clone(),
+            source: domowik_format::AssetSource::from_legacy_digest(missing.clone()),
             transform: domowik_format::InstanceTransform::default(),
             display_name: Some("Missing Chair".into()),
             attachment: None,

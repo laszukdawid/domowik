@@ -139,7 +139,7 @@ fn explicit_height_resizes_y_without_changing_width_depth_or_legacy_instances() 
     let asset = AssetInstance {
         id: Uuid::now_v7(),
         level_id: level,
-        digest: digest.clone(),
+        source: domowik_format::AssetSource::from_legacy_digest(digest.clone()),
         transform: InstanceTransform {
             scale_uniform: 2.,
             ..Default::default()
@@ -175,7 +175,10 @@ fn explicit_height_resizes_y_without_changing_width_depth_or_legacy_instances() 
         &doc,
         &[level],
         &BTreeSet::new(),
-        &BTreeMap::from([(doc.asset_instances[0].digest.clone(), 0.0005)]),
+        &BTreeMap::from([(
+            doc.asset_instances[0].model_digest().unwrap().to_owned(),
+            0.0005,
+        )]),
     )
     .unwrap();
     assert!((thin.nodes[0].matrix[5] * 0.0005 - 1.8).abs() < 1e-6);
@@ -192,7 +195,7 @@ fn furniture_is_instanced_grounded_and_rebased_at_real_level_elevation() {
         doc.asset_instances.push(AssetInstance {
             id: Uuid::now_v7(),
             level_id: level,
-            digest: digest.clone(),
+            source: domowik_format::AssetSource::from_legacy_digest(digest.clone()),
             transform: InstanceTransform {
                 translation_mm: [1e9 - 10000. + i as f64 * 200., 2e8],
                 rotation_deg: 90.,
@@ -629,7 +632,7 @@ fn window_sill_floor_finish_ceilings_and_attachments_derive_in_3d_scene() {
     let mut sw = AssetInstance {
         id: switch_id,
         level_id: level,
-        digest: digest.clone(),
+        source: domowik_format::AssetSource::from_legacy_digest(digest.clone()),
         transform: InstanceTransform::default(),
         display_name: Some("Switch".into()),
         attachment: Some(domowik_format::AssetAttachment::Wall {
@@ -652,7 +655,7 @@ fn window_sill_floor_finish_ceilings_and_attachments_derive_in_3d_scene() {
     doc.asset_instances.push(AssetInstance {
         id: lamp_id,
         level_id: level,
-        digest: digest.clone(),
+        source: domowik_format::AssetSource::from_legacy_digest(digest.clone()),
         transform: InstanceTransform {
             translation_mm: [2500., 2000.],
             ..Default::default()
@@ -810,7 +813,7 @@ fn contact_shadows_ground_floor_assets_and_skip_rugs_ceiling_and_elevated_wall_i
         AssetInstance {
             id: Uuid::now_v7(),
             level_id: level,
-            digest: digest.clone(),
+            source: domowik_format::AssetSource::from_legacy_digest(digest.clone()),
             transform: InstanceTransform {
                 translation_mm: [x, y],
                 rotation_deg: 0.0,

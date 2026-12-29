@@ -44,6 +44,9 @@ enum Command {
     /// List or change solid wall and placed-model colors without modifying models.
     #[command(subcommand)]
     Color(ColorCommand),
+    /// Discover, place, customize, and replace parametric furniture.
+    #[command(subcommand)]
+    Furniture(FurnitureCommand),
     /// Author reusable construction bodies, hosted cuts and bare connections.
     #[command(subcommand)]
     Construction(ConstructionCommand),
@@ -605,6 +608,190 @@ fn parse_point(s: &str) -> std::result::Result<(f64, f64), String> {
 }
 
 #[derive(Subcommand)]
+enum FurnitureCommand {
+    /// List available parametric furniture archetypes and presets.
+    Types {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show bounds, defaults, presets, and material slots for an archetype.
+    Describe {
+        /// Archetype identifier (e.g. `wardrobe`).
+        archetype: String,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Place a parametric furniture item onto a level.
+    #[command(allow_negative_numbers = true)]
+    Place {
+        /// Plan file.
+        path: PathBuf,
+        /// Archetype identifier (e.g. `wardrobe`).
+        archetype: String,
+        /// Centre X in millimetres.
+        x: f64,
+        /// Centre Y in millimetres.
+        y: f64,
+        /// CCW rotation in degrees.
+        #[arg(long, default_value_t = 0.0)]
+        rotation: f64,
+        /// Level to place on (defaults to the first).
+        #[arg(long)]
+        level: Option<String>,
+        /// Optional display name.
+        #[arg(long)]
+        name: Option<String>,
+        /// Named preset (e.g. `single`, `double`, `triple`, `low`, `sliding`).
+        #[arg(long)]
+        preset: Option<String>,
+        /// Overall width in millimetres.
+        #[arg(long)]
+        width: Option<f64>,
+        /// Overall depth in millimetres.
+        #[arg(long)]
+        depth: Option<f64>,
+        /// Overall height in millimetres.
+        #[arg(long)]
+        height: Option<f64>,
+        /// Door count: `auto` or an integer `1..=6`.
+        #[arg(long)]
+        doors: Option<String>,
+        /// Door mechanism: `hinged` or `sliding`.
+        #[arg(long, value_parser = ["hinged", "sliding"])]
+        door_style: Option<String>,
+        /// Door/drawer front style: `shaker`, `flat`, or `louvered`.
+        #[arg(long, value_parser = ["shaker", "flat", "louvered"])]
+        front: Option<String>,
+        /// Handle hardware style: `bar`, `knob`, `recessed`, or `none`.
+        #[arg(long, value_parser = ["bar", "knob", "recessed", "none"])]
+        handles: Option<String>,
+        /// Base style: `plinth`, `legs`, or `floor`.
+        #[arg(long, value_parser = ["plinth", "legs", "floor"])]
+        base: Option<String>,
+        /// Number of bottom drawers (`0..=3`).
+        #[arg(long)]
+        bottom_drawers: Option<u8>,
+        /// Geometry detail level: `simple`, `standard`, or `detailed`.
+        #[arg(long, value_parser = ["simple", "standard", "detailed"])]
+        detail: Option<String>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update parameters of an existing parametric furniture instance.
+    #[command(allow_negative_numbers = true)]
+    Update {
+        /// Plan file.
+        path: PathBuf,
+        /// Instance UUID, 6-hex short ID, or unique display name.
+        instance: String,
+        /// Optional new display name.
+        #[arg(long)]
+        name: Option<String>,
+        /// Apply a named preset before applying other overrides.
+        #[arg(long)]
+        preset: Option<String>,
+        /// Overall width in millimetres.
+        #[arg(long)]
+        width: Option<f64>,
+        /// Overall depth in millimetres.
+        #[arg(long)]
+        depth: Option<f64>,
+        /// Overall height in millimetres.
+        #[arg(long)]
+        height: Option<f64>,
+        /// Door count: `auto` or an integer `1..=6`.
+        #[arg(long)]
+        doors: Option<String>,
+        /// Door mechanism: `hinged` or `sliding`.
+        #[arg(long, value_parser = ["hinged", "sliding"])]
+        door_style: Option<String>,
+        /// Door/drawer front style: `shaker`, `flat`, or `louvered`.
+        #[arg(long, value_parser = ["shaker", "flat", "louvered"])]
+        front: Option<String>,
+        /// Handle hardware style: `bar`, `knob`, `recessed`, or `none`.
+        #[arg(long, value_parser = ["bar", "knob", "recessed", "none"])]
+        handles: Option<String>,
+        /// Base style: `plinth`, `legs`, or `floor`.
+        #[arg(long, value_parser = ["plinth", "legs", "floor"])]
+        base: Option<String>,
+        /// Number of bottom drawers (`0..=3`).
+        #[arg(long)]
+        bottom_drawers: Option<u8>,
+        /// Geometry detail level: `simple`, `standard`, or `detailed`.
+        #[arg(long, value_parser = ["simple", "standard", "detailed"])]
+        detail: Option<String>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Replace a furniture instance's source atomically (parametric ↔ GLB/USD/OBJ).
+    #[command(allow_negative_numbers = true)]
+    Replace {
+        /// Plan file.
+        path: PathBuf,
+        /// Instance UUID, 6-hex short ID, or unique display name.
+        instance: String,
+        /// Replace with a local 3D model file (.glb/.usdz/.usd/.obj/.zip).
+        #[arg(long, conflicts_with_all = ["digest", "archetype"])]
+        model: Option<PathBuf>,
+        /// Replace with an already-embedded model digest (`sha256:...`).
+        #[arg(long, conflicts_with_all = ["model", "archetype"])]
+        digest: Option<String>,
+        /// Replace with a parametric archetype (e.g. `wardrobe`).
+        #[arg(long = "type", conflicts_with_all = ["model", "digest"])]
+        archetype: Option<String>,
+        /// Sizing mode when replacing with a 3D model: `keep-current`, `use-model-size`, `fit-within-current`.
+        #[arg(long, value_parser = ["keep-current", "use-model-size", "fit-within-current"], default_value = "keep-current")]
+        sizing: String,
+        /// Optional rotation adjustment in degrees (e.g. `90` or `-90`).
+        #[arg(long, default_value_t = 0.0)]
+        rotate_delta: f64,
+        /// Optional new display name.
+        #[arg(long)]
+        name: Option<String>,
+        /// Named preset when replacing with a parametric archetype.
+        #[arg(long)]
+        preset: Option<String>,
+        /// Overall width in millimetres (parametric target).
+        #[arg(long)]
+        width: Option<f64>,
+        /// Overall depth in millimetres (parametric target).
+        #[arg(long)]
+        depth: Option<f64>,
+        /// Overall height in millimetres (parametric target).
+        #[arg(long)]
+        height: Option<f64>,
+        /// Door count: `auto` or `1..=6` (parametric target).
+        #[arg(long)]
+        doors: Option<String>,
+        /// Door mechanism: `hinged` or `sliding` (parametric target).
+        #[arg(long, value_parser = ["hinged", "sliding"])]
+        door_style: Option<String>,
+        /// Front style: `shaker`, `flat`, or `louvered` (parametric target).
+        #[arg(long, value_parser = ["shaker", "flat", "louvered"])]
+        front: Option<String>,
+        /// Handle style: `bar`, `knob`, `recessed`, or `none` (parametric target).
+        #[arg(long, value_parser = ["bar", "knob", "recessed", "none"])]
+        handles: Option<String>,
+        /// Base style: `plinth`, `legs`, or `floor` (parametric target).
+        #[arg(long, value_parser = ["plinth", "legs", "floor"])]
+        base: Option<String>,
+        /// Number of bottom drawers `0..=3` (parametric target).
+        #[arg(long)]
+        bottom_drawers: Option<u8>,
+        /// Detail level: `simple`, `standard`, or `detailed` (parametric target).
+        #[arg(long, value_parser = ["simple", "standard", "detailed"])]
+        detail: Option<String>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum StairCommand {
     /// Add a straight stair from a lower endpoint to an upper endpoint.
     Add {
@@ -1083,6 +1270,146 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Command::Furniture(cmd) => match cmd {
+            FurnitureCommand::Types { json } => domowik_cli::furniture::types(*json),
+            FurnitureCommand::Describe { archetype, json } => {
+                domowik_cli::furniture::describe(archetype, *json)
+            }
+            FurnitureCommand::Place {
+                path,
+                archetype,
+                x,
+                y,
+                rotation,
+                level,
+                name,
+                preset,
+                width,
+                depth,
+                height,
+                doors,
+                door_style,
+                front,
+                handles,
+                base,
+                bottom_drawers,
+                detail,
+                json,
+            } => parse_parametric_patch(
+                preset.clone(),
+                *width,
+                *depth,
+                *height,
+                doors.as_deref(),
+                door_style.as_deref(),
+                front.as_deref(),
+                handles.as_deref(),
+                base.as_deref(),
+                *bottom_drawers,
+                detail.as_deref(),
+            )
+            .and_then(|patch| {
+                domowik_cli::furniture::place(
+                    path,
+                    archetype,
+                    [*x, *y],
+                    *rotation,
+                    level.as_deref(),
+                    name.clone(),
+                    &patch,
+                    *json,
+                )
+            }),
+            FurnitureCommand::Update {
+                path,
+                instance,
+                name,
+                preset,
+                width,
+                depth,
+                height,
+                doors,
+                door_style,
+                front,
+                handles,
+                base,
+                bottom_drawers,
+                detail,
+                json,
+            } => parse_parametric_patch(
+                preset.clone(),
+                *width,
+                *depth,
+                *height,
+                doors.as_deref(),
+                door_style.as_deref(),
+                front.as_deref(),
+                handles.as_deref(),
+                base.as_deref(),
+                *bottom_drawers,
+                detail.as_deref(),
+            )
+            .and_then(|patch| {
+                domowik_cli::furniture::update(path, instance, name.clone(), &patch, *json)
+            }),
+            FurnitureCommand::Replace {
+                path,
+                instance,
+                model,
+                digest,
+                archetype,
+                sizing,
+                rotate_delta,
+                name,
+                preset,
+                width,
+                depth,
+                height,
+                doors,
+                door_style,
+                front,
+                handles,
+                base,
+                bottom_drawers,
+                detail,
+                json,
+            } => {
+                let sizing_mode = match sizing.as_str() {
+                    "use-model-size" => domowik_edit::furniture::ReplaceSizingMode::UseModelSize,
+                    "fit-within-current" => {
+                        domowik_edit::furniture::ReplaceSizingMode::FitWithinCurrent
+                    }
+                    _ => domowik_edit::furniture::ReplaceSizingMode::KeepCurrent,
+                };
+                parse_parametric_patch(
+                    preset.clone(),
+                    *width,
+                    *depth,
+                    *height,
+                    doors.as_deref(),
+                    door_style.as_deref(),
+                    front.as_deref(),
+                    handles.as_deref(),
+                    base.as_deref(),
+                    *bottom_drawers,
+                    detail.as_deref(),
+                )
+                .and_then(|patch| {
+                    domowik_cli::furniture::replace(
+                        path,
+                        instance,
+                        model.as_deref(),
+                        digest.as_deref(),
+                        archetype.as_deref(),
+                        &patch,
+                        sizing_mode,
+                        *rotate_delta,
+                        name.clone(),
+                        *json,
+                    )
+                })
+            }
+        },
         Command::Stair(command) => match command {
             StairCommand::Add {
                 path,
@@ -1628,6 +1955,75 @@ fn orientation(
             _ => M::DoorHinged,
         }),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_parametric_patch(
+    preset: Option<String>,
+    width_mm: Option<f64>,
+    depth_mm: Option<f64>,
+    height_mm: Option<f64>,
+    doors: Option<&str>,
+    door_style: Option<&str>,
+    front: Option<&str>,
+    handles: Option<&str>,
+    base: Option<&str>,
+    bottom_drawers: Option<u8>,
+    detail: Option<&str>,
+) -> std::result::Result<domowik_cli::furniture::ParametricPatch, CliError> {
+    use domowik_format::{
+        AutoCount, BaseStyle, DetailLevel, DoorMechanism, FrontStyle, HandleStyle,
+    };
+    let parsed_doors = match doors {
+        None => None,
+        Some("auto") => Some(AutoCount::Auto),
+        Some(raw) => {
+            let n: u8 = raw.parse().map_err(|_| {
+                CliError::Usage(format!(
+                    "invalid --doors value {raw:?}; use `auto` or 1..=6"
+                ))
+            })?;
+            Some(AutoCount::Fixed(n))
+        }
+    };
+    let door_mechanism = door_style.map(|s| match s {
+        "sliding" => DoorMechanism::Sliding,
+        _ => DoorMechanism::Hinged,
+    });
+    let front_style = front.map(|s| match s {
+        "flat" => FrontStyle::Flat,
+        "louvered" => FrontStyle::Louvered,
+        _ => FrontStyle::Shaker,
+    });
+    let handle_style = handles.map(|s| match s {
+        "knob" => HandleStyle::Knob,
+        "recessed" => HandleStyle::Recessed,
+        "none" => HandleStyle::None,
+        _ => HandleStyle::Bar,
+    });
+    let base_style = base.map(|s| match s {
+        "legs" => BaseStyle::Legs,
+        "floor" => BaseStyle::Floor,
+        _ => BaseStyle::Plinth,
+    });
+    let detail_level = detail.map(|s| match s {
+        "simple" => DetailLevel::Simple,
+        "detailed" => DetailLevel::Detailed,
+        _ => DetailLevel::Standard,
+    });
+    Ok(domowik_cli::furniture::ParametricPatch {
+        preset,
+        width_mm,
+        depth_mm,
+        height_mm,
+        doors: parsed_doors,
+        door_mechanism,
+        front_style,
+        handle_style,
+        base_style,
+        bottom_drawers,
+        detail: detail_level,
+    })
 }
 
 /// `--at` or `--offset`, which clap already made mutually exclusive.

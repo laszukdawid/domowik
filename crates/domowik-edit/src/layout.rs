@@ -320,7 +320,7 @@ mod tests {
         let mut switch = AssetInstance {
             id: switch_id,
             level_id,
-            digest: sample_digest(),
+            source: domowik_format::AssetSource::from_legacy_digest(sample_digest()),
             transform: InstanceTransform::default(),
             display_name: Some("Light switch".into()),
             attachment: Some(AssetAttachment::Wall {

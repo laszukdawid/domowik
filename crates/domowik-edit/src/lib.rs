@@ -36,6 +36,7 @@ use uuid::Uuid;
 
 pub mod appearance;
 pub mod architecture;
+pub mod furniture;
 pub mod layout;
 pub mod room_placement;
 

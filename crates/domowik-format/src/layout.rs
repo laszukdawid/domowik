@@ -547,6 +547,25 @@ pub fn resolve_asset_dimensions(
     default_footprint_mm: [f64; 2],
     default_height_mm: Option<f64>,
 ) -> ResolvedAssetDimensions {
+    if let Some(spec) = asset.parametric() {
+        let [w, d, spec_h] = spec.dimensions_mm();
+        let h = match (spec.default_attachment(), &asset.attachment) {
+            (
+                AssetAttachment::FloorSurface { .. },
+                Some(AssetAttachment::FloorSurface { thickness_mm }),
+            ) if positive(*thickness_mm) => *thickness_mm,
+            _ => spec_h,
+        };
+        let unscaled_mm = [w, d, h];
+        return ResolvedAssetDimensions {
+            unscaled_mm,
+            scaled_mm: unscaled_mm,
+            scale_uniform: 1.0,
+            footprint_approximate: false,
+            height_approximate: false,
+            explicit_vertical: true,
+        };
+    }
     let valid_measured = measured_mm.filter(|m| m.iter().all(|v| positive(*v)));
     let explicit_fp = editor_footprint_mm(asset);
     let (fp, footprint_approximate) = match explicit_fp {
@@ -610,6 +629,13 @@ pub fn resolve_asset_dimensions_for_scene(
     };
     let base_fp = editor_footprint_mm(asset).unwrap_or([1000.0, 1000.0]);
     resolve_asset_dimensions(asset, None, [1000.0, 1000.0], Some(base_fp[0] * safe_ratio))
+}
+
+/// True when any placed asset instance on any level uses a parametric source.
+pub fn has_parametric_assets(doc: &Document) -> bool {
+    doc.asset_instances
+        .iter()
+        .any(crate::AssetInstance::is_parametric)
 }
 
 /// Convenience wrapper passing `dims.unscaled_mm` into [`resolve_asset_pose`] so
@@ -891,7 +917,7 @@ mod tests {
         doc.asset_instances.push(AssetInstance {
             id: Uuid::now_v7(),
             level_id,
-            digest: dummy_digest(),
+            source: crate::AssetSource::from_legacy_digest(dummy_digest()),
             transform: InstanceTransform::default(),
             display_name: Some("Light switch".into()),
             attachment: Some(AssetAttachment::Wall {
@@ -1026,7 +1052,7 @@ mod tests {
         let mut inst = AssetInstance {
             id: Uuid::now_v7(),
             level_id,
-            digest: dummy_digest(),
+            source: crate::AssetSource::from_legacy_digest(dummy_digest()),
             transform: InstanceTransform {
                 translation_mm: [1000.0, 500.0],
                 scale_uniform: 2.0,

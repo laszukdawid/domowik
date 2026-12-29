@@ -19,6 +19,7 @@
 pub mod appearance;
 pub mod architecture;
 pub mod check;
+pub mod furniture;
 pub mod label;
 pub mod mcp;
 pub mod png;
@@ -139,7 +140,7 @@ impl From<CommandError> for CliError {
     }
 }
 
-type Result<T> = std::result::Result<T, CliError>;
+pub(crate) type Result<T> = std::result::Result<T, CliError>;
 
 /// An open plan file: a package, and the session that edits it.
 ///
@@ -1317,7 +1318,7 @@ pub fn cmd_asset_list(path: &Path, cache_root: Option<&Path>) -> Result<String> 
             .map(|l| l.name.clone())
             .collect();
         for inst in &doc.asset_instances {
-            if &inst.digest == digest {
+            if inst.model_digest() == Some(digest.as_str()) {
                 users.push(
                     inst.display_name
                         .clone()
@@ -1433,7 +1434,7 @@ pub fn cmd_asset_remove(path: &Path, digest: &str) -> Result<String> {
             .document()
             .asset_instances
             .iter()
-            .any(|a| a.digest == digest)
+            .any(|a| a.model_digest() == Some(digest))
     {
         return Err(CliError::Failure(format!(
             "{} holds no asset {digest}",
@@ -1465,7 +1466,7 @@ pub fn cmd_asset_remove(path: &Path, digest: &str) -> Result<String> {
         .document()
         .asset_instances
         .iter()
-        .filter(|a| a.digest == digest)
+        .filter(|a| a.model_digest() == Some(digest))
         .map(|a| a.id)
         .collect();
     for asset_id in asset_ids {

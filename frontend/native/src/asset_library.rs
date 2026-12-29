@@ -68,9 +68,8 @@ fn update_shadow_node(
     let Some(level) = plan.session().document().level(asset.level_id) else {
         return;
     };
-    let ratio = plan
-        .scene_models
-        .get(&asset.digest)
+    let ratio = domowik_scene::asset_base_mesh_key(asset)
+        .and_then(|key| plan.scene_models.get(&key))
         .map(|m| m.height_ratio)
         .map(|h| if h > 0. { h } else { 0.001 })
         .unwrap_or(1.);
@@ -399,13 +398,25 @@ enum Request {
     Mesh {
         digest: String,
     },
+    #[serde(rename_all = "camelCase")]
     Preview {
-        digest: String,
+        #[serde(default)]
+        digest: Option<String>,
+        #[serde(default)]
+        instance_id: Option<Uuid>,
+        #[serde(default)]
+        spec: Option<domowik_format::ParametricAsset>,
         #[serde(default, rename = "materialColors")]
         material_colors: domowik_format::appearance::MaterialColors,
     },
+    #[serde(rename_all = "camelCase")]
     Materials {
-        digest: String,
+        #[serde(default)]
+        digest: Option<String>,
+        #[serde(default)]
+        instance_id: Option<Uuid>,
+        #[serde(default)]
+        spec: Option<domowik_format::ParametricAsset>,
     },
     #[serde(rename_all = "camelCase")]
     Colors {
@@ -414,12 +425,81 @@ enum Request {
     },
     #[serde(rename_all = "camelCase")]
     Thumbnail {
+        #[serde(default)]
         digest: Option<String>,
+        #[serde(default)]
         file: Option<String>,
+        #[serde(default)]
         source_directory: Option<String>,
+        #[serde(default)]
+        spec: Option<domowik_format::ParametricAsset>,
+        #[serde(default, rename = "materialColors")]
+        material_colors: domowik_format::appearance::MaterialColors,
     },
+    #[serde(rename_all = "camelCase")]
     Size {
-        digest: String,
+        #[serde(default)]
+        digest: Option<String>,
+        #[serde(default)]
+        instance_id: Option<Uuid>,
+        #[serde(default)]
+        spec: Option<domowik_format::ParametricAsset>,
+    },
+    ParametricCatalog,
+    #[serde(rename_all = "camelCase")]
+    PlaceParametric {
+        #[serde(default)]
+        archetype: Option<String>,
+        #[serde(default)]
+        preset: Option<String>,
+        #[serde(default)]
+        spec: Option<domowik_format::ParametricAsset>,
+        level_id: Uuid,
+        position_mm: [f64; 2],
+        #[serde(default)]
+        rotation_deg: Option<f64>,
+        #[serde(default)]
+        display_name: Option<String>,
+        #[serde(default)]
+        attachment: Option<domowik_format::AssetAttachment>,
+        #[serde(default)]
+        role: Option<domowik_format::AssetRole>,
+        #[serde(default)]
+        snap_to_wall_elevation_mm: Option<f64>,
+    },
+    #[serde(rename_all = "camelCase")]
+    UpdateParametric {
+        instance_id: Uuid,
+        spec: domowik_format::ParametricAsset,
+        #[serde(default)]
+        display_name: Option<String>,
+        #[serde(default)]
+        position_mm: Option<[f64; 2]>,
+        #[serde(default)]
+        rotation_deg: Option<f64>,
+    },
+    #[serde(rename_all = "camelCase")]
+    ReplaceSource {
+        instance_id: Uuid,
+        target_kind: String,
+        #[serde(default)]
+        digest: Option<String>,
+        #[serde(default)]
+        file: Option<String>,
+        #[serde(default)]
+        source_directory: Option<String>,
+        #[serde(default)]
+        spec: Option<domowik_format::ParametricAsset>,
+        #[serde(default)]
+        archetype: Option<String>,
+        #[serde(default)]
+        preset: Option<String>,
+        #[serde(default)]
+        sizing: Option<String>,
+        #[serde(default)]
+        rotation_delta_deg: Option<f64>,
+        #[serde(default)]
+        display_name: Option<String>,
     },
     Attach {
         directory: String,
@@ -612,17 +692,14 @@ fn corners_at(instance: &AssetInstance, pose: domowik_format::ResolvedAssetPose)
 }
 
 fn interaction_dimensions(instance: &AssetInstance) -> [f64; 2] {
-    let [w, d] = dimensions(instance);
+    let dims =
+        domowik_format::layout::resolve_asset_dimensions(instance, None, [1000.0, 1000.0], None);
+    let [w, d, h] = dims.unscaled_mm;
     let [_, rx, ry] = domowik_scene::asset_pose::extra_pose(instance);
     if rx == 0. && ry == 0. {
         return [w, d];
     }
-    let h = instance
-        .unknown
-        .get("editorHeightMm")
-        .and_then(Value::as_f64)
-        .filter(|h| h.is_finite() && *h > 0.)
-        .unwrap_or(w);
+    let h = if dims.explicit_vertical { h } else { w };
     domowik_scene::asset_pose::projected_dimensions([w, d, h], [rx, ry])
 }
 
@@ -660,8 +737,29 @@ fn list(plan: &mut Plan) -> Result<Value, String> {
         let role = a.role.unwrap_or(domowik_format::AssetRole::Furniture);
         let mut pose3d = domowik_scene::asset_pose::extra_pose(a);
         pose3d[0] = pose.elevation_mm;
+        let source_kind = match &a.source {
+            domowik_format::AssetSource::Parametric { .. } => "parametric",
+            domowik_format::AssetSource::Model { .. } => "model",
+            domowik_format::AssetSource::Placeholder => "placeholder",
+        };
+        let render_key = domowik_scene::asset_base_mesh_key(a)
+            .unwrap_or_else(|| domowik_format::PLACEHOLDER_ASSET_DIGEST.to_owned());
+        let height_mm = if let Some(spec) = a.parametric() {
+            Some(spec.dimensions_mm()[2])
+        } else {
+            a.unknown
+                .get("editorHeightMm")
+                .and_then(Value::as_f64)
+                .filter(|h| h.is_finite() && *h > 0. && *h <= MAX_DIMENSION_MM)
+        };
         json!({
-        "id": a.id, "levelId": a.level_id, "digest": a.digest,
+        "id": a.id, "levelId": a.level_id,
+        "digest": a.legacy_wire_digest(),
+        "sourceKind": source_kind,
+        "renderKey": render_key,
+        "parametric": a.parametric(),
+        "parametricSummary": a.parametric().map(|s| s.resolved_summary()),
+        "planSymbol": a.parametric().map(domowik_models::parametric::plan_symbol),
         "name": a.display_name.as_deref().unwrap_or("Model"),
         "positionMm": pose.translation_mm, "rotationDeg": pose.rotation_deg,
         "pose3d": pose3d,
@@ -673,8 +771,7 @@ fn list(plan: &mut Plan) -> Result<Value, String> {
         "interactionDimensionsMm": interaction_dimensions(a),
         "scaleUniform": a.transform.scale_uniform, "dimensionsMm": dimensions(a), "cornersMm":
             placeholders.get(&a.id).map(|b| [[b.min_x,b.min_y],[b.max_x,b.min_y],[b.max_x,b.max_y],[b.min_x,b.max_y]]).unwrap_or_else(|| corners_at(a, pose)).into_iter().filter(|p| p.iter().all(|v| v.is_finite() && v.abs() <= DERIVED_COORD_BOUND_MM)).collect::<Vec<_>>(),
-        "heightMm": a.unknown.get("editorHeightMm").and_then(Value::as_f64)
-            .filter(|h| h.is_finite() && *h > 0. && *h <= MAX_DIMENSION_MM)
+        "heightMm": height_mm
     })
     }).collect();
     instances.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
@@ -1012,7 +1109,9 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
             asset.transform.translation_mm = [position_mm[0], position_mm[1]];
             asset.transform.rotation_deg = rotation_deg[2];
             if let Some(height) = height_mm {
-                asset.unknown.insert("editorHeightMm".into(), json!(height));
+                if !asset.is_parametric() {
+                    asset.unknown.insert("editorHeightMm".into(), json!(height));
+                }
             }
             for (key, value) in [
                 "editorElevationMm",
@@ -1035,7 +1134,9 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
                     ("editorRotationYDeg".into(), json!(rotation_deg[1])),
                 ]);
                 if let Some(height) = height_mm {
-                    fields.insert("editorHeightMm".into(), json!(height));
+                    if !asset.is_parametric() {
+                        fields.insert("editorHeightMm".into(), json!(height));
+                    }
                 }
                 plan.session_mut()
                     .map_err(|e| e.to_string())?
@@ -1045,6 +1146,11 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
             }
         }
         Request::List => return list(plan),
+        Request::ParametricCatalog => {
+            return Ok(json!({
+                "archetypes": domowik_format::parametric_archetypes(),
+            }));
+        }
         Request::Preview { .. }
         | Request::Size { .. }
         | Request::Thumbnail { .. }
@@ -1272,7 +1378,7 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
             let mut instance = AssetInstance {
                 id,
                 level_id,
-                digest: digest.clone(),
+                source: domowik_format::AssetSource::from_legacy_digest(digest.clone()),
                 transform: InstanceTransform {
                     translation_mm: position_mm,
                     ..Default::default()
@@ -1330,6 +1436,296 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
                 json!({"instanceId": id, "sizingSource":sizing_source, "sizingDiagnostic":diagnostic}),
             );
         }
+        Request::PlaceParametric {
+            archetype,
+            preset,
+            spec,
+            level_id,
+            position_mm,
+            rotation_deg,
+            display_name,
+            attachment,
+            role,
+            snap_to_wall_elevation_mm,
+        } => {
+            plan.session_mut().map_err(|e| e.to_string())?;
+            let resolved_spec = if let Some(s) = spec {
+                s.validate()?;
+                s
+            } else if let Some(arch) = archetype.as_deref() {
+                domowik_format::ParametricAsset::from_archetype(arch, preset.as_deref())
+                    .ok_or_else(|| format!("Unknown parametric archetype {arch:?}"))?
+            } else {
+                return Err("Specify either `spec` or `archetype`".into());
+            };
+            let resolved_attachment = if let Some(att) = attachment {
+                Some(att)
+            } else if let Some(elev) = snap_to_wall_elevation_mm {
+                Some(
+                    domowik_edit::layout::snap_point_to_wall_attachment(
+                        plan.session().document(),
+                        level_id,
+                        domowik_format::Point::from(position_mm),
+                        500.0,
+                        elev,
+                        0.0,
+                    )
+                    .ok_or_else(|| {
+                        "Place wall-mounted items within 500 mm of a wall face".to_owned()
+                    })?,
+                )
+            } else {
+                None
+            };
+            let (id, ops) = domowik_edit::furniture::place_parametric(
+                plan.session().document(),
+                level_id,
+                resolved_spec,
+                position_mm,
+                rotation_deg.unwrap_or(0.0),
+                display_name,
+                resolved_attachment,
+                role,
+            )?;
+            plan.session_mut()
+                .map_err(|e| e.to_string())?
+                .commit(ops)
+                .map_err(|e| e.to_string())?;
+            let mut value = list(plan)?;
+            value["instanceId"] = json!(id);
+            return Ok(value);
+        }
+        Request::UpdateParametric {
+            instance_id,
+            spec,
+            display_name,
+            position_mm,
+            rotation_deg,
+        } => {
+            let mut ops = domowik_edit::furniture::update_parametric(
+                plan.session().document(),
+                instance_id,
+                spec,
+                display_name,
+            )?;
+            if position_mm.is_some() || rotation_deg.is_some() {
+                let a = plan
+                    .session()
+                    .document()
+                    .asset_instance(instance_id)
+                    .ok_or("Unknown asset instance")?;
+                let pos = position_mm.unwrap_or(a.transform.translation_mm);
+                let rot = rotation_deg.unwrap_or(a.transform.rotation_deg);
+                if !rot.is_finite()
+                    || pos
+                        .iter()
+                        .any(|v| !v.is_finite() || v.abs() > domowik_format::COORD_BOUND_MM)
+                {
+                    return Err(
+                        "Position or rotation is outside the supported coordinate range".into(),
+                    );
+                }
+                let mut transform = a.transform.clone();
+                transform.translation_mm = pos;
+                transform.rotation_deg = rot;
+                let mut extra =
+                    serde_json::Map::from_iter([("transform".into(), json!(transform))]);
+                if let Some(domowik_format::AssetAttachment::Wall {
+                    elevation_mm,
+                    inset_mm,
+                    ..
+                }) = a.attachment
+                {
+                    let snapped = domowik_edit::layout::snap_point_to_wall_attachment(
+                        plan.session().document(),
+                        a.level_id,
+                        domowik_format::Point::from(pos),
+                        500.0,
+                        elevation_mm,
+                        inset_mm,
+                    )
+                    .ok_or_else(|| {
+                        "Wall-mounted item must remain within 500 mm of a wall face".to_owned()
+                    })?;
+                    extra.insert("attachment".into(), json!(snapped));
+                }
+                if let Some(domowik_document::operation::Operation {
+                    kind: domowik_document::operation::OperationKind::SetFields { fields },
+                    ..
+                }) = ops.first_mut()
+                {
+                    fields.extend(extra);
+                } else {
+                    ops.push(Operation::set_fields(instance_id, extra));
+                }
+            }
+            if !ops.is_empty() {
+                plan.session_mut()
+                    .map_err(|e| e.to_string())?
+                    .commit(ops)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Request::ReplaceSource {
+            instance_id,
+            target_kind,
+            digest,
+            file,
+            source_directory,
+            spec,
+            archetype,
+            preset,
+            sizing,
+            rotation_delta_deg,
+            display_name,
+        } => {
+            plan.session_mut().map_err(|e| e.to_string())?;
+            let sizing_mode = match sizing.as_deref() {
+                None | Some("keepCurrent") | Some("keep_current") => {
+                    domowik_edit::furniture::ReplaceSizingMode::KeepCurrent
+                }
+                Some("useModelSize") | Some("use_model_size") => {
+                    domowik_edit::furniture::ReplaceSizingMode::UseModelSize
+                }
+                Some("fitWithinCurrent") | Some("fit_within_current") => {
+                    domowik_edit::furniture::ReplaceSizingMode::FitWithinCurrent
+                }
+                Some(other) => return Err(format!("Unknown replacement sizing mode {other:?}")),
+            };
+            let rot_delta = rotation_delta_deg.unwrap_or(0.0);
+            let mut new_bytes: Option<(String, Vec<u8>, Option<Value>)> = None;
+            let target = match target_kind.as_str() {
+                "model" => match (file, digest) {
+                    (Some(file), None) => {
+                        let source = source_directory
+                            .map(|p| {
+                                let root = std::fs::canonicalize(p).map_err(|e| e.to_string())?;
+                                if !root.is_dir() {
+                                    return Err("Source library is not a directory".to_owned());
+                                }
+                                root.to_str()
+                                    .map(str::to_owned)
+                                    .ok_or_else(|| "Source library path is not UTF-8".to_owned())
+                            })
+                            .transpose()?;
+                        let path = std::fs::canonicalize(&file).map_err(|e| e.to_string())?;
+                        if !source
+                            .as_ref()
+                            .is_some_and(|root| path.starts_with(Path::new(root)))
+                            && !directories(plan)
+                                .iter()
+                                .any(|d| path.starts_with(Path::new(d)))
+                        {
+                            return Err("Model must belong to an attached directory".into());
+                        }
+                        let media = model_media_type(&path)?;
+                        let bytes = read_model(&path, domowik_container::Limits::MAX_ENTRY_BYTES)?;
+                        let measured = domowik_models::dimensions(&bytes)?;
+                        let stem_name = path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("Model")
+                            .to_owned();
+                        let (dig, descriptor) = model_descriptor(
+                            &bytes,
+                            path.file_name().and_then(|s| s.to_str()),
+                            media,
+                            &stem_name,
+                            &path.to_string_lossy(),
+                        );
+                        new_bytes = Some((dig.clone(), bytes, Some(descriptor)));
+                        domowik_edit::furniture::ReplaceSourceTarget::Model {
+                            digest: domowik_format::AssetDigest::new(dig)?,
+                            model_dimensions_mm: measured.dimensions_mm,
+                            sizing: sizing_mode,
+                            rotation_delta_deg: rot_delta,
+                            display_name: display_name.or(Some(stem_name)),
+                        }
+                    }
+                    (None, Some(dig)) => {
+                        let f = plan.file.as_ref().ok_or("No embedded model library")?;
+                        let bytes = f
+                            .assets
+                            .get(&dig)
+                            .ok_or("Model bytes are unavailable; import or reattach first")?;
+                        let measured = domowik_models::dimensions(bytes)?;
+                        let fallback_name = f
+                            .descriptors()
+                            .get(&dig)
+                            .and_then(|d| d["provenance"]["displayName"].as_str())
+                            .map(str::to_owned);
+                        domowik_edit::furniture::ReplaceSourceTarget::Model {
+                            digest: domowik_format::AssetDigest::new(dig)?,
+                            model_dimensions_mm: measured.dimensions_mm,
+                            sizing: sizing_mode,
+                            rotation_delta_deg: rot_delta,
+                            display_name: display_name.or(fallback_name),
+                        }
+                    }
+                    _ => {
+                        return Err(
+                            "Specify either `file` or `digest` when replacing with a model".into(),
+                        )
+                    }
+                },
+                "parametric" => {
+                    let resolved_spec = if let Some(s) = spec {
+                        s.validate()?;
+                        s
+                    } else if let Some(arch) = archetype.as_deref() {
+                        domowik_format::ParametricAsset::from_archetype(arch, preset.as_deref())
+                            .ok_or_else(|| format!("Unknown parametric archetype {arch:?}"))?
+                    } else {
+                        return Err(
+                            "Specify either `spec` or `archetype` when replacing with parametric furniture"
+                                .into(),
+                        );
+                    };
+                    domowik_edit::furniture::ReplaceSourceTarget::Parametric {
+                        spec: resolved_spec,
+                        rotation_delta_deg: rot_delta,
+                        display_name,
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "Unknown targetKind {other:?}; expected 'model' or 'parametric'"
+                    ));
+                }
+            };
+            let current_measured = plan
+                .session()
+                .document()
+                .asset_instance(instance_id)
+                .and_then(|a| a.model_digest())
+                .and_then(|d| plan.file.as_ref().and_then(|f| f.assets.get(d)))
+                .and_then(|bytes| domowik_models::dimensions(bytes).ok())
+                .map(|m| m.dimensions_mm);
+            let ops = domowik_edit::furniture::replace_asset_source(
+                plan.session().document(),
+                instance_id,
+                current_measured,
+                target,
+            )?;
+            plan.session_mut()
+                .map_err(|e| e.to_string())?
+                .commit(ops)
+                .map_err(|e| e.to_string())?;
+            if let Some((dig, bytes, descriptor)) = new_bytes {
+                let f = plan.ensure_file();
+                let had_bytes = f.assets.contains_key(&dig);
+                f.assets.entry(dig.clone()).or_insert(bytes);
+                if let Some(desc) = descriptor {
+                    if !f.descriptors().contains_key(&dig) {
+                        f.insert_descriptor(&dig, desc)
+                            .expect("digest was computed from content");
+                    }
+                }
+                if !had_bytes {
+                    plan.asset_revision += 1;
+                }
+            }
+        }
         Request::Set {
             instance_id,
             position_mm,
@@ -1346,13 +1742,26 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
                 .document()
                 .asset_instance(instance_id)
                 .ok_or("Unknown asset instance")?;
+            let is_parametric = a.is_parametric();
+            if let Some(spec) = a.parametric() {
+                let [w, d, h] = spec.dimensions_mm();
+                let dims_changed =
+                    (dimensions_mm[0] - w).abs() > 0.01 || (dimensions_mm[1] - d).abs() > 0.01;
+                let height_changed = height_mm.is_some_and(|nh| (nh - h).abs() > 0.01);
+                if dims_changed || height_changed {
+                    return Err(
+                        "Resize parametric furniture via `updateParametric` rather than `set`"
+                            .into(),
+                    );
+                }
+            }
             let mut transform = a.transform.clone();
             transform.translation_mm = position_mm;
             transform.rotation_deg = rotation_deg;
-            let mut fields = serde_json::Map::from_iter([
-                ("transform".into(), json!(transform)),
-                (FOOTPRINT.into(), json!(dimensions_mm)),
-            ]);
+            let mut fields = serde_json::Map::from_iter([("transform".into(), json!(transform))]);
+            if !is_parametric {
+                fields.insert(FOOTPRINT.into(), json!(dimensions_mm));
+            }
             if let Some(domowik_format::AssetAttachment::Wall {
                 elevation_mm,
                 inset_mm,
@@ -1372,8 +1781,10 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
                 })?;
                 fields.insert("attachment".into(), json!(snapped));
             }
-            if let Some(height) = height_mm {
-                fields.insert("editorHeightMm".into(), json!(height));
+            if !is_parametric {
+                if let Some(height) = height_mm {
+                    fields.insert("editorHeightMm".into(), json!(height));
+                }
             }
             plan.session_mut()
                 .map_err(|e| e.to_string())?
@@ -1567,14 +1978,24 @@ fn paste_operations(
         position_mm[0] - reference.transform.translation_mm[0],
         position_mm[1] - reference.transform.translation_mm[1],
     ];
-    // The digest must still resolve: placing by digest refuses the same way,
-    // and a placeholder would not be the furniture the user copied.
-    let file = plan.file.as_ref().ok_or("No embedded model library")?;
-    for instance in &clipboard.instances {
-        if !file.assets.contains_key(&instance.digest) {
-            return Err("Model bytes are unavailable; reattach its directory".into());
+    // Any model-backed digest must still resolve: placing by digest refuses the
+    // same way, and a placeholder would not be the furniture the user copied.
+    // Parametric instances are self-contained and require no embedded bytes.
+    let needs_blob = clipboard
+        .instances
+        .iter()
+        .any(|instance| instance.model_digest().is_some());
+    if needs_blob {
+        let file = plan.file.as_ref().ok_or("No embedded model library")?;
+        for instance in &clipboard.instances {
+            if let Some(digest) = instance.model_digest() {
+                if !file.assets.contains_key(digest) {
+                    return Err("Model bytes are unavailable; reattach its directory".into());
+                }
+            }
         }
     }
+    let doc = plan.session().document();
     let mut operations = Vec::with_capacity(clipboard.instances.len());
     let mut new_reference = None;
     for instance in &clipboard.instances {
@@ -1587,6 +2008,31 @@ fn paste_operations(
         ];
         if copy.transform.translation_mm.iter().any(|v| !v.is_finite()) {
             return Err("Pasted position is outside the supported coordinate range".into());
+        }
+        // Wall-attached copies cannot keep a stale host wall/u from their source
+        // location or level: re-snap to a nearby wall on `level_id`, or detach to
+        // floor placement preserving the moved position and resolved yaw.
+        if let Some(domowik_format::AssetAttachment::Wall {
+            elevation_mm,
+            inset_mm,
+            ..
+        }) = copy.attachment
+        {
+            if let Some(snapped) = domowik_edit::layout::snap_point_to_wall_attachment(
+                doc,
+                level_id,
+                domowik_format::Point::from(copy.transform.translation_mm),
+                500.0,
+                elevation_mm,
+                inset_mm,
+            ) {
+                copy.attachment = Some(snapped);
+                let pose = resolved_pose_for(doc, &copy);
+                copy.transform.translation_mm = pose.translation_mm;
+                copy.transform.rotation_deg = pose.rotation_deg;
+            } else {
+                copy.attachment = Some(domowik_format::AssetAttachment::Floor);
+            }
         }
         if instance.id == clipboard.reference {
             new_reference = Some(copy.id);
@@ -1630,38 +2076,65 @@ pub(crate) fn derive_scene(
         if colors.is_empty() {
             return Ok(None);
         }
+        let Some(base_key) = domowik_scene::asset_base_mesh_key(asset) else {
+            return Ok(None);
+        };
         let key = domowik_container::digest_of(
-            &serde_json::to_vec(&("solid-colors-v1", &asset.digest, &colors))
+            &serde_json::to_vec(&("solid-colors-v1", &base_key, &colors))
                 .map_err(|e| e.to_string())?,
         );
-        Ok::<_, String>(Some((key, colors)))
+        Ok::<_, String>(Some((key, base_key, colors)))
     };
     // One lock acquisition captures the document, its retained per-level
     // floors and the model cache together, so all describe one revision.
-    let (mut doc, floors, mut models, missing, revision, (preview_ids, pose_version)) = {
+    let (
+        doc,
+        floors,
+        mut models,
+        missing_models,
+        missing_parametric,
+        revision,
+        (preview_ids, pose_version),
+    ) = {
         let mut guard = plan.lock().unwrap_or_else(|e| e.into_inner());
         let locked = &mut *guard;
-        // Every Apply of a new palette makes a variant (a full mesh and texture
-        // copy). Keep only those the live document uses, on any level, so
-        // trying colours cannot fill the cache. Evicting here, under the
-        // snapshot's lock and before new models are admitted, means a stale
-        // derivation never drops a newer scene's variant. Undoing to an
-        // evicted palette recolours again without decoding.
-        let used: std::collections::BTreeSet<String> = locked
+        // Evict stale color variants and unused parametric meshes so interactive
+        // customization never exhausts the 128 MiB cache budget.
+        let used_variants: std::collections::BTreeSet<String> = locked
             .session()
             .document()
             .asset_instances
             .iter()
             // Invalid colours on another level must not fail this scene.
-            .filter_map(|a| variant(a).ok().flatten().map(|(key, _)| key))
+            .filter_map(|a| variant(a).ok().flatten().map(|(key, _, _)| key))
             .collect();
-        let stale: Vec<String> = locked
+        let stale_variants: Vec<String> = locked
             .scene_color_variants
-            .difference(&used)
+            .difference(&used_variants)
             .cloned()
             .collect();
-        for key in stale {
+        for key in stale_variants {
             locked.scene_color_variants.remove(&key);
+            locked.scene_models.remove(&key);
+            locked.scene_model_bounds.remove(&key);
+        }
+        let used_parametric: std::collections::BTreeSet<String> = locked
+            .session()
+            .document()
+            .asset_instances
+            .iter()
+            .filter_map(|a| {
+                a.parametric()
+                    .map(domowik_format::ParametricAsset::geometry_key)
+            })
+            .collect();
+        let stale_parametric: Vec<String> = locked
+            .scene_parametric_keys
+            .difference(&used_parametric)
+            .cloned()
+            .collect();
+        for key in stale_parametric {
+            locked.scene_parametric_keys.remove(&key);
             locked.scene_models.remove(&key);
             locked.scene_model_bounds.remove(&key);
         }
@@ -1682,26 +2155,40 @@ pub(crate) fn derive_scene(
             .filter(|l| level_ids.contains(&l.id))
             .map(|l| (l.id, locked.synced_snap(l.id).geometry().rooms()))
             .collect();
-        let missing = doc
-            .asset_instances
-            .iter()
-            .filter(|a| {
-                level_ids.contains(&a.level_id)
-                    && !locked.scene_models.contains_key(&a.digest)
-                    && !locked.scene_model_errors.contains_key(&a.digest)
-            })
-            .map(|a| a.digest.clone())
-            .collect::<std::collections::BTreeSet<_>>();
+        let mut missing_models = std::collections::BTreeSet::new();
+        let mut missing_parametric = std::collections::BTreeMap::new();
+        for a in &doc.asset_instances {
+            if !level_ids.contains(&a.level_id) {
+                continue;
+            }
+            if let Some(spec) = a.parametric() {
+                let key = spec.geometry_key();
+                if !locked.scene_models.contains_key(&key)
+                    && !locked.scene_model_errors.contains_key(&key)
+                {
+                    missing_parametric
+                        .entry(key)
+                        .or_insert_with(|| spec.clone());
+                }
+            } else if let Some(digest) = a.model_digest() {
+                if !locked.scene_models.contains_key(digest)
+                    && !locked.scene_model_errors.contains_key(digest)
+                {
+                    missing_models.insert(digest.to_owned());
+                }
+            }
+        }
         (
             doc,
             floors,
             locked.scene_models.clone(),
-            missing,
+            missing_models,
+            missing_parametric,
             locked.content_revision(),
             (preview_ids, pose_version),
         )
     };
-    for digest in missing {
+    for digest in missing_models {
         let bytes = {
             let locked = plan.lock().unwrap_or_else(|e| e.into_inner());
             locked
@@ -1744,16 +2231,64 @@ pub(crate) fn derive_scene(
             }
         }
     }
+    let mut frame_extra_bounds: HashMap<String, domowik_scene::pick::Bounds> = HashMap::new();
+    for (key, spec) in missing_parametric {
+        match domowik_models::parametric::mesh(&spec) {
+            Ok(mesh) => {
+                let bounds = domowik_scene::pick::mesh_bounds(&mesh.vertices);
+                let mesh = std::sync::Arc::new(mesh);
+                let mut locked = plan.lock().unwrap_or_else(|e| e.into_inner());
+                if locked.content_revision() != revision {
+                    let current_frame_bytes: usize = models.values().map(|m| m.cache_bytes()).sum();
+                    if current_frame_bytes + mesh.cache_bytes() <= 128 * 1024 * 1024 {
+                        if let Some(b) = bounds {
+                            frame_extra_bounds.insert(key.clone(), b);
+                        }
+                        models.insert(key, mesh);
+                    }
+                    continue;
+                }
+                if let Some(cached) = locked.scene_models.get(&key) {
+                    models.insert(key, cached.clone());
+                    continue;
+                }
+                let total = locked
+                    .scene_models
+                    .values()
+                    .map(|m| m.cache_bytes())
+                    .sum::<usize>();
+                if total + mesh.cache_bytes() <= 128 * 1024 * 1024 {
+                    locked.scene_parametric_keys.insert(key.clone());
+                    locked.scene_models.insert(key.clone(), mesh.clone());
+                    if let Some(bounds) = bounds {
+                        locked.scene_model_bounds.insert(key.clone(), bounds);
+                    }
+                    models.insert(key, mesh);
+                } else {
+                    locked
+                        .scene_model_errors
+                        .insert(key, "Decoded 3D model cache exceeds 128 MiB".into());
+                }
+            }
+            Err(error) => {
+                plan.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .scene_model_errors
+                    .insert(key, error);
+            }
+        }
+    }
     // Colour variants are immutable content-addressed meshes. Presenters never
     // replace a resident model's bytes under an existing key.
-    for asset in &mut doc.asset_instances {
+    let mut mesh_overrides: BTreeMap<Uuid, String> = BTreeMap::new();
+    for asset in &doc.asset_instances {
         if !level_ids.contains(&asset.level_id) {
             continue;
         }
-        let Some((key, colors)) = variant(asset)? else {
+        let Some((key, base_key, colors)) = variant(asset)? else {
             continue;
         };
-        let Some(base) = models.get(&asset.digest).cloned() else {
+        let Some(base) = models.get(&base_key).cloned() else {
             continue;
         };
         if let std::collections::btree_map::Entry::Vacant(entry) = models.entry(key.clone()) {
@@ -1763,51 +2298,50 @@ pub(crate) fn derive_scene(
             // spend the budget on a palette the document may no longer use.
             if locked.content_revision() != revision {
                 entry.insert(mesh);
-                asset.digest = key;
+                mesh_overrides.insert(asset.id, key);
                 continue;
             }
             // A concurrent derivation of this revision may have cached it.
             if let Some(cached) = locked.scene_models.get(&key) {
                 entry.insert(cached.clone());
-                asset.digest = key;
+                mesh_overrides.insert(asset.id, key);
                 continue;
             }
             let total: usize = locked.scene_models.values().map(|m| m.cache_bytes()).sum();
             let size = mesh.cache_bytes();
-            // Known limit, kept for simplicity: each variant copies its model's
-            // texture, so many distinct palettes in use at once on large
-            // textured models can still exceed the budget. Sharing texture
-            // pixels between variants would lift it; plans are not that heavy.
-            // The Linux presenter has the same limit for its GPU textures.
             if total + size > 128 * 1024 * 1024 {
                 return Err("Decoded 3D colour cache exceeds 128 MiB".into());
             }
-            if let Some(bounds) = locked.scene_model_bounds.get(&asset.digest).copied() {
+            if let Some(bounds) = locked.scene_model_bounds.get(&base_key).copied() {
                 locked.scene_model_bounds.insert(key.clone(), bounds);
             }
             locked.scene_color_variants.insert(key.clone());
             locked.scene_models.insert(key.clone(), mesh.clone());
             entry.insert(mesh);
         }
-        asset.digest = key;
+        mesh_overrides.insert(asset.id, key);
     }
     let heights = models
         .iter()
         .map(|(d, m)| (d.clone(), m.height_ratio))
         .collect();
-    let mut scene = domowik_scene::build_with_floors(
+    let mut scene = domowik_scene::build_with_floors_options_and_overrides(
         &doc,
         level_ids,
         &ghosted_ids.iter().copied().collect(),
         &heights,
         &floors,
+        domowik_scene::BuildOptions::default(),
+        &mesh_overrides,
     )?;
-    // Slabs, join patches and the cube are small; bound them once per build.
-    let mesh_bounds: HashMap<_, _> = scene
+    // Slabs, join patches and the cube are small; bound them once per build,
+    // plus any frame-local bounds not retained in `scene_model_bounds`.
+    let mut mesh_bounds: HashMap<_, _> = scene
         .meshes
         .iter()
         .filter_map(|(k, v)| Some((k.clone(), domowik_scene::pick::mesh_bounds(v)?)))
         .collect();
+    mesh_bounds.extend(frame_extra_bounds);
     {
         let mut locked = plan.lock().unwrap_or_else(|e| e.into_inner());
         if locked.content_revision() == revision {
@@ -1906,8 +2440,18 @@ pub unsafe extern "C" fn domowik_plan_assets(
             digest,
             file,
             source_directory,
+            spec,
+            material_colors,
         } = request
         {
+            if let Some(spec) = spec {
+                let result = domowik_models::parametric::thumbnail(&spec, &material_colors)
+                    .and_then(|preview| serde_json::to_vec(&preview).map_err(|e| e.to_string()));
+                return match result {
+                    Ok(bytes) => release(bytes, out),
+                    Err(e) => fail(&plan, status::REJECTED, e),
+                };
+            }
             // Read-only: no ensure_file/import/commit or metadata updates. The
             // lease lasts through bounded I/O and decoding, but neither holds
             // the session lock. A configured root is borrowed for this request,
@@ -1950,7 +2494,10 @@ pub unsafe extern "C" fn domowik_plan_assets(
                         read_model(&path, limit)
                     })()
                 }
-                _ => Err("Choose exactly one embedded model or library file".to_owned()),
+                _ => Err(
+                    "Choose exactly one embedded model, library file, or parametric spec"
+                        .to_owned(),
+                ),
             };
             let result = bytes
                 .and_then(|bytes| domowik_models::thumbnail(&bytes))
@@ -2004,13 +2551,58 @@ pub unsafe extern "C" fn domowik_plan_assets(
                 Err(e) => fail(&plan, status::REJECTED, e.to_string()),
             };
         }
-        if let Request::Preview { ref digest, .. }
-        | Request::Size { ref digest }
-        | Request::Materials { ref digest } = request
+        if let Request::Preview {
+            ref digest,
+            instance_id,
+            ref spec,
+            ..
+        }
+        | Request::Size {
+            ref digest,
+            instance_id,
+            ref spec,
+        }
+        | Request::Materials {
+            ref digest,
+            instance_id,
+            ref spec,
+        } = request
         {
-            // Copy a bounded blob while locked, then release the session for
-            // interaction while decoding. The call lease still brackets work.
-            let bytes = {
+            enum ResolvedInput {
+                Parametric(domowik_format::ParametricAsset),
+                ModelBytes(Vec<u8>),
+            }
+            let input = if let Some(s) = spec {
+                ResolvedInput::Parametric(s.clone())
+            } else if let Some(id) = instance_id {
+                let locked = plan.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(inst) = locked.session().document().asset_instance(id) else {
+                    drop(locked);
+                    return fail(&plan, status::REJECTED, "Unknown asset instance");
+                };
+                if let Some(s) = inst.parametric() {
+                    ResolvedInput::Parametric(s.clone())
+                } else if let Some(d) = inst.model_digest() {
+                    let Some(bytes) = locked.file.as_ref().and_then(|f| f.assets.get(d)) else {
+                        drop(locked);
+                        return fail(&plan, status::REJECTED, "Model bytes are unavailable");
+                    };
+                    if bytes.len() > 64 * 1024 * 1024 {
+                        drop(locked);
+                        return fail(
+                            &plan,
+                            status::REJECTED,
+                            "Model preview input exceeds 64 MiB",
+                        );
+                    }
+                    ResolvedInput::ModelBytes(bytes.clone())
+                } else {
+                    drop(locked);
+                    return fail(&plan, status::REJECTED, "Model bytes are unavailable");
+                }
+            } else if let Some(digest) = digest {
+                // Copy a bounded blob while locked, then release the session for
+                // interaction while decoding. The call lease still brackets work.
                 let locked = plan.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(bytes) = locked.file.as_ref().and_then(|f| f.assets.get(digest)) else {
                     drop(locked);
@@ -2024,23 +2616,56 @@ pub unsafe extern "C" fn domowik_plan_assets(
                         "Model preview input exceeds 64 MiB",
                     );
                 }
-                bytes.clone()
-            };
-            let result = if matches!(request, Request::Materials { .. }) {
-                domowik_models::appearance::materials(&bytes)
-                    .and_then(|p| serde_json::to_vec(&p).map_err(|e| e.to_string()))
-            } else if matches!(request, Request::Size { .. }) {
-                domowik_models::dimensions(&bytes)
-                    .and_then(|p| serde_json::to_vec(&p).map_err(|e| e.to_string()))
+                ResolvedInput::ModelBytes(bytes.clone())
             } else {
-                let Request::Preview {
-                    material_colors, ..
-                } = &request
-                else {
-                    unreachable!()
-                };
-                domowik_models::appearance::preview(&bytes, material_colors)
-                    .and_then(|p| serde_json::to_vec(&p).map_err(|e| e.to_string()))
+                return fail(
+                    &plan,
+                    status::MALFORMED_REQUEST,
+                    "Specify `digest`, `instanceId`, or `spec`",
+                );
+            };
+            let result = match input {
+                ResolvedInput::Parametric(spec) => {
+                    if matches!(request, Request::Materials { .. }) {
+                        domowik_models::parametric::materials(&spec)
+                            .and_then(|p| serde_json::to_vec(&p).map_err(|e| e.to_string()))
+                    } else if matches!(request, Request::Size { .. }) {
+                        let [w, d, h] = spec.dimensions_mm();
+                        let dims = domowik_models::ModelDimensions {
+                            dimensions_mm: [w, d, h],
+                            physical_units: true,
+                            height_ratio: h / w.max(1.0),
+                        };
+                        serde_json::to_vec(&dims).map_err(|e| e.to_string())
+                    } else {
+                        let Request::Preview {
+                            material_colors, ..
+                        } = &request
+                        else {
+                            unreachable!()
+                        };
+                        domowik_models::parametric::preview(&spec, material_colors)
+                            .and_then(|p| serde_json::to_vec(&p).map_err(|e| e.to_string()))
+                    }
+                }
+                ResolvedInput::ModelBytes(bytes) => {
+                    if matches!(request, Request::Materials { .. }) {
+                        domowik_models::appearance::materials(&bytes)
+                            .and_then(|p| serde_json::to_vec(&p).map_err(|e| e.to_string()))
+                    } else if matches!(request, Request::Size { .. }) {
+                        domowik_models::dimensions(&bytes)
+                            .and_then(|p| serde_json::to_vec(&p).map_err(|e| e.to_string()))
+                    } else {
+                        let Request::Preview {
+                            material_colors, ..
+                        } = &request
+                        else {
+                            unreachable!()
+                        };
+                        domowik_models::appearance::preview(&bytes, material_colors)
+                            .and_then(|p| serde_json::to_vec(&p).map_err(|e| e.to_string()))
+                    }
+                }
             };
             return match result {
                 Ok(bytes) => release(bytes, out),
@@ -4050,6 +4675,181 @@ def Mesh "Lamp" {
 
         assert_eq!(domowik_plan_close(h), status::OK);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn parametric_wardrobe_lifecycle_scene_eviction_copy_paste_and_replace_model() {
+        let (h, level_id) = create();
+
+        // Discover parametric catalog.
+        let catalog = request(h, json!({"kind": "parametricCatalog"})).unwrap();
+        assert!(catalog["archetypes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["id"] == "wardrobe"));
+
+        // Place a double parametric wardrobe.
+        let placed = request(
+            h,
+            json!({
+                "kind": "placeParametric",
+                "archetype": "wardrobe",
+                "preset": "double",
+                "levelId": level_id,
+                "positionMm": [1500.0, 900.0],
+                "displayName": "Master Wardrobe"
+            }),
+        )
+        .unwrap();
+        let id = placed["instanceId"].as_str().unwrap().to_owned();
+        let inst = placed["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == id)
+            .unwrap();
+        assert_eq!(inst["sourceKind"], "parametric");
+        assert!(inst["digest"].is_null());
+        assert!(inst["renderKey"]
+            .as_str()
+            .unwrap()
+            .starts_with("parametric:"));
+        assert_eq!(inst["dimensionsMm"], json!([1200.0, 600.0]));
+        assert_eq!(inst["heightMm"], json!(2100.0));
+        assert_eq!(inst["parametricSummary"]["resolvedDoors"], 2);
+        assert!(!inst["planSymbol"]["lines"].as_array().unwrap().is_empty());
+
+        // Materials, preview, thumbnail, and 3D scene all work natively on parametric assets.
+        let mats = request(h, json!({"kind": "materials", "instanceId": id})).unwrap();
+        assert!(mats.as_array().unwrap().len() >= 3);
+        let prev = request(
+            h,
+            json!({"kind": "preview", "instanceId": id, "materialColors": {"doors": "#704E36"}}),
+        )
+        .unwrap();
+        assert!(!prev["png"].as_array().unwrap().is_empty());
+        let thumb = request(h, json!({"kind": "thumbnail", "spec": inst["parametric"]})).unwrap();
+        assert!(!thumb["png"].as_array().unwrap().is_empty());
+        let scene = request(h, json!({"kind": "scene", "levelIds": [level_id]})).unwrap();
+        assert!(scene["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["id"] == id));
+
+        // Update parametric width & sliding style -> old parametric geometry key is evicted on scene rebuild!
+        let mut next_spec = inst["parametric"].clone();
+        next_spec["widthMm"] = json!(2200.0);
+        next_spec["doorMechanism"] = json!("sliding");
+        next_spec["bottomDrawers"] = json!(2);
+        let updated = request(
+            h,
+            json!({"kind": "updateParametric", "instanceId": id, "spec": next_spec}),
+        )
+        .unwrap();
+        let upd_inst = updated["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == id)
+            .unwrap();
+        assert_eq!(upd_inst["dimensionsMm"], json!([2200.0, 600.0]));
+        assert_eq!(upd_inst["parametricSummary"]["resolvedDoors"], 3);
+
+        let _ = request(h, json!({"kind": "scene", "levelIds": [level_id]})).unwrap();
+        {
+            let (entry, _lease) = resolve(h).unwrap();
+            let locked = entry.lock().unwrap();
+            assert_eq!(
+                locked.scene_parametric_keys.len(),
+                1,
+                "stale parametric mesh keys must be evicted after resize"
+            );
+        }
+
+        // Copy & paste works on an unsaved plan with zero embedded blobs!
+        request(
+            h,
+            json!({"kind": "copy", "instanceIds": [id], "referenceId": id}),
+        )
+        .unwrap();
+        let pasted = request(
+            h,
+            json!({"kind": "paste", "levelId": level_id, "positionMm": [4000.0, 900.0]}),
+        )
+        .unwrap();
+        assert_eq!(pasted["instances"].as_array().unwrap().len(), 2);
+
+        // Import a GLB and replace the original parametric wardrobe with it, then undo back!
+        let glb = physical_glb(1.0);
+        let name = b"custom.glb";
+        let mut out = DomowikBuf {
+            data: std::ptr::null_mut(),
+            len: 0,
+            token: 0,
+        };
+        assert_eq!(
+            unsafe {
+                domowik_plan_import_model(
+                    h,
+                    name.as_ptr(),
+                    name.len() as u64,
+                    glb.as_ptr(),
+                    glb.len() as u64,
+                    &mut out,
+                )
+            },
+            status::OK
+        );
+        let imported: Value = serde_json::from_slice(unsafe {
+            std::slice::from_raw_parts(out.data, out.len as usize)
+        })
+        .unwrap();
+        assert_eq!(domowik_buffer_free(out.token), status::OK);
+        let digest = imported["digest"].as_str().unwrap().to_owned();
+
+        let replaced = request(
+            h,
+            json!({
+                "kind": "replaceSource",
+                "instanceId": id,
+                "targetKind": "model",
+                "digest": digest,
+                "sizing": "keepCurrent",
+                "rotationDeltaDeg": 90.0
+            }),
+        )
+        .unwrap();
+        let rep_inst = replaced["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == id)
+            .unwrap();
+        assert_eq!(rep_inst["sourceKind"], "model");
+        assert_eq!(rep_inst["digest"], digest);
+        assert_eq!(rep_inst["dimensionsMm"], json!([2200.0, 600.0]));
+
+        // Single undo restores the parametric wardrobe verbatim.
+        let mut undo_out = DomowikBuf {
+            data: std::ptr::null_mut(),
+            len: 0,
+            token: 0,
+        };
+        assert_eq!(unsafe { domowik_plan_undo(h, &mut undo_out) }, status::OK);
+        assert_eq!(domowik_buffer_free(undo_out.token), status::OK);
+        let after_undo = request(h, json!({"kind": "list"})).unwrap();
+        let restored = after_undo["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == id)
+            .unwrap();
+        assert_eq!(restored["sourceKind"], "parametric");
+        assert!(restored["digest"].is_null());
+
+        assert_eq!(domowik_plan_close(h), status::OK);
     }
 }
 

@@ -688,6 +688,6 @@ mod tests {
             .document()
             .asset_instances
             .iter()
-            .any(|a| a.digest == digest));
+            .any(|a| a.model_digest() == Some(digest.as_str())));
     }
 }

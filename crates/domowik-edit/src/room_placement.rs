@@ -2367,7 +2367,7 @@ fn place_room_operations_precomputed(
             let mut asset = AssetInstance {
                 id: item_id,
                 level_id,
-                digest,
+                source: domowik_format::AssetSource::from_legacy_digest(digest),
                 transform: InstanceTransform {
                     translation_mm,
                     scale_uniform: 1.0,

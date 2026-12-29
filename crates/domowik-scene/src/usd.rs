@@ -38,7 +38,7 @@ pub struct UsdzExport {
 /// Exports every level of `doc`. `assets` maps content digests to embedded
 /// model bytes (the package's blob store).
 pub fn usdz(doc: &Document, assets: &BTreeMap<String, Vec<u8>>) -> Result<UsdzExport, String> {
-    let mut doc = doc.clone();
+    let doc = doc.clone();
     let mut diagnostics = Vec::new();
     let mut models: BTreeMap<String, Arc<ModelMesh>> = BTreeMap::new();
     // Charged before a decoded model or colour variant is retained, so peak
@@ -54,10 +54,10 @@ pub fn usdz(doc: &Document, assets: &BTreeMap<String, Vec<u8>>) -> Result<UsdzEx
         }
         Ok(())
     };
-    let digests: BTreeSet<_> = doc
+    let digests: BTreeSet<String> = doc
         .asset_instances
         .iter()
-        .map(|a| a.digest.clone())
+        .filter_map(|a| a.model_digest().map(str::to_owned))
         .collect();
     for digest in digests {
         let Some(bytes) = assets.get(&digest) else {
@@ -72,41 +72,84 @@ pub fn usdz(doc: &Document, assets: &BTreeMap<String, Vec<u8>>) -> Result<UsdzEx
                 let name = doc
                     .asset_instances
                     .iter()
-                    .find(|a| a.digest == digest)
+                    .find(|a| a.model_digest() == Some(digest.as_str()))
                     .and_then(|a| a.display_name.as_deref())
                     .unwrap_or("Model");
                 diagnostics.push(format!("{name}: {e}"));
             }
         }
     }
+    // Synthesize exact unquantized parametric meshes once per canonical GeometryKey.
+    for asset in &doc.asset_instances {
+        let Some(spec) = asset.parametric() else {
+            continue;
+        };
+        let key = domowik_models::parametric::geometry_key(spec);
+        if models.contains_key(&key) {
+            continue;
+        }
+        match domowik_models::parametric::mesh(spec) {
+            Ok(mesh) => {
+                charge(&mesh)?;
+                models.insert(key, Arc::new(mesh));
+            }
+            Err(e) => {
+                let name = asset.display_name.as_deref().unwrap_or("Parametric model");
+                diagnostics.push(format!("{name}: {e}"));
+            }
+        }
+    }
     // Instance colour overrides become their own meshes, as in the editor.
     let mut variants: BTreeMap<(String, String), String> = BTreeMap::new();
-    for asset in &mut doc.asset_instances {
+    let mut overrides: BTreeMap<uuid::Uuid, String> = BTreeMap::new();
+    for asset in &doc.asset_instances {
         let colors = domowik_format::appearance::material_colors(asset)?;
         if colors.is_empty() {
             continue;
         }
-        let Some(base) = models.get(&asset.digest).cloned() else {
+        let Some(base_key) = crate::asset_base_mesh_key(asset) else {
+            continue;
+        };
+        let Some(base) = models.get(&base_key).cloned() else {
             continue;
         };
         let palette = serde_json::to_string(&colors).map_err(|e| e.to_string())?;
         let next = variants.len();
         let key = variants
-            .entry((asset.digest.clone(), palette))
-            .or_insert_with(|| format!("{}#colors{next}", asset.digest))
+            .entry((base_key.clone(), palette))
+            .or_insert_with(|| format!("{base_key}#colors{next}"))
             .clone();
         if !models.contains_key(&key) {
             charge(&base)?;
             models.insert(key.clone(), Arc::new(base.recolored(&colors)));
         }
-        asset.digest = key;
+        overrides.insert(asset.id, key);
     }
     let heights = models
         .iter()
         .map(|(k, m)| (k.clone(), m.height_ratio))
         .collect();
     let levels: Vec<_> = doc.levels.iter().map(|l| l.id).collect();
-    let scene = crate::build(&doc, &levels, &BTreeSet::new(), &heights)?;
+    let floors: BTreeMap<_, _> = doc
+        .levels
+        .iter()
+        .map(|level| {
+            let solids = domowik_geometry::walls::level_solids(&doc, level.id);
+            (
+                level.id,
+                domowik_geometry::walls::plan(&solids.walls, &solids.joins).1,
+            )
+        })
+        .collect();
+    let scene = crate::build_with_floors_options_and_overrides(
+        &doc,
+        &levels,
+        &BTreeSet::new(),
+        &heights,
+        &floors,
+        crate::BuildOptions::default(),
+        &overrides,
+    )?;
     for d in &scene.diagnostics {
         if !diagnostics.contains(d) {
             diagnostics.push(d.clone());

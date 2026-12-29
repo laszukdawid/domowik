@@ -100,7 +100,9 @@ fn the_spec_asset_instance_example_round_trips() {
     assert_eq!(a.transform.scale_uniform, 1.0);
     assert_eq!(a.transform.rotation_deg, 0.0);
     assert_eq!(a.display_name.as_deref(), Some("Armchair"));
-    assert!(is_well_formed_digest(&a.digest));
+    assert!(is_well_formed_digest(
+        a.model_digest().expect("model digest")
+    ));
     assert!(a.unknown.is_empty(), "{:?}", a.unknown);
     assert!(a.transform.unknown.is_empty(), "{:?}", a.transform.unknown);
 }
@@ -134,7 +136,7 @@ fn each_tier_b_kind_serializes_exactly_its_specified_fields() {
             Entity::AssetInstance(AssetInstance {
                 id: Uuid::from_u128(4),
                 level_id: level,
-                digest: format!("sha256:{}", "a".repeat(64)),
+                source: AssetSource::from_legacy_digest(format!("sha256:{}", "a".repeat(64))),
                 transform: InstanceTransform::default(),
                 display_name: Some("Chair".to_owned()),
                 attachment: None,
@@ -202,7 +204,7 @@ fn valid_instance(level: Uuid) -> AssetInstance {
     AssetInstance {
         id: Uuid::now_v7(),
         level_id: level,
-        digest: format!("sha256:{}", "0".repeat(64)),
+        source: AssetSource::from_legacy_digest(format!("sha256:{}", "0".repeat(64))),
         transform: InstanceTransform::default(),
         display_name: None,
         attachment: None,
@@ -229,7 +231,7 @@ fn a_malformed_digest_is_refused_in_every_way_it_can_be_malformed() {
         );
         let mut doc = doc.clone();
         let mut instance = valid_instance(level);
-        instance.digest = bad.to_owned();
+        instance.source = AssetSource::from_legacy_digest(bad.to_owned());
         let id = instance.id;
         doc.asset_instances.push(instance);
         assert!(

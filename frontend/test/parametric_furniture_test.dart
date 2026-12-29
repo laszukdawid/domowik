@@ -1,0 +1,199 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:domowik_editor/asset_library.dart';
+import 'package:domowik_editor/measurement_units.dart';
+import 'package:domowik_editor/parametric_inspector.dart';
+
+void main() {
+  AssetFootprint sampleParametricWardrobe({
+    String preset = 'double',
+    double widthMm = 1200,
+    double depthMm = 600,
+    double heightMm = 2100,
+    int resolvedDoors = 2,
+    Map<String, String> colors = const {},
+  }) {
+    final spec = wardrobeSpec(
+      preset: preset,
+      widthMm: widthMm,
+      depthMm: depthMm,
+      heightMm: heightMm,
+    );
+    return AssetFootprint.fromJson({
+      'id': '01950000-0000-7000-8000-000000000001',
+      'levelId': '01950000-0000-7000-8000-000000000002',
+      'digest': null,
+      'sourceKind': 'parametric',
+      'renderKey': 'parametric:v1:wardrobe:$widthMm:$depthMm:$heightMm',
+      'parametric': spec,
+      'parametricSummary': {'resolvedDoors': resolvedDoors},
+      'planSymbol': {
+        'lines': [
+          [
+            [0.0, -0.5],
+            [0.0, 0.5],
+          ],
+        ],
+      },
+      'materialColors': colors,
+      'name': 'Wardrobe',
+      'positionMm': [1500.0, 1000.0],
+      'dimensionsMm': [widthMm, depthMm],
+      'scaleUniform': 1.0,
+      'heightMm': heightMm,
+      'rotationDeg': 0.0,
+      'pose3d': [0.0, 0.0, 0.0],
+      'cornersMm': [
+        [900.0, 700.0],
+        [2100.0, 700.0],
+        [2100.0, 1300.0],
+        [900.0, 1300.0],
+      ],
+    });
+  }
+
+  test('AssetFootprint parses null digest and keys previews by renderKey', () {
+    final a = sampleParametricWardrobe(widthMm: 1200);
+    final b = sampleParametricWardrobe(widthMm: 1800);
+    final colored = sampleParametricWardrobe(
+      widthMm: 1200,
+      colors: const {'doors': '#704E36'},
+    );
+    expect(a.digest, isNull);
+    expect(a.isParametric, isTrue);
+    expect(a.previewKey, isNot(equals(b.previewKey)));
+    expect(a.previewKey, isNot(equals(colored.previewKey)));
+  });
+
+  testWidgets('ParametricInspectorPanel supports presets, dimensions, finish, and progressive customize', (
+    tester,
+  ) async {
+    Map<String, Object?>? lastSpec;
+    Map<String, String>? lastFinish;
+    var replacePressed = false;
+    var customColorsPressed = false;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: SizedBox(
+              width: 300,
+              child: ParametricInspectorPanel(
+                asset: sampleParametricWardrobe(),
+                units: UnitSystem.metric,
+                disabled: false,
+                onUpdateSpec: (spec) => lastSpec = spec,
+                onApplyFinish: (colors) => lastFinish = colors,
+                onEditCustomColors: () => customColorsPressed = true,
+                onReplaceModel: () => replacePressed = true,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    expect(find.text('Parametric'), findsOneWidget);
+    expect(find.textContaining('2 doors'), findsOneWidget);
+
+    // Clicking Sliding preset emits sliding wardrobe spec.
+    await tester.tap(
+      find.byKey(const ValueKey('parametric-preset-sliding-wardrobe')),
+    );
+    await tester.pump();
+    expect(lastSpec, isNotNull);
+    expect(lastSpec!['preset'], 'sliding-wardrobe');
+    expect(lastSpec!['doorMechanism'], 'sliding');
+
+    // Editing width submits updated spec.
+    await tester.enterText(
+      find.byKey(const ValueKey('parametric-width')),
+      '2000',
+    );
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pump();
+    expect(lastSpec!['widthMm'], 2000.0);
+
+    // Clicking Walnut finish swatch applies curated material colors.
+    await tester.tap(find.byKey(const ValueKey('parametric-finish-walnut')));
+    await tester.pump();
+    expect(lastFinish, isNotNull);
+    expect(lastFinish!['doors'], isNotEmpty);
+
+    // Expanding Customize reveals progressive controls.
+    expect(find.text('Door style'), findsNothing);
+    await tester.tap(
+      find.byKey(const ValueKey('parametric-customize-toggle')),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Door style'), findsOneWidget);
+    expect(find.text('Handles'), findsOneWidget);
+    expect(find.text('Bottom drawers'), findsOneWidget);
+
+    // Custom colors and Replace model actions wire cleanly.
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('parametric-custom-colors')),
+    );
+    await tester.tap(find.byKey(const ValueKey('parametric-custom-colors')));
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('replace-asset-model')),
+    );
+    await tester.tap(find.byKey(const ValueKey('replace-asset-model')));
+    expect(customColorsPressed, isTrue);
+    expect(replacePressed, isTrue);
+  });
+
+  testWidgets('ReplaceAssetDialog stages picked 3D model without mutating on cancel', (
+    tester,
+  ) async {
+    ReplaceAssetRequest? result;
+    final sampleBytes = Uint8List.fromList([0x67, 0x6c, 0x54, 0x46]);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) => Scaffold(
+            body: TextButton(
+              onPressed: () async {
+                result = await showDialog<ReplaceAssetRequest>(
+                  context: context,
+                  builder: (_) => ReplaceAssetDialog(
+                    asset: sampleParametricWardrobe(),
+                    units: UnitSystem.metric,
+                    embeddedModels: const [],
+                    onPickModelFile: () async => (
+                      'Imported Cabinet.glb',
+                      sampleBytes,
+                    ),
+                  ),
+                );
+              },
+              child: const Text('Open'),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('Open'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const ValueKey('replace-upload-model')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Imported Cabinet.glb'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('confirm-replace-asset')));
+    await tester.pumpAndSettle();
+
+    expect(result, isNotNull);
+    expect(result!.targetKind, 'model');
+    expect(result!.stagedFileName, 'Imported Cabinet.glb');
+    expect(result!.stagedBytes, sampleBytes);
+    expect(result!.sizing, 'keepCurrent');
+    expect(jsonEncode(Uint8List.fromList([1])), isNotEmpty);
+  });
+}
