@@ -212,7 +212,13 @@ pub mod status {
 /// pose, candidate rectangle, or whole level without mutating the plan or
 /// history. Existing ownership, panic transport, threading and platform
 /// support are unchanged.
-const ABI_VERSION: i32 = 28;
+/// **29** adds 3D surface-pinned placement (`placement3d` and
+/// `clearPlacementPreview` requests, `placement3d`/`rotationDeg`/`elevationMm`
+/// fields on `place`, read-only file-backed `size` queries, and view-only
+/// placement ghost overlays in `scene`/`scene_frame`) plus viewer-facing
+/// surface normals (`normalM`/`surface`) on `pick3d`. Existing symbols,
+/// ownership, panic transport, threading and platform support are unchanged.
+const ABI_VERSION: i32 = 29;
 
 /// An owned byte buffer handed to the caller.
 ///

@@ -1474,7 +1474,7 @@ fn resolve_placement_3d(
                                 None,
                             );
                         }
-                        if p.hit.normal[1] > 0.7 {
+                        if p.hit.normal[1] > 0.995 {
                             let elev = (p.hit.point[1] * 1000.0 - level_elev).max(0.0).round();
                             if elev <= 25.0 {
                                 return horizontal_result(
@@ -1497,6 +1497,12 @@ fn resolve_placement_3d(
                                 None,
                                 p.hit.normal,
                                 None,
+                            );
+                        }
+                        if p.hit.normal[1].abs() >= 0.3 {
+                            return Err(
+                                "Aim at a flat horizontal surface, wall, or floor to place this item"
+                                    .into(),
                             );
                         }
                         let hn_len = p.hit.normal[0].hypot(-p.hit.normal[2]);
@@ -6372,11 +6378,14 @@ def Mesh "Lamp" {
             .as_str()
             .unwrap()
             .to_owned();
-        request(
+        let host_id = request(
             h,
             json!({"kind": "place", "digest": host_digest, "levelId": level, "positionMm": [0.0, 0.0]}),
         )
-        .unwrap();
+        .unwrap()["instanceId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         let scene = request(h, json!({"kind": "scene", "levelIds": [level]})).unwrap();
         let token = scene["sceneToken"].as_u64().unwrap();
         let pose_version = scene["poseVersion"].as_u64().unwrap();
@@ -6521,6 +6530,44 @@ def Mesh "Lamp" {
 
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_dir_all(outside).unwrap();
+
+        // 4. Tilted / sloped support top (30° pitch) must be refused instead of
+        //    placing a horizontal item embedded into the slope.
+        request(
+            h,
+            json!({
+                "kind": "pose",
+                "instanceId": host_id,
+                "positionMm": [0.0, 0.0, 200.0],
+                "rotationDeg": [30.0, 0.0, 0.0],
+            }),
+        )
+        .unwrap();
+        let tilted_scene = request(h, json!({"kind": "scene", "levelIds": [level]})).unwrap();
+        let t_origin = [
+            tilted_scene["originMm"][0].as_f64().unwrap(),
+            tilted_scene["originMm"][1].as_f64().unwrap(),
+        ];
+        let sloped = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [level],
+                "activeLevelId": level,
+                "sceneToken": tilted_scene["sceneToken"],
+                "poseVersion": tilted_scene["poseVersion"],
+                "originM": [(0.0 - t_origin[0]) / 1000.0, 3.0, -(0.0 - t_origin[1]) / 1000.0],
+                "direction": [0.0, -1.0, 0.0],
+                "dimensionsMm": [400.0, 400.0, 300.0],
+            }),
+        )
+        .unwrap();
+        assert!(
+            sloped["target"].is_null(),
+            "sloped support must be refused, got {:?}",
+            sloped
+        );
+
         assert_eq!(domowik_plan_close(h), status::OK);
     }
 
