@@ -500,6 +500,128 @@ pub fn editor_height_mm(asset: &crate::AssetInstance) -> Option<f64> {
         .filter(|h| positive(*h))
 }
 
+/// Source-independent physical dimensions of an [`crate::AssetInstance`] in millimetres.
+///
+/// Unifies dimension resolution across 3D scene placement, 2D hit-testing,
+/// clearance analysis, wall/ceiling attachment resolution, PNG/SVG export, and
+/// CLI/MCP inspection so every consumer derives identical single-scaled extents.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedAssetDimensions {
+    /// Unscaled physical `[width, depth, height]` in millimetres (overall exterior
+    /// extent including protruding hardware). Pass `unscaled_mm[1]` and
+    /// `unscaled_mm[2]` into [`resolve_asset_pose`], which applies `scale_uniform`
+    /// internally.
+    pub unscaled_mm: [f64; 3],
+    /// Effective scaled physical `[width, depth, height]` in millimetres.
+    pub scaled_mm: [f64; 3],
+    /// Positive finite uniform scale applied to `unscaled_mm` (defaults to `1.0`
+    /// for malformed legacy values).
+    pub scale_uniform: f64,
+    /// True when footprint (`width`, `depth`) fell back to caller defaults.
+    pub footprint_approximate: bool,
+    /// True when height fell back to caller defaults or proportional inference.
+    pub height_approximate: bool,
+    /// True when vertical height was explicitly specified via `FloorSurface.thickness_mm`
+    /// or `editorHeightMm` (as opposed to inferred from `height_ratio` or fallback).
+    pub explicit_vertical: bool,
+}
+
+impl ResolvedAssetDimensions {
+    /// True when either footprint or height relied on fallback defaults.
+    pub fn is_approximate(&self) -> bool {
+        self.footprint_approximate || self.height_approximate
+    }
+}
+
+/// Resolves an asset's unscaled and effective scaled physical dimensions `[W, D, H]` in mm.
+///
+/// Precedence:
+/// - **Footprint `[W, D]`:** `editorFootprintMm` → caller-provided `measured_mm[0..2]`
+///   → `default_footprint_mm` (marked approximate).
+/// - **Height `H`:** authoritative `FloorSurface.thickness_mm` → `editorHeightMm`
+///   → caller-provided `measured_mm[2]` → `default_height_mm` (marked approximate;
+///   defaults to `unscaled_width` if `None`).
+pub fn resolve_asset_dimensions(
+    asset: &crate::AssetInstance,
+    measured_mm: Option<[f64; 3]>,
+    default_footprint_mm: [f64; 2],
+    default_height_mm: Option<f64>,
+) -> ResolvedAssetDimensions {
+    let valid_measured = measured_mm.filter(|m| m.iter().all(|v| positive(*v)));
+    let explicit_fp = editor_footprint_mm(asset);
+    let (fp, footprint_approximate) = match explicit_fp {
+        Some(fp) => (fp, false),
+        None => match valid_measured {
+            Some(m) => ([m[0], m[1]], false),
+            None => (default_footprint_mm, true),
+        },
+    };
+
+    let floor_surface_thickness = match asset.attachment {
+        Some(AssetAttachment::FloorSurface { thickness_mm }) if positive(thickness_mm) => {
+            Some(thickness_mm)
+        }
+        _ => None,
+    };
+    let explicit_h = editor_height_mm(asset);
+    let explicit_vertical = floor_surface_thickness.is_some() || explicit_h.is_some();
+    let (height, height_approximate) = if let Some(t) = floor_surface_thickness {
+        (t, false)
+    } else if let Some(h) = explicit_h {
+        (h, false)
+    } else if let Some(m) = valid_measured {
+        (m[2], false)
+    } else {
+        (default_height_mm.unwrap_or(fp[0]), true)
+    };
+
+    let scale_uniform =
+        if asset.transform.scale_uniform.is_finite() && asset.transform.scale_uniform > 0.0 {
+            asset.transform.scale_uniform
+        } else {
+            1.0
+        };
+    let unscaled_mm = [fp[0], fp[1], height];
+    let scaled_mm = [
+        unscaled_mm[0] * scale_uniform,
+        unscaled_mm[1] * scale_uniform,
+        unscaled_mm[2] * scale_uniform,
+    ];
+    ResolvedAssetDimensions {
+        unscaled_mm,
+        scaled_mm,
+        scale_uniform,
+        footprint_approximate,
+        height_approximate,
+        explicit_vertical,
+    }
+}
+
+/// Resolves dimensions for 3D scene placement where an untagged asset's height
+/// derives from `unscaled_width * height_ratio`.
+pub fn resolve_asset_dimensions_for_scene(
+    asset: &crate::AssetInstance,
+    height_ratio: f64,
+) -> ResolvedAssetDimensions {
+    let safe_ratio = if height_ratio.is_finite() && height_ratio > 0.0 {
+        height_ratio
+    } else {
+        1.0
+    };
+    let base_fp = editor_footprint_mm(asset).unwrap_or([1000.0, 1000.0]);
+    resolve_asset_dimensions(asset, None, [1000.0, 1000.0], Some(base_fp[0] * safe_ratio))
+}
+
+/// Convenience wrapper passing `dims.unscaled_mm` into [`resolve_asset_pose`] so
+/// `scale_uniform` is never applied twice.
+pub fn resolve_asset_pose_with_dims(
+    doc: &Document,
+    asset: &crate::AssetInstance,
+    dims: ResolvedAssetDimensions,
+) -> ResolvedAssetPose {
+    resolve_asset_pose(doc, asset, dims.unscaled_mm[1], dims.unscaled_mm[2])
+}
+
 /// Reads an optional measurement provenance hint from an entity's preserved
 /// `unknown` map (FORMAT-SPEC §8 U2) without modifying `.domo` schema
 /// compatibility.
@@ -885,5 +1007,65 @@ mod tests {
             measurement_provenance_hint(&explicit),
             Some("calibrated-scan")
         );
+    }
+
+    #[test]
+    fn resolve_asset_dimensions_precedence_and_single_scale_pose() {
+        let mut doc = Document::with_ground_floor();
+        let level_id = doc.levels[0].id;
+        let wall = Wall::new(
+            level_id,
+            Point::new(0.0, 0.0),
+            Point::new(4000.0, 0.0),
+            200.0,
+            2600.0,
+        );
+        let wall_id = wall.id;
+        doc.walls.push(wall);
+
+        let mut inst = AssetInstance {
+            id: Uuid::now_v7(),
+            level_id,
+            digest: dummy_digest(),
+            transform: InstanceTransform {
+                translation_mm: [1000.0, 500.0],
+                scale_uniform: 2.0,
+                rotation_deg: 0.0,
+                unknown: Default::default(),
+            },
+            display_name: Some("Cabinet".into()),
+            attachment: Some(AssetAttachment::Wall {
+                host_wall_id: wall_id,
+                side: Side::Left,
+                u: 0.5,
+                elevation_mm: 0.0,
+                inset_mm: 0.0,
+            }),
+            role: Some(AssetRole::Furniture),
+            unknown: Default::default(),
+        };
+        inst.unknown.insert(
+            "editorFootprintMm".into(),
+            serde_json::json!([600.0, 300.0]),
+        );
+        inst.unknown
+            .insert("editorHeightMm".into(), serde_json::json!(900.0));
+
+        let dims = resolve_asset_dimensions(&inst, None, [1000.0, 1000.0], Some(1000.0));
+        assert_eq!(dims.unscaled_mm, [600.0, 300.0, 900.0]);
+        assert_eq!(dims.scaled_mm, [1200.0, 600.0, 1800.0]);
+        assert!(!dims.is_approximate());
+        assert!(dims.explicit_vertical);
+
+        // Wall center y = 0, wall half-thickness = 100, scaled depth/2 = 300 -> y = 400 (not 700!).
+        let pose = resolve_asset_pose_with_dims(&doc, &inst, dims);
+        assert!((pose.translation_mm[1] - 400.0).abs() < 1e-6);
+
+        // FloorSurface thickness overrides editorHeightMm.
+        inst.attachment = Some(AssetAttachment::FloorSurface { thickness_mm: 12.0 });
+        let rug_dims = resolve_asset_dimensions(&inst, None, [1000.0, 1000.0], Some(1000.0));
+        assert_eq!(rug_dims.unscaled_mm[2], 12.0);
+        assert_eq!(rug_dims.scaled_mm[2], 24.0);
+        assert!(rug_dims.explicit_vertical);
     }
 }

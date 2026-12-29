@@ -53,9 +53,9 @@
 use crate::label::{self, LabelWarning};
 use crate::refs;
 use crate::{plan_on_level, CliError};
-use domowik_format::layout::resolve_asset_pose;
+use domowik_format::layout::{resolve_asset_dimensions, resolve_asset_pose_with_dims};
 use domowik_format::{
-    AssetAttachment, AssetInstance, AssetRole, Document, OpeningKind, OpeningMechanism, Point, Side,
+    AssetInstance, AssetRole, Document, OpeningKind, OpeningMechanism, Point, Side,
 };
 use domowik_geometry::cuts::{level_drawn_region, level_has_openings, Aperture};
 use domowik_geometry::polygon::Polygon;
@@ -861,31 +861,10 @@ pub(crate) fn resolved_asset_2d_pose_cached(
     assets: &BTreeMap<String, Vec<u8>>,
     dim_cache: &mut HashMap<String, Option<[f64; 3]>>,
 ) -> ([f64; 2], f64, [f64; 2], f64) {
-    let explicit_footprint = asset
-        .unknown
-        .get("editorFootprintMm")
-        .and_then(|v| serde_json::from_value::<[f64; 2]>(v.clone()).ok())
-        .filter(|p| p.iter().all(|v| v.is_finite() && *v > 0.0));
-
-    let floor_surface_thickness = match asset.attachment {
-        Some(AssetAttachment::FloorSurface { thickness_mm })
-            if thickness_mm.is_finite() && thickness_mm > 0.0 =>
-        {
-            Some(thickness_mm)
-        }
-        _ => None,
-    };
-    let explicit_height = asset
-        .unknown
-        .get("editorHeightMm")
-        .and_then(serde_json::Value::as_f64)
-        .filter(|h| h.is_finite() && *h > 0.0 && *h <= 1_000_000.0);
-
+    let probe = resolve_asset_dimensions(asset, None, [1000.0, 1000.0], Some(1000.0));
     // Only decode the triangle mesh if metadata does not already supply both
     // footprint and height.
-    let decoded = if explicit_footprint.is_some()
-        && (floor_surface_thickness.is_some() || explicit_height.is_some())
-    {
+    let decoded = if !probe.footprint_approximate && !probe.height_approximate {
         None
     } else {
         *dim_cache.entry(asset.digest.clone()).or_insert_with(|| {
@@ -896,28 +875,14 @@ pub(crate) fn resolved_asset_2d_pose_cached(
         })
     };
 
-    let raw_footprint = explicit_footprint
-        .or_else(|| decoded.map(|d| [d[0], d[1]]))
-        .unwrap_or([1000.0, 1000.0]);
-    let raw_height = floor_surface_thickness
-        .or(explicit_height)
-        .or_else(|| decoded.map(|d| d[2]))
-        .unwrap_or(1000.0);
+    let dims = resolve_asset_dimensions(asset, decoded, [1000.0, 1000.0], Some(1000.0));
+    let footprint_mm = [dims.scaled_mm[0], dims.scaled_mm[1]];
+    let height_mm = dims.scaled_mm[2];
 
-    let scale = if asset.transform.scale_uniform.is_finite() && asset.transform.scale_uniform > 0.0
-    {
-        asset.transform.scale_uniform
-    } else {
-        1.0
-    };
-    let footprint_mm = [raw_footprint[0] * scale, raw_footprint[1] * scale];
-    let height_mm = raw_height * scale;
-
-    // `resolve_asset_pose` multiplies its unscaled depth/height arguments by
-    // `asset.transform.scale_uniform` internally; pass raw dimensions so scale
-    // is applied once, matching `domowik-scene::asset_pose`.
+    // `resolve_asset_pose_with_dims` passes unscaled dimensions into
+    // `resolve_asset_pose`, matching `domowik-scene::asset_pose`.
     let (translation_mm, rotation_deg) = if asset.attachment.is_some() {
-        let p = resolve_asset_pose(doc, asset, raw_footprint[1], raw_height);
+        let p = resolve_asset_pose_with_dims(doc, asset, dims);
         (p.translation_mm, p.rotation_deg)
     } else {
         (asset.transform.translation_mm, asset.transform.rotation_deg)

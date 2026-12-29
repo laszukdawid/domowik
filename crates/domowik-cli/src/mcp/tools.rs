@@ -971,15 +971,21 @@ fn tool_furniture_edit(config: &McpConfig, args: Value) -> Result<CallToolResult
                 let file_name = mpath.file_name().map(|n| n.to_string_lossy().into_owned());
                 let stem_name = mpath.file_stem().map(|n| n.to_string_lossy().into_owned());
                 if !plan.descriptors().contains_key(&digest) {
-                    let descriptor = domowik_assets::AssetDescriptor::for_import(
+                    let glb_asset = domowik_models::inspect_glb(&bytes).ok();
+                    let Some(descriptor) = domowik_assets::AssetDescriptor::for_model_import(
                         digest.clone(),
-                        bytes.len() as u64,
                         &bytes,
-                        "model",
-                        domowik_assets::Requirement::Required,
-                        file_name,
+                        file_name.as_deref(),
+                        stem_name.clone().or(file_name.clone()),
+                        Some("user import".to_owned()),
                         Some(crate::rfc3339_now()),
-                    );
+                        glb_asset.as_ref(),
+                    ) else {
+                        return Ok(CallToolResult::error(format!(
+                            "unsupported 3D model format for {}",
+                            mpath.display()
+                        )));
+                    };
                     let faults = descriptor.validate();
                     if !faults.is_empty() {
                         return Ok(CallToolResult::error(format!(

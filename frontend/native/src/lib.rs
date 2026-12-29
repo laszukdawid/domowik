@@ -499,13 +499,8 @@ impl Plan {
                     digest: a.digest.clone(),
                 })
                 .collect();
-            let media = MediaSupport::new([
-                "model/gltf-binary",
-                "model/obj",
-                "application/zip",
-                "model/vnd.usdz+zip",
-                "model/vnd.pixar.usd",
-            ]);
+            let media =
+                MediaSupport::new(domowik_assets::SUPPORTED_MODEL_MEDIA_TYPES.iter().copied());
             let policy = RetrievalPolicy::default();
             let snapshot = resolve::resolve(
                 &instances,
@@ -530,6 +525,29 @@ impl Plan {
                         && !descriptors.contains_key(&entry.digest)
                     {
                         entry.requirement = domowik_assets::Requirement::Optional;
+                    }
+                    // Compatibility with legacy local-MCP imports that emitted
+                    // `purpose: "model"` and `mediaType: "application/octet-stream"`:
+                    // if the embedded bytes decode cleanly as a 3D model, accept them.
+                    if matches!(
+                        entry.state,
+                        ResolutionState::Degraded(DegradedReason::UnsupportedMediaType { .. })
+                    ) {
+                        let legacy_model = table.get(&entry.digest).is_some_and(|d| {
+                            domowik_assets::is_furniture_model_purpose(&d.purpose)
+                                && d.media_type == "application/octet-stream"
+                        });
+                        if legacy_model {
+                            if let Some(bytes) = embedded.get(&entry.digest) {
+                                let usable =
+                                    *decoded.entry(entry.digest.clone()).or_insert_with(|| {
+                                        domowik_models::mesh_with_budget(bytes, 5000).is_ok()
+                                    });
+                                if usable {
+                                    entry.state = ResolutionState::Resolved;
+                                }
+                            }
+                        }
                     }
                     if !entry.state.is_degraded() {
                         if let Some(bytes) = embedded.get(&entry.digest) {

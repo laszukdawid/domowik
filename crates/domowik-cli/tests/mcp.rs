@@ -513,6 +513,40 @@ fn furniture_edit_place_move_wall_attach_and_remove() {
         "placed furniture digest must be registered in manifest.asset_root"
     );
 
+    // Placing via model_path must write the unified furniture-model descriptor
+    // contract (purpose = "furniture-model", accurate mediaType, encoding = "identity", optional).
+    let glb_file = dir.path().join("imported-chair.glb");
+    std::fs::write(&glb_file, example_pkg.assets.get(&digest).unwrap()).unwrap();
+    let mut path_plan_path = dir.path().join("mcp-model-import.domo");
+    let path_cfg =
+        McpConfig::new(Some(dir.path().to_path_buf()), Some(path_plan_path.clone())).unwrap();
+    call_tool(&path_cfg, 100, "plan_new", json!({}));
+    let by_path = call_tool(
+        &path_cfg,
+        101,
+        "furniture_edit",
+        json!({
+            "action": "place",
+            "model_path": glb_file.to_string_lossy(),
+            "position_mm": [1000, 1000],
+            "name": "Imported Chair"
+        }),
+    );
+    assert!(
+        by_path.get("isError").is_none(),
+        "place by model_path failed: {by_path}"
+    );
+    let path_pkg = domowik_container::read_package(&path_plan_path).unwrap();
+    let desc = path_pkg
+        .descriptors
+        .get(&digest)
+        .expect("descriptor written for MCP model_path import");
+    assert_eq!(desc["purpose"], "furniture-model");
+    assert_eq!(desc["mediaType"], "model/gltf-binary");
+    assert_eq!(desc["encoding"], "identity");
+    assert_eq!(desc["requirement"], "optional");
+    let _ = &mut path_plan_path;
+
     // Inspect furniture lists both the instance and the embedded asset.
     let furn = tool_text_json(&call_tool(
         &cfg,

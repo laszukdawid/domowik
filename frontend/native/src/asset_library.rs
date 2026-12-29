@@ -544,12 +544,9 @@ fn directories(plan: &Plan) -> Vec<String> {
 }
 
 fn dimensions(instance: &AssetInstance) -> [f64; 2] {
-    instance
-        .unknown
-        .get(FOOTPRINT)
-        .and_then(|v| serde_json::from_value::<[f64; 2]>(v.clone()).ok())
-        .filter(|v| valid_dimensions(*v))
-        .unwrap_or([1000.0, 1000.0])
+    let dims =
+        domowik_format::layout::resolve_asset_dimensions(instance, None, [1000.0, 1000.0], None);
+    [dims.unscaled_mm[0], dims.unscaled_mm[1]]
 }
 
 fn valid_dimensions(d: [f64; 2]) -> bool {
@@ -575,14 +572,13 @@ fn resolved_pose_for(
     doc: &Document,
     instance: &AssetInstance,
 ) -> domowik_format::ResolvedAssetPose {
-    let [_, d] = dimensions(instance);
-    let h = instance
-        .unknown
-        .get("editorHeightMm")
-        .and_then(Value::as_f64)
-        .filter(|h| h.is_finite() && *h > 0. && *h <= MAX_DIMENSION_MM)
-        .unwrap_or(0.0);
-    domowik_format::layout::resolve_asset_pose(doc, instance, d, h)
+    let dims = domowik_format::layout::resolve_asset_dimensions(
+        instance,
+        None,
+        [1000.0, 1000.0],
+        Some(0.0),
+    );
+    domowik_format::layout::resolve_asset_pose_with_dims(doc, instance, dims)
 }
 
 fn is_floor_surface(instance: &AssetInstance) -> bool {
@@ -648,7 +644,11 @@ fn list(plan: &mut Plan) -> Result<Value, String> {
         .as_ref()
         .into_iter()
         .flat_map(|f| f.descriptors().iter())
-        .filter(|(_, d)| d["purpose"] == "furniture-model")
+        .filter(|(_, d)| {
+            d["purpose"]
+                .as_str()
+                .is_some_and(domowik_assets::is_furniture_model_purpose)
+        })
         .map(|(digest, d)| {
             json!({"digest": digest, "name": d["provenance"]["displayName"],
             "source": d["provenance"]["sourceDescription"]})
@@ -702,12 +702,60 @@ fn model_media_type(path: &Path) -> Result<&'static str, String> {
 }
 
 /// The §7.4 furniture-model descriptor for `bytes`, keyed by their digest.
-fn model_descriptor(bytes: &[u8], media: &str, name: &str, source: &str) -> (String, Value) {
+///
+/// Uses the unified [`domowik_assets::AssetDescriptor::for_model_import`]
+/// contract (content-sniffed media type first, matching CLI/MCP) and extracts
+/// validated embedded glTF licence/provenance metadata when present.
+fn model_descriptor(
+    bytes: &[u8],
+    file_name: Option<&str>,
+    fallback_media: &str,
+    name: &str,
+    source: &str,
+) -> (String, Value) {
     let digest = domowik_container::digest_of(bytes);
-    let descriptor = json!({"digest": digest, "byteLength": bytes.len(), "mediaType": media,
-        "purpose": "furniture-model", "encoding": "raw", "requirement": "optional",
-        "provenance": {"displayName": name, "sourceDescription": source}});
-    (digest, descriptor)
+    let glb_asset = if bytes.starts_with(b"glTF") {
+        domowik_models::inspect_glb(bytes).ok()
+    } else {
+        None
+    };
+    let build = |asset: Option<&serde_json::Value>| {
+        domowik_assets::AssetDescriptor::for_model_import(
+            digest.clone(),
+            bytes,
+            file_name,
+            Some(name.to_owned()),
+            Some(source.to_owned()),
+            None,
+            asset,
+        )
+        .unwrap_or_else(|| domowik_assets::AssetDescriptor {
+            digest: digest.clone(),
+            byte_length: bytes.len() as u64,
+            media_type: fallback_media.to_owned(),
+            purpose: domowik_assets::FURNITURE_MODEL_PURPOSE.to_owned(),
+            encoding: "identity".to_owned(),
+            requirement: domowik_assets::Requirement::Optional,
+            provenance: domowik_assets::Provenance {
+                display_name: Some(name.to_owned()),
+                source_description: Some(source.to_owned()),
+                author: None,
+                acquired_at: None,
+            },
+            license: None,
+            placeholder_dimensions: None,
+            hints: Vec::new(),
+            unknown: Default::default(),
+        })
+    };
+    let mut descriptor = build(glb_asset.as_ref());
+    if !descriptor.validate().is_empty() && glb_asset.is_some() {
+        // Optional embedded GLB attribution exceeded §9.3 L19 descriptor caps;
+        // drop unvalidatable extracted attribution rather than writing a faulty descriptor.
+        descriptor = build(None);
+    }
+    let value = serde_json::to_value(&descriptor).expect("model descriptor serializes");
+    (digest, value)
 }
 
 /// Embeds an uploaded model in the plan's library without placing it.
@@ -746,7 +794,7 @@ pub(crate) fn import_model(
     if source.len() > MAX_PROVENANCE_TEXT_BYTES {
         return Err("Import path exceeds the asset descriptor byte limit".into());
     }
-    let (digest, descriptor) = model_descriptor(bytes, media, &name, &source);
+    let (digest, descriptor) = model_descriptor(bytes, Some(file_name), media, &name, &source);
     let f = plan.ensure_file();
     let mut changed = false;
     let had_bytes = f.assets.contains_key(&digest);
@@ -1135,8 +1183,13 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
                         .and_then(|s| s.to_str())
                         .unwrap_or("Model")
                         .to_owned();
-                    let (digest, descriptor) =
-                        model_descriptor(&bytes, media, &name, &path.to_string_lossy());
+                    let (digest, descriptor) = model_descriptor(
+                        &bytes,
+                        path.file_name().and_then(|s| s.to_str()),
+                        media,
+                        &name,
+                        &path.to_string_lossy(),
+                    );
                     (digest, Some(bytes), Some(descriptor), name)
                 }
                 (None, Some(digest)) => {
@@ -1148,7 +1201,10 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
                         .descriptors()
                         .get(&digest)
                         .ok_or("Missing model descriptor")?;
-                    if d["purpose"] != "furniture-model" {
+                    if !d["purpose"]
+                        .as_str()
+                        .is_some_and(domowik_assets::is_furniture_model_purpose)
+                    {
                         return Err("Asset is not a furniture model".into());
                     }
                     let name = d["provenance"]["displayName"]
@@ -2144,6 +2200,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reuse["sizingSource"], "physical");
+        // Phase 0 invariant: saved packages enumerate furniture model blobs in
+        // manifest.asset_root and emit unified identity descriptors.
+        let saved_pkg = domowik_container::read_package(&target).unwrap();
+        assert_eq!(
+            saved_pkg.manifest.asset_root.len(),
+            3,
+            "all 3 placed models must be registered in manifest.asset_root"
+        );
+        assert_eq!(
+            saved_pkg.manifest.profile,
+            domowik_container::Profile::Portable
+        );
+        for d in saved_pkg.descriptors.values() {
+            assert_eq!(d["purpose"], "furniture-model");
+            assert_eq!(d["encoding"], "identity");
+        }
         assert_eq!(domowik_plan_close(reopened), status::OK);
         std::fs::remove_dir_all(root).unwrap();
     }

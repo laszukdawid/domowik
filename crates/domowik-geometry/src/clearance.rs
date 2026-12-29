@@ -37,9 +37,9 @@ use crate::rooms::LevelRooms;
 use crate::walls::{self, Endpoint, JoinMember, JoinSpec, WallSolid};
 use crate::{orientation, Orientation};
 use domowik_format::layout::{
-    asset_provenance_hint, document_provenance_hint, editor_footprint_mm, editor_height_mm,
-    level_provenance_hint, resolve_asset_pose, room_provenance_hint, wall_provenance_hint,
-    AssetAttachment, AssetRole, PLACEHOLDER_ASSET_DIGEST,
+    asset_provenance_hint, document_provenance_hint, editor_footprint_mm, level_provenance_hint,
+    resolve_asset_pose, room_provenance_hint, wall_provenance_hint, AssetAttachment, AssetRole,
+    PLACEHOLDER_ASSET_DIGEST,
 };
 use domowik_format::{
     AssetInstance, Document, Hinge, Opening, OpeningKind, OpeningMechanism, Point, Role, Side,
@@ -856,22 +856,18 @@ fn resolve_asset_dimensions(
     {
         return (d.width_mm, d.depth_mm, d.height_mm, d.approximate);
     }
-    let explicit_fp = editor_footprint_mm(asset);
-    let used_fp_fallback = explicit_fp.is_none();
-    let [w, d] = explicit_fp.unwrap_or(DEFAULT_ASSET_FOOTPRINT_MM);
-    let explicit_h = editor_height_mm(asset);
-    let (h, used_h_fallback) = match asset.attachment {
-        Some(AssetAttachment::FloorSurface { thickness_mm })
-            if thickness_mm.is_finite() && thickness_mm > 0.0 =>
-        {
-            (thickness_mm, false)
-        }
-        _ => match explicit_h {
-            Some(h) => (h, false),
-            None => (DEFAULT_ASSET_HEIGHT_MM, true),
-        },
-    };
-    (w, d, h, used_fp_fallback || used_h_fallback)
+    let resolved = domowik_format::layout::resolve_asset_dimensions(
+        asset,
+        None,
+        DEFAULT_ASSET_FOOTPRINT_MM,
+        Some(DEFAULT_ASSET_HEIGHT_MM),
+    );
+    (
+        resolved.unscaled_mm[0],
+        resolved.unscaled_mm[1],
+        resolved.unscaled_mm[2],
+        resolved.is_approximate(),
+    )
 }
 
 fn resolve_asset_box(

@@ -34,8 +34,10 @@ pub mod uri;
 
 pub use cache::{Admission, AdmissionLimits, CacheError, CacheStore};
 pub use descriptor::{
-    sniff_media_type, AssetDescriptor, DescriptorError, DescriptorTable, Extent, Hint, License,
-    Provenance, Requirement,
+    extract_glb_attribution, is_furniture_model_purpose, is_supported_model_media_type,
+    sniff_media_type, sniff_model_media_type, AssetDescriptor, DescriptorError, DescriptorTable,
+    Extent, Hint, License, Provenance, Requirement, FURNITURE_MODEL_PURPOSE,
+    SUPPORTED_MODEL_MEDIA_TYPES,
 };
 pub use pack::{
     plan_pack, size_totals, Omission, OmissionReport, PackInputs, PackPlan, Profile, SizeTotals,

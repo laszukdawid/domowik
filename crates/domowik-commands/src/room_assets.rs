@@ -22,7 +22,7 @@
 //! to the placeholder; the placement itself is never refused for a model.
 
 use crate::error::Result;
-use domowik_assets::{AssetDescriptor, License, Provenance, Requirement};
+use domowik_assets::{AssetDescriptor, Provenance, Requirement};
 use domowik_container::Plan;
 use domowik_document::operation::Operation;
 use domowik_edit::room_placement::{
@@ -250,34 +250,7 @@ fn load(
 /// When the model states attribution but no `license`, the expression is
 /// SPDX `NOASSERTION` rather than a guess.
 fn descriptor_for(digest: &str, byte_length: usize, asset: &Value, name: &str) -> AssetDescriptor {
-    let text = |value: Option<&Value>| {
-        value
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    };
-    let extra = |key: &str| text(asset.get("extras").and_then(|e| e.get(key)));
-    let copyright = text(asset.get("copyright"));
-    let (credit, notice, changes) = (extra("credit"), extra("notice"), extra("changes"));
-    let license = match extra("license") {
-        Some(expression) => Some(expression),
-        None if copyright.is_some()
-            || credit.is_some()
-            || notice.is_some()
-            || changes.is_some() =>
-        {
-            Some("NOASSERTION".to_owned())
-        }
-        None => None,
-    }
-    .map(|expression| License {
-        expression,
-        copyright,
-        credit,
-        notice,
-        changes,
-    });
+    let (author, source_url, license) = domowik_assets::extract_glb_attribution(asset);
     AssetDescriptor {
         digest: digest.to_owned(),
         byte_length: byte_length as u64,
@@ -287,8 +260,8 @@ fn descriptor_for(digest: &str, byte_length: usize, asset: &Value, name: &str) -
         requirement: Requirement::Optional,
         provenance: Provenance {
             display_name: Some(name.to_owned()),
-            source_description: Some(extra("sourceUrl").unwrap_or_else(|| DEFAULT_SOURCE.into())),
-            author: extra("author"),
+            source_description: Some(source_url.unwrap_or_else(|| DEFAULT_SOURCE.into())),
+            author,
             acquired_at: None,
         },
         license,

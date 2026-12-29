@@ -5,7 +5,10 @@
 
 use domowik_document::operation::Operation;
 use domowik_format::{
-    layout::{resolve_asset_pose, AssetAttachment, AssetRole, WindowSill},
+    layout::{
+        resolve_asset_dimensions, resolve_asset_pose_with_dims, AssetAttachment, AssetRole,
+        WindowSill,
+    },
     Document, OpeningKind, Point, Side,
 };
 use serde_json::{json, Map, Value};
@@ -158,25 +161,15 @@ pub fn set_asset_attachment(
 
     // Keep fallback transform coherent when attaching to a wall OR detaching
     // from a wall/ceiling mount so detaching never snaps back to an obsolete pose.
-    let asset_dims = |a: &domowik_format::AssetInstance| -> (f64, f64) {
-        let depth = a
-            .unknown
-            .get("editorFootprintMm")
-            .and_then(|v| serde_json::from_value::<[f64; 2]>(v.clone()).ok())
-            .map(|d| d[1])
-            .unwrap_or(0.0);
-        let height = a
-            .unknown
-            .get("editorHeightMm")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
-        (depth, height)
+    // Match `domowik-scene`'s 1000 mm default footprint/height when an older asset
+    // carries no explicit stored dimensions.
+    let asset_dims = |a: &domowik_format::AssetInstance| {
+        resolve_asset_dimensions(a, None, [1000.0, 1000.0], Some(1000.0))
     };
     if matches!(attachment, Some(AssetAttachment::Wall { .. })) {
         let mut preview = asset.clone();
         preview.attachment = attachment;
-        let (depth, height) = asset_dims(&preview);
-        let pose = resolve_asset_pose(doc, &preview, depth, height);
+        let pose = resolve_asset_pose_with_dims(doc, &preview, asset_dims(&preview));
         let mut t = asset.transform.clone();
         t.translation_mm = pose.translation_mm;
         t.rotation_deg = pose.rotation_deg;
@@ -188,8 +181,7 @@ pub fn set_asset_attachment(
         asset.attachment,
         Some(AssetAttachment::Wall { .. } | AssetAttachment::Ceiling { .. })
     ) {
-        let (depth, height) = asset_dims(asset);
-        let pose = resolve_asset_pose(doc, asset, depth, height);
+        let pose = resolve_asset_pose_with_dims(doc, asset, asset_dims(asset));
         let mut t = asset.transform.clone();
         t.translation_mm = pose.translation_mm;
         t.rotation_deg = pose.rotation_deg;
@@ -298,6 +290,7 @@ mod tests {
     use super::*;
     use crate::{remove_wall_operations, reverse_wall_operations, split_operations};
     use domowik_document::session::Session;
+    use domowik_format::layout::resolve_asset_pose;
     use domowik_format::{AssetInstance, InstanceTransform, Opening, Wall};
 
     fn sample_digest() -> String {
