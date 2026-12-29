@@ -2834,7 +2834,9 @@ pub unsafe extern "C" fn domowik_plan_assets(
             enum ResolvedInput {
                 Parametric(domowik_format::ParametricAsset),
                 ModelBytes(Vec<u8>),
+                PlaceholderBox,
             }
+            let is_materials_req = matches!(request, Request::Materials { .. });
             let input = if let Some(s) = spec {
                 ResolvedInput::Parametric(s.clone())
             } else if let Some(id) = instance_id {
@@ -2846,19 +2848,26 @@ pub unsafe extern "C" fn domowik_plan_assets(
                 if let Some(s) = inst.parametric() {
                     ResolvedInput::Parametric(s.clone())
                 } else if let Some(d) = inst.model_digest() {
-                    let Some(bytes) = locked.file.as_ref().and_then(|f| f.assets.get(d)) else {
+                    if let Some(bytes) = locked.file.as_ref().and_then(|f| f.assets.get(d)) {
+                        if bytes.len() > 64 * 1024 * 1024 {
+                            drop(locked);
+                            return fail(
+                                &plan,
+                                status::REJECTED,
+                                "Model preview input exceeds 64 MiB",
+                            );
+                        }
+                        ResolvedInput::ModelBytes(bytes.clone())
+                    } else if is_materials_req {
+                        // Missing model bytes still render as a tintable placeholder cube
+                        // in 3D via `materialColors["default"]`.
+                        ResolvedInput::PlaceholderBox
+                    } else {
                         drop(locked);
                         return fail(&plan, status::REJECTED, "Model bytes are unavailable");
-                    };
-                    if bytes.len() > 64 * 1024 * 1024 {
-                        drop(locked);
-                        return fail(
-                            &plan,
-                            status::REJECTED,
-                            "Model preview input exceeds 64 MiB",
-                        );
                     }
-                    ResolvedInput::ModelBytes(bytes.clone())
+                } else if is_materials_req {
+                    ResolvedInput::PlaceholderBox
                 } else {
                     drop(locked);
                     return fail(&plan, status::REJECTED, "Model bytes are unavailable");
@@ -2888,6 +2897,14 @@ pub unsafe extern "C" fn domowik_plan_assets(
                 );
             };
             let result = match input {
+                ResolvedInput::PlaceholderBox => {
+                    serde_json::to_vec(&vec![domowik_models::appearance::ModelMaterial {
+                        key: "default".to_owned(),
+                        name: "Placeholder color".to_owned(),
+                        color: [0.85, 0.85, 0.85, 1.0],
+                    }])
+                    .map_err(|e| e.to_string())
+                }
                 ResolvedInput::Parametric(spec) => {
                     if matches!(request, Request::Materials { .. }) {
                         domowik_models::parametric::materials(&spec)
@@ -5647,6 +5664,67 @@ def Mesh "Lamp" {
                 mirror.attachment
             );
         }
+        assert_eq!(domowik_plan_close(h), status::OK);
+    }
+
+    #[test]
+    fn placeholder_instance_exposes_editable_default_color_material() {
+        let (h, level_id) = create();
+        let placeholder_id = Uuid::now_v7();
+        {
+            let (entry, _lease) = resolve(h).unwrap();
+            let mut locked = entry.lock().unwrap();
+            let inst = AssetInstance {
+                id: placeholder_id,
+                level_id,
+                source: domowik_format::AssetSource::Placeholder,
+                transform: domowik_format::InstanceTransform {
+                    translation_mm: [1200.0, 1200.0],
+                    scale_uniform: 1.0,
+                    rotation_deg: 0.0,
+                    unknown: Default::default(),
+                },
+                display_name: Some("Arc Floor Lamp".into()),
+                attachment: Some(domowik_format::AssetAttachment::Floor),
+                role: Some(domowik_format::AssetRole::LampFloor),
+                unknown: serde_json::Map::from_iter([
+                    ("editorFootprintMm".into(), json!([360.0, 360.0])),
+                    ("editorHeightMm".into(), json!(1600.0)),
+                ]),
+            };
+            locked
+                .session_mut()
+                .unwrap()
+                .commit(vec![Operation::create(Entity::AssetInstance(inst))])
+                .unwrap();
+        }
+
+        let mats = request(
+            h,
+            json!({
+                "kind": "materials",
+                "instanceId": placeholder_id,
+            }),
+        )
+        .unwrap();
+        let list = mats.as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["key"], "default");
+
+        // Editing the placeholder's default color succeeds and persists!
+        let colored = request(
+            h,
+            json!({
+                "kind": "colors",
+                "instanceId": placeholder_id,
+                "materialColors": { "default": "#D4AF6A" },
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            colored["instances"][0]["materialColors"],
+            json!({ "default": "#D4AF6A" })
+        );
         assert_eq!(domowik_plan_close(h), status::OK);
     }
 }

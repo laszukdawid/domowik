@@ -942,4 +942,50 @@ void main() {
       expect(find.textContaining('W 1251'), findsOneWidget);
     },
   );
+
+  test('RoomFragmentSource.withResolvedCatalogDigests hydrates non-parametric catalogId-only items without touching parametric items', () {
+    const lampDigest =
+        'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const sofaDigest =
+        'sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+    final fragment = RoomFragmentSource(
+      fileName: 'living.domo-room.json',
+      name: 'Living Room',
+      vertexCount: 4,
+      openingCount: 1,
+      itemCount: 2,
+      json: {
+        'schemaVersion': 2,
+        'items': [
+          {
+            'name': 'Three Seat Sofa',
+            'catalogId': 'three-seat-sofa',
+            'dimensionsMm': [2200, 900, 850],
+            'placement': {'kind': 'floor'},
+          },
+          {
+            'name': 'Arc Floor Lamp',
+            'catalogId': 'floor-lamp',
+            'dimensionsMm': [360, 360, 1600],
+            'placement': {'kind': 'floor'},
+          },
+        ],
+      },
+    );
+
+    final hydrated = fragment.withResolvedCatalogDigests({
+      'three-seat-sofa': sofaDigest,
+      'floor-lamp': lampDigest,
+    }, skip: isRoomFragmentItemConvertibleToParametric);
+    expect(
+      hydrated.modelDigestsExcluding(isRoomFragmentItemConvertibleToParametric),
+      equals([lampDigest]),
+    );
+    // Original fragment JSON remains unmutated and parametric sofa stays undigested.
+    final origItems = fragment.json['items'] as List;
+    expect((origItems[1] as Map)['digest'], isNull);
+    final nextItems = hydrated.json['items'] as List;
+    expect((nextItems[0] as Map)['digest'], isNull);
+    expect((nextItems[1] as Map)['digest'], lampDigest);
+  });
 }

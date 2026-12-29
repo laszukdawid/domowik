@@ -51,6 +51,59 @@ class RoomFragmentSource {
         models: Map.unmodifiable(models),
       );
 
+  /// Returns a copy of this fragment where non-skipped items with a missing or
+  /// placeholder digest whose `catalogId` appears in [digestByCatalogId] are
+  /// hydrated with their catalog model digest so their real GLB bytes can be
+  /// downloaded and embedded on placement.
+  RoomFragmentSource withResolvedCatalogDigests(
+    Map<String, String> digestByCatalogId, {
+    bool Function(Map<Object?, Object?> item)? skip,
+  }) {
+    if (digestByCatalogId.isEmpty) return this;
+    final rawItems = json['items'];
+    if (rawItems is! List || rawItems.isEmpty) return this;
+    var changed = false;
+    final nextItems = <Object?>[];
+    for (final raw in rawItems) {
+      if (raw is! Map) {
+        nextItems.add(raw);
+        continue;
+      }
+      final existing = raw['digest'];
+      final needsDigest =
+          existing == null ||
+          (existing is String &&
+              (existing.isEmpty || existing == placeholderModelDigest));
+      final catalogId = raw['catalogId'];
+      final resolvedDigest = catalogId is String
+          ? digestByCatalogId[catalogId]
+          : null;
+      if (needsDigest &&
+          resolvedDigest != null &&
+          _digestPattern.hasMatch(resolvedDigest) &&
+          !(skip?.call(raw) ?? false)) {
+        final cloned = Map<String, Object?>.from(raw.cast<String, Object?>());
+        cloned['digest'] = resolvedDigest;
+        nextItems.add(cloned);
+        changed = true;
+      } else {
+        nextItems.add(raw);
+      }
+    }
+    if (!changed) return this;
+    final nextJson = Map<String, Object?>.from(json);
+    nextJson['items'] = nextItems;
+    return RoomFragmentSource(
+      fileName: fileName,
+      json: nextJson,
+      name: name,
+      vertexCount: vertexCount,
+      openingCount: openingCount,
+      itemCount: itemCount,
+      models: models,
+    );
+  }
+
   /// The digests of the models this fragment's items name, in first-use
   /// order, without the placeholder or malformed values.
   List<String> get modelDigests => modelDigestsExcluding((_) => false);

@@ -2595,13 +2595,36 @@ class _PlanPageState extends State<PlanPage>
     RoomFragmentSource fragment, {
     (HostedRoomDraftClient, AccountSession, String)? draft,
   }) async {
+    var resolved = fragment;
+    Map<String, CatalogModel>? catalogByDigest;
+    final catalogClient = _catalogClient;
+    if (catalogClient != null) {
+      try {
+        final entries = await catalogClient.discover();
+        final digestById = <String, String>{
+          for (final entry in entries) entry.id: entry.digest,
+        };
+        catalogByDigest = <String, CatalogModel>{
+          for (final entry in entries) entry.digest: entry,
+        };
+        // Hydrate catalogId-only static items (e.g. floor-lamp, potted-houseplant)
+        // with their catalog digest so they download real GLBs instead of landing
+        // as placeholder boxes, while leaving parametric-convertible items alone.
+        resolved = fragment.withResolvedCatalogDigests(
+          digestById,
+          skip: isRoomFragmentItemConvertibleToParametric,
+        );
+      } on Object {
+        // Offline or catalog unavailable; proceed with fragment digests only.
+      }
+    }
     // Skip downloading GLBs for recognized first-party catalog items that
     // `_commitRoomPreview` (`preferParametric: true`) will convert to native
     // parametric furniture, preserving the 8 MiB / 30 s budget for private GLBs.
-    final digests = fragment.modelDigestsExcluding(
+    final digests = resolved.modelDigestsExcluding(
       isRoomFragmentItemConvertibleToParametric,
     );
-    if (digests.isEmpty) return fragment;
+    if (digests.isEmpty) return resolved;
     Future<Uint8List?> Function(String hex)? hosted;
     if (draft case (
       final HostedRoomDraftAssetClient client,
@@ -2613,9 +2636,15 @@ class _PlanPageState extends State<PlanPage>
     final models = await fetchRoomModels(
       digests,
       hosted: hosted,
-      catalog: _catalogClient == null ? null : _catalogModel,
+      catalog: catalogClient == null
+          ? null
+          : (digest) async {
+              final entry = catalogByDigest?[digest];
+              if (entry != null) return catalogClient.download(entry);
+              return _catalogModel(digest);
+            },
     );
-    return fragment.withModels(models);
+    return resolved.withModels(models);
   }
 
   /// The catalog model whose digest is [digest], downloaded and checked the
@@ -4242,6 +4271,7 @@ class _PlanPageState extends State<PlanPage>
         final asset = visible
             .where(
               (a) =>
+                  !a.isPlaceholder &&
                   !_modelPreviews.containsKey(a.previewKey) &&
                   !_modelPreviewErrors.containsKey(a.previewKey),
             )
@@ -12051,7 +12081,13 @@ class _PlanPageState extends State<PlanPage>
               icon: const Icon(Icons.threed_rotation, size: 18),
               label: const Text('Position and rotate in 3D'),
             ),
-          if (_modelPreviewErrors[selectedAsset.previewKey] case final error?)
+          if (selectedAsset.isPlaceholder)
+            Text(
+              'Placeholder box · Use Replace model… to attach a 3D model or switch to parametric furniture.',
+              style: theme.textTheme.bodySmall,
+            )
+          else if (_modelPreviewErrors[selectedAsset.previewKey]
+              case final error?)
             Text(
               'Model preview unavailable: $error',
               style: theme.textTheme.bodySmall,

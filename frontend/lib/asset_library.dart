@@ -61,6 +61,8 @@ class AssetFootprint {
   final String layer;
   final bool isFloorSurface;
   bool get isParametric => sourceKind == 'parametric' && parametric != null;
+  bool get isPlaceholder =>
+      sourceKind == 'placeholder' || (!isParametric && digest == null);
   late final String previewKey = _previewKey();
   String _previewKey() {
     if (materialColors.isEmpty) return renderKey;
