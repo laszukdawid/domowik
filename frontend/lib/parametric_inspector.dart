@@ -8,6 +8,7 @@ import 'catalog.dart';
 import 'furnish_catalog.dart';
 import 'measurement_units.dart';
 import 'planner_theme.dart';
+import 'user_config.dart' show SavedParametricPreset;
 
 export 'furnish_catalog.dart'
     show
@@ -117,6 +118,10 @@ class ParametricInspectorPanel extends StatefulWidget {
     required this.onApplyFinish,
     required this.onEditCustomColors,
     required this.onReplaceModel,
+    this.savedPresets = const [],
+    this.onApplySavedPreset,
+    this.onSavePreset,
+    this.onDeletePreset,
   });
 
   final AssetFootprint asset;
@@ -126,6 +131,10 @@ class ParametricInspectorPanel extends StatefulWidget {
   final ValueChanged<Map<String, String>> onApplyFinish;
   final VoidCallback onEditCustomColors;
   final VoidCallback onReplaceModel;
+  final List<SavedParametricPreset> savedPresets;
+  final ValueChanged<SavedParametricPreset>? onApplySavedPreset;
+  final ValueChanged<String>? onSavePreset;
+  final ValueChanged<String>? onDeletePreset;
 
   @override
   State<ParametricInspectorPanel> createState() =>
@@ -243,6 +252,21 @@ class _ParametricInspectorPanelState extends State<ParametricInspectorPanel> {
     // Force dropdown form fields to rebuild from authoritative persisted state
     // if the backend rejects this mutation (e.g. narrow sliding wardrobe).
     setState(() => _dropdownRevision++);
+  }
+
+  Future<void> _promptSavePreset() async {
+    final onSave = widget.onSavePreset;
+    if (onSave == null || widget.disabled) return;
+    final initialName = widget.asset.name.trim().isNotEmpty
+        ? widget.asset.name.trim()
+        : _meta.name;
+    final name = await showDialog<String>(
+      context: context,
+      builder: (_) => _SavePresetNameDialog(initialName: initialName),
+    );
+    if (name != null && name.isNotEmpty) {
+      onSave(name);
+    }
   }
 
   String _summaryLine() {
@@ -675,7 +699,23 @@ class _ParametricInspectorPanelState extends State<ParametricInspectorPanel> {
           ],
         ),
         const SizedBox(height: 8),
-        Text('Presets', style: theme.textTheme.labelMedium),
+        Row(
+          children: [
+            Text('Presets', style: theme.textTheme.labelMedium),
+            const Spacer(),
+            if (widget.onSavePreset != null)
+              TextButton.icon(
+                key: const ValueKey('parametric-save-preset'),
+                onPressed: widget.disabled ? null : _promptSavePreset,
+                icon: const Icon(Icons.bookmark_add_outlined, size: 14),
+                label: const Text('Save…', style: TextStyle(fontSize: 11.5)),
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                ),
+              ),
+          ],
+        ),
         const SizedBox(height: 4),
         Wrap(
           spacing: 4,
@@ -695,6 +735,45 @@ class _ParametricInspectorPanelState extends State<ParametricInspectorPanel> {
               ),
           ],
         ),
+        if (widget.savedPresets
+            .where((p) => p.archetype == _archetype)
+            .isNotEmpty) ...[
+          const SizedBox(height: 6),
+          Text('Saved presets', style: theme.textTheme.labelSmall),
+          const SizedBox(height: 4),
+          Wrap(
+            spacing: 4,
+            runSpacing: 4,
+            children: [
+              for (final saved in widget.savedPresets.where(
+                (p) => p.archetype == _archetype,
+              ))
+                InputChip(
+                  key: ValueKey('saved-preset-${saved.id}'),
+                  label: Text(
+                    saved.name,
+                    style: const TextStyle(fontSize: 11.5),
+                  ),
+                  deleteIcon: const Icon(Icons.close, size: 15),
+                  visualDensity: VisualDensity.compact,
+                  onPressed: widget.disabled
+                      ? null
+                      : () {
+                          if (widget.onApplySavedPreset != null) {
+                            widget.onApplySavedPreset!(saved);
+                          } else {
+                            widget.onUpdateSpec(
+                              Map<String, Object?>.from(saved.spec),
+                            );
+                          }
+                        },
+                  onDeleted: widget.disabled || widget.onDeletePreset == null
+                      ? null
+                      : () => widget.onDeletePreset!(saved.id),
+                ),
+            ],
+          ),
+        ],
         const SizedBox(height: 10),
         Text('Dimensions ($unitSym)', style: theme.textTheme.labelMedium),
         const SizedBox(height: 4),
@@ -885,6 +964,57 @@ class _ParametricInspectorPanelState extends State<ParametricInspectorPanel> {
       ),
       items: items,
       onChanged: disabled ? null : onChanged,
+    );
+  }
+}
+
+class _SavePresetNameDialog extends StatefulWidget {
+  const _SavePresetNameDialog({required this.initialName});
+
+  final String initialName;
+
+  @override
+  State<_SavePresetNameDialog> createState() => _SavePresetNameDialogState();
+}
+
+class _SavePresetNameDialogState extends State<_SavePresetNameDialog> {
+  late final TextEditingController _controller = TextEditingController(
+    text: widget.initialName,
+  );
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Save custom preset'),
+      content: TextField(
+        key: const ValueKey('save-preset-name-input'),
+        controller: _controller,
+        autofocus: true,
+        maxLength: 80,
+        decoration: const InputDecoration(
+          labelText: 'Preset name',
+          hintText: 'e.g. Hallway Walnut Wardrobe',
+          border: OutlineInputBorder(),
+        ),
+        onSubmitted: (v) => Navigator.pop(context, v.trim()),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          key: const ValueKey('confirm-save-preset'),
+          onPressed: () => Navigator.pop(context, _controller.text.trim()),
+          child: const Text('Save'),
+        ),
+      ],
     );
   }
 }

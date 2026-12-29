@@ -18,6 +18,7 @@ import 'package:flutter/foundation.dart' show listEquals, setEquals;
 import 'package:flutter/material.dart';
 
 import 'editor_fonts.dart';
+import 'furniture_resize.dart';
 import 'plan_viewport.dart';
 import 'stair_resize.dart';
 import 'measurement_units.dart';
@@ -563,6 +564,8 @@ class PlanPainter extends CustomPainter {
     this.clearanceOverlay,
     this.resizingStairId,
     this.showStairResizeHandles = true,
+    this.furnitureResizePreview,
+    this.showFurnitureResizeHandles = true,
     this.visibleLayers = const {'furniture', 'lighting', 'electrical'},
   });
 
@@ -589,7 +592,38 @@ class PlanPainter extends CustomPainter {
   final AssetClearanceResult? clearanceOverlay;
   final String? resizingStairId;
   final bool showStairResizeHandles;
+  final FurnitureResizePreview? furnitureResizePreview;
+  final bool showFurnitureResizeHandles;
   final Set<String> visibleLayers;
+
+  List<FurnitureResizeHandle> get furnitureHandles {
+    if (!showFurnitureResizeHandles ||
+        selected == null ||
+        selectedIds.length > 1 ||
+        groupPreview != null ||
+        rotatingAssetId != null) {
+      return const [];
+    }
+    final asset = assets
+        .where(
+          (a) =>
+              a.id == selected &&
+              a.isParametric &&
+              visibleLayers.contains(a.layer),
+        )
+        .firstOrNull;
+    if (asset == null) return const [];
+    final overrideCorners =
+        furnitureResizePreview != null &&
+            furnitureResizePreview!.instanceId == asset.id
+        ? furnitureResizePreview!.cornersMm
+        : null;
+    return furnitureResizeHandles(
+      asset,
+      view,
+      overrideCornersMm: overrideCorners,
+    );
+  }
 
   List<StairResizeHandle> get stairHandles {
     if (!showStairResizeHandles ||
@@ -825,6 +859,92 @@ class PlanPainter extends CustomPainter {
           ..strokeWidth = 2,
       );
     }
+    if (furnitureResizePreview case final preview?) {
+      if (preview.cornersMm.length == 4) {
+        final path = Path()
+          ..moveTo(
+            toScreen(preview.cornersMm[0]).dx,
+            toScreen(preview.cornersMm[0]).dy,
+          );
+        for (var i = 1; i < 4; i++) {
+          final p = toScreen(preview.cornersMm[i]);
+          path.lineTo(p.dx, p.dy);
+        }
+        path.close();
+        canvas.drawPath(
+          path,
+          Paint()..color = const Color(0xFF1F6FEB).withValues(alpha: 0.14),
+        );
+        canvas.drawPath(
+          path,
+          Paint()
+            ..color = preview.clamped
+                ? const Color(0xFFD97706)
+                : const Color(0xFF1F6FEB)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 2.0,
+        );
+        final center = toScreen(
+          (preview.cornersMm[0] + preview.cornersMm[2]) / 2,
+        );
+        final label =
+            '${units.length(preview.widthMm)} × ${units.length(preview.depthMm)}';
+        final tp = TextPainter(
+          text: TextSpan(
+            text: label,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 11.5,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          textDirection: TextDirection.ltr,
+        )..layout();
+        final badge = RRect.fromRectAndRadius(
+          Rect.fromCenter(
+            center: Offset(center.dx, center.dy - 26),
+            width: tp.width + 14,
+            height: tp.height + 8,
+          ),
+          const Radius.circular(6),
+        );
+        canvas.drawRRect(
+          badge,
+          Paint()
+            ..color = preview.clamped
+                ? const Color(0xFFB45309)
+                : const Color(0xFF1F2937),
+        );
+        tp.paint(
+          canvas,
+          Offset(
+            badge.center.dx - tp.width / 2,
+            badge.center.dy - tp.height / 2,
+          ),
+        );
+      }
+    }
+    for (final handle in furnitureHandles) {
+      final isActive =
+          furnitureResizePreview != null &&
+          furnitureResizePreview!.edge == handle.edge;
+      final rect = Rect.fromCenter(
+        center: handle.position,
+        width: isActive ? 11 : 9,
+        height: isActive ? 11 : 9,
+      );
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(rect, const Radius.circular(2.5)),
+        Paint()..color = isActive ? const Color(0xFF1F6FEB) : Colors.white,
+      );
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(rect, const Radius.circular(2.5)),
+        Paint()
+          ..color = const Color(0xFF1F6FEB)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2,
+      );
+    }
     final handle = assetRotationHandle;
     if (handle != null) {
       final asset = assets.firstWhere((a) => a.id == rotatingAssetId);
@@ -981,7 +1101,8 @@ class PlanPainter extends CustomPainter {
     final uy = points[3] - p0;
     // Skip fine schematic ticks when footprint is very small on screen.
     if (ux.distance < 14 && uy.distance < 14) return;
-    Offset mapLocal(double nx, double ny) => p0 + ux * (nx + 0.5) + uy * (ny + 0.5);
+    Offset mapLocal(double nx, double ny) =>
+        p0 + ux * (nx + 0.5) + uy * (ny + 0.5);
     final paint = Paint()
       ..color = _fade(
         chosen ? const Color(0xFF1F6358) : const Color(0xFF4F473D),
@@ -1001,7 +1122,10 @@ class PlanPainter extends CustomPainter {
         b = raw['b'] as List?;
       }
       if (a == null || b == null || a.length < 2 || b.length < 2) continue;
-      final start = mapLocal((a[0] as num).toDouble(), (a[1] as num).toDouble());
+      final start = mapLocal(
+        (a[0] as num).toDouble(),
+        (a[1] as num).toDouble(),
+      );
       final end = mapLocal((b[0] as num).toDouble(), (b[1] as num).toDouble());
       canvas.drawLine(start, end, paint);
     }
@@ -2904,6 +3028,8 @@ class PlanPainter extends CustomPainter {
       old.clearanceOverlay != clearanceOverlay ||
       old.resizingStairId != resizingStairId ||
       old.showStairResizeHandles != showStairResizeHandles ||
+      old.furnitureResizePreview != furnitureResizePreview ||
+      old.showFurnitureResizeHandles != showFurnitureResizeHandles ||
       old.units != units ||
       old.assets != assets ||
       old.assetPreview != assetPreview ||

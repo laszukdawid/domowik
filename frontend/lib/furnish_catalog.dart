@@ -1,5 +1,6 @@
 import 'asset_library.dart';
 import 'studio_rail.dart' show FurnishBucket;
+import 'user_config.dart' show SavedParametricPreset;
 
 /// First-party static catalog identifier and version whose superseded size-variant
 /// entries are replaced in the default Furnish presentation by parametric cards.
@@ -722,6 +723,53 @@ List<LibraryModel> parametricCatalogModels() => [
   ),
 ];
 
+/// Converts device-local user-saved parametric presets into searchable Furnish
+/// library cards so reusable homeowner setups are one click away.
+List<LibraryModel> savedPresetLibraryModels(
+  List<SavedParametricPreset> presets,
+) {
+  final out = <LibraryModel>[];
+  for (final saved in presets) {
+    final meta = parametricArchetypeMeta[saved.archetype];
+    if (meta == null) continue;
+    final rawW = saved.spec['widthMm'];
+    final rawD = saved.spec['depthMm'];
+    final rawH = saved.spec['heightMm'];
+    if (rawW is! num || rawD is! num || rawH is! num) continue;
+    final w = rawW.toDouble();
+    final d = rawD.toDouble();
+    final h = rawH.toDouble();
+    if (!w.isFinite ||
+        !d.isFinite ||
+        !h.isFinite ||
+        w <= 0 ||
+        d <= 0 ||
+        h <= 0) {
+      continue;
+    }
+    out.add(
+      LibraryModel(
+        name: saved.name,
+        sourceDescription: 'Saved preset · ${meta.name}',
+        parametricArchetype: saved.archetype,
+        parametricPreset: 'saved:${saved.id}',
+        parametricSpec: Map<String, Object?>.from(saved.spec),
+        parametricDimensionsMm: [w, d, h],
+        parametricCategory: meta.category,
+        searchTerms: [
+          saved.name,
+          meta.name,
+          saved.archetype,
+          'saved',
+          'preset',
+          'parametric',
+        ],
+      ),
+    );
+  }
+  return out;
+}
+
 /// Returns true only when [model] is a first-party catalog/v1 static entry that
 /// has been superseded by a parametric card in the default Furnish view.
 /// Custom/third-party catalogs and user-imported models are never hidden.
@@ -761,7 +809,7 @@ FurnishPresentation buildFurnishPresentation({
   required bool showClassicModels,
 }) {
   bool isCatalogProvenance(LibraryModel m) =>
-      m.sourceDescription?.startsWith('Domowik catalog / ') ?? false;
+      m.sourceDescription?.startsWith('Domowik catalog') ?? false;
 
   final catalogByDigest = {
     for (final m in catalogModels)

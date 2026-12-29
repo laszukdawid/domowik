@@ -29,6 +29,7 @@ import 'core/platform_core.dart';
 import 'platform/entry.dart';
 import 'platform/file_dialogs.dart';
 import 'platform/host.dart';
+import 'platform/model_drop.dart';
 import 'platform/model_import.dart';
 import 'platform/room_import.dart';
 import 'platform/catalog_host.dart';
@@ -39,6 +40,8 @@ import 'hosted_library.dart';
 import 'hosted_live_sync.dart';
 import 'hosted_workflow.dart';
 import 'asset_item_card.dart';
+import 'furnish_catalog.dart';
+import 'furniture_resize.dart';
 import 'parametric_inspector.dart';
 import 'property_planner.dart';
 import 'catalog.dart';
@@ -139,6 +142,7 @@ class DomowikApp extends StatelessWidget {
 enum _DragMode {
   staircase,
   stairResize,
+  furnitureResize,
   none,
   draw,
   endpoint,
@@ -369,6 +373,12 @@ class _PlanPageState extends State<PlanPage>
   Offset? _stairStart;
   List<PlanConstruction> _stairPreview = const [];
   String? _resizingStairId, _stairResizeEdge;
+  String? _resizingFurnitureId, _furnitureResizeEdge;
+  Offset _furnitureGrabOffsetMm = Offset.zero;
+  double? _furnitureResizeSnapMm = 10.0;
+  FurnitureResizePreview? _furnitureResizePreview;
+  ModelDropSubscription? _modelDropSub;
+  bool _modelDropHover = false;
   Offset? _stairHoverScreen;
   bool _stairPreviewReevalScheduled = false;
   String? _expandedStaircaseId;
@@ -621,6 +631,21 @@ class _PlanPageState extends State<PlanPage>
           }
         });
     WidgetsBinding.instance.addObserver(this);
+    _modelDropSub = registerModelDropListener(
+      canAcceptDrop: (pos) => _captureModelDropTarget(pos) != null,
+      captureDropContext: _captureModelDropTarget,
+      onHoverChanged: (hover) {
+        if (mounted && _modelDropHover != hover) {
+          setState(() => _modelDropHover = hover);
+        }
+      },
+      onDrop: (file) {
+        if (mounted) unawaited(_handleDroppedModel(file));
+      },
+      onError: (msg) {
+        if (mounted) setState(() => _setStatus(msg, isError: true));
+      },
+    );
     _modifierMask = _readModifierMask();
     HardwareKeyboard.instance.addHandler(_observeSelectionKeys);
     GestureBinding.instance.pointerRouter.addGlobalRoute(
@@ -1205,6 +1230,8 @@ class _PlanPageState extends State<PlanPage>
   @override
   void dispose() {
     _catalogClient?.close();
+    _modelDropSub?.dispose();
+    _modelDropSub = null;
     _unsubscribeRoomDraftChanges?.call();
     _unsubscribeRoomDraftChanges = null;
     _roomDraftsDialogRefresh = null;
@@ -1261,8 +1288,15 @@ class _PlanPageState extends State<PlanPage>
     if (next != _modifierMask) {
       final shiftChanged = ((next ^ _modifierMask) & shiftModifier) != 0;
       final controlChanged = ((next ^ _modifierMask) & controlModifier) != 0;
+      final altChanged = ((next ^ _modifierMask) & altModifier) != 0;
       _modifierMask = next;
       _selection.observeContext(_selectionContext);
+      if (altChanged &&
+          _mode == _DragMode.furnitureResize &&
+          _dragClassified &&
+          _pointerPosition != null) {
+        _updateFurnitureResizePreview(_view.toPlan(_pointerPosition!));
+      }
       if (shiftChanged &&
           _mode == _DragMode.assetRotate &&
           _dragClassified &&
@@ -2196,6 +2230,7 @@ class _PlanPageState extends State<PlanPage>
         return;
       }
       final (name, bytes) = picked;
+      final preflight = modelImportSizePreflightWarning(name, bytes.length);
       final reply = core.importModel(handle, name, bytes);
       if (!reply.succeeded) {
         throw CoreException(reply.code, _lastError(core));
@@ -2212,10 +2247,115 @@ class _PlanPageState extends State<PlanPage>
               orElse: () => _embeddedModels.last,
             );
       await _armLibraryModel(target, closeMobileSheet: closeMobileSheet);
+      if (mounted && preflight != null) {
+        setState(() => _setStatus(preflight, isError: false));
+      }
     } catch (e) {
       if (mounted) {
         setState(
           () => _setStatus('Could not import 3D model: $e', isError: true),
+        );
+      }
+    }
+  }
+
+  ({int handle, String levelId, Offset planPoint})? _captureModelDropTarget(
+    Offset clientPosition,
+  ) {
+    if (!mounted ||
+        _bridge == null ||
+        _blockEditWhileLiveSyncing() ||
+        _effectiveViewMode == '3d' ||
+        _viewMode == '3d') {
+      return null;
+    }
+    if (ModalRoute.of(context)?.isCurrent != true) return null;
+    final box = _paintKey.currentContext?.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize || !box.attached) return null;
+    final local = box.globalToLocal(clientPosition);
+    if (local.dx < 0 ||
+        local.dy < 0 ||
+        local.dx > box.size.width ||
+        local.dy > box.size.height) {
+      return null;
+    }
+    final levelId = _levelId;
+    if (levelId == null) return null;
+    final planPt = _view.toPlan(local);
+    if (!_finite(planPt)) return null;
+    return (handle: _handle, levelId: levelId, planPoint: planPt);
+  }
+
+  /// Imports a 3D model dropped onto the active 2D canvas, placing it at the
+  /// synchronously captured plan point only if the same plan and floor are
+  /// still active after file bytes finish loading.
+  Future<void> _handleDroppedModel(DroppedModelFile dropped) async {
+    final target =
+        dropped.dropContext
+            as ({int handle, String levelId, Offset planPoint})? ??
+        (dropped.clientPosition != null
+            ? _captureModelDropTarget(dropped.clientPosition!)
+            : null);
+    final core = _bridge;
+    if (target == null ||
+        core == null ||
+        !mounted ||
+        _blockEditWhileLiveSyncing() ||
+        _handle != target.handle ||
+        _levelId != target.levelId) {
+      return;
+    }
+    if (!isSupportedModelFileName(dropped.name)) {
+      setState(
+        () => _setStatus(
+          'Unsupported file "${dropped.name}". Drop .glb, .usd/.usdz, .obj, or .zip.',
+          isError: true,
+        ),
+      );
+      return;
+    }
+    final preflight = modelImportSizePreflightWarning(
+      dropped.name,
+      dropped.bytes.length,
+      placed: true,
+    );
+    try {
+      final reply = core.importModel(
+        target.handle,
+        dropped.name,
+        dropped.bytes,
+      );
+      if (!reply.succeeded) {
+        throw CoreException(reply.code, _lastError(core));
+      }
+      final importedDigest =
+          (jsonDecode(reply.text!) as Map<String, Object?>)['digest']
+              as String?;
+      _refresh();
+      if (!mounted ||
+          _handle != target.handle ||
+          _levelId != target.levelId ||
+          _embeddedModels.isEmpty) {
+        return;
+      }
+      final model = importedDigest == null
+          ? _embeddedModels.last
+          : _embeddedModels.firstWhere(
+              (m) => m.digest == importedDigest,
+              orElse: () => _embeddedModels.last,
+            );
+      final placed = await _placeChosenAsset(
+        AssetChoice(model),
+        target.planPoint,
+      );
+      if (placed && mounted && preflight != null) {
+        setState(() => _setStatus(preflight, isError: false));
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(
+          () =>
+              _setStatus('Could not import ${dropped.name}: $e', isError: true),
         );
       }
     }
@@ -2228,11 +2368,15 @@ class _PlanPageState extends State<PlanPage>
       return null;
     }
     final (name, bytes) = picked;
+    final preflight = modelImportSizePreflightWarning(name, bytes.length);
     final reply = core.importModel(handle, name, bytes);
     if (!reply.succeeded) {
       throw CoreException(reply.code, _lastError(core));
     }
     _refresh();
+    if (mounted && preflight != null) {
+      setState(() => _setStatus(preflight, isError: false));
+    }
     return _embeddedModels;
   }
 
@@ -3205,19 +3349,31 @@ class _PlanPageState extends State<PlanPage>
     );
   }
 
-  Future<void> _placeChosenAsset(AssetChoice choice, Offset at) async {
-    if (_blockEditWhileLiveSyncing()) return;
+  Future<bool> _placeChosenAsset(AssetChoice choice, Offset at) async {
+    if (_blockEditWhileLiveSyncing()) return false;
     final core = _bridge;
-    if (core == null) return;
+    if (core == null) return false;
     if (choice.model.parametricSpec case final spec?) {
+      Map<String, String>? savedColors;
+      final presetKey = choice.model.parametricPreset;
+      if (presetKey != null && presetKey.startsWith('saved:')) {
+        final savedId = presetKey.substring('saved:'.length);
+        final saved = _userConfig.savedParametricPresets
+            .where((p) => p.id == savedId)
+            .firstOrNull;
+        if (saved != null && saved.materialColors.isNotEmpty) {
+          savedColors = saved.materialColors;
+        }
+      }
       final request = <String, Object?>{
         'kind': 'placeParametric',
         'levelId': _levelId,
         'positionMm': [roundPositionMm(at.dx), roundPositionMm(at.dy)],
         'spec': spec,
         'displayName': choice.model.name,
+        if (savedColors != null) 'materialColors': savedColors,
       };
-      await _fileAction(() async {
+      return _fileAction(() async {
         Map<String, Object?>? result;
         try {
           result = await core.assetsInBackground(
@@ -3242,7 +3398,6 @@ class _PlanPageState extends State<PlanPage>
         });
         return true;
       });
-      return;
     }
     final catalog = choice.model.catalog;
     final request = <String, Object?>{
@@ -3263,7 +3418,7 @@ class _PlanPageState extends State<PlanPage>
       else if (catalog?.defaultAttachment == 'floorSurface')
         'attachment': const {'kind': 'floorSurface', 'thicknessMm': 10.0},
     };
-    await _fileAction(() async {
+    return _fileAction(() async {
       _setStatus('Importing ${choice.model.name}…', isError: false);
       Map<String, Object?>? result;
       try {
@@ -3400,8 +3555,14 @@ class _PlanPageState extends State<PlanPage>
       if (core == null) return false;
 
       String? resolvedDigest = choice.digest;
+      String? preflightWarning;
       if (choice.targetKind == 'model') {
         if (choice.stagedBytes case final bytes?) {
+          preflightWarning = modelImportSizePreflightWarning(
+            choice.stagedFileName ?? 'model.glb',
+            bytes.length,
+            placed: true,
+          );
           final reply = core.importModel(
             handle,
             choice.stagedFileName ?? 'model.glb',
@@ -3465,8 +3626,66 @@ class _PlanPageState extends State<PlanPage>
         if (choice.displayName != null) 'displayName': choice.displayName,
       };
       final result = _assetMutation(req, 'Replace model');
+      if (result != null && mounted && preflightWarning != null) {
+        setState(() => _setStatus(preflightWarning!, isError: false));
+      }
       return result != null;
     });
+  }
+
+  Future<void> _saveCurrentParametricPreset(
+    AssetFootprint asset,
+    String name,
+  ) async {
+    final spec = asset.parametric;
+    final archetype = spec?['archetype'] as String?;
+    if (spec == null || archetype == null) return;
+    final cleanSpec = Map<String, Object?>.from(spec)..remove('preset');
+    final preset = SavedParametricPreset(
+      id: 'u-${DateTime.now().microsecondsSinceEpoch}',
+      name: name,
+      archetype: archetype,
+      spec: cleanSpec,
+      materialColors: Map<String, String>.from(asset.materialColors),
+    );
+    try {
+      await _userConfig.saveParametricPreset(preset);
+      if (mounted) {
+        setState(
+          () => _setStatus('Saved preset "${preset.name}"', isError: false),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _setStatus('Could not save preset: $e', isError: true));
+      }
+    }
+  }
+
+  void _applySavedParametricPreset(
+    AssetFootprint asset,
+    SavedParametricPreset saved,
+  ) {
+    _cancelAssetPose();
+    _assetMutation({
+      'kind': 'updateParametric',
+      'instanceId': asset.id,
+      'spec': Map<String, Object?>.from(saved.spec),
+      'materialColors': saved.materialColors,
+    }, 'Apply preset "${saved.name}"');
+  }
+
+  Future<void> _deleteSavedParametricPreset(String presetId) async {
+    try {
+      await _userConfig.deleteParametricPreset(presetId);
+      if (mounted) setState(() {});
+    } catch (e) {
+      if (mounted) {
+        setState(
+          () => _setStatus('Could not delete preset: $e', isError: true),
+        );
+      }
+    }
   }
 
   Future<void> _editAssetColors(AssetFootprint asset) async {
@@ -7682,6 +7901,9 @@ class _PlanPageState extends State<PlanPage>
                 embedded: _embeddedModels,
                 catalogModels: [
                   ...parametricCatalogModels(),
+                  ...savedPresetLibraryModels(
+                    _userConfig.savedParametricPresets,
+                  ),
                   ..._drawerCatalogModels,
                 ],
                 catalogLoading: _drawerCatalogLoading,
@@ -7968,6 +8190,7 @@ class _PlanPageState extends State<PlanPage>
           embedded: _embeddedModels,
           catalogModels: [
             ...parametricCatalogModels(),
+            ...savedPresetLibraryModels(_userConfig.savedParametricPresets),
             ..._drawerCatalogModels,
           ],
           catalogLoading: _drawerCatalogLoading,
@@ -8528,6 +8751,102 @@ class _PlanPageState extends State<PlanPage>
     );
   }
 
+  List<FurnitureResizeHandle> get _furnitureHandles {
+    if (_wallChainTool ||
+        _placing != null ||
+        _poseAssetId != null ||
+        _selection.ids.length != 1) {
+      return const [];
+    }
+    final asset = _activeAssets
+        .where(
+          (a) =>
+              a.id == _selected &&
+              a.isParametric &&
+              _visibleLayers.contains(a.layer),
+        )
+        .firstOrNull;
+    if (asset == null) return const [];
+    final overrideCorners =
+        _furnitureResizePreview != null &&
+            _furnitureResizePreview!.instanceId == asset.id
+        ? _furnitureResizePreview!.cornersMm
+        : null;
+    return furnitureResizeHandles(
+      asset,
+      _view,
+      overrideCornersMm: overrideCorners,
+    );
+  }
+
+  FurnitureResizeHandle? _furnitureHandleAt(
+    Offset screen, {
+    bool touch = false,
+  }) {
+    final radius = touch ? 24.0 : 12.0;
+    final handles =
+        _furnitureHandles
+            .where((h) => (h.position - screen).distance <= radius)
+            .toList()
+          ..sort(
+            (a, b) => (a.position - screen).distanceSquared.compareTo(
+              (b.position - screen).distanceSquared,
+            ),
+          );
+    return handles.firstOrNull;
+  }
+
+  MouseCursor _furnitureResizeCursor(FurnitureResizeHandle h) {
+    final d = h.direction;
+    if (d.dx.abs() > d.dy.abs() * 2) return SystemMouseCursors.resizeLeftRight;
+    if (d.dy.abs() > d.dx.abs() * 2) return SystemMouseCursors.resizeUpDown;
+    return d.dx * d.dy >= 0
+        ? SystemMouseCursors.resizeUpLeftDownRight
+        : SystemMouseCursors.resizeUpRightDownLeft;
+  }
+
+  void _updateFurnitureResizePreview(Offset pointerMm) {
+    final id = _resizingFurnitureId;
+    final edge = _furnitureResizeEdge;
+    if (id == null || edge == null || !_finite(pointerMm)) return;
+    final effective = pointerMm + _furnitureGrabOffsetMm;
+    if (!_finite(effective)) return;
+    final snapMm = HardwareKeyboard.instance.isAltPressed ? null : 10.0;
+    _furnitureResizeSnapMm = snapMm;
+    final raw = _assetRequest({
+      'kind': 'resizeParametricPreview',
+      'instanceId': id,
+      'edge': edge,
+      'pointerMm': [effective.dx, effective.dy],
+      if (snapMm != null) 'snapMm': snapMm,
+    });
+    if (raw is! Map<String, Object?>) return;
+    final dims = (raw['dimensionsMm'] as List?)?.cast<num>();
+    final cornersRaw = raw['cornersMm'] as List?;
+    if (dims == null ||
+        dims.length < 2 ||
+        cornersRaw == null ||
+        cornersRaw.length != 4) {
+      return;
+    }
+    final corners = [
+      for (final c in cornersRaw)
+        Offset(((c as List)[0] as num).toDouble(), (c[1] as num).toDouble()),
+    ];
+    setState(() {
+      _furnitureResizePreview = FurnitureResizePreview(
+        instanceId: id,
+        edge: edge,
+        cornersMm: corners,
+        widthMm: dims[0].toDouble(),
+        depthMm: dims[1].toDouble(),
+        clamped: raw['clamped'] == true,
+      );
+      _dragPreviewActive = true;
+      _posePreviewRevision++;
+    });
+  }
+
   /// Canvas navigation uses the same transform as painting and gestures.
   ///
   /// Coordinates are converted through the SAME transform the painter used, so
@@ -8552,6 +8871,7 @@ class _PlanPageState extends State<PlanPage>
       if ((_mode == _DragMode.draw ||
               _mode == _DragMode.staircase ||
               _mode == _DragMode.stairResize ||
+              _mode == _DragMode.furnitureResize ||
               _editingDrag ||
               _mode == _DragMode.opening) &&
           _dragClassified &&
@@ -8567,6 +8887,8 @@ class _PlanPageState extends State<PlanPage>
             _updateStairPreview(cursor);
           } else if (_mode == _DragMode.stairResize) {
             _updateStairResizePreview();
+          } else if (_mode == _DragMode.furnitureResize) {
+            _updateFurnitureResizePreview(cursor);
           } else if (_editingDrag) {
             _evaluateEditSnap(cursor);
           } else if (_mode == _DragMode.opening) {
@@ -8727,6 +9049,11 @@ class _PlanPageState extends State<PlanPage>
       _stairHoverScreen = null;
       _resizingStairId = null;
       _stairResizeEdge = null;
+      _resizingFurnitureId = null;
+      _furnitureResizeEdge = null;
+      _furnitureGrabOffsetMm = Offset.zero;
+      _furnitureResizeSnapMm = 10.0;
+      _furnitureResizePreview = null;
       _dragWall = null;
       _dragOpening = null;
       _openingTargetHost = null;
@@ -9106,6 +9433,10 @@ class _PlanPageState extends State<PlanPage>
                 _updateStairPreview(_view.toPlan(event.localPosition));
               if (_mode == _DragMode.stairResize && _dragClassified)
                 _updateStairResizePreview();
+              if (_mode == _DragMode.furnitureResize && _dragClassified)
+                _updateFurnitureResizePreview(
+                  _view.toPlan(event.localPosition),
+                );
             },
             onPointerUp: (event) {
               if (!event.localPosition.dx.isFinite ||
@@ -9203,6 +9534,14 @@ class _PlanPageState extends State<PlanPage>
                     setState(() => _hoverCursor = cursor);
                   return;
                 }
+                final furnitureHandle = _furnitureHandleAt(event.localPosition);
+                if (furnitureHandle != null) {
+                  final cursor = _furnitureResizeCursor(furnitureHandle);
+                  if (cursor != _hoverCursor) {
+                    setState(() => _hoverCursor = cursor);
+                  }
+                  return;
+                }
                 final opening = _derived.openings
                     .where(
                       (o) =>
@@ -9284,6 +9623,11 @@ class _PlanPageState extends State<PlanPage>
                         !_wallChainTool &&
                         _placing == null &&
                         _poseAssetId == null,
+                    furnitureResizePreview: _furnitureResizePreview,
+                    showFurnitureResizeHandles:
+                        !_wallChainTool &&
+                        _placing == null &&
+                        _poseAssetId == null,
                     assetPreview:
                         _mode == _DragMode.asset &&
                             _dragClassified &&
@@ -9314,7 +9658,49 @@ class _PlanPageState extends State<PlanPage>
                     snapPoint: _snapPreview?.point,
                     snapGuide: _snapPreview?.guide,
                   ),
-                  child: const SizedBox.expand(),
+                  child: _modelDropHover
+                      ? IgnorePointer(
+                          child: Container(
+                            key: const ValueKey('model-drop-overlay'),
+                            color: PlannerColors.primary.withValues(
+                              alpha: 0.08,
+                            ),
+                            alignment: Alignment.center,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 18,
+                                vertical: 12,
+                              ),
+                              decoration: BoxDecoration(
+                                color: PlannerColors.surface,
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(
+                                  color: PlannerColors.primary,
+                                  width: 1.5,
+                                ),
+                              ),
+                              child: const Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    Icons.upload_file_outlined,
+                                    color: PlannerColors.primary,
+                                  ),
+                                  SizedBox(width: 8),
+                                  Text(
+                                    'Drop 3D model (.glb, .usdz, .usd, .obj, .zip) to import',
+                                    style: TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w600,
+                                      color: PlannerColors.ink,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        )
+                      : const SizedBox.expand(),
                 ),
               ),
             ),
@@ -9410,6 +9796,23 @@ class _PlanPageState extends State<PlanPage>
       _stairResizeEdge = stairHandle.edge;
       _showSelectionInspector();
       return _DragMode.stairResize;
+    }
+    final furnitureHandle = _furnitureHandleAt(
+      e.localPosition,
+      touch: e.kind == PointerDeviceKind.touch,
+    );
+    if (furnitureHandle != null) {
+      final handlePlan = _view.toPlan(furnitureHandle.position);
+      _resizingFurnitureId = _selected;
+      _furnitureResizeEdge = furnitureHandle.edge;
+      _furnitureGrabOffsetMm = _finite(handlePlan)
+          ? handlePlan - at
+          : Offset.zero;
+      _furnitureResizeSnapMm = HardwareKeyboard.instance.isAltPressed
+          ? null
+          : 10.0;
+      _showSelectionInspector();
+      return _DragMode.furnitureResize;
     }
     final selectedDoor = _derived.openings
         .where((o) => o.id == _selected && o.isDoor)
@@ -10156,6 +10559,10 @@ class _PlanPageState extends State<PlanPage>
     final chaining = _wallChainTool && mode == _DragMode.draw;
     final snapFailed = _snapFailed;
     final stairResizeRequest = _stairResizeRequest;
+    final resizingFurnitureId = _resizingFurnitureId;
+    final furnitureResizeEdge = _furnitureResizeEdge;
+    final furnitureGrabOffset = _furnitureGrabOffsetMm;
+    final furnitureResizeSnapMm = _furnitureResizeSnapMm;
     setState(() {
       _dragFrom = null;
       _dragTo = null;
@@ -10174,6 +10581,11 @@ class _PlanPageState extends State<PlanPage>
       _poseDragInitial = null;
       _resizingStairId = null;
       _stairResizeEdge = null;
+      _resizingFurnitureId = null;
+      _furnitureResizeEdge = null;
+      _furnitureGrabOffsetMm = Offset.zero;
+      _furnitureResizeSnapMm = 10.0;
+      _furnitureResizePreview = null;
       if (mode == _DragMode.stairResize) _stairPreview = const [];
     });
 
@@ -10183,6 +10595,25 @@ class _PlanPageState extends State<PlanPage>
           'kind': 'resizeStaircase',
           'request': stairResizeRequest,
         }, 'resize stairs');
+      }
+      return;
+    }
+    if (mode == _DragMode.furnitureResize) {
+      if (classified &&
+          to != null &&
+          from != to &&
+          resizingFurnitureId != null &&
+          furnitureResizeEdge != null) {
+        final effective = to + furnitureGrabOffset;
+        if (_finite(effective)) {
+          _assetMutation({
+            'kind': 'resizeParametricCommit',
+            'instanceId': resizingFurnitureId,
+            'edge': furnitureResizeEdge,
+            'pointerMm': [effective.dx, effective.dy],
+            if (furnitureResizeSnapMm != null) 'snapMm': furnitureResizeSnapMm,
+          }, 'Resize furniture');
+        }
       }
       return;
     }
@@ -10249,6 +10680,7 @@ class _PlanPageState extends State<PlanPage>
     switch (mode) {
       case _DragMode.staircase:
       case _DragMode.stairResize:
+      case _DragMode.furnitureResize:
         return;
       case _DragMode.asset:
         final asset = _activeAssets.where((a) => a.id == wall).firstOrNull;
@@ -11614,10 +12046,17 @@ class _PlanPageState extends State<PlanPage>
               asset: selectedAsset,
               units: _userConfig.unitSystem,
               disabled: _poseAssetId != null,
+              savedPresets: _userConfig.savedParametricPresets,
               onUpdateSpec: (spec) =>
                   _updateParametricAsset(selectedAsset, spec),
               onApplyFinish: (colors) =>
                   _applyAssetColors(selectedAsset, colors),
+              onApplySavedPreset: (saved) =>
+                  _applySavedParametricPreset(selectedAsset, saved),
+              onSavePreset: (name) =>
+                  unawaited(_saveCurrentParametricPreset(selectedAsset, name)),
+              onDeletePreset: (id) =>
+                  unawaited(_deleteSavedParametricPreset(id)),
               onEditCustomColors: () => _editAssetColors(selectedAsset),
               onReplaceModel: () => _replaceAsset(selectedAsset),
             ),

@@ -466,6 +466,8 @@ enum Request {
         role: Option<domowik_format::AssetRole>,
         #[serde(default)]
         snap_to_wall_elevation_mm: Option<f64>,
+        #[serde(default)]
+        material_colors: Option<domowik_format::appearance::MaterialColors>,
     },
     #[serde(rename_all = "camelCase")]
     UpdateParametric {
@@ -477,6 +479,24 @@ enum Request {
         position_mm: Option<[f64; 2]>,
         #[serde(default)]
         rotation_deg: Option<f64>,
+        #[serde(default)]
+        material_colors: Option<domowik_format::appearance::MaterialColors>,
+    },
+    #[serde(rename_all = "camelCase")]
+    ResizeParametricPreview {
+        instance_id: Uuid,
+        edge: domowik_edit::furniture::ResizeEdge,
+        pointer_mm: [f64; 2],
+        #[serde(default)]
+        snap_mm: Option<f64>,
+    },
+    #[serde(rename_all = "camelCase")]
+    ResizeParametricCommit {
+        instance_id: Uuid,
+        edge: domowik_edit::furniture::ResizeEdge,
+        pointer_mm: [f64; 2],
+        #[serde(default)]
+        snap_mm: Option<f64>,
     },
     #[serde(rename_all = "camelCase")]
     ReplaceSource {
@@ -1447,8 +1467,12 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
             attachment,
             role,
             snap_to_wall_elevation_mm,
+            material_colors,
         } => {
             plan.session_mut().map_err(|e| e.to_string())?;
+            if let Some(ref colors) = material_colors {
+                domowik_format::appearance::validate_material_colors(colors)?;
+            }
             let resolved_spec = if let Some(s) = spec {
                 s.validate()?;
                 s
@@ -1477,7 +1501,7 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
             } else {
                 None
             };
-            let (id, ops) = domowik_edit::furniture::place_parametric(
+            let (id, mut ops) = domowik_edit::furniture::place_parametric(
                 plan.session().document(),
                 level_id,
                 resolved_spec,
@@ -1487,6 +1511,20 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
                 resolved_attachment,
                 role,
             )?;
+            if let Some(colors) = material_colors {
+                if !colors.is_empty() {
+                    for op in &mut ops {
+                        if let domowik_document::operation::OperationKind::CreateEntity {
+                            entity: domowik_format::Entity::AssetInstance(inst),
+                        } = &mut op.kind
+                        {
+                            if inst.id == id {
+                                inst.unknown.insert("materialColors".into(), json!(colors));
+                            }
+                        }
+                    }
+                }
+            }
             plan.session_mut()
                 .map_err(|e| e.to_string())?
                 .commit(ops)
@@ -1501,6 +1539,7 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
             display_name,
             position_mm,
             rotation_deg,
+            material_colors,
         } => {
             let mut ops = domowik_edit::furniture::update_parametric(
                 plan.session().document(),
@@ -1508,6 +1547,29 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
                 spec,
                 display_name,
             )?;
+            if let Some(ref colors) = material_colors {
+                let color_ops = domowik_edit::appearance::asset(
+                    plan.session().document(),
+                    instance_id,
+                    colors,
+                )?;
+                for color_op in color_ops {
+                    if let (
+                        Some(domowik_document::operation::Operation {
+                            kind: domowik_document::operation::OperationKind::SetFields { fields },
+                            ..
+                        }),
+                        domowik_document::operation::OperationKind::SetFields {
+                            fields: color_fields,
+                        },
+                    ) = (ops.first_mut(), &color_op.kind)
+                    {
+                        fields.extend(color_fields.clone());
+                    } else {
+                        ops.push(color_op);
+                    }
+                }
+            }
             if position_mm.is_some() || rotation_deg.is_some() {
                 let a = plan
                     .session()
@@ -1559,6 +1621,65 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
                     ops.push(Operation::set_fields(instance_id, extra));
                 }
             }
+            if !ops.is_empty() {
+                plan.session_mut()
+                    .map_err(|e| e.to_string())?
+                    .commit(ops)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Request::ResizeParametricPreview {
+            instance_id,
+            edge,
+            pointer_mm,
+            snap_mm,
+        } => {
+            let doc = plan.session().document();
+            let committed = doc
+                .asset_instance(instance_id)
+                .ok_or("Unknown asset instance")?;
+            let committed_key = committed
+                .parametric()
+                .map(domowik_format::ParametricAsset::geometry_key)
+                .ok_or("Edge resize is only supported on parametric furniture")?;
+            let res = domowik_edit::furniture::compute_parametric_edge_resize(
+                doc,
+                instance_id,
+                edge,
+                pointer_mm,
+                snap_mm,
+            )?;
+            let revision = document_revision(plan.session());
+            let summary = res.spec.resolved_summary();
+            plan.parametric_resize_mesh_override = Some((revision, instance_id, committed_key));
+            plan.set_pose_preview(Some((
+                revision,
+                HashMap::from([(instance_id, res.preview_instance)]),
+            )));
+            return Ok(json!({
+                "instanceId": instance_id,
+                "positionMm": res.translation_mm,
+                "rotationDeg": res.rotation_deg,
+                "dimensionsMm": res.dimensions_mm,
+                "cornersMm": res.corners_mm,
+                "resolvedSummary": summary,
+                "clamped": res.clamped,
+            }));
+        }
+        Request::ResizeParametricCommit {
+            instance_id,
+            edge,
+            pointer_mm,
+            snap_mm,
+        } => {
+            plan.set_pose_preview(None);
+            let ops = domowik_edit::furniture::resize_parametric_edge(
+                plan.session().document(),
+                instance_id,
+                edge,
+                pointer_mm,
+                snap_mm,
+            )?;
             if !ops.is_empty() {
                 plan.session_mut()
                     .map_err(|e| e.to_string())?
@@ -2095,9 +2216,13 @@ pub(crate) fn derive_scene(
         missing_parametric,
         revision,
         (preview_ids, pose_version),
+        resize_mesh_override,
     ) = {
         let mut guard = plan.lock().unwrap_or_else(|e| e.into_inner());
         let locked = &mut *guard;
+        let resize_mesh_override = locked
+            .parametric_resize_override()
+            .map(|(id, key)| (id, key.to_owned()));
         // Evict stale color variants and unused parametric meshes so interactive
         // customization never exhausts the 128 MiB cache budget.
         let used_variants: std::collections::BTreeSet<String> = locked
@@ -2162,6 +2287,28 @@ pub(crate) fn derive_scene(
                 continue;
             }
             if let Some(spec) = a.parametric() {
+                // During an active parametric edge-resize drag, reuse the committed
+                // mesh via transform scaling (zero procedural mesh churn). On a cold
+                // 3D cache miss during drag, build only the committed mesh key.
+                if let Some((override_id, ref committed_key)) = resize_mesh_override {
+                    if override_id == a.id {
+                        if !locked.scene_models.contains_key(committed_key)
+                            && !locked.scene_model_errors.contains_key(committed_key)
+                        {
+                            if let Some(committed_spec) = locked
+                                .session()
+                                .document()
+                                .asset_instance(a.id)
+                                .and_then(AssetInstance::parametric)
+                            {
+                                missing_parametric
+                                    .entry(committed_key.clone())
+                                    .or_insert_with(|| committed_spec.clone());
+                            }
+                        }
+                        continue;
+                    }
+                }
                 let key = spec.geometry_key();
                 if !locked.scene_models.contains_key(&key)
                     && !locked.scene_model_errors.contains_key(&key)
@@ -2186,6 +2333,7 @@ pub(crate) fn derive_scene(
             missing_parametric,
             locked.content_revision(),
             (preview_ids, pose_version),
+            resize_mesh_override,
         )
     };
     for digest in missing_models {
@@ -2285,9 +2433,26 @@ pub(crate) fn derive_scene(
         if !level_ids.contains(&asset.level_id) {
             continue;
         }
-        let Some((key, base_key, colors)) = variant(asset)? else {
+        let override_base_key = resize_mesh_override
+            .as_ref()
+            .filter(|(id, key)| *id == asset.id && models.contains_key(key))
+            .map(|(_, key)| key.clone());
+        let colors = domowik_format::appearance::material_colors(asset)?;
+        if colors.is_empty() {
+            if let Some(base_key) = override_base_key {
+                mesh_overrides.insert(asset.id, base_key);
+            }
+            continue;
+        }
+        let Some(base_key) =
+            override_base_key.or_else(|| domowik_scene::asset_base_mesh_key(asset))
+        else {
             continue;
         };
+        let key = domowik_container::digest_of(
+            &serde_json::to_vec(&("solid-colors-v1", &base_key, &colors))
+                .map_err(|e| e.to_string())?,
+        );
         let Some(base) = models.get(&base_key).cloned() else {
             continue;
         };
@@ -2352,11 +2517,14 @@ pub(crate) fn derive_scene(
             // The cache keeps committed poses; pose-only reads re-apply the overlay.
             for id in preview_ids {
                 let text_id = id.to_string();
-                if let (Some(asset), Some(node)) = (
-                    locked.session().document().asset_instance(id),
-                    nodes.iter_mut().find(|n| n.id == text_id),
-                ) {
-                    update_pose_node(&locked, asset, scene.origin_mm, node);
+                let shadow_id = format!("shadow:{text_id}");
+                if let Some(asset) = locked.session().document().asset_instance(id) {
+                    if let Some(node) = nodes.iter_mut().find(|n| n.id == text_id) {
+                        update_pose_node(&locked, asset, scene.origin_mm, node);
+                    }
+                    if let Some(shadow_node) = nodes.iter_mut().find(|n| n.id == shadow_id) {
+                        update_shadow_node(&locked, asset, scene.origin_mm, shadow_node);
+                    }
                 }
             }
             locked.view_scene = Some(CachedScene {
@@ -4848,6 +5016,385 @@ def Mesh "Lamp" {
             .unwrap();
         assert_eq!(restored["sourceKind"], "parametric");
         assert!(restored["digest"].is_null());
+
+        assert_eq!(domowik_plan_close(h), status::OK);
+    }
+
+    #[test]
+    fn parametric_edge_resize_preview_transform_only_commit_and_undo() {
+        let (h, level_id) = create();
+        let placed = request(
+            h,
+            json!({
+                "kind": "placeParametric",
+                "archetype": "wardrobe",
+                "preset": "double-wardrobe",
+                "levelId": level_id,
+                "positionMm": [2000.0, 1500.0],
+                "rotationDeg": 0.0,
+            }),
+        )
+        .unwrap();
+        let id = placed["instanceId"].as_str().unwrap().to_owned();
+
+        // Prime baseline 3D scene cache.
+        let base_scene = request(h, json!({"kind": "scene", "levelIds": [level_id]})).unwrap();
+        let token = base_scene["sceneToken"].as_u64().unwrap();
+        let (builds_before, keys_before) = {
+            let (entry, _lease) = resolve(h).unwrap();
+            let locked = entry.lock().unwrap();
+            (locked.scene_builds, locked.scene_parametric_keys.len())
+        };
+        assert_eq!(keys_before, 1);
+
+        // Drag Right edge out from x=2600 to x=3000 -> width 1200 -> 1600, center x=2200.
+        let preview = request(
+            h,
+            json!({
+                "kind": "resizeParametricPreview",
+                "instanceId": id,
+                "edge": "right",
+                "pointerMm": [3000.0, 1500.0],
+                "snapMm": 10.0,
+            }),
+        )
+        .unwrap();
+        assert_eq!(preview["dimensionsMm"], json!([1600.0, 600.0, 2100.0]));
+        assert_eq!(preview["positionMm"], json!([2200.0, 1500.0]));
+
+        // Transform-only 3D live preview must NOT rebuild the scene or generate extra parametric meshes!
+        let pose_scene = request(
+            h,
+            json!({
+                "kind": "scene",
+                "levelIds": [level_id],
+                "poseOnly": true,
+                "sceneToken": token,
+            }),
+        )
+        .unwrap();
+        assert_eq!(pose_scene["instanceOnly"], true);
+        {
+            let (entry, _lease) = resolve(h).unwrap();
+            let locked = entry.lock().unwrap();
+            assert_eq!(locked.scene_builds, builds_before);
+            assert_eq!(locked.scene_parametric_keys.len(), 1);
+            assert!(locked.pose_scene_updates >= 1);
+        }
+
+        // Clearing preview restores committed pose untouched.
+        request(h, json!({"kind": "clearPosePreview"})).unwrap();
+        let after_clear = request(h, json!({"kind": "list"})).unwrap();
+        assert_eq!(
+            after_clear["instances"][0]["dimensionsMm"],
+            json!([1200.0, 600.0])
+        );
+
+        // Commit edge resize in one atomic undoable batch.
+        let committed = request(
+            h,
+            json!({
+                "kind": "resizeParametricCommit",
+                "instanceId": id,
+                "edge": "right",
+                "pointerMm": [3000.0, 1500.0],
+                "snapMm": 10.0,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            committed["instances"][0]["dimensionsMm"],
+            json!([1600.0, 600.0])
+        );
+        assert_eq!(
+            committed["instances"][0]["positionMm"],
+            json!([2200.0, 1500.0])
+        );
+        assert_eq!(
+            committed["instances"][0]["parametricSummary"]["resolvedDoors"],
+            3
+        );
+
+        // Single undo reverts both dimensions and position.
+        let mut undo_out = DomowikBuf {
+            data: std::ptr::null_mut(),
+            len: 0,
+            token: 0,
+        };
+        assert_eq!(unsafe { domowik_plan_undo(h, &mut undo_out) }, status::OK);
+        assert_eq!(domowik_buffer_free(undo_out.token), status::OK);
+        let after_undo = request(h, json!({"kind": "list"})).unwrap();
+        assert_eq!(
+            after_undo["instances"][0]["dimensionsMm"],
+            json!([1200.0, 600.0])
+        );
+        assert_eq!(
+            after_undo["instances"][0]["positionMm"],
+            json!([2000.0, 1500.0])
+        );
+
+        assert_eq!(domowik_plan_close(h), status::OK);
+    }
+
+    #[test]
+    fn parametric_cold_resize_scene_restores_shadow_and_atomic_preset_colors() {
+        let (h, level_id) = create();
+        let placed = request(
+            h,
+            json!({
+                "kind": "placeParametric",
+                "archetype": "wardrobe",
+                "preset": "double-wardrobe",
+                "levelId": level_id,
+                "positionMm": [2000.0, 1500.0],
+                "rotationDeg": 0.0,
+                "materialColors": {"doors": "#704E36"},
+            }),
+        )
+        .unwrap();
+        let id = placed["instanceId"].as_str().unwrap().to_owned();
+        assert_eq!(
+            placed["instances"][0]["materialColors"],
+            json!({"doors": "#704E36"})
+        );
+        let committed_key = placed["instances"][0]["renderKey"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Start drag BEFORE any 3D scene has been built (cold cache).
+        request(
+            h,
+            json!({
+                "kind": "resizeParametricPreview",
+                "instanceId": id,
+                "edge": "right",
+                "pointerMm": [3000.0, 1500.0],
+                "snapMm": 10.0,
+            }),
+        )
+        .unwrap();
+
+        // Build 3D scene cold during drag: must only cache committed_key (never preview key).
+        let drag_scene = request(h, json!({"kind": "scene", "levelIds": [level_id]})).unwrap();
+        let token = drag_scene["sceneToken"].as_u64().unwrap();
+        {
+            let (entry, _lease) = resolve(h).unwrap();
+            let locked = entry.lock().unwrap();
+            assert_eq!(locked.scene_parametric_keys.len(), 1);
+            assert!(locked.scene_parametric_keys.contains(&committed_key));
+        }
+
+        // Cancel drag (Escape -> clearPosePreview) and fetch poseOnly scene.
+        request(h, json!({"kind": "clearPosePreview"})).unwrap();
+        let after_cancel_pose = request(
+            h,
+            json!({
+                "kind": "scene",
+                "levelIds": [level_id],
+                "poseOnly": true,
+                "sceneToken": token,
+            }),
+        )
+        .unwrap();
+        // Force a fresh scene build to compare authoritative committed node + shadow matrices.
+        let fresh_scene = request(h, json!({"kind": "scene", "levelIds": [level_id]})).unwrap();
+        let shadow_id = format!("shadow:{id}");
+        let find_node = |scene: &Value, nid: &str| {
+            let origin = scene["originMm"].as_array().unwrap();
+            let ox = origin[0].as_f64().unwrap() / 1000.0;
+            let oy = origin[1].as_f64().unwrap() / 1000.0;
+            let m: Vec<f64> = scene["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|n| n["id"] == nid)
+                .unwrap()["matrix"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_f64().unwrap())
+                .collect();
+            // Compare rotation/scale basis and world-space translation (originMm + matrix translation).
+            (
+                m[0..12].to_vec(),
+                ((ox + m[12]) * 1000.0).round() as i64,
+                (m[13] * 1000.0).round() as i64,
+                ((oy - m[14]) * 1000.0).round() as i64,
+            )
+        };
+        assert_eq!(
+            find_node(&after_cancel_pose, &id),
+            find_node(&fresh_scene, &id)
+        );
+        assert_eq!(
+            find_node(&after_cancel_pose, &shadow_id),
+            find_node(&fresh_scene, &shadow_id)
+        );
+
+        // Apply a preset with empty colors in ONE atomic updateParametric request:
+        // clears prior colors and updates spec in 1 undo step.
+        let mut next_spec = placed["instances"][0]["parametric"].clone();
+        next_spec["widthMm"] = json!(1600.0);
+        let updated = request(
+            h,
+            json!({
+                "kind": "updateParametric",
+                "instanceId": id,
+                "spec": next_spec,
+                "materialColors": {},
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            updated["instances"][0]["dimensionsMm"],
+            json!([1600.0, 600.0])
+        );
+        assert_eq!(updated["instances"][0]["materialColors"], json!({}));
+
+        // Single undo restores BOTH previous width AND previous doors color!
+        let mut undo_out = DomowikBuf {
+            data: std::ptr::null_mut(),
+            len: 0,
+            token: 0,
+        };
+        assert_eq!(unsafe { domowik_plan_undo(h, &mut undo_out) }, status::OK);
+        assert_eq!(domowik_buffer_free(undo_out.token), status::OK);
+        let restored = request(h, json!({"kind": "list"})).unwrap();
+        assert_eq!(
+            restored["instances"][0]["dimensionsMm"],
+            json!([1200.0, 600.0])
+        );
+        assert_eq!(
+            restored["instances"][0]["materialColors"],
+            json!({"doors": "#704E36"})
+        );
+
+        // One more single undo removes the placed colored wardrobe completely!
+        assert_eq!(unsafe { domowik_plan_undo(h, &mut undo_out) }, status::OK);
+        assert_eq!(domowik_buffer_free(undo_out.token), status::OK);
+        let empty = request(h, json!({"kind": "list"})).unwrap();
+        assert!(empty["instances"].as_array().unwrap().is_empty());
+
+        assert_eq!(domowik_plan_close(h), status::OK);
+    }
+
+    #[test]
+    fn parametric_stress_cache_dedup_and_mixed_glb_budget() {
+        let (h, level_id) = create();
+
+        // Embed one static GLB model alongside parametric instances.
+        let glb = physical_glb(1.0);
+        let name = b"stress_imported.glb";
+        let mut out = DomowikBuf {
+            data: std::ptr::null_mut(),
+            len: 0,
+            token: 0,
+        };
+        assert_eq!(
+            unsafe {
+                domowik_plan_import_model(
+                    h,
+                    name.as_ptr(),
+                    name.len() as u64,
+                    glb.as_ptr(),
+                    glb.len() as u64,
+                    &mut out,
+                )
+            },
+            status::OK
+        );
+        let imported: Value = serde_json::from_slice(unsafe {
+            std::slice::from_raw_parts(out.data, out.len as usize)
+        })
+        .unwrap();
+        assert_eq!(domowik_buffer_free(out.token), status::OK);
+        let digest = imported["digest"].as_str().unwrap().to_owned();
+
+        // Batch-insert 200 identical wardrobes + 50 distinct bookcases + 5 imported GLBs directly.
+        {
+            let (entry, _lease) = resolve(h).unwrap();
+            let mut locked = entry.lock().unwrap();
+            let mut ops = Vec::with_capacity(255);
+            let shared_spec = domowik_format::ParametricAsset::from_archetype(
+                "wardrobe",
+                Some("double-wardrobe"),
+            )
+            .unwrap();
+            for i in 0..200 {
+                let (_, mut one) = domowik_edit::furniture::place_parametric(
+                    locked.session().document(),
+                    level_id,
+                    shared_spec.clone(),
+                    [(i % 20) as f64 * 1500.0, (i / 20) as f64 * 1500.0],
+                    0.0,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+                ops.append(&mut one);
+            }
+            for i in 0..50 {
+                let mut unique = domowik_format::ParametricAsset::from_archetype(
+                    "bookcase",
+                    Some("tall-bookcase"),
+                )
+                .unwrap();
+                unique.set_dimensions_mm(600.0 + (i as f64) * 30.0, 320.0, 2000.0);
+                let (_, mut one) = domowik_edit::furniture::place_parametric(
+                    locked.session().document(),
+                    level_id,
+                    unique,
+                    [
+                        (i % 10) as f64 * 2500.0,
+                        20_000.0 + (i / 10) as f64 * 1000.0,
+                    ],
+                    0.0,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+                ops.append(&mut one);
+            }
+            let parsed_digest = domowik_format::AssetDigest::new(digest.clone()).unwrap();
+            for i in 0..5 {
+                let inst = AssetInstance {
+                    id: Uuid::now_v7(),
+                    level_id,
+                    source: domowik_format::AssetSource::Model {
+                        digest: parsed_digest.clone(),
+                    },
+                    transform: domowik_format::InstanceTransform {
+                        translation_mm: [(i as f64) * 1500.0, 35_000.0],
+                        scale_uniform: 1.0,
+                        rotation_deg: 0.0,
+                        unknown: Default::default(),
+                    },
+                    display_name: Some("Imported GLB".into()),
+                    attachment: Some(domowik_format::AssetAttachment::Floor),
+                    role: None,
+                    unknown: Default::default(),
+                };
+                ops.push(Operation::create(Entity::AssetInstance(inst)));
+            }
+            locked.session_mut().unwrap().commit(ops).unwrap();
+        }
+
+        let scene = request(h, json!({"kind": "scene", "levelIds": [level_id]})).unwrap();
+        assert!(scene["nodes"].as_array().unwrap().len() >= 255);
+        {
+            let (entry, _lease) = resolve(h).unwrap();
+            let locked = entry.lock().unwrap();
+            // 200 identical wardrobes share 1 key + 50 distinct bookcases = 51 parametric keys!
+            assert_eq!(locked.scene_parametric_keys.len(), 51);
+            let total_bytes: usize = locked.scene_models.values().map(|m| m.cache_bytes()).sum();
+            assert!(
+                total_bytes < 128 * 1024 * 1024,
+                "mixed stress cache exceeded 128 MiB: {total_bytes} bytes"
+            );
+        }
 
         assert_eq!(domowik_plan_close(h), status::OK);
     }

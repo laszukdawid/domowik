@@ -286,6 +286,10 @@ struct Plan {
     /// revision. Never serialized, saved, or applied to the authoritative
     /// session.
     asset_pose_preview: Option<(usize, HashMap<Uuid, domowik_format::AssetInstance>)>,
+    /// Optional transform-only 3D mesh key override for an active parametric
+    /// edge-resize drag (`(revision, instance_id, committed_base_mesh_key)`),
+    /// ensuring zero procedural mesh churn during interactive dragging.
+    parametric_resize_mesh_override: Option<(usize, Uuid, String)>,
     /// Bumped on every overlay change; see [`Plan::set_pose_preview`].
     pose_version: u64,
     /// Plan-session-local furniture clipboard (issue 0113): captured asset
@@ -347,8 +351,19 @@ impl Plan {
         &mut self,
         preview: Option<(usize, HashMap<Uuid, domowik_format::AssetInstance>)>,
     ) {
+        if preview.is_none() {
+            self.parametric_resize_mesh_override = None;
+        }
         self.asset_pose_preview = preview;
         self.pose_version += 1;
+    }
+    /// Active committed base mesh key override for transform-only 3D preview
+    /// during parametric edge resize, valid only for the current document revision.
+    fn parametric_resize_override(&self) -> Option<(Uuid, &str)> {
+        self.parametric_resize_mesh_override
+            .as_ref()
+            .filter(|(revision, _, _)| *revision == document_revision(self.session()))
+            .map(|(_, id, key)| (*id, key.as_str()))
     }
     /// The pose overlay when it still describes the current document revision.
     fn pose_previews(&self) -> Option<&HashMap<Uuid, domowik_format::AssetInstance>> {
@@ -1418,6 +1433,7 @@ unsafe fn register_plan(
             scene_model_errors: Default::default(),
             asset_hits: None,
             asset_pose_preview: None,
+            parametric_resize_mesh_override: None,
             pose_version: 0,
             asset_clipboard: None,
             view_scene: None,
