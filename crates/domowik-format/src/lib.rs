@@ -22,7 +22,9 @@ pub mod appearance;
 pub mod layout;
 pub use layout::*;
 pub mod parametric;
+pub mod parametric_living;
 pub use parametric::*;
+pub use parametric_living::*;
 
 /// Ceiling on any coordinate magnitude, in millimetres.
 ///
@@ -1088,6 +1090,14 @@ impl AssetInstance {
     ) -> Self {
         let default_name = spec.default_display_name().to_owned();
         let default_role = spec.default_role();
+        let default_att = spec.default_attachment();
+        let resolved_attachment = attachment.or_else(|| {
+            if default_att.is_floor_surface() {
+                Some(default_att)
+            } else {
+                None
+            }
+        });
         Self {
             id,
             level_id,
@@ -1101,7 +1111,7 @@ impl AssetInstance {
                 unknown: Default::default(),
             },
             display_name: display_name.or(Some(default_name)),
-            attachment,
+            attachment: resolved_attachment,
             role: role.or(Some(default_role)),
             unknown: Default::default(),
         }

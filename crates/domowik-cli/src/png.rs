@@ -1001,12 +1001,21 @@ fn paint_assets(
         }
         let hw = w / 2.0;
         let hd = d / 2.0;
-        let ring = [
-            rotate_local(center, -hw, -hd, rot_deg),
-            rotate_local(center, hw, -hd, rot_deg),
-            rotate_local(center, hw, hd, rot_deg),
-            rotate_local(center, -hw, hd, rot_deg),
-        ];
+        let symbol = inst
+            .parametric()
+            .map(domowik_models::parametric::plan_symbol);
+        let ring: Vec<Point> = match symbol.as_ref().and_then(|s| s.outline.as_ref()) {
+            Some(poly) if poly.len() >= 3 => poly
+                .iter()
+                .map(|p| rotate_local(center, p[0] * w, p[1] * d, rot_deg))
+                .collect(),
+            _ => vec![
+                rotate_local(center, -hw, -hd, rot_deg),
+                rotate_local(center, hw, -hd, rot_deg),
+                rotate_local(center, hw, hd, rot_deg),
+                rotate_local(center, -hw, hd, rot_deg),
+            ],
+        };
         if let Some(path) = ring_path(&ring, to_px) {
             let fill = if is_fixture_role(inst.role) {
                 FIXTURE_FILL
@@ -1036,8 +1045,7 @@ fn paint_assets(
 
         // Architectural plan symbol for parametric furniture (doors, tracks,
         // front orientation) or a clean front-edge orientation tick for models.
-        if let Some(spec) = inst.parametric() {
-            let symbol = domowik_models::parametric::plan_symbol(spec);
+        if let Some(symbol) = symbol {
             for [a, b] in symbol.lines {
                 let p0 = rotate_local(center, a[0] * w, a[1] * d, rot_deg);
                 let p1 = rotate_local(center, b[0] * w, b[1] * d, rot_deg);

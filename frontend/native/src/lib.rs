@@ -1777,8 +1777,13 @@ pub unsafe extern "C" fn domowik_plan_edit(
         };
         let mut plan = plan.lock().unwrap_or_else(|e| e.into_inner());
 
-        if let EditRequest::PlaceRoom { request, assets } = request {
-            return match room_assets::place_room(&mut plan, request, &assets) {
+        if let EditRequest::PlaceRoom {
+            request,
+            assets,
+            prefer_parametric,
+        } = request
+        {
+            return match room_assets::place_room(&mut plan, request, &assets, prefer_parametric) {
                 Ok((batch, report)) => {
                     let mut body =
                         serde_json::to_value(mutation_response(&mut plan, batch.to_string()))
@@ -2035,6 +2040,8 @@ enum EditRequest {
         request: domowik_edit::room_placement::RoomPlacementRequest,
         #[serde(default)]
         assets: std::collections::BTreeMap<String, String>,
+        #[serde(default, rename = "preferParametric")]
+        prefer_parametric: bool,
     },
     #[serde(rename_all = "camelCase")]
     AddStaircase {

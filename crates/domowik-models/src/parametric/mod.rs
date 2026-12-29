@@ -4,13 +4,19 @@
 //! No I/O, no network, no global mutable state. Identical specifications always
 //! emit byte-identical normalized vertices and deterministic cache keys.
 
+mod decor;
 mod primitives;
+mod seating;
 mod storage;
+mod tables_beds;
 
 use crate::appearance::{self, ModelMaterial};
 use crate::{ModelMesh, Preview, Triangle};
 use domowik_format::appearance::MaterialColors;
-use domowik_format::{DoorMechanism, ParametricAsset, ParametricKind};
+use domowik_format::{
+    BenchStyle, ChaiseSide, CurtainPanels, DeskStyle, DoorMechanism, FootprintShape, Handing,
+    ParametricAsset, ParametricKind, WallDecorStyle,
+};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -24,6 +30,10 @@ pub struct PlanSymbol {
     pub lines: Vec<[[f64; 2]; 2]>,
     /// True when the `+Y` edge represents an accessible front face (doors/drawers).
     pub front_edge: bool,
+    /// Optional non-rectangular CCW perimeter polygon in normalized `[-0.5, 0.5]^2`
+    /// coordinates (for L-sectionals, L-return desks, and round horizontal items).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outline: Option<Vec<[f64; 2]>>,
 }
 
 /// Deterministic canonical geometry cache key for `spec`.
@@ -60,6 +70,17 @@ pub(crate) fn build_triangles(spec: &ParametricAsset) -> Result<Vec<Triangle>, S
         ParametricKind::Nightstand(n) => storage::build_nightstand(n, &mut builder)?,
         ParametricKind::Bookcase(bk) => storage::build_bookcase(bk, &mut builder)?,
         ParametricKind::CubeShelf(cs) => storage::build_cube_shelf(cs, &mut builder)?,
+        ParametricKind::Table(t) => tables_beds::build_table(t, &mut builder)?,
+        ParametricKind::Desk(d) => tables_beds::build_desk(d, &mut builder)?,
+        ParametricKind::Bed(bd) => tables_beds::build_bed(bd, &mut builder)?,
+        ParametricKind::Sofa(s) => seating::build_sofa(s, &mut builder)?,
+        ParametricKind::Chair(c) => seating::build_chair(c, &mut builder)?,
+        ParametricKind::Bench(bn) => seating::build_bench(bn, &mut builder)?,
+        ParametricKind::Stool(st) => seating::build_stool(st, &mut builder)?,
+        ParametricKind::Ottoman(o) => seating::build_ottoman(o, &mut builder)?,
+        ParametricKind::Rug(r) => decor::build_rug(r, &mut builder)?,
+        ParametricKind::Curtain(ct) => decor::build_curtain(ct, &mut builder)?,
+        ParametricKind::WallDecor(wd) => decor::build_wall_decor(wd, &mut builder)?,
     }
     let triangles = builder.finish();
     if triangles.is_empty() {
@@ -171,7 +192,18 @@ pub fn resolve_slot_color(
     // leaving metal handles/accents intact.
     if matches!(
         slot_key,
-        "frame" | "doors" | "drawers" | "top" | "shelves" | "upholstery" | "cushions" | "rug"
+        "frame"
+            | "doors"
+            | "drawers"
+            | "top"
+            | "shelves"
+            | "upholstery"
+            | "cushions"
+            | "rug"
+            | "fabric"
+            | "bedding"
+            | "headboard"
+            | "canvas"
     ) {
         return colors.get("default").copied();
     }
@@ -274,10 +306,138 @@ pub fn plan_symbol(spec: &ParametricAsset) -> PlanSymbol {
                 lines.push([[x, -0.48], [x, 0.48]]);
             }
         }
+        ParametricKind::Table(t) => {
+            if t.shape == FootprintShape::Round {
+                // Subtle center crosshair inside circular tabletop
+                lines.push([[-0.18, 0.0], [0.18, 0.0]]);
+                lines.push([[0.0, -0.18], [0.0, 0.18]]);
+            } else {
+                // Subtle inset tabletop bevel frame
+                lines.push([[-0.42, -0.42], [0.42, -0.42]]);
+                lines.push([[-0.42, 0.42], [0.42, 0.42]]);
+            }
+        }
+        ParametricKind::Desk(d) => {
+            if d.style == DeskStyle::LReturn {
+                let my = -0.5 + (d.resolved_main_depth_mm() / d.depth_mm).clamp(0.1, 0.9);
+                let wf = (d.resolved_return_width_mm() / d.width_mm).clamp(0.1, 0.9);
+                let seam_x = match d.handing {
+                    Handing::Left => -0.5 + wf,
+                    Handing::Right => 0.5 - wf,
+                };
+                lines.push([[seam_x, -0.46], [seam_x, my]]);
+            } else {
+                // Front user-edge indicator & keyboard band
+                lines.push([[-0.38, 0.34], [0.38, 0.34]]);
+                if d.pedestal_drawers {
+                    lines.push([[0.22, -0.44], [0.22, 0.44]]);
+                }
+            }
+        }
+        ParametricKind::Bed(bd) => {
+            // Headboard line at back (-Y), pillows, and folded blanket line
+            lines.push([[-0.46, -0.42], [0.46, -0.42]]);
+            lines.push([[-0.46, -0.06], [0.46, -0.06]]);
+            let pillows = usize::from(bd.resolved_pillows());
+            if pillows == 2 {
+                lines.push([[-0.42, -0.36], [-0.04, -0.36]]);
+                lines.push([[-0.42, -0.18], [-0.04, -0.18]]);
+                lines.push([[0.04, -0.36], [0.42, -0.36]]);
+                lines.push([[0.04, -0.18], [0.42, -0.18]]);
+            } else {
+                lines.push([[-0.34, -0.36], [0.34, -0.36]]);
+                lines.push([[-0.34, -0.18], [0.34, -0.18]]);
+            }
+        }
+        ParametricKind::Sofa(s) => {
+            let main_my = if s.chaise != ChaiseSide::None {
+                -0.5 + (s.resolved_main_depth_mm() / s.depth_mm).clamp(0.1, 0.9)
+            } else {
+                0.5
+            };
+            // Back cushion line along -Y
+            let back_y = -0.5 + (main_my + 0.5) * 0.28;
+            lines.push([[-0.46, back_y], [0.46, back_y]]);
+            // Seat cushion dividers
+            let seats = usize::from(s.resolved_seats());
+            for i in 1..seats {
+                let x = -0.42 + 0.84 * (i as f64) / (seats as f64);
+                lines.push([[x, back_y], [x, main_my - 0.02]]);
+            }
+            if s.chaise != ChaiseSide::None {
+                let wf = (s.resolved_chaise_width_mm() / s.width_mm).clamp(0.1, 0.9);
+                let cx = if s.chaise == ChaiseSide::Left {
+                    -0.5 + wf
+                } else {
+                    0.5 - wf
+                };
+                lines.push([[cx, back_y], [cx, main_my]]);
+            }
+        }
+        ParametricKind::Chair(_) => {
+            // Backrest bar along -Y and front edge cue
+            lines.push([[-0.42, -0.34], [0.42, -0.34]]);
+            lines.push([[-0.36, 0.36], [0.36, 0.36]]);
+        }
+        ParametricKind::Bench(bn) => {
+            if bn.style == BenchStyle::Backrest {
+                lines.push([[-0.46, -0.34], [0.46, -0.34]]);
+            }
+            lines.push([[-0.42, 0.0], [0.42, 0.0]]);
+        }
+        ParametricKind::Stool(_) => {
+            lines.push([[-0.20, 0.0], [0.20, 0.0]]);
+            lines.push([[0.0, -0.20], [0.0, 0.20]]);
+        }
+        ParametricKind::Ottoman(o) => {
+            if o.tufted {
+                lines.push([[-0.32, 0.0], [0.32, 0.0]]);
+                lines.push([[0.0, -0.32], [0.0, 0.32]]);
+            } else {
+                lines.push([[-0.24, 0.0], [0.24, 0.0]]);
+            }
+        }
+        ParametricKind::Rug(r) => {
+            if r.shape == FootprintShape::Rectangular {
+                lines.push([[-0.40, -0.40], [0.40, -0.40]]);
+                lines.push([[0.40, -0.40], [0.40, 0.40]]);
+                lines.push([[0.40, 0.40], [-0.40, 0.40]]);
+                lines.push([[-0.40, 0.40], [-0.40, -0.40]]);
+            } else {
+                lines.push([[-0.28, 0.0], [0.28, 0.0]]);
+                lines.push([[0.0, -0.28], [0.0, 0.28]]);
+            }
+        }
+        ParametricKind::Curtain(ct) => {
+            // Rod line + gathered drapery pleats
+            lines.push([[-0.48, 0.0], [0.48, 0.0]]);
+            match ct.panels {
+                CurtainPanels::Double => {
+                    lines.push([[-0.44, -0.34], [-0.24, 0.34]]);
+                    lines.push([[0.24, 0.34], [0.44, -0.34]]);
+                }
+                CurtainPanels::Single => {
+                    lines.push([[-0.44, -0.34], [-0.10, 0.34]]);
+                }
+            }
+        }
+        ParametricKind::WallDecor(wd) => {
+            lines.push([[-0.46, 0.0], [0.46, 0.0]]);
+            if wd.style == WallDecorStyle::Mirror {
+                lines.push([[-0.18, -0.32], [0.18, 0.32]]);
+            }
+        }
     }
     PlanSymbol {
         lines,
-        front_edge: true,
+        front_edge: !matches!(
+            spec.kind,
+            ParametricKind::Table(_)
+                | ParametricKind::Rug(_)
+                | ParametricKind::Ottoman(_)
+                | ParametricKind::Stool(_)
+        ),
+        outline: spec.footprint_polygon_normalized(),
     }
 }
 
@@ -662,6 +822,442 @@ mod tests {
                 hi[2] - lo[2],
                 d_m
             );
+        }
+    }
+
+    #[test]
+    fn round_primitives_have_strictly_outward_normals_and_round_wall_decor_has_recessed_cavity() {
+        let mut b = primitives::MeshBuilder::new();
+        let mat = b.material("m", "M", [0.5, 0.5, 0.5, 1.0]).unwrap();
+        b.add_ellipse_disc_z(0.0, 0.0, 0.0, 0.4, 0.3, 0.04, 16, &mat)
+            .unwrap();
+        let disc_tris = b.finish();
+        for t in &disc_tris {
+            let [p0, p1, p2] = t.points;
+            let a = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+            let c = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+            let n = [
+                a[1] * c[2] - a[2] * c[1],
+                a[2] * c[0] - a[0] * c[2],
+                a[0] * c[1] - a[1] * c[0],
+            ];
+            let mid = [
+                (p0[0] + p1[0] + p2[0]) / 3.0,
+                (p0[1] + p1[1] + p2[1]) / 3.0,
+                (p0[2] + p1[2] + p2[2]) / 3.0,
+            ];
+            let dot = n[0] * mid[0] + n[1] * mid[1] + n[2] * mid[2];
+            assert!(
+                dot > 0.0,
+                "disc triangle normal points inward: mid={mid:?} n={n:?}"
+            );
+        }
+
+        // Torus ring: outward normal dots positively with vector from ring centerline.
+        let mut rb = primitives::MeshBuilder::new();
+        let rmat = rb.material("r", "R", [0.4, 0.4, 0.4, 1.0]).unwrap();
+        rb.add_ring(0.0, 0.2, 0.0, 0.20, 0.20, 0.015, 12, 6, &rmat)
+            .unwrap();
+        for t in rb.finish() {
+            let [p0, p1, p2] = t.points;
+            let a = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+            let c = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+            let n = [
+                a[1] * c[2] - a[2] * c[1],
+                a[2] * c[0] - a[0] * c[2],
+                a[0] * c[1] - a[1] * c[0],
+            ];
+            let mid = [
+                (p0[0] + p1[0] + p2[0]) / 3.0,
+                (p0[1] + p1[1] + p2[1]) / 3.0,
+                (p0[2] + p1[2] + p2[2]) / 3.0,
+            ];
+            let ang = mid[2].atan2(mid[0]);
+            let spine = [0.20 * ang.cos(), 0.2, 0.20 * ang.sin()];
+            let radial = [mid[0] - spine[0], mid[1] - spine[1], mid[2] - spine[2]];
+            let dot = n[0] * radial[0] + n[1] * radial[1] + n[2] * radial[2];
+            assert!(
+                dot > 0.0,
+                "torus ring triangle normal points inward: mid={mid:?} n={n:?}"
+            );
+        }
+
+        // Round framed art: canvas front face sits strictly behind front bezel (-d/2)
+        // and no solid frame triangle covers center (0, h/2) at z = -d/2.
+        let art = ParametricAsset::wall_decor(
+            domowik_format::WallDecorParams {
+                width_mm: 800.0,
+                depth_mm: 40.0,
+                height_mm: 800.0,
+                style: WallDecorStyle::FramedArt,
+                shape: FootprintShape::Round,
+                detail: DetailLevel::Standard,
+            },
+            None,
+        );
+        let tris = build_triangles(&art).unwrap();
+        let mut saw_canvas_front = false;
+        for t in &tris {
+            if t.material.key == "frame" {
+                let all_front = t.points.iter().all(|p| (p[2] - (-0.020)).abs() < 1e-5);
+                if all_front {
+                    // Bezel vertices must never reach center (0, 0.4)
+                    for p in t.points {
+                        let r = p[0].hypot(p[1] - 0.4);
+                        assert!(r > 0.2, "round frame bezel must be hollow, got r={r}");
+                    }
+                }
+            }
+            if t.material.key == "canvas" && t.points.iter().all(|p| p[2] < 0.0 && p[2] > -0.019) {
+                saw_canvas_front = true;
+            }
+        }
+        assert!(
+            saw_canvas_front,
+            "recessed round canvas must sit inside cavity"
+        );
+    }
+
+    #[test]
+    fn phase3_living_archetypes_exhaustive_raw_bounds_sweep() {
+        use domowik_format::{
+            BedParams, BedStyle, BenchParams, ChairParams, ChairStyle, CurtainParams, DeskParams,
+            Handing, HeadboardStyle, OttomanParams, RugParams, SofaArmStyle, SofaParams,
+            StoolParams, StoolStyle, TableLegStyle, TableParams, WallDecorParams,
+        };
+        let mut cases: Vec<ParametricAsset> = Vec::new();
+        let vals = |lo: f64, hi: f64| [lo, (lo + hi) * 0.5, hi];
+
+        for w in vals(TableParams::MIN_WIDTH_MM, TableParams::MAX_WIDTH_MM) {
+            for d in vals(TableParams::MIN_DEPTH_MM, TableParams::MAX_DEPTH_MM) {
+                for h in vals(TableParams::MIN_HEIGHT_MM, TableParams::MAX_HEIGHT_MM) {
+                    for shape in [FootprintShape::Rectangular, FootprintShape::Round] {
+                        for leg_style in [
+                            TableLegStyle::Tapered,
+                            TableLegStyle::Straight,
+                            TableLegStyle::Pedestal,
+                            TableLegStyle::Trestle,
+                        ] {
+                            for detail in [DetailLevel::Simple, DetailLevel::Standard] {
+                                cases.push(ParametricAsset::table(
+                                    TableParams {
+                                        width_mm: w,
+                                        depth_mm: d,
+                                        height_mm: h,
+                                        shape,
+                                        leg_style,
+                                        lower_shelf: true,
+                                        detail,
+                                    },
+                                    None,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for style in [DeskStyle::Straight, DeskStyle::Standing, DeskStyle::LReturn] {
+            let min_w = if style == DeskStyle::LReturn {
+                DeskParams::MIN_L_WIDTH_MM
+            } else {
+                DeskParams::MIN_WIDTH_MM
+            };
+            let min_d = if style == DeskStyle::LReturn {
+                DeskParams::MIN_L_DEPTH_MM
+            } else {
+                DeskParams::MIN_DEPTH_MM
+            };
+            for w in vals(min_w, DeskParams::MAX_WIDTH_MM) {
+                for d in vals(min_d, DeskParams::MAX_DEPTH_MM) {
+                    for h in vals(DeskParams::MIN_HEIGHT_MM, DeskParams::MAX_HEIGHT_MM) {
+                        let ped = !(style == DeskStyle::Straight && w < 900.0);
+                        cases.push(ParametricAsset::desk(
+                            DeskParams {
+                                width_mm: w,
+                                depth_mm: d,
+                                height_mm: h,
+                                style,
+                                handing: Handing::Left,
+                                main_depth_mm: None,
+                                return_width_mm: None,
+                                pedestal_drawers: ped,
+                                detail: DetailLevel::Standard,
+                            },
+                            None,
+                        ));
+                    }
+                }
+            }
+        }
+        for style in [BedStyle::Standard, BedStyle::Daybed, BedStyle::Bunk] {
+            let min_h = if style == BedStyle::Bunk {
+                BedParams::MIN_BUNK_HEIGHT_MM
+            } else {
+                BedParams::MIN_HEIGHT_MM
+            };
+            for w in vals(BedParams::MIN_WIDTH_MM, BedParams::MAX_WIDTH_MM) {
+                for d in vals(BedParams::MIN_DEPTH_MM, BedParams::MAX_DEPTH_MM) {
+                    for h in vals(min_h, BedParams::MAX_HEIGHT_MM) {
+                        for hb in [
+                            HeadboardStyle::Panel,
+                            HeadboardStyle::Slatted,
+                            HeadboardStyle::Upholstered,
+                            HeadboardStyle::None,
+                        ] {
+                            cases.push(ParametricAsset::bed(
+                                BedParams {
+                                    width_mm: w,
+                                    depth_mm: d,
+                                    height_mm: h,
+                                    style,
+                                    headboard: hb,
+                                    storage_drawers: style != BedStyle::Bunk,
+                                    detail: DetailLevel::Standard,
+                                },
+                                None,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        for chaise in [ChaiseSide::None, ChaiseSide::Left, ChaiseSide::Right] {
+            let min_w = if chaise != ChaiseSide::None {
+                SofaParams::MIN_SECTIONAL_WIDTH_MM
+            } else {
+                SofaParams::MIN_WIDTH_MM
+            };
+            let min_d = if chaise != ChaiseSide::None {
+                SofaParams::MIN_SECTIONAL_DEPTH_MM
+            } else {
+                SofaParams::MIN_DEPTH_MM
+            };
+            for w in vals(min_w, SofaParams::MAX_WIDTH_MM) {
+                for d in vals(min_d, SofaParams::MAX_DEPTH_MM) {
+                    for h in vals(SofaParams::MIN_HEIGHT_MM, SofaParams::MAX_HEIGHT_MM) {
+                        for arm_style in [
+                            SofaArmStyle::Track,
+                            SofaArmStyle::Rolled,
+                            SofaArmStyle::Armless,
+                        ] {
+                            cases.push(ParametricAsset::sofa(
+                                SofaParams {
+                                    width_mm: w,
+                                    depth_mm: d,
+                                    height_mm: h,
+                                    chaise,
+                                    arm_style,
+                                    ..Default::default()
+                                },
+                                None,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        for style in [
+            ChairStyle::Dining,
+            ChairStyle::SlatBack,
+            ChairStyle::Upholstered,
+            ChairStyle::Armchair,
+            ChairStyle::Lounge,
+            ChairStyle::Bar,
+            ChairStyle::Task,
+        ] {
+            for w in vals(ChairParams::MIN_WIDTH_MM, ChairParams::MAX_WIDTH_MM) {
+                for d in vals(ChairParams::MIN_DEPTH_MM, ChairParams::MAX_DEPTH_MM) {
+                    for h in vals(ChairParams::MIN_HEIGHT_MM, ChairParams::MAX_HEIGHT_MM) {
+                        cases.push(ParametricAsset::chair(
+                            ChairParams {
+                                width_mm: w,
+                                depth_mm: d,
+                                height_mm: h,
+                                style,
+                                detail: DetailLevel::Standard,
+                            },
+                            None,
+                        ));
+                    }
+                }
+            }
+        }
+        for style in [
+            BenchStyle::Plain,
+            BenchStyle::Upholstered,
+            BenchStyle::Backrest,
+        ] {
+            for w in vals(BenchParams::MIN_WIDTH_MM, BenchParams::MAX_WIDTH_MM) {
+                for d in vals(BenchParams::MIN_DEPTH_MM, BenchParams::MAX_DEPTH_MM) {
+                    for h in vals(BenchParams::MIN_HEIGHT_MM, BenchParams::MAX_HEIGHT_MM) {
+                        cases.push(ParametricAsset::bench(
+                            BenchParams {
+                                width_mm: w,
+                                depth_mm: d,
+                                height_mm: h,
+                                style,
+                                detail: DetailLevel::Standard,
+                            },
+                            None,
+                        ));
+                    }
+                }
+            }
+        }
+        for style in [StoolStyle::Wood, StoolStyle::Counter, StoolStyle::Footstool] {
+            for w in vals(StoolParams::MIN_WIDTH_MM, StoolParams::MAX_WIDTH_MM) {
+                for d in vals(StoolParams::MIN_DEPTH_MM, StoolParams::MAX_DEPTH_MM) {
+                    for h in vals(StoolParams::MIN_HEIGHT_MM, StoolParams::MAX_HEIGHT_MM) {
+                        cases.push(ParametricAsset::stool(
+                            StoolParams {
+                                width_mm: w,
+                                depth_mm: d,
+                                height_mm: h,
+                                style,
+                                detail: DetailLevel::Standard,
+                            },
+                            None,
+                        ));
+                    }
+                }
+            }
+        }
+        for shape in [FootprintShape::Rectangular, FootprintShape::Round] {
+            for w in vals(OttomanParams::MIN_WIDTH_MM, OttomanParams::MAX_WIDTH_MM) {
+                for d in vals(OttomanParams::MIN_DEPTH_MM, OttomanParams::MAX_DEPTH_MM) {
+                    for h in vals(OttomanParams::MIN_HEIGHT_MM, OttomanParams::MAX_HEIGHT_MM) {
+                        cases.push(ParametricAsset::ottoman(
+                            OttomanParams {
+                                width_mm: w,
+                                depth_mm: d,
+                                height_mm: h,
+                                shape,
+                                tufted: true,
+                                detail: DetailLevel::Standard,
+                            },
+                            None,
+                        ));
+                    }
+                }
+            }
+            for w in vals(RugParams::MIN_WIDTH_MM, RugParams::MAX_WIDTH_MM) {
+                for d in vals(RugParams::MIN_DEPTH_MM, RugParams::MAX_DEPTH_MM) {
+                    for h in vals(RugParams::MIN_HEIGHT_MM, RugParams::MAX_HEIGHT_MM) {
+                        cases.push(ParametricAsset::rug(
+                            RugParams {
+                                width_mm: w,
+                                depth_mm: d,
+                                height_mm: h,
+                                shape,
+                                border: true,
+                                detail: DetailLevel::Standard,
+                            },
+                            None,
+                        ));
+                    }
+                }
+            }
+            for style in [WallDecorStyle::FramedArt, WallDecorStyle::Mirror] {
+                for w in vals(WallDecorParams::MIN_WIDTH_MM, WallDecorParams::MAX_WIDTH_MM) {
+                    for d in vals(WallDecorParams::MIN_DEPTH_MM, WallDecorParams::MAX_DEPTH_MM) {
+                        for h in vals(
+                            WallDecorParams::MIN_HEIGHT_MM,
+                            WallDecorParams::MAX_HEIGHT_MM,
+                        ) {
+                            cases.push(ParametricAsset::wall_decor(
+                                WallDecorParams {
+                                    width_mm: w,
+                                    depth_mm: d,
+                                    height_mm: h,
+                                    style,
+                                    shape,
+                                    detail: DetailLevel::Standard,
+                                },
+                                None,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        for panels in [CurtainPanels::Double, CurtainPanels::Single] {
+            for w in vals(CurtainParams::MIN_WIDTH_MM, CurtainParams::MAX_WIDTH_MM) {
+                for d in vals(CurtainParams::MIN_DEPTH_MM, CurtainParams::MAX_DEPTH_MM) {
+                    for h in vals(CurtainParams::MIN_HEIGHT_MM, CurtainParams::MAX_HEIGHT_MM) {
+                        for detail in [DetailLevel::Simple, DetailLevel::Detailed] {
+                            cases.push(ParametricAsset::curtain(
+                                CurtainParams {
+                                    width_mm: w,
+                                    depth_mm: d,
+                                    height_mm: h,
+                                    panels,
+                                    detail,
+                                },
+                                None,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        assert!(cases.len() >= 1000, "expected >= 1000 sweep cases");
+        for spec in cases {
+            spec.validate()
+                .unwrap_or_else(|e| panic!("sweep spec invalid: {spec:?}: {e}"));
+            let [w_mm, d_mm, h_mm] = spec.dimensions_mm();
+            let tris = build_triangles(&spec).unwrap();
+            let mut lo = [f64::INFINITY; 3];
+            let mut hi = [f64::NEG_INFINITY; 3];
+            for t in &tris {
+                for p in t.points {
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(p[k]);
+                        hi[k] = hi[k].max(p[k]);
+                    }
+                }
+            }
+            let w_m = w_mm / 1000.0;
+            let d_m = d_mm / 1000.0;
+            let h_m = h_mm / 1000.0;
+            assert!(
+                lo[0] >= -w_m * 0.5 - 0.002 && hi[0] <= w_m * 0.5 + 0.002,
+                "X exceeded for {spec:?}: [{}, {}] vs +/-{}",
+                lo[0],
+                hi[0],
+                w_m * 0.5
+            );
+            assert!(
+                lo[1] >= -0.002 && hi[1] <= h_m + 0.002,
+                "Y exceeded for {spec:?}: [{}, {}] vs [0, {}]",
+                lo[1],
+                hi[1],
+                h_m
+            );
+            assert!(
+                lo[2] >= -d_m * 0.5 - 0.002 && hi[2] <= d_m * 0.5 + 0.002,
+                "Z exceeded for {spec:?}: [{}, {}] vs +/-{}",
+                lo[2],
+                hi[2],
+                d_m * 0.5
+            );
+            // Round tables must keep all feet strictly inside the ellipse!
+            if let ParametricKind::Table(ref tp) = spec.kind {
+                if tp.shape == FootprintShape::Round {
+                    let rx = w_m * 0.5 + 0.002;
+                    let rz = d_m * 0.5 + 0.002;
+                    for t in &tris {
+                        for p in t.points {
+                            let r2 = (p[0] / rx).powi(2) + (p[2] / rz).powi(2);
+                            assert!(
+                                r2 <= 1.01,
+                                "round table vertex protruded outside ellipse for {spec:?}: p={p:?} r2={r2}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }

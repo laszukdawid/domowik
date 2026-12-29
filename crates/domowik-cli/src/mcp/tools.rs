@@ -101,7 +101,7 @@ fn furniture_edit_properties() -> Value {
     let part_a = json!({
         "action": { "type": "string", "enum": ["types", "place", "place_parametric", "update_parametric", "replace", "move", "attach", "remove"] },
         "instance": { "type": "string", "description": "Instance UUID, 6-hex short ID, or unique name (for `update_parametric`, `replace`, `move`, `attach`, `remove`)." },
-        "archetype": { "type": "string", "description": "Parametric archetype ID (e.g. 'wardrobe', 'sideboard', 'dresser', 'nightstand', 'bookcase', 'cube-shelf')." },
+        "archetype": { "type": "string", "description": "Parametric archetype ID (17 families: wardrobe, sideboard, dresser, nightstand, bookcase, cube-shelf, table, desk, bed, sofa, chair, bench, stool, ottoman, rug, curtain, wall-decor)." },
         "preset": { "type": "string", "description": "Optional parametric preset ID (run action:'types' to list presets)." },
         "spec": { "type": "object", "description": "Optional full ParametricAsset JSON spec (for `place_parametric`, `update_parametric`, or `replace`)." },
         "width_mm": { "type": "number", "description": "Parametric overall width in mm." },
@@ -123,6 +123,27 @@ fn furniture_edit_properties() -> Value {
         "base_style": { "type": "string", "enum": ["plinth", "legs", "floor"], "description": "Cabinet base style." },
         "bottom_drawers": { "type": "integer", "minimum": 0, "maximum": 3, "description": "Number of wardrobe bottom drawers." },
         "detail": { "type": "string", "enum": ["simple", "standard", "detailed"], "description": "Parametric geometry detail level." }
+    });
+    let part_c = json!({
+        "shape": { "type": "string", "enum": ["rectangular", "round"], "description": "Footprint or frame shape (table, ottoman, rug, wall-decor)." },
+        "leg_style": { "type": "string", "enum": ["tapered", "straight", "pedestal", "trestle"], "description": "Table leg style." },
+        "lower_shelf": { "type": "boolean", "description": "Table lower shelf toggle." },
+        "desk_style": { "type": "string", "enum": ["straight", "standing", "lReturn"], "description": "Desk configuration." },
+        "handing": { "type": "string", "enum": ["left", "right"], "description": "L-return desk handedness." },
+        "pedestal_drawers": { "type": "boolean", "description": "Desk under-top drawer pedestal toggle." },
+        "bed_style": { "type": "string", "enum": ["standard", "daybed", "bunk"], "description": "Bed structural style." },
+        "headboard": { "type": "string", "enum": ["panel", "slatted", "upholstered", "none"], "description": "Bed headboard style." },
+        "storage_drawers": { "type": "boolean", "description": "Under-bed storage drawers toggle." },
+        "seats": auto_count_schema("Sofa seat cushion count: 'auto' or integer 1..=5.", 1, 5),
+        "chaise": { "type": "string", "enum": ["none", "left", "right"], "description": "Sofa sectional chaise side." },
+        "arm_style": { "type": "string", "enum": ["track", "rolled", "armless"], "description": "Sofa armrest profile." },
+        "chair_style": { "type": "string", "enum": ["dining", "slatBack", "upholstered", "armchair", "lounge", "bar", "task"], "description": "Chair style." },
+        "bench_style": { "type": "string", "enum": ["plain", "upholstered", "backrest"], "description": "Bench style." },
+        "stool_style": { "type": "string", "enum": ["wood", "counter", "footstool"], "description": "Stool style." },
+        "tufted": { "type": "boolean", "description": "Ottoman tufted top toggle." },
+        "border": { "type": "boolean", "description": "Area rug border toggle." },
+        "panels": { "type": "string", "enum": ["double", "single"], "description": "Curtain panel grouping." },
+        "wall_decor_style": { "type": "string", "enum": ["framedArt", "mirror"], "description": "Wall decor style." }
     });
     let part_b = json!({
         "sizing": { "type": "string", "enum": ["keep_current", "use_model_size", "fit_within_current", "keepCurrent", "useModelSize", "fitWithinCurrent"], "description": "Sizing mode when replacing with a 3D model." },
@@ -151,6 +172,9 @@ fn furniture_edit_properties() -> Value {
         props.extend(m);
     }
     if let Value::Object(m) = part_b {
+        props.extend(m);
+    }
+    if let Value::Object(m) = part_c {
         props.extend(m);
     }
     Value::Object(props)
@@ -293,7 +317,8 @@ pub fn list_tools(has_default_plan: bool) -> Vec<Tool> {
                     "attach_opening": { "type": "string", "description": "Host opening ref for door-to-door snap." },
                     "fragment_opening_index": { "type": "integer", "minimum": 0 },
                     "host_side": { "type": "string", "enum": ["left", "right"] },
-                    "dry_run": { "type": "boolean", "description": "Validate and preview without saving (default false)." }
+                    "dry_run": { "type": "boolean", "description": "Validate and preview without saving (default false)." },
+                    "prefer_parametric": { "type": "boolean", "description": "Convert recognized first-party catalogId items to parametric furniture at exact measured dimensions (default false)." }
                 }),
                 &[],
             ),
@@ -833,6 +858,25 @@ struct FurnitureEditArgs {
     base_style: Option<String>,
     bottom_drawers: Option<u8>,
     detail: Option<String>,
+    shape: Option<String>,
+    leg_style: Option<String>,
+    lower_shelf: Option<bool>,
+    desk_style: Option<String>,
+    handing: Option<String>,
+    pedestal_drawers: Option<bool>,
+    bed_style: Option<String>,
+    headboard: Option<String>,
+    storage_drawers: Option<bool>,
+    seats: Option<Value>,
+    chaise: Option<String>,
+    arm_style: Option<String>,
+    chair_style: Option<String>,
+    bench_style: Option<String>,
+    stool_style: Option<String>,
+    tufted: Option<bool>,
+    border: Option<bool>,
+    panels: Option<String>,
+    wall_decor_style: Option<String>,
     sizing: Option<String>,
     rotation_delta_deg: Option<f64>,
     digest: Option<String>,
@@ -888,6 +932,7 @@ fn parse_mcp_parametric_patch(
     let columns = parse_mcp_auto_count("columns", &a.columns)?;
     let drawers = parse_mcp_auto_count("drawers", &a.drawers)?;
     let shelves = parse_mcp_auto_count("shelves", &a.shelves)?;
+    let seats = parse_mcp_auto_count("seats", &a.seats)?;
     let layout = match a.layout.as_deref() {
         None => None,
         Some("doors") => Some(domowik_format::SideboardLayout::Doors),
@@ -956,6 +1001,151 @@ fn parse_mcp_parametric_patch(
             )))
         }
     };
+    let shape = match a.shape.as_deref() {
+        None => None,
+        Some("rectangular") => Some(domowik_format::FootprintShape::Rectangular),
+        Some("round") => Some(domowik_format::FootprintShape::Round),
+        Some(other) => {
+            return Err(CommandError::usage(format!(
+                "unknown shape {other:?}; expected 'rectangular' or 'round'"
+            )))
+        }
+    };
+    let leg_style = match a.leg_style.as_deref() {
+        None => None,
+        Some("tapered") => Some(domowik_format::TableLegStyle::Tapered),
+        Some("straight") => Some(domowik_format::TableLegStyle::Straight),
+        Some("pedestal") => Some(domowik_format::TableLegStyle::Pedestal),
+        Some("trestle") => Some(domowik_format::TableLegStyle::Trestle),
+        Some(other) => {
+            return Err(CommandError::usage(format!(
+            "unknown leg_style {other:?}; expected 'tapered', 'straight', 'pedestal', or 'trestle'"
+        )))
+        }
+    };
+    let desk_style = match a.desk_style.as_deref() {
+        None => None,
+        Some("straight") => Some(domowik_format::DeskStyle::Straight),
+        Some("standing") => Some(domowik_format::DeskStyle::Standing),
+        Some("lReturn" | "l-return") => Some(domowik_format::DeskStyle::LReturn),
+        Some(other) => {
+            return Err(CommandError::usage(format!(
+                "unknown desk_style {other:?}; expected 'straight', 'standing', or 'lReturn'"
+            )))
+        }
+    };
+    let handing = match a.handing.as_deref() {
+        None => None,
+        Some("left") => Some(domowik_format::Handing::Left),
+        Some("right") => Some(domowik_format::Handing::Right),
+        Some(other) => {
+            return Err(CommandError::usage(format!(
+                "unknown handing {other:?}; expected 'left' or 'right'"
+            )))
+        }
+    };
+    let bed_style = match a.bed_style.as_deref() {
+        None => None,
+        Some("standard") => Some(domowik_format::BedStyle::Standard),
+        Some("daybed") => Some(domowik_format::BedStyle::Daybed),
+        Some("bunk") => Some(domowik_format::BedStyle::Bunk),
+        Some(other) => {
+            return Err(CommandError::usage(format!(
+                "unknown bed_style {other:?}; expected 'standard', 'daybed', or 'bunk'"
+            )))
+        }
+    };
+    let headboard = match a.headboard.as_deref() {
+        None => None,
+        Some("panel") => Some(domowik_format::HeadboardStyle::Panel),
+        Some("slatted") => Some(domowik_format::HeadboardStyle::Slatted),
+        Some("upholstered") => Some(domowik_format::HeadboardStyle::Upholstered),
+        Some("none") => Some(domowik_format::HeadboardStyle::None),
+        Some(other) => {
+            return Err(CommandError::usage(format!(
+                "unknown headboard {other:?}; expected 'panel', 'slatted', 'upholstered', or 'none'"
+            )))
+        }
+    };
+    let chaise = match a.chaise.as_deref() {
+        None => None,
+        Some("none") => Some(domowik_format::ChaiseSide::None),
+        Some("left") => Some(domowik_format::ChaiseSide::Left),
+        Some("right") => Some(domowik_format::ChaiseSide::Right),
+        Some(other) => {
+            return Err(CommandError::usage(format!(
+                "unknown chaise {other:?}; expected 'none', 'left', or 'right'"
+            )))
+        }
+    };
+    let arm_style = match a.arm_style.as_deref() {
+        None => None,
+        Some("track") => Some(domowik_format::SofaArmStyle::Track),
+        Some("rolled") => Some(domowik_format::SofaArmStyle::Rolled),
+        Some("armless") => Some(domowik_format::SofaArmStyle::Armless),
+        Some(other) => {
+            return Err(CommandError::usage(format!(
+                "unknown arm_style {other:?}; expected 'track', 'rolled', or 'armless'"
+            )))
+        }
+    };
+    let chair_style = match a.chair_style.as_deref() {
+        None => None,
+        Some("dining") => Some(domowik_format::ChairStyle::Dining),
+        Some("slatBack" | "slat-back") => Some(domowik_format::ChairStyle::SlatBack),
+        Some("upholstered") => Some(domowik_format::ChairStyle::Upholstered),
+        Some("armchair") => Some(domowik_format::ChairStyle::Armchair),
+        Some("lounge") => Some(domowik_format::ChairStyle::Lounge),
+        Some("bar") => Some(domowik_format::ChairStyle::Bar),
+        Some("task") => Some(domowik_format::ChairStyle::Task),
+        Some(other) => {
+            return Err(CommandError::usage(format!(
+                "unknown chair_style {other:?}"
+            )))
+        }
+    };
+    let bench_style = match a.bench_style.as_deref() {
+        None => None,
+        Some("plain") => Some(domowik_format::BenchStyle::Plain),
+        Some("upholstered") => Some(domowik_format::BenchStyle::Upholstered),
+        Some("backrest") => Some(domowik_format::BenchStyle::Backrest),
+        Some(other) => {
+            return Err(CommandError::usage(format!(
+                "unknown bench_style {other:?}; expected 'plain', 'upholstered', or 'backrest'"
+            )))
+        }
+    };
+    let stool_style = match a.stool_style.as_deref() {
+        None => None,
+        Some("wood") => Some(domowik_format::StoolStyle::Wood),
+        Some("counter") => Some(domowik_format::StoolStyle::Counter),
+        Some("footstool") => Some(domowik_format::StoolStyle::Footstool),
+        Some(other) => {
+            return Err(CommandError::usage(format!(
+                "unknown stool_style {other:?}; expected 'wood', 'counter', or 'footstool'"
+            )))
+        }
+    };
+    let panels = match a.panels.as_deref() {
+        None => None,
+        Some("double") => Some(domowik_format::CurtainPanels::Double),
+        Some("single") => Some(domowik_format::CurtainPanels::Single),
+        Some(other) => {
+            return Err(CommandError::usage(format!(
+                "unknown panels {other:?}; expected 'double' or 'single'"
+            )))
+        }
+    };
+    let wall_decor_style = match a.wall_decor_style.as_deref() {
+        None => None,
+        Some("framedArt" | "framed-art") => Some(domowik_format::WallDecorStyle::FramedArt),
+        Some("mirror") => Some(domowik_format::WallDecorStyle::Mirror),
+        Some(other) => {
+            return Err(CommandError::usage(format!(
+                "unknown wall_decor_style {other:?}; expected 'framedArt' or 'mirror'"
+            )))
+        }
+    };
     Ok(crate::furniture::ParametricPatch {
         preset: a.preset.clone(),
         width_mm: a.width_mm,
@@ -977,6 +1167,25 @@ fn parse_mcp_parametric_patch(
         base_style,
         bottom_drawers: a.bottom_drawers,
         detail,
+        shape,
+        leg_style,
+        lower_shelf: a.lower_shelf,
+        desk_style,
+        handing,
+        pedestal_drawers: a.pedestal_drawers,
+        bed_style,
+        headboard,
+        storage_drawers: a.storage_drawers,
+        seats,
+        chaise,
+        arm_style,
+        chair_style,
+        bench_style,
+        stool_style,
+        tufted: a.tufted,
+        border: a.border,
+        panels,
+        wall_decor_style,
     })
 }
 
@@ -2347,6 +2556,8 @@ struct PlanPlaceRoomArgs {
     host_side: Option<String>,
     #[serde(default)]
     dry_run: bool,
+    #[serde(default)]
+    prefer_parametric: bool,
 }
 
 fn tool_plan_place_room(config: &McpConfig, args: Value) -> Result<CallToolResult, DispatchError> {
@@ -2465,13 +2676,15 @@ fn tool_plan_place_room(config: &McpConfig, args: Value) -> Result<CallToolResul
         Ok(p) => p,
         Err(r) => return Ok(r),
     };
-    let placed = match edit::place_room(
+    let placed = match edit::place_room_with_assets_and_options(
         &mut plan,
         fragment,
         a.level.as_deref(),
         target,
         a.dry_run,
         &crate::label(&path),
+        None,
+        a.prefer_parametric,
     ) {
         Ok(p) => p,
         Err(e) => return Ok(CallToolResult::command_error(&e)),

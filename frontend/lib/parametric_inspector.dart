@@ -14,18 +14,40 @@ export 'furnish_catalog.dart'
     show
         ParametricArchetypeUiMeta,
         ParametricPresetOption,
+        bedPresets,
+        bedSpec,
+        benchPresets,
+        benchSpec,
         bookcasePresets,
         bookcaseSpec,
+        chairPresets,
+        chairSpec,
         cubeShelfPresets,
         cubeShelfSpec,
+        curtainPresets,
+        curtainSpec,
+        deskPresets,
+        deskSpec,
         dresserPresets,
         dresserSpec,
         nightstandPresets,
         nightstandSpec,
+        ottomanPresets,
+        ottomanSpec,
         parametricArchetypeMeta,
         parametricCatalogModels,
+        rugPresets,
+        rugSpec,
         sideboardPresets,
         sideboardSpec,
+        sofaPresets,
+        sofaSpec,
+        stoolPresets,
+        stoolSpec,
+        tablePresets,
+        tableSpec,
+        wallDecorPresets,
+        wallDecorSpec,
         wardrobePresets,
         wardrobeSpec;
 
@@ -47,37 +69,58 @@ class ParametricFinishSwatch {
 const List<ParametricFinishSwatch> parametricFinishSwatches = [
   ParametricFinishSwatch(
     id: 'oak',
-    label: 'Oak',
+    label: 'Oak / Sand',
     swatchColor: Color(0xFFC29B6B),
     materialColors: {
       'frame': '#B88D5C',
+      'top': '#C9A172',
       'doors': '#C9A172',
       'drawers': '#C49A6A',
       'shelves': '#C49A6A',
+      'upholstery': '#C8B8A2',
+      'cushions': '#D6C8B5',
+      'headboard': '#C49A6A',
+      'bedding': '#D8CBB8',
+      'rug': '#C9B79C',
+      'fabric': '#DDD2C2',
       'handles': '#423E3B',
     },
   ),
   ParametricFinishSwatch(
     id: 'walnut',
-    label: 'Walnut',
+    label: 'Walnut / Espresso',
     swatchColor: Color(0xFF6B4C35),
     materialColors: {
       'frame': '#5D402C',
+      'top': '#704E36',
       'doors': '#704E36',
       'drawers': '#684730',
       'shelves': '#684730',
+      'upholstery': '#7A6352',
+      'cushions': '#8C7462',
+      'headboard': '#684730',
+      'bedding': '#8C7B6E',
+      'rug': '#7B6757',
+      'fabric': '#9A8778',
       'handles': '#B69358',
     },
   ),
   ParametricFinishSwatch(
     id: 'white',
-    label: 'White',
+    label: 'White / Ivory',
     swatchColor: Color(0xFFF2F0EA),
     materialColors: {
       'frame': '#EFECE6',
+      'top': '#F5F3EE',
       'doors': '#F5F3EE',
       'drawers': '#F2EFE9',
       'shelves': '#F2EFE9',
+      'upholstery': '#ECEAE4',
+      'cushions': '#F4F2EC',
+      'headboard': '#EFECE6',
+      'bedding': '#F5F3EE',
+      'rug': '#EAE6DF',
+      'fabric': '#F5F3EE',
       'handles': '#565A60',
     },
   ),
@@ -87,21 +130,35 @@ const List<ParametricFinishSwatch> parametricFinishSwatches = [
     swatchColor: Color(0xFFB5B0A6),
     materialColors: {
       'frame': '#A8A298',
+      'top': '#BDB8AE',
       'doors': '#BDB8AE',
       'drawers': '#B3AEA4',
       'shelves': '#B3AEA4',
+      'upholstery': '#9B9892',
+      'cushions': '#B0ADA6',
+      'headboard': '#A8A298',
+      'bedding': '#B5B2AC',
+      'rug': '#A6A29B',
+      'fabric': '#C2BEB7',
       'handles': '#3F4247',
     },
   ),
   ParametricFinishSwatch(
     id: 'charcoal',
-    label: 'Charcoal',
+    label: 'Charcoal / Slate',
     swatchColor: Color(0xFF3E4248),
     materialColors: {
       'frame': '#35383E',
+      'top': '#43474E',
       'doors': '#43474E',
       'drawers': '#3E4248',
       'shelves': '#3E4248',
+      'upholstery': '#474D56',
+      'cushions': '#585F69',
+      'headboard': '#3E4248',
+      'bedding': '#5A626D',
+      'rug': '#4B5058',
+      'fabric': '#5B616A',
       'handles': '#C4A267',
     },
   ),
@@ -201,8 +258,48 @@ class _ParametricInspectorPanelState extends State<ParametricInspectorPanel> {
     super.dispose();
   }
 
-  void _commitDimensions() {
+  (double, double, double, double, double, double) _effectiveBounds() {
     final meta = _meta;
+    var minW = meta.minWidthMm;
+    var minD = meta.minDepthMm;
+    var minH = meta.minHeightMm;
+    switch (_archetype) {
+      case 'wardrobe':
+        if (_spec['doorMechanism'] == 'sliding') {
+          minW = 540;
+        }
+      case 'desk':
+        final style = (_spec['style'] as String?) ?? 'straight';
+        if (style == 'lReturn') {
+          minW = 1100;
+          minD = 900;
+        } else if (style == 'straight' &&
+            (_spec['pedestalDrawers'] as bool?) == true) {
+          minW = 900;
+        }
+      case 'bed':
+        if (_spec['style'] == 'bunk') {
+          minH = 1400;
+        }
+      case 'sofa':
+        final chaise = (_spec['chaise'] as String?) ?? 'none';
+        if (chaise != 'none') {
+          minW = 1600;
+          minD = 1200;
+        }
+    }
+    return (
+      minW,
+      meta.maxWidthMm,
+      minD,
+      meta.maxDepthMm,
+      minH,
+      meta.maxHeightMm,
+    );
+  }
+
+  void _commitDimensions() {
+    final (minW, maxW, minD, maxD, minH, maxH) = _effectiveBounds();
     final curW = _numField('widthMm', widget.asset.widthMm);
     final curD = _numField('depthMm', widget.asset.depthMm);
     final curH = _numField('heightMm', widget.asset.heightMm ?? 1000);
@@ -216,30 +313,27 @@ class _ParametricInspectorPanelState extends State<ParametricInspectorPanel> {
       setState(() => _dimError = 'Enter numeric dimensions.');
       return;
     }
-    if (w < meta.minWidthMm ||
-        w > meta.maxWidthMm ||
-        d < meta.minDepthMm ||
-        d > meta.maxDepthMm ||
-        h < meta.minHeightMm ||
-        h > meta.maxHeightMm) {
+    if (w < minW || w > maxW || d < minD || d > maxD || h < minH || h > maxH) {
       setState(
         () => _dimError =
-            'Bounds: W ${meta.minWidthMm.toInt()}–${meta.maxWidthMm.toInt()}, '
-            'D ${meta.minDepthMm.toInt()}–${meta.maxDepthMm.toInt()}, '
-            'H ${meta.minHeightMm.toInt()}–${meta.maxHeightMm.toInt()} mm.',
+            'Bounds: W ${minW.toInt()}–${maxW.toInt()}, '
+            'D ${minD.toInt()}–${maxD.toInt()}, '
+            'H ${minH.toInt()}–${maxH.toInt()} mm.',
       );
       return;
     }
     setState(() => _dimError = null);
-    if ((w - curW).abs() < 0.01 &&
-        (d - curD).abs() < 0.01 &&
-        (h - curH).abs() < 0.01) {
+    final wChanged = (w - curW).abs() >= 0.01;
+    final dChanged = (d - curD).abs() >= 0.01;
+    final hChanged = (h - curH).abs() >= 0.01;
+    if (!wChanged && !dChanged && !hChanged) {
       return;
     }
     final next = _spec;
-    next['widthMm'] = w.roundToDouble();
-    next['depthMm'] = d.roundToDouble();
-    next['heightMm'] = h.roundToDouble();
+    // Only overwrite edited axes so untouched fractional scan dimensions stay exact.
+    if (wChanged) next['widthMm'] = w.roundToDouble();
+    if (dChanged) next['depthMm'] = d.roundToDouble();
+    if (hChanged) next['heightMm'] = h.roundToDouble();
     next.remove('preset');
     widget.onUpdateSpec(next);
   }
@@ -308,6 +402,84 @@ class _ParametricInspectorPanelState extends State<ParametricInspectorPanel> {
         final cols = _summaryInt('resolvedColumns', 3);
         final rows = _summaryInt('resolvedRows', 2);
         return '$cols × $rows cubes';
+      case 'table':
+        final shape = _spec['shape'] == 'round' ? 'Round' : 'Rectangular';
+        final legs = switch (_spec['legStyle']) {
+          'pedestal' => 'Pedestal',
+          'trestle' => 'Trestle',
+          'straight' => 'Straight legs',
+          _ => 'Tapered legs',
+        };
+        return '$shape · $legs';
+      case 'desk':
+        final style = switch (_spec['style']) {
+          'standing' => 'Standing',
+          'lReturn' =>
+            _spec['handing'] == 'right' ? 'Right L-return' : 'Left L-return',
+          _ => 'Straight',
+        };
+        final ped = (_spec['pedestalDrawers'] as bool?) == true;
+        return [style, if (ped) 'Drawer pedestal'].join(' · ');
+      case 'bed':
+        final style = switch (_spec['style']) {
+          'bunk' => 'Bunk',
+          'daybed' => 'Daybed',
+          _ => 'Standard',
+        };
+        final hb = switch (_spec['headboard']) {
+          'slatted' => 'Slatted headboard',
+          'upholstered' => 'Upholstered',
+          'none' => 'No headboard',
+          _ => 'Panel headboard',
+        };
+        return '$style · $hb';
+      case 'sofa':
+        final seats = _summaryInt('resolvedSeats', 3);
+        final chaise = switch (_spec['chaise']) {
+          'left' => 'Left chaise',
+          'right' => 'Right chaise',
+          _ => null,
+        };
+        return [
+          '$seats ${seats == 1 ? 'seat' : 'seats'}',
+          if (chaise != null) chaise,
+        ].join(' · ');
+      case 'chair':
+        return switch (_spec['style']) {
+          'slatBack' => 'Slat back',
+          'upholstered' => 'Upholstered',
+          'armchair' => 'Armchair',
+          'lounge' => 'Lounge chair',
+          'bar' => 'Bar chair',
+          'task' => 'Swivel desk chair',
+          _ => 'Dining chair',
+        };
+      case 'bench':
+        return switch (_spec['style']) {
+          'upholstered' => 'Upholstered bench',
+          'backrest' => 'Backrest bench',
+          _ => 'Plain wood bench',
+        };
+      case 'stool':
+        return switch (_spec['style']) {
+          'counter' => 'Counter stool',
+          'footstool' => 'Upholstered footstool',
+          _ => 'Wood stool',
+        };
+      case 'ottoman':
+        final shape = _spec['shape'] == 'round' ? 'Round pouf' : 'Rectangular';
+        final tufted = (_spec['tufted'] as bool?) ?? true;
+        return [shape, if (tufted) 'Tufted'].join(' · ');
+      case 'rug':
+        final shape = _spec['shape'] == 'round' ? 'Round rug' : 'Rectangular';
+        final border = (_spec['border'] as bool?) ?? true;
+        return [shape, if (border) 'Bordered'].join(' · ');
+      case 'curtain':
+        return _spec['panels'] == 'single' ? 'Single panel' : 'Double panel';
+      case 'wall-decor':
+        final style = _spec['style'] == 'mirror' ? 'Mirror' : 'Framed art';
+        final shape = _spec['shape'] == 'round' ? 'Round' : 'Rectangular';
+        return '$shape $style';
       default:
         return _meta.name;
     }
@@ -652,6 +824,399 @@ class _ParametricInspectorPanelState extends State<ParametricInspectorPanel> {
           ),
           const SizedBox(height: 4),
           baseDropdown(),
+          const SizedBox(height: 6),
+          detailDropdown(),
+        ];
+      case 'table':
+        final shape = (_spec['shape'] as String?) ?? 'rectangular';
+        final legStyle = (_spec['legStyle'] as String?) ?? 'tapered';
+        final lowerShelf = (_spec['lowerShelf'] as bool?) ?? false;
+        return [
+          _dropdownRow<String>(
+            label: 'Shape',
+            value: shape,
+            disabled: widget.disabled,
+            items: const [
+              DropdownMenuItem(
+                value: 'rectangular',
+                child: Text('Rectangular'),
+              ),
+              DropdownMenuItem(value: 'round', child: Text('Round / oval')),
+            ],
+            onChanged: (v) {
+              if (v != null) _patchSpec({'shape': v});
+            },
+          ),
+          const SizedBox(height: 6),
+          _dropdownRow<String>(
+            label: 'Legs',
+            value: legStyle,
+            disabled: widget.disabled,
+            items: const [
+              DropdownMenuItem(value: 'tapered', child: Text('Tapered')),
+              DropdownMenuItem(value: 'straight', child: Text('Straight')),
+              DropdownMenuItem(value: 'pedestal', child: Text('Pedestal')),
+              DropdownMenuItem(value: 'trestle', child: Text('Trestle')),
+            ],
+            onChanged: (v) {
+              if (v != null) _patchSpec({'legStyle': v});
+            },
+          ),
+          toggleRow(
+            keyName: 'parametric-lower-shelf',
+            label: 'Lower shelf',
+            value: lowerShelf,
+            onChanged: (v) => _patchSpec({'lowerShelf': v}),
+          ),
+          const SizedBox(height: 4),
+          detailDropdown(),
+        ];
+      case 'desk':
+        final style = (_spec['style'] as String?) ?? 'straight';
+        final handing = (_spec['handing'] as String?) ?? 'left';
+        final ped = (_spec['pedestalDrawers'] as bool?) ?? false;
+        return [
+          _dropdownRow<String>(
+            label: 'Desk style',
+            value: style,
+            disabled: widget.disabled,
+            items: const [
+              DropdownMenuItem(value: 'straight', child: Text('Straight')),
+              DropdownMenuItem(value: 'standing', child: Text('Standing')),
+              DropdownMenuItem(
+                value: 'lReturn',
+                child: Text('L-return corner'),
+              ),
+            ],
+            onChanged: (v) {
+              if (v == null) return;
+              final patch = <String, Object?>{'style': v};
+              if (v == 'lReturn') {
+                final curW = _numField('widthMm', 1200);
+                final curD = _numField('depthMm', 600);
+                if (curW < 1100) patch['widthMm'] = 1600.0;
+                if (curD < 900) patch['depthMm'] = 1200.0;
+              } else if (v == 'straight' &&
+                  ped &&
+                  _numField('widthMm', 1200) < 900) {
+                patch['pedestalDrawers'] = false;
+              }
+              _patchSpec(patch);
+            },
+          ),
+          if (style == 'lReturn') ...[
+            const SizedBox(height: 6),
+            _dropdownRow<String>(
+              label: 'Return side',
+              value: handing,
+              disabled: widget.disabled,
+              items: const [
+                DropdownMenuItem(value: 'left', child: Text('Left')),
+                DropdownMenuItem(value: 'right', child: Text('Right')),
+              ],
+              onChanged: (v) {
+                if (v != null) _patchSpec({'handing': v});
+              },
+            ),
+          ],
+          toggleRow(
+            keyName: 'parametric-pedestal-drawers',
+            label: 'Drawer pedestal',
+            value: ped,
+            onChanged: (v) {
+              final patch = <String, Object?>{'pedestalDrawers': v};
+              if (v &&
+                  style == 'straight' &&
+                  _numField('widthMm', 1200) < 900) {
+                patch['widthMm'] = 900.0;
+              }
+              _patchSpec(patch);
+            },
+          ),
+          const SizedBox(height: 4),
+          detailDropdown(),
+        ];
+      case 'bed':
+        final style = (_spec['style'] as String?) ?? 'standard';
+        final headboard = (_spec['headboard'] as String?) ?? 'panel';
+        final drawers = (_spec['storageDrawers'] as bool?) ?? false;
+        return [
+          _dropdownRow<String>(
+            label: 'Bed style',
+            value: style,
+            disabled: widget.disabled,
+            items: const [
+              DropdownMenuItem(value: 'standard', child: Text('Standard')),
+              DropdownMenuItem(value: 'daybed', child: Text('Daybed')),
+              DropdownMenuItem(value: 'bunk', child: Text('Bunk bed')),
+            ],
+            onChanged: (v) {
+              if (v == null) return;
+              final patch = <String, Object?>{'style': v};
+              if (v == 'bunk') {
+                if (_numField('heightMm', 1000) < 1400) {
+                  patch['heightMm'] = 1750.0;
+                }
+                patch['storageDrawers'] = false;
+              }
+              _patchSpec(patch);
+            },
+          ),
+          const SizedBox(height: 6),
+          _dropdownRow<String>(
+            label: 'Headboard',
+            value: headboard,
+            disabled: widget.disabled,
+            items: const [
+              DropdownMenuItem(value: 'panel', child: Text('Wood panel')),
+              DropdownMenuItem(value: 'slatted', child: Text('Slatted')),
+              DropdownMenuItem(
+                value: 'upholstered',
+                child: Text('Upholstered'),
+              ),
+              DropdownMenuItem(value: 'none', child: Text('None')),
+            ],
+            onChanged: (v) {
+              if (v != null) _patchSpec({'headboard': v});
+            },
+          ),
+          if (style != 'bunk')
+            toggleRow(
+              keyName: 'parametric-storage-drawers',
+              label: 'Under-bed drawers',
+              value: drawers,
+              onChanged: (v) => _patchSpec({'storageDrawers': v}),
+            ),
+          const SizedBox(height: 4),
+          detailDropdown(),
+        ];
+      case 'sofa':
+        final chaise = (_spec['chaise'] as String?) ?? 'none';
+        final armStyle = (_spec['armStyle'] as String?) ?? 'track';
+        return [
+          autoCountDropdown(
+            field: 'seats',
+            label: 'Seats',
+            resolved: _summaryInt('resolvedSeats', 3),
+            min: 1,
+            max: 5,
+            singular: 'seat',
+            plural: 'seats',
+          ),
+          const SizedBox(height: 6),
+          _dropdownRow<String>(
+            label: 'Chaise',
+            value: chaise,
+            disabled: widget.disabled,
+            items: const [
+              DropdownMenuItem(value: 'none', child: Text('None (straight)')),
+              DropdownMenuItem(value: 'left', child: Text('Left chaise')),
+              DropdownMenuItem(value: 'right', child: Text('Right chaise')),
+            ],
+            onChanged: (v) {
+              if (v == null) return;
+              final patch = <String, Object?>{'chaise': v};
+              if (v != 'none') {
+                final curW = _numField('widthMm', 2200);
+                final curD = _numField('depthMm', 900);
+                if (curW < 1600) patch['widthMm'] = 2400.0;
+                if (curD < 1200) patch['depthMm'] = 1600.0;
+              }
+              _patchSpec(patch);
+            },
+          ),
+          const SizedBox(height: 6),
+          _dropdownRow<String>(
+            label: 'Arms',
+            value: armStyle,
+            disabled: widget.disabled,
+            items: const [
+              DropdownMenuItem(value: 'track', child: Text('Track')),
+              DropdownMenuItem(value: 'rolled', child: Text('Rolled')),
+              DropdownMenuItem(value: 'armless', child: Text('Armless')),
+            ],
+            onChanged: (v) {
+              if (v != null) _patchSpec({'armStyle': v});
+            },
+          ),
+          const SizedBox(height: 6),
+          baseDropdown(),
+          const SizedBox(height: 6),
+          detailDropdown(),
+        ];
+      case 'chair':
+        final style = (_spec['style'] as String?) ?? 'dining';
+        return [
+          _dropdownRow<String>(
+            label: 'Chair style',
+            value: style,
+            disabled: widget.disabled,
+            items: const [
+              DropdownMenuItem(value: 'dining', child: Text('Dining')),
+              DropdownMenuItem(value: 'slatBack', child: Text('Slat back')),
+              DropdownMenuItem(
+                value: 'upholstered',
+                child: Text('Upholstered'),
+              ),
+              DropdownMenuItem(value: 'armchair', child: Text('Armchair')),
+              DropdownMenuItem(value: 'lounge', child: Text('Lounge')),
+              DropdownMenuItem(value: 'bar', child: Text('Bar chair')),
+              DropdownMenuItem(value: 'task', child: Text('Desk / task')),
+            ],
+            onChanged: (v) {
+              if (v != null) _patchSpec({'style': v});
+            },
+          ),
+          const SizedBox(height: 6),
+          detailDropdown(),
+        ];
+      case 'bench':
+        final style = (_spec['style'] as String?) ?? 'plain';
+        return [
+          _dropdownRow<String>(
+            label: 'Bench style',
+            value: style,
+            disabled: widget.disabled,
+            items: const [
+              DropdownMenuItem(value: 'plain', child: Text('Plain wood')),
+              DropdownMenuItem(
+                value: 'upholstered',
+                child: Text('Upholstered'),
+              ),
+              DropdownMenuItem(value: 'backrest', child: Text('With backrest')),
+            ],
+            onChanged: (v) {
+              if (v != null) _patchSpec({'style': v});
+            },
+          ),
+          const SizedBox(height: 6),
+          detailDropdown(),
+        ];
+      case 'stool':
+        final style = (_spec['style'] as String?) ?? 'wood';
+        return [
+          _dropdownRow<String>(
+            label: 'Stool style',
+            value: style,
+            disabled: widget.disabled,
+            items: const [
+              DropdownMenuItem(value: 'wood', child: Text('Wood stool')),
+              DropdownMenuItem(value: 'counter', child: Text('Counter stool')),
+              DropdownMenuItem(value: 'footstool', child: Text('Footstool')),
+            ],
+            onChanged: (v) {
+              if (v != null) _patchSpec({'style': v});
+            },
+          ),
+          const SizedBox(height: 6),
+          detailDropdown(),
+        ];
+      case 'ottoman':
+        final shape = (_spec['shape'] as String?) ?? 'rectangular';
+        final tufted = (_spec['tufted'] as bool?) ?? true;
+        return [
+          _dropdownRow<String>(
+            label: 'Shape',
+            value: shape,
+            disabled: widget.disabled,
+            items: const [
+              DropdownMenuItem(
+                value: 'rectangular',
+                child: Text('Rectangular'),
+              ),
+              DropdownMenuItem(value: 'round', child: Text('Round pouf')),
+            ],
+            onChanged: (v) {
+              if (v != null) _patchSpec({'shape': v});
+            },
+          ),
+          toggleRow(
+            keyName: 'parametric-tufted',
+            label: 'Tufted top',
+            value: tufted,
+            onChanged: (v) => _patchSpec({'tufted': v}),
+          ),
+          const SizedBox(height: 4),
+          detailDropdown(),
+        ];
+      case 'rug':
+        final shape = (_spec['shape'] as String?) ?? 'rectangular';
+        final border = (_spec['border'] as bool?) ?? true;
+        return [
+          _dropdownRow<String>(
+            label: 'Shape',
+            value: shape,
+            disabled: widget.disabled,
+            items: const [
+              DropdownMenuItem(
+                value: 'rectangular',
+                child: Text('Rectangular'),
+              ),
+              DropdownMenuItem(value: 'round', child: Text('Round')),
+            ],
+            onChanged: (v) {
+              if (v != null) _patchSpec({'shape': v});
+            },
+          ),
+          toggleRow(
+            keyName: 'parametric-rug-border',
+            label: 'Contrasting border',
+            value: border,
+            onChanged: (v) => _patchSpec({'border': v}),
+          ),
+          const SizedBox(height: 4),
+          detailDropdown(),
+        ];
+      case 'curtain':
+        final panels = (_spec['panels'] as String?) ?? 'double';
+        return [
+          _dropdownRow<String>(
+            label: 'Panels',
+            value: panels,
+            disabled: widget.disabled,
+            items: const [
+              DropdownMenuItem(value: 'double', child: Text('Double panel')),
+              DropdownMenuItem(value: 'single', child: Text('Single panel')),
+            ],
+            onChanged: (v) {
+              if (v != null) _patchSpec({'panels': v});
+            },
+          ),
+          const SizedBox(height: 6),
+          detailDropdown(),
+        ];
+      case 'wall-decor':
+        final style = (_spec['style'] as String?) ?? 'framedArt';
+        final shape = (_spec['shape'] as String?) ?? 'rectangular';
+        return [
+          _dropdownRow<String>(
+            label: 'Style',
+            value: style,
+            disabled: widget.disabled,
+            items: const [
+              DropdownMenuItem(value: 'framedArt', child: Text('Framed art')),
+              DropdownMenuItem(value: 'mirror', child: Text('Mirror')),
+            ],
+            onChanged: (v) {
+              if (v != null) _patchSpec({'style': v});
+            },
+          ),
+          const SizedBox(height: 6),
+          _dropdownRow<String>(
+            label: 'Shape',
+            value: shape,
+            disabled: widget.disabled,
+            items: const [
+              DropdownMenuItem(
+                value: 'rectangular',
+                child: Text('Rectangular'),
+              ),
+              DropdownMenuItem(value: 'round', child: Text('Round')),
+            ],
+            onChanged: (v) {
+              if (v != null) _patchSpec({'shape': v});
+            },
+          ),
           const SizedBox(height: 6),
           detailDropdown(),
         ];

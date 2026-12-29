@@ -25,6 +25,7 @@ class FurnitureResizePreview {
     required this.widthMm,
     required this.depthMm,
     required this.clamped,
+    this.outlineNormalized,
   });
 
   final String instanceId;
@@ -33,6 +34,10 @@ class FurnitureResizePreview {
   final double widthMm;
   final double depthMm;
   final bool clamped;
+
+  /// Optional non-rectangular CCW perimeter polygon in normalized `[-0.5, 0.5]^2`
+  /// local coordinates (for L-sectionals, L-return desks, and round furniture).
+  final List<Offset>? outlineNormalized;
 }
 
 /// Places handles at edge midpoints of a parametric asset's Rust-supplied

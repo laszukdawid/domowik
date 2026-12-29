@@ -711,6 +711,56 @@ fn corners_at(instance: &AssetInstance, pose: domowik_format::ResolvedAssetPose)
     })
 }
 
+fn closest_point_on_round_polygon(
+    x: f64,
+    y: f64,
+    rx: f64,
+    ry: f64,
+    segs: usize,
+) -> (f64, f64, f64) {
+    if rx <= 1e-6 || ry <= 1e-6 || segs < 8 {
+        return (0.0, 0.0, x.hypot(y));
+    }
+    let mut verts = Vec::with_capacity(segs);
+    for i in 0..segs {
+        let a = std::f64::consts::TAU * (i as f64) / (segs as f64);
+        verts.push((rx * a.cos(), ry * a.sin()));
+    }
+    let mut inside = true;
+    for i in 0..segs {
+        let (ax, ay) = verts[i];
+        let (bx, by) = verts[(i + 1) % segs];
+        let cross = (bx - ax) * (y - ay) - (by - ay) * (x - ax);
+        if cross < 0.0 {
+            inside = false;
+            break;
+        }
+    }
+    if inside {
+        return (x, y, 0.0);
+    }
+    let mut best = (0.0, 0.0, f64::INFINITY);
+    for i in 0..segs {
+        let (ax, ay) = verts[i];
+        let (bx, by) = verts[(i + 1) % segs];
+        let dx = bx - ax;
+        let dy = by - ay;
+        let len2 = dx * dx + dy * dy;
+        let t = if len2 > 0.0 {
+            (((x - ax) * dx + (y - ay) * dy) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let px = ax + dx * t;
+        let py = ay + dy * t;
+        let dist = (x - px).hypot(y - py);
+        if dist < best.2 {
+            best = (px, py, dist);
+        }
+    }
+    best
+}
+
 fn interaction_dimensions(instance: &AssetInstance) -> [f64; 2] {
     let dims =
         domowik_format::layout::resolve_asset_dimensions(instance, None, [1000.0, 1000.0], None);
@@ -1227,9 +1277,41 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
                 let (sin, cos) = pose.rotation_deg.rem_euclid(360.0).to_radians().sin_cos();
                 let local_x = cos * dx + sin * dy;
                 let local_y = -sin * dx + cos * dy;
-                let cx = local_x.clamp(-w * scale / 2.0, w * scale / 2.0);
-                let cy = local_y.clamp(-d * scale / 2.0, d * scale / 2.0);
-                let distance = (local_x - cx).hypot(local_y - cy);
+                let (cx, cy, distance) = if let Some(spec) = a.parametric() {
+                    let boxes = spec.footprint_boxes_local_mm();
+                    if boxes.len() > 1 {
+                        let mut best = (0.0, 0.0, f64::INFINITY);
+                        for b in boxes {
+                            let bcx = b.center_mm[0] * scale;
+                            let bcy = b.center_mm[1] * scale;
+                            let hw = b.width_mm * scale * 0.5;
+                            let hd = b.depth_mm * scale * 0.5;
+                            let px = local_x.clamp(bcx - hw, bcx + hw);
+                            let py = local_y.clamp(bcy - hd, bcy + hd);
+                            let dist = (local_x - px).hypot(local_y - py);
+                            if dist < best.2 {
+                                best = (px, py, dist);
+                            }
+                        }
+                        best
+                    } else if spec.is_round_horizontal() {
+                        closest_point_on_round_polygon(
+                            local_x,
+                            local_y,
+                            w * scale * 0.5,
+                            d * scale * 0.5,
+                            spec.round_footprint_segments(),
+                        )
+                    } else {
+                        let px = local_x.clamp(-w * scale / 2.0, w * scale / 2.0);
+                        let py = local_y.clamp(-d * scale / 2.0, d * scale / 2.0);
+                        (px, py, (local_x - px).hypot(local_y - py))
+                    }
+                } else {
+                    let px = local_x.clamp(-w * scale / 2.0, w * scale / 2.0);
+                    let py = local_y.clamp(-d * scale / 2.0, d * scale / 2.0);
+                    (px, py, (local_x - px).hypot(local_y - py))
+                };
                 (distance <= radius_mm).then(|| (
                     is_floor_surface(a),
                     a.id,
@@ -1498,6 +1580,17 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
                         "Place wall-mounted items within 500 mm of a wall face".to_owned()
                     })?,
                 )
+            } else if let Some(elev) = resolved_spec.default_wall_elevation_mm() {
+                // Opportunistically snap curtains / wall decor to a nearby wall face,
+                // falling back gracefully to floor-relative placement when dropped in open space.
+                domowik_edit::layout::snap_point_to_wall_attachment(
+                    plan.session().document(),
+                    level_id,
+                    domowik_format::Point::from(position_mm),
+                    500.0,
+                    elev,
+                    0.0,
+                )
             } else {
                 None
             };
@@ -1651,6 +1744,7 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
             )?;
             let revision = document_revision(plan.session());
             let summary = res.spec.resolved_summary();
+            let outline = domowik_models::parametric::plan_symbol(&res.spec).outline;
             plan.parametric_resize_mesh_override = Some((revision, instance_id, committed_key));
             plan.set_pose_preview(Some((
                 revision,
@@ -1662,6 +1756,7 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
                 "rotationDeg": res.rotation_deg,
                 "dimensionsMm": res.dimensions_mm,
                 "cornersMm": res.corners_mm,
+                "outline": outline,
                 "resolvedSummary": summary,
                 "clamped": res.clamped,
             }));
@@ -5396,6 +5491,162 @@ def Mesh "Lamp" {
             );
         }
 
+        assert_eq!(domowik_plan_close(h), status::OK);
+    }
+
+    #[test]
+    fn parametric_pick_skips_l_sectional_cutout_round_corners_and_low_wall_snap() {
+        let (h, level_id) = create();
+
+        // Place a left-sectional rotated 37° at (3000, 3000).
+        let placed = request(
+            h,
+            json!({
+                "kind": "placeParametric",
+                "archetype": "sofa",
+                "preset": "left-sectional",
+                "levelId": level_id,
+                "positionMm": [3000.0, 3000.0],
+                "rotationDeg": 37.0,
+            }),
+        )
+        .unwrap();
+        let sofa_id = placed["instanceId"].as_str().unwrap().to_owned();
+        let (sin, cos) = 37.0_f64.to_radians().sin_cos();
+        let to_world =
+            |lx: f64, ly: f64| [3000.0 + cos * lx - sin * ly, 3000.0 + sin * lx + cos * ly];
+
+        // Point inside the open front-right cutout (local x=+600, y=+550) MUST NOT hit at radius 0.
+        let cutout_pt = to_world(600.0, 550.0);
+        let miss = request(
+            h,
+            json!({
+                "kind": "hit",
+                "levelId": level_id,
+                "pointMm": cutout_pt,
+                "radiusMm": 0.0,
+            }),
+        )
+        .unwrap();
+        assert!(
+            miss.as_array().unwrap().is_empty(),
+            "cutout must not register a hit: {miss}"
+        );
+
+        // Point on the left chaise wing (local x=-850, y=+550) MUST hit!
+        let chaise_pt = to_world(-850.0, 550.0);
+        let hit = request(
+            h,
+            json!({
+                "kind": "hit",
+                "levelId": level_id,
+                "pointMm": chaise_pt,
+                "radiusMm": 0.0,
+            }),
+        )
+        .unwrap();
+        assert_eq!(hit.as_array().unwrap().len(), 1);
+        assert_eq!(hit[0]["entityId"], json!(sofa_id));
+
+        // Round table (1000 mm diameter) at (7000, 3000): corner at (7430, 3430) MUST miss!
+        let round_placed = request(
+            h,
+            json!({
+                "kind": "placeParametric",
+                "archetype": "table",
+                "preset": "round-dining-table",
+                "levelId": level_id,
+                "positionMm": [7000.0, 3000.0],
+            }),
+        )
+        .unwrap();
+        let table_id = round_placed["instanceId"].as_str().unwrap().to_owned();
+        let mut table_spec =
+            domowik_format::ParametricAsset::from_archetype("table", Some("round-dining-table"))
+                .unwrap();
+        table_spec.set_dimensions_mm(1000.0, 1000.0, 750.0);
+        request(
+            h,
+            json!({
+                "kind": "updateParametric",
+                "instanceId": table_id,
+                "spec": table_spec,
+            }),
+        )
+        .unwrap();
+        let corner_miss = request(
+            h,
+            json!({
+                "kind": "hit",
+                "levelId": level_id,
+                "pointMm": [7430.0, 3430.0],
+                "radiusMm": 0.0,
+            }),
+        )
+        .unwrap();
+        assert!(
+            corner_miss.as_array().unwrap().is_empty(),
+            "round table bounding corner must not hit: {corner_miss}"
+        );
+        let resize_preview = request(
+            h,
+            json!({
+                "kind": "resizeParametricPreview",
+                "instanceId": sofa_id,
+                "edge": "right",
+                "pointerMm": to_world(1500.0, 0.0),
+                "snapMm": 10.0,
+            }),
+        )
+        .unwrap();
+        assert_eq!(resize_preview["outline"].as_array().unwrap().len(), 6);
+
+        // Mirror dropped near a 900 mm low partition must NOT attach above the wall (1200 mm).
+        {
+            let (entry, _lease) = resolve(h).unwrap();
+            let mut locked = entry.lock().unwrap();
+            let low_wall = domowik_format::Wall::new(
+                level_id,
+                domowik_format::Point::new(0.0, 0.0),
+                domowik_format::Point::new(3000.0, 0.0),
+                120.0,
+                900.0,
+            );
+            locked
+                .session_mut()
+                .unwrap()
+                .commit(vec![Operation::create(Entity::Wall(low_wall))])
+                .unwrap();
+        }
+        let mirror_placed = request(
+            h,
+            json!({
+                "kind": "placeParametric",
+                "archetype": "wall-decor",
+                "preset": "wall-mirror",
+                "levelId": level_id,
+                "positionMm": [1500.0, 180.0],
+            }),
+        )
+        .unwrap();
+        let mirror_id = Uuid::parse_str(mirror_placed["instanceId"].as_str().unwrap()).unwrap();
+        {
+            let (entry, _lease) = resolve(h).unwrap();
+            let locked = entry.lock().unwrap();
+            let mirror = locked
+                .session()
+                .document()
+                .asset_instance(mirror_id)
+                .unwrap();
+            assert!(
+                !matches!(
+                    mirror.attachment,
+                    Some(domowik_format::AssetAttachment::Wall { .. })
+                ),
+                "mirror must not mount at 1200 mm on a 900 mm partition: {:?}",
+                mirror.attachment
+            );
+        }
         assert_eq!(domowik_plan_close(h), status::OK);
     }
 }

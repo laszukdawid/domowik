@@ -53,12 +53,21 @@ class RoomFragmentSource {
 
   /// The digests of the models this fragment's items name, in first-use
   /// order, without the placeholder or malformed values.
-  List<String> get modelDigests {
+  List<String> get modelDigests => modelDigestsExcluding((_) => false);
+
+  /// Like [modelDigests], skipping items for which [skip] returns true (for
+  /// example items that will be converted to parametric furniture on commit).
+  /// If a digest is shared between a skipped item and a non-skipped item, the
+  /// digest is still retained so the non-skipped item receives its GLB bytes.
+  List<String> modelDigestsExcluding(
+    bool Function(Map<Object?, Object?> item) skip,
+  ) {
     final items = json['items'];
     if (items is! List) return const [];
     final digests = <String>{};
     for (final item in items) {
       if (item is! Map) continue;
+      if (skip(item)) continue;
       final digest = item['digest'];
       if (digest is String &&
           digest != placeholderModelDigest &&

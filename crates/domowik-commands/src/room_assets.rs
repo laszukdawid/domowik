@@ -26,7 +26,8 @@ use domowik_assets::{AssetDescriptor, Provenance, Requirement};
 use domowik_container::Plan;
 use domowik_document::operation::Operation;
 use domowik_edit::room_placement::{
-    validate_room_fragment, RoomFragment, FRAGMENT_PLACEHOLDER_DIGEST,
+    resolve_parametric_fragment_item, validate_room_fragment, RoomFragment,
+    FRAGMENT_PLACEHOLDER_DIGEST,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -64,12 +65,19 @@ pub struct RoomAssetSource<'a> {
 pub enum ItemAssetOutcome {
     /// The item named no model; it stays a parametric placeholder box.
     Placeholder,
+    /// Recognized first-party `catalogId` converted to native Rust parametric furniture
+    /// at exact measured dimensions (no GLB fetch or embedding required).
+    Parametric { archetype: String },
     /// The model's bytes are embedded by this placement.
     Embedded,
     /// The plan already embedded these bytes.
     Reused,
     /// The model could not be used; the item became a placeholder.
     Fallback { reason: String },
+}
+
+fn is_zero(v: &usize) -> bool {
+    *v == 0
 }
 
 /// One item's model outcome.
@@ -94,6 +102,8 @@ pub struct RoomAssetReport {
     pub reused: usize,
     pub fallback: usize,
     pub placeholder: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub parametric: usize,
     pub new_models: usize,
     pub items: Vec<ItemAssetReport>,
 }
@@ -123,16 +133,44 @@ pub struct PreparedRoomAssets {
 /// model falls back to the placeholder, so a placement never leaves a digest
 /// the plan cannot resolve. Fails only when the fragment itself is invalid.
 pub fn prepare_room_assets(
+    fragment: RoomFragment,
+    embedded: &dyn Fn(&str) -> bool,
+    source: Option<RoomAssetSource<'_>>,
+) -> Result<PreparedRoomAssets> {
+    prepare_room_assets_with_options(fragment, embedded, source, false)
+}
+
+/// Like [`prepare_room_assets`], optionally converting recognized first-party
+/// `catalogId` items to parametric furniture BEFORE resolving or fetching model
+/// blobs (while always preserving private/custom GLBs without a recognized
+/// first-party `catalogId` verbatim).
+pub fn prepare_room_assets_with_options(
     mut fragment: RoomFragment,
     embedded: &dyn Fn(&str) -> bool,
     mut source: Option<RoomAssetSource<'_>>,
+    prefer_parametric: bool,
 ) -> Result<PreparedRoomAssets> {
     validate_room_fragment(&fragment)?;
+
+    let parametric_archetypes: Vec<Option<&'static str>> = fragment
+        .items
+        .iter()
+        .map(|item| {
+            if prefer_parametric {
+                resolve_parametric_fragment_item(item).map(|spec| spec.archetype_id())
+            } else {
+                None
+            }
+        })
+        .collect();
 
     let mut decided: BTreeMap<String, ItemAssetOutcome> = BTreeMap::new();
     let mut blobs: BTreeMap<String, PreparedBlob> = BTreeMap::new();
     let mut total = 0usize;
-    for item in &fragment.items {
+    for (item_index, item) in fragment.items.iter().enumerate() {
+        if parametric_archetypes[item_index].is_some() {
+            continue;
+        }
         let Some(digest) = item
             .digest
             .as_deref()
@@ -170,6 +208,19 @@ pub fn prepare_room_assets(
         ..Default::default()
     };
     for (item_index, item) in fragment.items.iter_mut().enumerate() {
+        if let Some(archetype) = parametric_archetypes[item_index] {
+            item.digest = None;
+            report.parametric += 1;
+            report.items.push(ItemAssetReport {
+                item_index,
+                name: item.name.clone(),
+                digest: None,
+                outcome: ItemAssetOutcome::Parametric {
+                    archetype: archetype.to_owned(),
+                },
+            });
+            continue;
+        }
         let requested = item
             .digest
             .clone()
@@ -180,6 +231,7 @@ pub fn prepare_room_assets(
         };
         match &outcome {
             ItemAssetOutcome::Placeholder => report.placeholder += 1,
+            ItemAssetOutcome::Parametric { .. } => report.parametric += 1,
             ItemAssetOutcome::Embedded => report.embedded += 1,
             ItemAssetOutcome::Reused => report.reused += 1,
             ItemAssetOutcome::Fallback { .. } => {
@@ -689,5 +741,199 @@ mod tests {
             .asset_instances
             .iter()
             .any(|a| a.model_digest() == Some(digest.as_str())));
+    }
+
+    #[test]
+    fn prefer_parametric_converts_recognized_catalog_items_and_preserves_private_glbs() {
+        use domowik_edit::room_placement::{
+            place_room_operations_with_options, RoomPlacementOptions,
+        };
+        use domowik_format::appearance::RgbColor;
+
+        let (mut plan, level_id) = plan_with_level();
+        let private_glb = cc_by_glb();
+        let private_digest = domowik_container::digest_of(&private_glb);
+        let catalog_digest = domowik_container::digest_of(b"catalog-glb-not-fetched");
+
+        let mut sofa_item = item("Living Sofa", Some(&catalog_digest), 1500.0);
+        sofa_item.catalog_id = Some("left-sectional".into());
+        sofa_item.dimensions_mm = [2450.0, 1520.0, 860.0];
+        sofa_item.material_colors = Some(BTreeMap::from([(
+            "default".to_owned(),
+            RgbColor([0x40, 0x55, 0x6A]),
+        )]));
+
+        let mut oversized_item = item("Huge Custom Wardrobe", Some(&catalog_digest), 2500.0);
+        oversized_item.catalog_id = Some("double-wardrobe".into());
+        oversized_item.dimensions_mm = [9500.0, 600.0, 2100.0]; // outside parametric bounds
+
+        let private_item = item("Custom Heirloom Chair", Some(&private_digest), 3200.0);
+
+        let frag = fragment(vec![sofa_item, oversized_item, private_item]);
+        let mut fetched = Vec::new();
+        let mut resolve = |digest: &str| {
+            fetched.push(digest.to_owned());
+            if digest == private_digest {
+                Ok(private_glb.clone())
+            } else {
+                Err("not in private store".into())
+            }
+        };
+        let prepared = prepare_room_assets_with_options(
+            frag,
+            &|d| plan.assets.contains_key(d),
+            Some(RoomAssetSource {
+                resolve: &mut resolve,
+                inspect: &domowik_models::inspect_glb,
+            }),
+            true,
+        )
+        .unwrap();
+
+        // Recognized sectional converted to parametric (zero fetch for it),
+        // oversized wardrobe fell back (preserving exact 9500 mm scan measurement),
+        // private GLB without catalogId embedded verbatim!
+        assert_eq!(prepared.report.parametric, 1);
+        assert_eq!(prepared.report.embedded, 1);
+        assert_eq!(prepared.report.fallback, 1);
+        assert_eq!(
+            prepared.report.items[0].outcome,
+            ItemAssetOutcome::Parametric {
+                archetype: "sofa".into()
+            }
+        );
+        assert_eq!(prepared.report.items[2].outcome, ItemAssetOutcome::Embedded);
+
+        let ops = place_room_operations_with_options(
+            plan.document(),
+            &request(level_id, prepared.fragment, 0.0),
+            RoomPlacementOptions {
+                prefer_parametric: true,
+            },
+        )
+        .unwrap()
+        .operations;
+        commit_room_assets(&mut plan, ops, prepared.blobs).unwrap();
+
+        // Saving and reopening exercises the 0.4 container schema gate and round-trip.
+        let bytes = plan
+            .encode()
+            .expect("save 0.4 archive with parametric item");
+        let reopened = Plan::open_bytes("room.domo", &bytes).expect("reopen 0.4 archive");
+        let instances = &reopened.document().asset_instances;
+        let sofa = instances
+            .iter()
+            .find(|a| a.display_name.as_deref() == Some("Living Sofa"))
+            .unwrap();
+        let spec = sofa
+            .parametric()
+            .expect("sectional converted to parametric");
+        assert_eq!(spec.archetype_id(), "sofa");
+        assert_eq!(spec.dimensions_mm(), [2450.0, 1520.0, 860.0]);
+        assert_eq!(
+            sofa.unknown.get("catalogId").and_then(Value::as_str),
+            Some("left-sectional")
+        );
+
+        let heirloom = instances
+            .iter()
+            .find(|a| a.display_name.as_deref() == Some("Custom Heirloom Chair"))
+            .unwrap();
+        assert!(!heirloom.is_parametric());
+        assert_eq!(heirloom.model_digest(), Some(private_digest.as_str()));
+
+        let oversized = instances
+            .iter()
+            .find(|a| a.display_name.as_deref() == Some("Huge Custom Wardrobe"))
+            .unwrap();
+        assert!(!oversized.is_parametric());
+        assert_eq!(
+            oversized.unknown.get("editorFootprintMm"),
+            Some(&json!([9500.0, 600.0]))
+        );
+    }
+
+    #[test]
+    fn prefer_parametric_respects_floor_surface_thickness_and_excludes_non_rug_surfaces() {
+        use domowik_edit::room_placement::{
+            place_room_operations_with_options, FragmentItemPlacement, RoomPlacementOptions,
+        };
+
+        let (mut plan, level_id) = plan_with_level();
+        let catalog_digest = domowik_container::digest_of(b"catalog-glb-floor-surface");
+
+        // 1. FloorSurface side-table (8 mm thick surface, 500 mm dimensionsMm[2]) MUST NOT convert
+        //    into a 500 mm standing table.
+        let mut table_surface = item("Side Table Mat", Some(&catalog_digest), 1200.0);
+        table_surface.catalog_id = Some("side-table".into());
+        table_surface.dimensions_mm = [500.0, 500.0, 500.0];
+        table_surface.placement = FragmentItemPlacement::FloorSurface {
+            position_mm: [1200.0, 1200.0],
+            rotation_deg: 0.0,
+            thickness_mm: 8.0,
+        };
+
+        // 2. FloorSurface rug with 100 mm thickness exceeds RugParams::MAX_HEIGHT_MM (40 mm)
+        //    and MUST NOT bypass the max height.
+        let mut thick_rug = item("Thick Platform Rug", Some(&catalog_digest), 2200.0);
+        thick_rug.catalog_id = Some("rectangular-area-rug".into());
+        thick_rug.dimensions_mm = [2000.0, 1400.0, 10.0];
+        thick_rug.placement = FragmentItemPlacement::FloorSurface {
+            position_mm: [2200.0, 1600.0],
+            rotation_deg: 0.0,
+            thickness_mm: 100.0,
+        };
+
+        // 3. FloorSurface rug with valid 18 mm thickness converts with height_mm == 18.0!
+        let mut valid_rug = item("Living Rug", Some(&catalog_digest), 2600.0);
+        valid_rug.catalog_id = Some("rectangular-area-rug".into());
+        valid_rug.dimensions_mm = [2100.0, 1500.0, 12.0];
+        valid_rug.placement = FragmentItemPlacement::FloorSurface {
+            position_mm: [2600.0, 2200.0],
+            rotation_deg: 0.0,
+            thickness_mm: 18.0,
+        };
+
+        let frag = fragment(vec![table_surface, thick_rug, valid_rug]);
+        let prepared = prepare_room_assets_with_options(frag, &|_| false, None, true).unwrap();
+        assert_eq!(prepared.report.parametric, 1);
+        assert_eq!(prepared.report.fallback, 2);
+        assert_eq!(
+            prepared.report.items[2].outcome,
+            ItemAssetOutcome::Parametric {
+                archetype: "rug".into()
+            }
+        );
+
+        let ops = place_room_operations_with_options(
+            plan.document(),
+            &request(level_id, prepared.fragment, 0.0),
+            RoomPlacementOptions {
+                prefer_parametric: true,
+            },
+        )
+        .unwrap()
+        .operations;
+        commit_room_assets(&mut plan, ops, prepared.blobs).unwrap();
+
+        let instances = &plan.document().asset_instances;
+        let placed_table = instances
+            .iter()
+            .find(|a| a.display_name.as_deref() == Some("Side Table Mat"))
+            .unwrap();
+        assert!(!placed_table.is_parametric());
+
+        let placed_thick = instances
+            .iter()
+            .find(|a| a.display_name.as_deref() == Some("Thick Platform Rug"))
+            .unwrap();
+        assert!(!placed_thick.is_parametric());
+
+        let placed_rug = instances
+            .iter()
+            .find(|a| a.display_name.as_deref() == Some("Living Rug"))
+            .unwrap();
+        let rug_spec = placed_rug.parametric().expect("valid rug converted");
+        assert_eq!(rug_spec.dimensions_mm(), [2100.0, 1500.0, 18.0]);
     }
 }

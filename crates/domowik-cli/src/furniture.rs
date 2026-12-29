@@ -9,8 +9,10 @@ use domowik_edit::furniture::{
 };
 use domowik_format::{
     describe_parametric_archetype, parametric_archetypes, AssetDigest, AutoCount, BaseStyle,
-    DetailLevel, DoorMechanism, FrontStyle, HandleStyle, ParametricAsset, ParametricKind,
-    SideboardLayout,
+    BedStyle, BenchStyle, ChairStyle, ChaiseSide, CurtainPanels, DeskStyle, DetailLevel,
+    DoorMechanism, FootprintShape, FrontStyle, Handing, HandleStyle, HeadboardStyle,
+    ParametricAsset, ParametricKind, SideboardLayout, SofaArmStyle, StoolStyle, TableLegStyle,
+    WallDecorStyle,
 };
 use serde_json::json;
 use std::io::Read;
@@ -41,6 +43,26 @@ pub struct ParametricPatch {
     pub base_style: Option<BaseStyle>,
     pub bottom_drawers: Option<u8>,
     pub detail: Option<DetailLevel>,
+    // Phase 3 families (tables, desks, beds, sofas, seating, decor)
+    pub shape: Option<FootprintShape>,
+    pub leg_style: Option<TableLegStyle>,
+    pub lower_shelf: Option<bool>,
+    pub desk_style: Option<DeskStyle>,
+    pub handing: Option<Handing>,
+    pub pedestal_drawers: Option<bool>,
+    pub bed_style: Option<BedStyle>,
+    pub headboard: Option<HeadboardStyle>,
+    pub storage_drawers: Option<bool>,
+    pub seats: Option<AutoCount>,
+    pub chaise: Option<ChaiseSide>,
+    pub arm_style: Option<SofaArmStyle>,
+    pub chair_style: Option<ChairStyle>,
+    pub bench_style: Option<BenchStyle>,
+    pub stool_style: Option<StoolStyle>,
+    pub tufted: Option<bool>,
+    pub border: Option<bool>,
+    pub panels: Option<CurtainPanels>,
+    pub wall_decor_style: Option<WallDecorStyle>,
 }
 
 impl ParametricPatch {
@@ -65,6 +87,25 @@ impl ParametricPatch {
             || self.base_style.is_some()
             || self.bottom_drawers.is_some()
             || self.detail.is_some()
+            || self.shape.is_some()
+            || self.leg_style.is_some()
+            || self.lower_shelf.is_some()
+            || self.desk_style.is_some()
+            || self.handing.is_some()
+            || self.pedestal_drawers.is_some()
+            || self.bed_style.is_some()
+            || self.headboard.is_some()
+            || self.storage_drawers.is_some()
+            || self.seats.is_some()
+            || self.chaise.is_some()
+            || self.arm_style.is_some()
+            || self.chair_style.is_some()
+            || self.bench_style.is_some()
+            || self.stool_style.is_some()
+            || self.tufted.is_some()
+            || self.border.is_some()
+            || self.panels.is_some()
+            || self.wall_decor_style.is_some()
     }
 
     /// True when neither `preset` nor any parameter override is set.
@@ -90,26 +131,100 @@ pub fn apply_patch(spec: &mut ParametricAsset, patch: &ParametricPatch) -> Resul
         spec.preset = None;
     }
     let arch = spec.archetype_id();
+    // Guard every optional parameter against archetypes that don't accept it.
+    let allowed: &[&str] = match &spec.kind {
+        ParametricKind::Wardrobe(_) => &[
+            "doors",
+            "door_mechanism",
+            "front_style",
+            "handle_style",
+            "base_style",
+            "bottom_drawers",
+        ],
+        ParametricKind::Sideboard(_) => &[
+            "bays",
+            "layout",
+            "front_style",
+            "handle_style",
+            "base_style",
+        ],
+        ParametricKind::Dresser(_) => &[
+            "rows",
+            "columns",
+            "front_style",
+            "handle_style",
+            "base_style",
+        ],
+        ParametricKind::Nightstand(_) => &[
+            "drawers",
+            "open_shelf",
+            "front_style",
+            "handle_style",
+            "base_style",
+        ],
+        ParametricKind::Bookcase(_) => &["shelves", "bays", "back_panel", "base_style", "decor"],
+        ParametricKind::CubeShelf(_) => &["columns", "rows", "back_panel", "base_style"],
+        ParametricKind::Table(_) => &["shape", "leg_style", "lower_shelf"],
+        ParametricKind::Desk(_) => &["desk_style", "handing", "pedestal_drawers"],
+        ParametricKind::Bed(_) => &["bed_style", "headboard", "storage_drawers"],
+        ParametricKind::Sofa(_) => &["seats", "chaise", "arm_style", "base_style"],
+        ParametricKind::Chair(_) => &["chair_style"],
+        ParametricKind::Bench(_) => &["bench_style"],
+        ParametricKind::Stool(_) => &["stool_style"],
+        ParametricKind::Ottoman(_) => &["shape", "tufted"],
+        ParametricKind::Rug(_) => &["shape", "border"],
+        ParametricKind::Curtain(_) => &["panels"],
+        ParametricKind::WallDecor(_) => &["wall_decor_style", "shape"],
+    };
+    let checks: [(&str, bool); 34] = [
+        ("doors", patch.doors.is_some()),
+        ("door_mechanism", patch.door_mechanism.is_some()),
+        ("bays", patch.bays.is_some()),
+        ("layout", patch.layout.is_some()),
+        ("rows", patch.rows.is_some()),
+        ("columns", patch.columns.is_some()),
+        ("drawers", patch.drawers.is_some()),
+        ("open_shelf", patch.open_shelf.is_some()),
+        ("shelves", patch.shelves.is_some()),
+        ("back_panel", patch.back_panel.is_some()),
+        ("decor", patch.decor.is_some()),
+        ("front_style", patch.front_style.is_some()),
+        ("handle_style", patch.handle_style.is_some()),
+        ("base_style", patch.base_style.is_some()),
+        ("bottom_drawers", patch.bottom_drawers.is_some()),
+        ("shape", patch.shape.is_some()),
+        ("leg_style", patch.leg_style.is_some()),
+        ("lower_shelf", patch.lower_shelf.is_some()),
+        ("desk_style", patch.desk_style.is_some()),
+        ("handing", patch.handing.is_some()),
+        ("pedestal_drawers", patch.pedestal_drawers.is_some()),
+        ("bed_style", patch.bed_style.is_some()),
+        ("headboard", patch.headboard.is_some()),
+        ("storage_drawers", patch.storage_drawers.is_some()),
+        ("seats", patch.seats.is_some()),
+        ("chaise", patch.chaise.is_some()),
+        ("arm_style", patch.arm_style.is_some()),
+        ("chair_style", patch.chair_style.is_some()),
+        ("bench_style", patch.bench_style.is_some()),
+        ("stool_style", patch.stool_style.is_some()),
+        ("tufted", patch.tufted.is_some()),
+        ("border", patch.border.is_some()),
+        ("panels", patch.panels.is_some()),
+        ("wall_decor_style", patch.wall_decor_style.is_some()),
+    ];
+    for (field, present) in checks {
+        if present && !allowed.contains(&field) {
+            reject_unused(arch, field, true)?;
+        }
+    }
+    let [cur_w, cur_d, cur_h] = spec.dimensions_mm();
+    spec.set_dimensions_mm(
+        patch.width_mm.unwrap_or(cur_w),
+        patch.depth_mm.unwrap_or(cur_d),
+        patch.height_mm.unwrap_or(cur_h),
+    );
     match &mut spec.kind {
         ParametricKind::Wardrobe(w) => {
-            reject_unused(arch, "bays", patch.bays.is_some())?;
-            reject_unused(arch, "layout", patch.layout.is_some())?;
-            reject_unused(arch, "rows", patch.rows.is_some())?;
-            reject_unused(arch, "columns", patch.columns.is_some())?;
-            reject_unused(arch, "drawers", patch.drawers.is_some())?;
-            reject_unused(arch, "open_shelf", patch.open_shelf.is_some())?;
-            reject_unused(arch, "shelves", patch.shelves.is_some())?;
-            reject_unused(arch, "back_panel", patch.back_panel.is_some())?;
-            reject_unused(arch, "decor", patch.decor.is_some())?;
-            if let Some(v) = patch.width_mm {
-                w.width_mm = v;
-            }
-            if let Some(v) = patch.depth_mm {
-                w.depth_mm = v;
-            }
-            if let Some(v) = patch.height_mm {
-                w.height_mm = v;
-            }
             if let Some(v) = patch.doors {
                 w.doors = v;
             }
@@ -133,25 +248,6 @@ pub fn apply_patch(spec: &mut ParametricAsset, patch: &ParametricPatch) -> Resul
             }
         }
         ParametricKind::Sideboard(s) => {
-            reject_unused(arch, "doors", patch.doors.is_some())?;
-            reject_unused(arch, "door_mechanism", patch.door_mechanism.is_some())?;
-            reject_unused(arch, "rows", patch.rows.is_some())?;
-            reject_unused(arch, "columns", patch.columns.is_some())?;
-            reject_unused(arch, "drawers", patch.drawers.is_some())?;
-            reject_unused(arch, "open_shelf", patch.open_shelf.is_some())?;
-            reject_unused(arch, "shelves", patch.shelves.is_some())?;
-            reject_unused(arch, "back_panel", patch.back_panel.is_some())?;
-            reject_unused(arch, "decor", patch.decor.is_some())?;
-            reject_unused(arch, "bottom_drawers", patch.bottom_drawers.is_some())?;
-            if let Some(v) = patch.width_mm {
-                s.width_mm = v;
-            }
-            if let Some(v) = patch.depth_mm {
-                s.depth_mm = v;
-            }
-            if let Some(v) = patch.height_mm {
-                s.height_mm = v;
-            }
             if let Some(v) = patch.bays {
                 s.bays = v;
             }
@@ -172,25 +268,6 @@ pub fn apply_patch(spec: &mut ParametricAsset, patch: &ParametricPatch) -> Resul
             }
         }
         ParametricKind::Dresser(d) => {
-            reject_unused(arch, "doors", patch.doors.is_some())?;
-            reject_unused(arch, "door_mechanism", patch.door_mechanism.is_some())?;
-            reject_unused(arch, "bays", patch.bays.is_some())?;
-            reject_unused(arch, "layout", patch.layout.is_some())?;
-            reject_unused(arch, "drawers", patch.drawers.is_some())?;
-            reject_unused(arch, "open_shelf", patch.open_shelf.is_some())?;
-            reject_unused(arch, "shelves", patch.shelves.is_some())?;
-            reject_unused(arch, "back_panel", patch.back_panel.is_some())?;
-            reject_unused(arch, "decor", patch.decor.is_some())?;
-            reject_unused(arch, "bottom_drawers", patch.bottom_drawers.is_some())?;
-            if let Some(v) = patch.width_mm {
-                d.width_mm = v;
-            }
-            if let Some(v) = patch.depth_mm {
-                d.depth_mm = v;
-            }
-            if let Some(v) = patch.height_mm {
-                d.height_mm = v;
-            }
             if let Some(v) = patch.rows {
                 d.rows = v;
             }
@@ -211,25 +288,6 @@ pub fn apply_patch(spec: &mut ParametricAsset, patch: &ParametricPatch) -> Resul
             }
         }
         ParametricKind::Nightstand(n) => {
-            reject_unused(arch, "doors", patch.doors.is_some())?;
-            reject_unused(arch, "door_mechanism", patch.door_mechanism.is_some())?;
-            reject_unused(arch, "bays", patch.bays.is_some())?;
-            reject_unused(arch, "layout", patch.layout.is_some())?;
-            reject_unused(arch, "rows", patch.rows.is_some())?;
-            reject_unused(arch, "columns", patch.columns.is_some())?;
-            reject_unused(arch, "shelves", patch.shelves.is_some())?;
-            reject_unused(arch, "back_panel", patch.back_panel.is_some())?;
-            reject_unused(arch, "decor", patch.decor.is_some())?;
-            reject_unused(arch, "bottom_drawers", patch.bottom_drawers.is_some())?;
-            if let Some(v) = patch.width_mm {
-                n.width_mm = v;
-            }
-            if let Some(v) = patch.depth_mm {
-                n.depth_mm = v;
-            }
-            if let Some(v) = patch.height_mm {
-                n.height_mm = v;
-            }
             if let Some(v) = patch.drawers {
                 n.drawers = v;
             }
@@ -250,25 +308,6 @@ pub fn apply_patch(spec: &mut ParametricAsset, patch: &ParametricPatch) -> Resul
             }
         }
         ParametricKind::Bookcase(bk) => {
-            reject_unused(arch, "doors", patch.doors.is_some())?;
-            reject_unused(arch, "door_mechanism", patch.door_mechanism.is_some())?;
-            reject_unused(arch, "layout", patch.layout.is_some())?;
-            reject_unused(arch, "rows", patch.rows.is_some())?;
-            reject_unused(arch, "columns", patch.columns.is_some())?;
-            reject_unused(arch, "drawers", patch.drawers.is_some())?;
-            reject_unused(arch, "open_shelf", patch.open_shelf.is_some())?;
-            reject_unused(arch, "front_style", patch.front_style.is_some())?;
-            reject_unused(arch, "handle_style", patch.handle_style.is_some())?;
-            reject_unused(arch, "bottom_drawers", patch.bottom_drawers.is_some())?;
-            if let Some(v) = patch.width_mm {
-                bk.width_mm = v;
-            }
-            if let Some(v) = patch.depth_mm {
-                bk.depth_mm = v;
-            }
-            if let Some(v) = patch.height_mm {
-                bk.height_mm = v;
-            }
             if let Some(v) = patch.shelves {
                 bk.shelves = v;
             }
@@ -289,26 +328,6 @@ pub fn apply_patch(spec: &mut ParametricAsset, patch: &ParametricPatch) -> Resul
             }
         }
         ParametricKind::CubeShelf(cs) => {
-            reject_unused(arch, "doors", patch.doors.is_some())?;
-            reject_unused(arch, "door_mechanism", patch.door_mechanism.is_some())?;
-            reject_unused(arch, "bays", patch.bays.is_some())?;
-            reject_unused(arch, "layout", patch.layout.is_some())?;
-            reject_unused(arch, "drawers", patch.drawers.is_some())?;
-            reject_unused(arch, "open_shelf", patch.open_shelf.is_some())?;
-            reject_unused(arch, "shelves", patch.shelves.is_some())?;
-            reject_unused(arch, "decor", patch.decor.is_some())?;
-            reject_unused(arch, "front_style", patch.front_style.is_some())?;
-            reject_unused(arch, "handle_style", patch.handle_style.is_some())?;
-            reject_unused(arch, "bottom_drawers", patch.bottom_drawers.is_some())?;
-            if let Some(v) = patch.width_mm {
-                cs.width_mm = v;
-            }
-            if let Some(v) = patch.depth_mm {
-                cs.depth_mm = v;
-            }
-            if let Some(v) = patch.height_mm {
-                cs.height_mm = v;
-            }
             if let Some(v) = patch.columns {
                 cs.columns = v;
             }
@@ -323,6 +342,130 @@ pub fn apply_patch(spec: &mut ParametricAsset, patch: &ParametricPatch) -> Resul
             }
             if let Some(v) = patch.detail {
                 cs.detail = v;
+            }
+        }
+        ParametricKind::Table(t) => {
+            if let Some(v) = patch.shape {
+                t.shape = v;
+            }
+            if let Some(v) = patch.leg_style {
+                t.leg_style = v;
+            }
+            if let Some(v) = patch.lower_shelf {
+                t.lower_shelf = v;
+            }
+            if let Some(v) = patch.detail {
+                t.detail = v;
+            }
+        }
+        ParametricKind::Desk(d) => {
+            if let Some(v) = patch.desk_style {
+                d.style = v;
+            }
+            if let Some(v) = patch.handing {
+                d.handing = v;
+            }
+            if let Some(v) = patch.pedestal_drawers {
+                d.pedestal_drawers = v;
+            }
+            if let Some(v) = patch.detail {
+                d.detail = v;
+            }
+        }
+        ParametricKind::Bed(b) => {
+            if let Some(v) = patch.bed_style {
+                b.style = v;
+            }
+            if let Some(v) = patch.headboard {
+                b.headboard = v;
+            }
+            if let Some(v) = patch.storage_drawers {
+                b.storage_drawers = v;
+            }
+            if let Some(v) = patch.detail {
+                b.detail = v;
+            }
+        }
+        ParametricKind::Sofa(s) => {
+            if let Some(v) = patch.seats {
+                s.seats = v;
+            }
+            if let Some(v) = patch.chaise {
+                s.chaise = v;
+            }
+            if let Some(v) = patch.arm_style {
+                s.arm_style = v;
+            }
+            if let Some(v) = patch.base_style {
+                s.base_style = v;
+            }
+            if let Some(v) = patch.detail {
+                s.detail = v;
+            }
+        }
+        ParametricKind::Chair(c) => {
+            if let Some(v) = patch.chair_style {
+                c.style = v;
+            }
+            if let Some(v) = patch.detail {
+                c.detail = v;
+            }
+        }
+        ParametricKind::Bench(b) => {
+            if let Some(v) = patch.bench_style {
+                b.style = v;
+            }
+            if let Some(v) = patch.detail {
+                b.detail = v;
+            }
+        }
+        ParametricKind::Stool(s) => {
+            if let Some(v) = patch.stool_style {
+                s.style = v;
+            }
+            if let Some(v) = patch.detail {
+                s.detail = v;
+            }
+        }
+        ParametricKind::Ottoman(o) => {
+            if let Some(v) = patch.shape {
+                o.shape = v;
+            }
+            if let Some(v) = patch.tufted {
+                o.tufted = v;
+            }
+            if let Some(v) = patch.detail {
+                o.detail = v;
+            }
+        }
+        ParametricKind::Rug(r) => {
+            if let Some(v) = patch.shape {
+                r.shape = v;
+            }
+            if let Some(v) = patch.border {
+                r.border = v;
+            }
+            if let Some(v) = patch.detail {
+                r.detail = v;
+            }
+        }
+        ParametricKind::Curtain(c) => {
+            if let Some(v) = patch.panels {
+                c.panels = v;
+            }
+            if let Some(v) = patch.detail {
+                c.detail = v;
+            }
+        }
+        ParametricKind::WallDecor(w) => {
+            if let Some(v) = patch.wall_decor_style {
+                w.style = v;
+            }
+            if let Some(v) = patch.shape {
+                w.shape = v;
+            }
+            if let Some(v) = patch.detail {
+                w.detail = v;
             }
         }
     }

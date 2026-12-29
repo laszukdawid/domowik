@@ -674,6 +674,226 @@ impl MeshBuilder {
         Ok(())
     }
 
+    /// Vertical elliptical frustum centered at `(cx, cy, cz)`. Rounds segment
+    /// count to a multiple of 4 so cardinal vertices hit exact `±rx` and `±rz`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_ellipse_cyl(
+        &mut self,
+        cx: f64,
+        cy: f64,
+        cz: f64,
+        rx_bot: f64,
+        rz_bot: f64,
+        rx_top: f64,
+        rz_top: f64,
+        h: f64,
+        segs: usize,
+        mat: &Arc<ModelMaterial>,
+    ) -> Result<(), String> {
+        if h <= 1e-6 || (rx_bot <= 1e-6 && rx_top <= 1e-6) || (rz_bot <= 1e-6 && rz_top <= 1e-6) {
+            return Ok(());
+        }
+        let segs = (segs.div_ceil(4) * 4).clamp(8, 28);
+        self.charge_part(segs * 4)?;
+        let (y0, y1) = (cy - h * 0.5, cy + h * 0.5);
+        for i in 0..segs {
+            let j = (i + 1) % segs;
+            let a0 = 2.0 * PI * (i as f64) / (segs as f64);
+            let a1 = 2.0 * PI * (j as f64) / (segs as f64);
+            let (c0, s0) = (a0.cos(), a0.sin());
+            let (c1, s1) = (a1.cos(), a1.sin());
+            let b0 = [cx + rx_bot * c0, y0, cz + rz_bot * s0];
+            let b1 = [cx + rx_bot * c1, y0, cz + rz_bot * s1];
+            let t0 = [cx + rx_top * c0, y1, cz + rz_top * s0];
+            let t1 = [cx + rx_top * c1, y1, cz + rz_top * s1];
+            if rx_bot > 1e-6 && rz_bot > 1e-6 {
+                self.push_tri(b0, t0, b1, mat);
+                self.push_tri([cx, y0, cz], b0, b1, mat);
+            }
+            if rx_top > 1e-6 && rz_top > 1e-6 {
+                self.push_tri(t0, t1, b1, mat);
+                self.push_tri([cx, y1, cz], t1, t0, mat);
+            }
+        }
+        Ok(())
+    }
+
+    /// Vertical elliptical disc extruded along Z (`[cz - depth/2, cz + depth/2]`),
+    /// centered at `(cx, cy, cz)`. Rounds segments to a multiple of 4 so cardinal
+    /// vertices hit exact `±rx` and `±ry`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_ellipse_disc_z(
+        &mut self,
+        cx: f64,
+        cy: f64,
+        cz: f64,
+        rx: f64,
+        ry: f64,
+        depth: f64,
+        segs: usize,
+        mat: &Arc<ModelMaterial>,
+    ) -> Result<(), String> {
+        if depth <= 1e-6 || rx <= 1e-6 || ry <= 1e-6 {
+            return Ok(());
+        }
+        let segs = (segs.div_ceil(4) * 4).clamp(8, 28);
+        self.charge_part(segs * 4)?;
+        let (z0, z1) = (cz - depth * 0.5, cz + depth * 0.5);
+        for i in 0..segs {
+            let j = (i + 1) % segs;
+            let a0 = 2.0 * PI * (i as f64) / (segs as f64);
+            let a1 = 2.0 * PI * (j as f64) / (segs as f64);
+            let (c0, s0) = (a0.cos(), a0.sin());
+            let (c1, s1) = (a1.cos(), a1.sin());
+            let f0 = [cx + rx * c0, cy + ry * s0, z0];
+            let f1 = [cx + rx * c1, cy + ry * s1, z0];
+            let b0 = [cx + rx * c0, cy + ry * s0, z1];
+            let b1 = [cx + rx * c1, cy + ry * s1, z1];
+            // Side rim (outward radial normal)
+            self.push_tri(f0, b1, b0, mat);
+            self.push_tri(f0, f1, b1, mat);
+            // Front cap (-Z)
+            self.push_tri([cx, cy, z0], f1, f0, mat);
+            // Back cap (+Z)
+            self.push_tri([cx, cy, z1], b0, b1, mat);
+        }
+        Ok(())
+    }
+
+    /// Hollow elliptical frame ring extruded along Z (`[cz - depth/2, cz + depth/2]`),
+    /// centered at `(cx, cy, cz)`, with strictly outward-facing normals on outer rim,
+    /// inner bore, front bezel (`-Z`), and back face (`+Z`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_ellipse_annulus_z(
+        &mut self,
+        cx: f64,
+        cy: f64,
+        cz: f64,
+        rx_out: f64,
+        ry_out: f64,
+        rx_in: f64,
+        ry_in: f64,
+        depth: f64,
+        segs: usize,
+        mat: &Arc<ModelMaterial>,
+    ) -> Result<(), String> {
+        if depth <= 1e-6 || rx_out <= rx_in + 1e-5 || ry_out <= ry_in + 1e-5 {
+            return self.add_ellipse_disc_z(cx, cy, cz, rx_out, ry_out, depth, segs, mat);
+        }
+        let segs = (segs.div_ceil(4) * 4).clamp(8, 28);
+        self.charge_part(segs * 8)?;
+        let (z0, z1) = (cz - depth * 0.5, cz + depth * 0.5);
+        for i in 0..segs {
+            let j = (i + 1) % segs;
+            let a0 = 2.0 * PI * (i as f64) / (segs as f64);
+            let a1 = 2.0 * PI * (j as f64) / (segs as f64);
+            let (c0, s0) = (a0.cos(), a0.sin());
+            let (c1, s1) = (a1.cos(), a1.sin());
+            let of0 = [cx + rx_out * c0, cy + ry_out * s0, z0];
+            let of1 = [cx + rx_out * c1, cy + ry_out * s1, z0];
+            let ob0 = [cx + rx_out * c0, cy + ry_out * s0, z1];
+            let ob1 = [cx + rx_out * c1, cy + ry_out * s1, z1];
+            let if0 = [cx + rx_in * c0, cy + ry_in * s0, z0];
+            let if1 = [cx + rx_in * c1, cy + ry_in * s1, z0];
+            let ib0 = [cx + rx_in * c0, cy + ry_in * s0, z1];
+            let ib1 = [cx + rx_in * c1, cy + ry_in * s1, z1];
+            // Outer rim (outward radial)
+            self.push_tri(of0, ob1, ob0, mat);
+            self.push_tri(of0, of1, ob1, mat);
+            // Inner bore (inward radial toward center)
+            self.push_tri(if0, ib0, ib1, mat);
+            self.push_tri(if0, ib1, if1, mat);
+            // Front bezel (-Z)
+            self.push_tri(of0, if0, if1, mat);
+            self.push_tri(of0, if1, of1, mat);
+            // Back bezel (+Z)
+            self.push_tri(ob0, ib1, ib0, mat);
+            self.push_tri(ob0, ob1, ib1, mat);
+        }
+        Ok(())
+    }
+
+    /// Horizontal elliptical torus ring centered at `(cx, cy, cz)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_ring(
+        &mut self,
+        cx: f64,
+        cy: f64,
+        cz: f64,
+        rx: f64,
+        rz: f64,
+        r_tube: f64,
+        segs: usize,
+        tube_segs: usize,
+        mat: &Arc<ModelMaterial>,
+    ) -> Result<(), String> {
+        if rx <= r_tube || rz <= r_tube || r_tube <= 1e-6 {
+            return Ok(());
+        }
+        let segs = segs.clamp(8, 20);
+        let tube_segs = tube_segs.clamp(4, 8);
+        self.charge_part(segs * tube_segs * 2)?;
+        let pt = |a: f64, b: f64| -> [f64; 3] {
+            let (ca, sa) = (a.cos(), a.sin());
+            let (cb, sb) = (b.cos(), b.sin());
+            [
+                cx + (rx + r_tube * cb) * ca,
+                cy + r_tube * sb,
+                cz + (rz + r_tube * cb) * sa,
+            ]
+        };
+        for i in 0..segs {
+            let a0 = 2.0 * PI * (i as f64) / (segs as f64);
+            let a1 = 2.0 * PI * ((i + 1) % segs) as f64 / (segs as f64);
+            for j in 0..tube_segs {
+                let b0 = 2.0 * PI * (j as f64) / (tube_segs as f64);
+                let b1 = 2.0 * PI * ((j + 1) % tube_segs) as f64 / (tube_segs as f64);
+                let p00 = pt(a0, b0);
+                let p10 = pt(a1, b0);
+                let p11 = pt(a1, b1);
+                let p01 = pt(a0, b1);
+                self.push_tri(p00, p11, p10, mat);
+                self.push_tri(p00, p01, p11, mat);
+            }
+        }
+        Ok(())
+    }
+
+    /// Four tapered cylindrical legs positioned symmetrically around `(cx, cz)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_four_tapered_legs(
+        &mut self,
+        cx: f64,
+        cz: f64,
+        w: f64,
+        d: f64,
+        leg_h: f64,
+        r_bot: f64,
+        r_top: f64,
+        inset_x: f64,
+        inset_z: f64,
+        segs: usize,
+        mat: &Arc<ModelMaterial>,
+    ) -> Result<(), String> {
+        let ox = (w * 0.5 - inset_x).max(r_top);
+        let oz = (d * 0.5 - inset_z).max(r_top);
+        for sx in [-1.0, 1.0] {
+            for sz in [-1.0, 1.0] {
+                self.add_cyl(
+                    cx + sx * ox,
+                    leg_h * 0.5,
+                    cz + sz * oz,
+                    r_bot,
+                    r_top,
+                    leg_h,
+                    segs,
+                    mat,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn finish(self) -> Vec<Triangle> {
         self.triangles
     }

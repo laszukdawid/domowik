@@ -861,16 +861,21 @@ class PlanPainter extends CustomPainter {
     }
     if (furnitureResizePreview case final preview?) {
       if (preview.cornersMm.length == 4) {
-        final path = Path()
-          ..moveTo(
-            toScreen(preview.cornersMm[0]).dx,
-            toScreen(preview.cornersMm[0]).dy,
-          );
-        for (var i = 1; i < 4; i++) {
-          final p = toScreen(preview.cornersMm[i]);
-          path.lineTo(p.dx, p.dy);
+        final screenCorners = [for (final c in preview.cornersMm) toScreen(c)];
+        final Path path;
+        final outline = preview.outlineNormalized;
+        if (outline != null && outline.length >= 3) {
+          final p0 = screenCorners[0];
+          final ux = screenCorners[1] - p0;
+          final uy = screenCorners[3] - p0;
+          final poly = <Offset>[
+            for (final pt in outline)
+              p0 + ux * (pt.dx + 0.5) + uy * (pt.dy + 0.5),
+          ];
+          path = Path()..addPolygon(poly, true);
+        } else {
+          path = Path()..addPolygon(screenCorners, true);
         }
-        path.close();
         canvas.drawPath(
           path,
           Paint()..color = const Color(0xFF1F6FEB).withValues(alpha: 0.14),
@@ -988,7 +993,7 @@ class PlanPainter extends CustomPainter {
       if (points.length != 4 ||
           points.any((p) => !p.dx.isFinite || !p.dy.isFinite))
         continue;
-      final path = Path()..addPolygon(points, true);
+      final path = _assetOutlinePath(asset, points);
       final chosen =
           active && (selected == asset.id || selectedIds.contains(asset.id));
       final screenCenter = toScreen(asset.position + delta);
@@ -1081,6 +1086,33 @@ class PlanPainter extends CustomPainter {
       label.paint(canvas, center - Offset(label.width / 2, label.height / 2));
       label.dispose();
     }
+  }
+
+  /// Builds the exact 2D perimeter path for an asset, honoring non-rectangular
+  /// Rust-authored outlines (`planSymbol.outline`, e.g. L-sectionals, L-desks,
+  /// and round tables/rugs) when present.
+  Path _assetOutlinePath(AssetFootprint asset, List<Offset> points) {
+    final outline = asset.planSymbol?['outline'] as List?;
+    if (outline != null && outline.length >= 3 && points.length == 4) {
+      final p0 = points[0];
+      final ux = points[1] - p0;
+      final uy = points[3] - p0;
+      final poly = <Offset>[];
+      for (final pt in outline) {
+        if (pt is List && pt.length >= 2 && pt[0] is num && pt[1] is num) {
+          final nx = (pt[0] as num).toDouble();
+          final ny = (pt[1] as num).toDouble();
+          final mapped = p0 + ux * (nx + 0.5) + uy * (ny + 0.5);
+          if (mapped.dx.isFinite && mapped.dy.isFinite) {
+            poly.add(mapped);
+          }
+        }
+      }
+      if (poly.length >= 3) {
+        return Path()..addPolygon(poly, true);
+      }
+    }
+    return Path()..addPolygon(points, true);
   }
 
   /// Paints shared Rust-authored architectural 2D schematic lines for parametric

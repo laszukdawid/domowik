@@ -2595,7 +2595,12 @@ class _PlanPageState extends State<PlanPage>
     RoomFragmentSource fragment, {
     (HostedRoomDraftClient, AccountSession, String)? draft,
   }) async {
-    final digests = fragment.modelDigests;
+    // Skip downloading GLBs for recognized first-party catalog items that
+    // `_commitRoomPreview` (`preferParametric: true`) will convert to native
+    // parametric furniture, preserving the 8 MiB / 30 s budget for private GLBs.
+    final digests = fragment.modelDigestsExcluding(
+      isRoomFragmentItemConvertibleToParametric,
+    );
     if (digests.isEmpty) return fragment;
     Future<Uint8List?> Function(String hex)? hosted;
     if (draft case (
@@ -2852,6 +2857,7 @@ class _PlanPageState extends State<PlanPage>
       _handle,
       jsonEncode({
         'kind': 'placeRoom',
+        'preferParametric': true,
         'request': {
           'levelId': levelId,
           'fragment': fragment.json,
@@ -8833,6 +8839,15 @@ class _PlanPageState extends State<PlanPage>
       for (final c in cornersRaw)
         Offset(((c as List)[0] as num).toDouble(), (c[1] as num).toDouble()),
     ];
+    List<Offset>? outline;
+    if (raw['outline'] case final List rawOutline when rawOutline.length >= 3) {
+      outline = [
+        for (final pt in rawOutline)
+          if (pt is List && pt.length >= 2 && pt[0] is num && pt[1] is num)
+            Offset((pt[0] as num).toDouble(), (pt[1] as num).toDouble()),
+      ];
+      if (outline.length < 3) outline = null;
+    }
     setState(() {
       _furnitureResizePreview = FurnitureResizePreview(
         instanceId: id,
@@ -8841,6 +8856,7 @@ class _PlanPageState extends State<PlanPage>
         widthMm: dims[0].toDouble(),
         depthMm: dims[1].toDouble(),
         clamped: raw['clamped'] == true,
+        outlineNormalized: outline,
       );
       _dragPreviewActive = true;
       _posePreviewRevision++;

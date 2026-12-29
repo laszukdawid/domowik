@@ -7,11 +7,175 @@ import 'user_config.dart' show SavedParametricPreset;
 const String firstPartyCatalogId = 'domowik-common-furniture-v1';
 const int firstPartyCatalogVersion = 1;
 
-/// Exact 20 first-party catalog/v1 Storage static model IDs superseded by Phase 1B
-/// parametric Storage archetypes. All 128 catalog/v1 entries remain intact in the
-/// catalog manifest and Plan Asset Library; only the default Furnish list hides
-/// these duplicates unless the user enables "Show classic models".
+/// Exact mapping of the 88 first-party `catalog/v1` static model IDs to their
+/// superseding parametric archetype IDs.
+const Map<String, String> legacyCatalogIdToArchetype = {
+  // Storage (20)
+  'single-wardrobe': 'wardrobe',
+  'double-wardrobe': 'wardrobe',
+  'triple-wardrobe': 'wardrobe',
+  'low-wardrobe': 'wardrobe',
+  'compact-sideboard': 'sideboard',
+  'wide-sideboard': 'sideboard',
+  'shoe-cabinet': 'sideboard',
+  'compact-tv-stand': 'sideboard',
+  'wide-tv-stand': 'sideboard',
+  'three-drawer-dresser': 'dresser',
+  'wide-dresser': 'dresser',
+  'tall-drawer-chest': 'dresser',
+  'small-nightstand': 'nightstand',
+  'wide-nightstand': 'nightstand',
+  'two-shelf-bookcase': 'bookcase',
+  'three-shelf-bookcase': 'bookcase',
+  'tall-bookcase': 'bookcase',
+  'low-bookcase': 'bookcase',
+  'four-cube-shelf': 'cube-shelf',
+  'six-cube-shelf': 'cube-shelf',
+  // Tables (16)
+  'small-dining-table': 'table',
+  'four-person-table': 'table',
+  'six-person-table': 'table',
+  'eight-person-table': 'table',
+  'counter-table': 'table',
+  'coffee-table': 'table',
+  'square-coffee-table': 'table',
+  'low-coffee-table': 'table',
+  'side-table': 'table',
+  'tall-side-table': 'table',
+  'console-table': 'table',
+  'narrow-console': 'table',
+  'child-table': 'table',
+  'utility-table': 'table',
+  'large-work-table': 'table',
+  'meeting-table': 'table',
+  // Office Desks (6)
+  'compact-desk': 'desk',
+  'standard-desk': 'desk',
+  'wide-desk': 'desk',
+  'left-corner-desk': 'desk',
+  'right-corner-desk': 'desk',
+  'standing-desk': 'desk',
+  // Beds (9; crib stays static)
+  'child-bed': 'bed',
+  'single-bed': 'bed',
+  'long-single-bed': 'bed',
+  'double-bed': 'bed',
+  'queen-bed': 'bed',
+  'king-bed': 'bed',
+  'super-king-bed': 'bed',
+  'daybed': 'bed',
+  'bunk-bed': 'bed',
+  // Sofas & Sectionals (10)
+  'compact-loveseat': 'sofa',
+  'two-seat-sofa': 'sofa',
+  'wide-two-seat-sofa': 'sofa',
+  'three-seat-sofa': 'sofa',
+  'four-seat-sofa': 'sofa',
+  'high-back-sofa': 'sofa',
+  'low-sofa': 'sofa',
+  'left-sectional': 'sofa',
+  'right-sectional': 'sofa',
+  'chaise-lounge': 'sofa',
+  // Seating (21)
+  'dining-chair': 'chair',
+  'slat-back-chair': 'chair',
+  'upholstered-chair': 'chair',
+  'dining-armchair': 'chair',
+  'lounge-chair': 'chair',
+  'low-lounge-chair': 'chair',
+  'bar-chair': 'chair',
+  'desk-chair': 'chair',
+  'task-armchair': 'chair',
+  'visitor-chair': 'chair',
+  'child-chair': 'chair',
+  'two-seat-bench': 'bench',
+  'three-seat-bench': 'bench',
+  'entry-bench': 'bench',
+  'garden-bench': 'bench',
+  'kitchen-stool': 'stool',
+  'counter-stool': 'stool',
+  'footstool': 'stool',
+  'square-ottoman': 'ottoman',
+  'wide-ottoman': 'ottoman',
+  'floor-pouf': 'ottoman',
+  // Textiles & decor (6)
+  'rectangular-area-rug': 'rug',
+  'large-area-rug': 'rug',
+  'round-area-rug': 'rug',
+  'window-curtains': 'curtain',
+  'wall-mirror': 'wall-decor',
+  'framed-wall-art': 'wall-decor',
+};
+
+/// Returns true iff a v2 `RoomFragment` item JSON entry will be converted to
+/// parametric furniture by Rust (`resolve_parametric_fragment_item`) when
+/// `preferParametric: true`, so Flutter can skip downloading GLBs that Rust
+/// would discard before committing.
+bool isRoomFragmentItemConvertibleToParametric(Map<Object?, Object?> item) {
+  final catalogId = item['catalogId'];
+  if (catalogId is! String) return false;
+  final archetype = legacyCatalogIdToArchetype[catalogId];
+  if (archetype == null) return false;
+  final meta = parametricArchetypeMeta[archetype];
+  if (meta == null) return false;
+
+  final dims = item['dimensionsMm'];
+  if (dims is! List || dims.length != 3) return false;
+  final wRaw = dims[0];
+  final dRaw = dims[1];
+  final hRaw = dims[2];
+  if (wRaw is! num || dRaw is! num || hRaw is! num) return false;
+  final w = wRaw.toDouble();
+  final d = dRaw.toDouble();
+  var h = hRaw.toDouble();
+  if (!w.isFinite || !d.isFinite || !h.isFinite || w <= 0 || d <= 0 || h <= 0) {
+    return false;
+  }
+
+  final placement = item['placement'];
+  if (placement is Map) {
+    final kind = placement['kind'];
+    if (kind == 'ceiling') return false;
+    if (kind == 'floorSurface') {
+      if (archetype != 'rug') return false;
+      final tRaw = placement['thicknessMm'];
+      if (tRaw is! num) return false;
+      h = tRaw.toDouble();
+      if (!h.isFinite || h <= 0) return false;
+    } else if (kind == 'wall' && archetype == 'rug') {
+      return false;
+    }
+  }
+
+  var minW = meta.minWidthMm;
+  var minD = meta.minDepthMm;
+  var minH = meta.minHeightMm;
+  if (catalogId == 'left-corner-desk' || catalogId == 'right-corner-desk') {
+    minW = 1100;
+    minD = 900;
+  } else if (catalogId == 'left-sectional' || catalogId == 'right-sectional') {
+    minW = 1600;
+    minD = 1200;
+  } else if (catalogId == 'bunk-bed') {
+    minH = 1400;
+  }
+
+  return w >= minW &&
+      w <= meta.maxWidthMm &&
+      d >= minD &&
+      d <= meta.maxDepthMm &&
+      h >= minH &&
+      h <= meta.maxHeightMm;
+}
+
+/// Exact 88 first-party catalog/v1 static model IDs superseded by parametric
+/// archetypes across Storage (20), Tables (16), Office Desks (6), Beds (9),
+/// Sofas & Sectionals (10), Seating (21), and Textiles & Decor (6).
+/// All 128 catalog/v1 entries remain intact in the catalog manifest and Plan
+/// Asset Library; only the default Furnish list hides these duplicates unless
+/// the user enables "Show classic models".
 const Set<String> hiddenFirstPartyCatalogAliasIds = {
+  // Storage (20)
   'single-wardrobe',
   'double-wardrobe',
   'triple-wardrobe',
@@ -32,6 +196,80 @@ const Set<String> hiddenFirstPartyCatalogAliasIds = {
   'low-bookcase',
   'four-cube-shelf',
   'six-cube-shelf',
+  // Tables (16)
+  'small-dining-table',
+  'four-person-table',
+  'six-person-table',
+  'eight-person-table',
+  'counter-table',
+  'coffee-table',
+  'square-coffee-table',
+  'low-coffee-table',
+  'side-table',
+  'tall-side-table',
+  'console-table',
+  'narrow-console',
+  'child-table',
+  'utility-table',
+  'large-work-table',
+  'meeting-table',
+  // Office Desks (6)
+  'compact-desk',
+  'standard-desk',
+  'wide-desk',
+  'left-corner-desk',
+  'right-corner-desk',
+  'standing-desk',
+  // Beds (9; crib stays static)
+  'child-bed',
+  'single-bed',
+  'long-single-bed',
+  'double-bed',
+  'queen-bed',
+  'king-bed',
+  'super-king-bed',
+  'daybed',
+  'bunk-bed',
+  // Sofas & Sectionals (10)
+  'compact-loveseat',
+  'two-seat-sofa',
+  'wide-two-seat-sofa',
+  'three-seat-sofa',
+  'four-seat-sofa',
+  'high-back-sofa',
+  'low-sofa',
+  'left-sectional',
+  'right-sectional',
+  'chaise-lounge',
+  // Seating (21)
+  'dining-chair',
+  'slat-back-chair',
+  'upholstered-chair',
+  'dining-armchair',
+  'lounge-chair',
+  'low-lounge-chair',
+  'bar-chair',
+  'desk-chair',
+  'task-armchair',
+  'visitor-chair',
+  'child-chair',
+  'two-seat-bench',
+  'three-seat-bench',
+  'entry-bench',
+  'garden-bench',
+  'kitchen-stool',
+  'counter-stool',
+  'footstool',
+  'square-ottoman',
+  'wide-ottoman',
+  'floor-pouf',
+  // Textiles & decor (6)
+  'rectangular-area-rug',
+  'large-area-rug',
+  'round-area-rug',
+  'window-curtains',
+  'wall-mirror',
+  'framed-wall-art',
 };
 
 /// Named preset definition for a parametric furniture archetype.
@@ -242,6 +480,228 @@ Map<String, Object?> cubeShelfSpec({
   'rows': rows,
   'backPanel': backPanel,
   'baseStyle': baseStyle,
+  'detail': detail,
+};
+
+Map<String, Object?> tableSpec({
+  String? preset,
+  double widthMm = 1200,
+  double depthMm = 800,
+  double heightMm = 750,
+  String shape = 'rectangular',
+  String legStyle = 'tapered',
+  bool lowerShelf = false,
+  String detail = 'standard',
+}) => {
+  'revision': 1,
+  if (preset != null) 'preset': preset,
+  'archetype': 'table',
+  'widthMm': widthMm,
+  'depthMm': depthMm,
+  'heightMm': heightMm,
+  'shape': shape,
+  'legStyle': legStyle,
+  'lowerShelf': lowerShelf,
+  'detail': detail,
+};
+
+Map<String, Object?> deskSpec({
+  String? preset,
+  double widthMm = 1200,
+  double depthMm = 600,
+  double heightMm = 740,
+  String style = 'straight',
+  String handing = 'left',
+  bool pedestalDrawers = true,
+  String detail = 'standard',
+}) => {
+  'revision': 1,
+  if (preset != null) 'preset': preset,
+  'archetype': 'desk',
+  'widthMm': widthMm,
+  'depthMm': depthMm,
+  'heightMm': heightMm,
+  'style': style,
+  'handing': handing,
+  'pedestalDrawers': pedestalDrawers,
+  'detail': detail,
+};
+
+Map<String, Object?> bedSpec({
+  String? preset,
+  double widthMm = 1650,
+  double depthMm = 2150,
+  double heightMm = 1000,
+  String style = 'standard',
+  String headboard = 'upholstered',
+  bool storageDrawers = false,
+  String detail = 'standard',
+}) => {
+  'revision': 1,
+  if (preset != null) 'preset': preset,
+  'archetype': 'bed',
+  'widthMm': widthMm,
+  'depthMm': depthMm,
+  'heightMm': heightMm,
+  'style': style,
+  'headboard': headboard,
+  'storageDrawers': storageDrawers,
+  'detail': detail,
+};
+
+Map<String, Object?> sofaSpec({
+  String? preset,
+  double widthMm = 2200,
+  double depthMm = 900,
+  double heightMm = 850,
+  Object seats = 'auto',
+  String chaise = 'none',
+  String armStyle = 'track',
+  String baseStyle = 'legs',
+  String detail = 'standard',
+}) => {
+  'revision': 1,
+  if (preset != null) 'preset': preset,
+  'archetype': 'sofa',
+  'widthMm': widthMm,
+  'depthMm': depthMm,
+  'heightMm': heightMm,
+  'seats': seats,
+  'chaise': chaise,
+  'armStyle': armStyle,
+  'baseStyle': baseStyle,
+  'detail': detail,
+};
+
+Map<String, Object?> chairSpec({
+  String? preset,
+  double widthMm = 450,
+  double depthMm = 500,
+  double heightMm = 850,
+  String style = 'dining',
+  String detail = 'standard',
+}) => {
+  'revision': 1,
+  if (preset != null) 'preset': preset,
+  'archetype': 'chair',
+  'widthMm': widthMm,
+  'depthMm': depthMm,
+  'heightMm': heightMm,
+  'style': style,
+  'detail': detail,
+};
+
+Map<String, Object?> benchSpec({
+  String? preset,
+  double widthMm = 1100,
+  double depthMm = 400,
+  double heightMm = 450,
+  String style = 'plain',
+  String detail = 'standard',
+}) => {
+  'revision': 1,
+  if (preset != null) 'preset': preset,
+  'archetype': 'bench',
+  'widthMm': widthMm,
+  'depthMm': depthMm,
+  'heightMm': heightMm,
+  'style': style,
+  'detail': detail,
+};
+
+Map<String, Object?> stoolSpec({
+  String? preset,
+  double widthMm = 380,
+  double depthMm = 380,
+  double heightMm = 450,
+  String style = 'wood',
+  String detail = 'standard',
+}) => {
+  'revision': 1,
+  if (preset != null) 'preset': preset,
+  'archetype': 'stool',
+  'widthMm': widthMm,
+  'depthMm': depthMm,
+  'heightMm': heightMm,
+  'style': style,
+  'detail': detail,
+};
+
+Map<String, Object?> ottomanSpec({
+  String? preset,
+  double widthMm = 600,
+  double depthMm = 600,
+  double heightMm = 420,
+  String shape = 'rectangular',
+  bool tufted = true,
+  String detail = 'standard',
+}) => {
+  'revision': 1,
+  if (preset != null) 'preset': preset,
+  'archetype': 'ottoman',
+  'widthMm': widthMm,
+  'depthMm': depthMm,
+  'heightMm': heightMm,
+  'shape': shape,
+  'tufted': tufted,
+  'detail': detail,
+};
+
+Map<String, Object?> rugSpec({
+  String? preset,
+  double widthMm = 2000,
+  double depthMm = 1400,
+  double heightMm = 12,
+  String shape = 'rectangular',
+  bool border = true,
+  String detail = 'standard',
+}) => {
+  'revision': 1,
+  if (preset != null) 'preset': preset,
+  'archetype': 'rug',
+  'widthMm': widthMm,
+  'depthMm': depthMm,
+  'heightMm': heightMm,
+  'shape': shape,
+  'border': border,
+  'detail': detail,
+};
+
+Map<String, Object?> curtainSpec({
+  String? preset,
+  double widthMm = 1800,
+  double depthMm = 120,
+  double heightMm = 2200,
+  String panels = 'double',
+  String detail = 'standard',
+}) => {
+  'revision': 1,
+  if (preset != null) 'preset': preset,
+  'archetype': 'curtain',
+  'widthMm': widthMm,
+  'depthMm': depthMm,
+  'heightMm': heightMm,
+  'panels': panels,
+  'detail': detail,
+};
+
+Map<String, Object?> wallDecorSpec({
+  String? preset,
+  double widthMm = 800,
+  double depthMm = 40,
+  double heightMm = 600,
+  String style = 'framedArt',
+  String shape = 'rectangular',
+  String detail = 'standard',
+}) => {
+  'revision': 1,
+  if (preset != null) 'preset': preset,
+  'archetype': 'wall-decor',
+  'widthMm': widthMm,
+  'depthMm': depthMm,
+  'heightMm': heightMm,
+  'style': style,
+  'shape': shape,
   'detail': detail,
 };
 
@@ -506,6 +966,617 @@ final List<ParametricPresetOption> cubeShelfPresets = [
   ),
 ];
 
+final List<ParametricPresetOption> tablePresets = [
+  ParametricPresetOption(
+    id: 'four-person-table',
+    label: '4-seat dining',
+    spec: tableSpec(
+      preset: 'four-person-table',
+      widthMm: 1200,
+      depthMm: 800,
+      heightMm: 750,
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'six-person-table',
+    label: '6-seat dining',
+    spec: tableSpec(
+      preset: 'six-person-table',
+      widthMm: 1800,
+      depthMm: 900,
+      heightMm: 750,
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'eight-person-table',
+    label: '8-seat dining',
+    spec: tableSpec(
+      preset: 'eight-person-table',
+      widthMm: 2400,
+      depthMm: 1000,
+      heightMm: 750,
+      legStyle: 'trestle',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'round-dining-table',
+    label: 'Round dining',
+    spec: tableSpec(
+      preset: 'round-dining-table',
+      widthMm: 1200,
+      depthMm: 1200,
+      heightMm: 750,
+      shape: 'round',
+      legStyle: 'pedestal',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'coffee-table',
+    label: 'Coffee',
+    spec: tableSpec(
+      preset: 'coffee-table',
+      widthMm: 1100,
+      depthMm: 600,
+      heightMm: 420,
+      lowerShelf: true,
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'side-table',
+    label: 'Side table',
+    spec: tableSpec(
+      preset: 'side-table',
+      widthMm: 450,
+      depthMm: 450,
+      heightMm: 520,
+      shape: 'round',
+      lowerShelf: true,
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'console-table',
+    label: 'Console',
+    spec: tableSpec(
+      preset: 'console-table',
+      widthMm: 1200,
+      depthMm: 350,
+      heightMm: 800,
+      lowerShelf: true,
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'meeting-table',
+    label: 'Meeting',
+    spec: tableSpec(
+      preset: 'meeting-table',
+      widthMm: 2200,
+      depthMm: 1000,
+      heightMm: 740,
+      legStyle: 'trestle',
+    ),
+  ),
+];
+
+final List<ParametricPresetOption> deskPresets = [
+  ParametricPresetOption(
+    id: 'compact-desk',
+    label: 'Compact',
+    spec: deskSpec(
+      preset: 'compact-desk',
+      widthMm: 900,
+      depthMm: 500,
+      heightMm: 740,
+      pedestalDrawers: false,
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'standard-desk',
+    label: 'Standard',
+    spec: deskSpec(
+      preset: 'standard-desk',
+      widthMm: 1200,
+      depthMm: 600,
+      heightMm: 740,
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'wide-desk',
+    label: 'Wide',
+    spec: deskSpec(
+      preset: 'wide-desk',
+      widthMm: 1600,
+      depthMm: 750,
+      heightMm: 750,
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'left-corner-desk',
+    label: 'Left L-desk',
+    spec: deskSpec(
+      preset: 'left-corner-desk',
+      widthMm: 1600,
+      depthMm: 1200,
+      heightMm: 750,
+      style: 'lReturn',
+      handing: 'left',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'right-corner-desk',
+    label: 'Right L-desk',
+    spec: deskSpec(
+      preset: 'right-corner-desk',
+      widthMm: 1600,
+      depthMm: 1200,
+      heightMm: 750,
+      style: 'lReturn',
+      handing: 'right',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'standing-desk',
+    label: 'Standing',
+    spec: deskSpec(
+      preset: 'standing-desk',
+      widthMm: 1400,
+      depthMm: 700,
+      heightMm: 1100,
+      style: 'standing',
+      pedestalDrawers: false,
+    ),
+  ),
+];
+
+final List<ParametricPresetOption> bedPresets = [
+  ParametricPresetOption(
+    id: 'single-bed',
+    label: 'Single',
+    spec: bedSpec(
+      preset: 'single-bed',
+      widthMm: 950,
+      depthMm: 2100,
+      heightMm: 900,
+      headboard: 'panel',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'double-bed',
+    label: 'Double',
+    spec: bedSpec(
+      preset: 'double-bed',
+      widthMm: 1450,
+      depthMm: 2100,
+      heightMm: 950,
+      headboard: 'panel',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'queen-bed',
+    label: 'Queen',
+    spec: bedSpec(
+      preset: 'queen-bed',
+      widthMm: 1650,
+      depthMm: 2150,
+      heightMm: 1000,
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'king-bed',
+    label: 'King',
+    spec: bedSpec(
+      preset: 'king-bed',
+      widthMm: 1850,
+      depthMm: 2150,
+      heightMm: 1000,
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'super-king-bed',
+    label: 'Super king',
+    spec: bedSpec(
+      preset: 'super-king-bed',
+      widthMm: 2050,
+      depthMm: 2150,
+      heightMm: 1100,
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'daybed',
+    label: 'Daybed',
+    spec: bedSpec(
+      preset: 'daybed',
+      widthMm: 950,
+      depthMm: 2100,
+      heightMm: 800,
+      style: 'daybed',
+      headboard: 'slatted',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'bunk-bed',
+    label: 'Bunk',
+    spec: bedSpec(
+      preset: 'bunk-bed',
+      widthMm: 1000,
+      depthMm: 2150,
+      heightMm: 1750,
+      style: 'bunk',
+      headboard: 'slatted',
+    ),
+  ),
+];
+
+final List<ParametricPresetOption> sofaPresets = [
+  ParametricPresetOption(
+    id: 'compact-loveseat',
+    label: 'Loveseat',
+    spec: sofaSpec(
+      preset: 'compact-loveseat',
+      widthMm: 1400,
+      depthMm: 800,
+      heightMm: 800,
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'two-seat-sofa',
+    label: '2-seat',
+    spec: sofaSpec(
+      preset: 'two-seat-sofa',
+      widthMm: 1700,
+      depthMm: 900,
+      heightMm: 850,
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'three-seat-sofa',
+    label: '3-seat',
+    spec: sofaSpec(
+      preset: 'three-seat-sofa',
+      widthMm: 2200,
+      depthMm: 900,
+      heightMm: 850,
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'four-seat-sofa',
+    label: '4-seat',
+    spec: sofaSpec(
+      preset: 'four-seat-sofa',
+      widthMm: 2800,
+      depthMm: 950,
+      heightMm: 850,
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'left-sectional',
+    label: 'Left sectional',
+    spec: sofaSpec(
+      preset: 'left-sectional',
+      widthMm: 2600,
+      depthMm: 1600,
+      heightMm: 850,
+      chaise: 'left',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'right-sectional',
+    label: 'Right sectional',
+    spec: sofaSpec(
+      preset: 'right-sectional',
+      widthMm: 2600,
+      depthMm: 1600,
+      heightMm: 850,
+      chaise: 'right',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'chaise-lounge',
+    label: 'Chaise',
+    spec: sofaSpec(
+      preset: 'chaise-lounge',
+      widthMm: 800,
+      depthMm: 1650,
+      heightMm: 800,
+      seats: 1,
+      armStyle: 'armless',
+    ),
+  ),
+];
+
+final List<ParametricPresetOption> chairPresets = [
+  ParametricPresetOption(
+    id: 'dining-chair',
+    label: 'Dining',
+    spec: chairSpec(
+      preset: 'dining-chair',
+      widthMm: 450,
+      depthMm: 500,
+      heightMm: 850,
+      style: 'dining',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'slat-back-chair',
+    label: 'Slat back',
+    spec: chairSpec(
+      preset: 'slat-back-chair',
+      widthMm: 460,
+      depthMm: 520,
+      heightMm: 900,
+      style: 'slatBack',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'upholstered-chair',
+    label: 'Upholstered',
+    spec: chairSpec(
+      preset: 'upholstered-chair',
+      widthMm: 500,
+      depthMm: 550,
+      heightMm: 880,
+      style: 'upholstered',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'dining-armchair',
+    label: 'Armchair',
+    spec: chairSpec(
+      preset: 'dining-armchair',
+      widthMm: 580,
+      depthMm: 560,
+      heightMm: 900,
+      style: 'armchair',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'lounge-chair',
+    label: 'Lounge',
+    spec: chairSpec(
+      preset: 'lounge-chair',
+      widthMm: 780,
+      depthMm: 820,
+      heightMm: 850,
+      style: 'lounge',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'bar-chair',
+    label: 'Bar chair',
+    spec: chairSpec(
+      preset: 'bar-chair',
+      widthMm: 440,
+      depthMm: 480,
+      heightMm: 1050,
+      style: 'bar',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'desk-chair',
+    label: 'Desk chair',
+    spec: chairSpec(
+      preset: 'desk-chair',
+      widthMm: 520,
+      depthMm: 550,
+      heightMm: 900,
+      style: 'task',
+    ),
+  ),
+];
+
+final List<ParametricPresetOption> benchPresets = [
+  ParametricPresetOption(
+    id: 'two-seat-bench',
+    label: '2-seat',
+    spec: benchSpec(
+      preset: 'two-seat-bench',
+      widthMm: 1100,
+      depthMm: 400,
+      heightMm: 450,
+      style: 'plain',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'three-seat-bench',
+    label: '3-seat',
+    spec: benchSpec(
+      preset: 'three-seat-bench',
+      widthMm: 1600,
+      depthMm: 420,
+      heightMm: 450,
+      style: 'plain',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'entry-bench',
+    label: 'Entry',
+    spec: benchSpec(
+      preset: 'entry-bench',
+      widthMm: 1000,
+      depthMm: 420,
+      heightMm: 480,
+      style: 'upholstered',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'garden-bench',
+    label: 'Backrest',
+    spec: benchSpec(
+      preset: 'garden-bench',
+      widthMm: 1500,
+      depthMm: 500,
+      heightMm: 800,
+      style: 'backrest',
+    ),
+  ),
+];
+
+final List<ParametricPresetOption> stoolPresets = [
+  ParametricPresetOption(
+    id: 'kitchen-stool',
+    label: 'Kitchen',
+    spec: stoolSpec(
+      preset: 'kitchen-stool',
+      widthMm: 380,
+      depthMm: 380,
+      heightMm: 450,
+      style: 'wood',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'counter-stool',
+    label: 'Counter',
+    spec: stoolSpec(
+      preset: 'counter-stool',
+      widthMm: 400,
+      depthMm: 400,
+      heightMm: 650,
+      style: 'counter',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'footstool',
+    label: 'Footstool',
+    spec: stoolSpec(
+      preset: 'footstool',
+      widthMm: 450,
+      depthMm: 350,
+      heightMm: 300,
+      style: 'footstool',
+    ),
+  ),
+];
+
+final List<ParametricPresetOption> ottomanPresets = [
+  ParametricPresetOption(
+    id: 'square-ottoman',
+    label: 'Square',
+    spec: ottomanSpec(
+      preset: 'square-ottoman',
+      widthMm: 600,
+      depthMm: 600,
+      heightMm: 420,
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'wide-ottoman',
+    label: 'Wide',
+    spec: ottomanSpec(
+      preset: 'wide-ottoman',
+      widthMm: 1000,
+      depthMm: 600,
+      heightMm: 420,
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'floor-pouf',
+    label: 'Round pouf',
+    spec: ottomanSpec(
+      preset: 'floor-pouf',
+      widthMm: 550,
+      depthMm: 550,
+      heightMm: 320,
+      shape: 'round',
+      tufted: false,
+    ),
+  ),
+];
+
+final List<ParametricPresetOption> rugPresets = [
+  ParametricPresetOption(
+    id: 'rectangular-area-rug',
+    label: 'Medium',
+    spec: rugSpec(
+      preset: 'rectangular-area-rug',
+      widthMm: 2000,
+      depthMm: 1400,
+      heightMm: 12,
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'large-area-rug',
+    label: 'Large',
+    spec: rugSpec(
+      preset: 'large-area-rug',
+      widthMm: 3000,
+      depthMm: 2000,
+      heightMm: 12,
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'round-area-rug',
+    label: 'Round',
+    spec: rugSpec(
+      preset: 'round-area-rug',
+      widthMm: 1600,
+      depthMm: 1600,
+      heightMm: 12,
+      shape: 'round',
+    ),
+  ),
+];
+
+final List<ParametricPresetOption> curtainPresets = [
+  ParametricPresetOption(
+    id: 'window-curtains',
+    label: 'Double panel',
+    spec: curtainSpec(
+      preset: 'window-curtains',
+      widthMm: 1800,
+      depthMm: 120,
+      heightMm: 2200,
+      panels: 'double',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'single-curtain',
+    label: 'Single panel',
+    spec: curtainSpec(
+      preset: 'single-curtain',
+      widthMm: 1100,
+      depthMm: 120,
+      heightMm: 2200,
+      panels: 'single',
+    ),
+  ),
+];
+
+final List<ParametricPresetOption> wallDecorPresets = [
+  ParametricPresetOption(
+    id: 'framed-wall-art',
+    label: 'Framed art',
+    spec: wallDecorSpec(
+      preset: 'framed-wall-art',
+      widthMm: 800,
+      depthMm: 40,
+      heightMm: 600,
+      style: 'framedArt',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'wall-mirror',
+    label: 'Wall mirror',
+    spec: wallDecorSpec(
+      preset: 'wall-mirror',
+      widthMm: 700,
+      depthMm: 40,
+      heightMm: 1000,
+      style: 'mirror',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'round-mirror',
+    label: 'Round mirror',
+    spec: wallDecorSpec(
+      preset: 'round-mirror',
+      widthMm: 800,
+      depthMm: 35,
+      heightMm: 800,
+      style: 'mirror',
+      shape: 'round',
+    ),
+  ),
+];
+
 final Map<String, ParametricArchetypeUiMeta> parametricArchetypeMeta = {
   'wardrobe': ParametricArchetypeUiMeta(
     id: 'wardrobe',
@@ -584,6 +1655,149 @@ final Map<String, ParametricArchetypeUiMeta> parametricArchetypeMeta = {
     maxHeightMm: 2200,
     defaultSpec: cubeShelfSpec(preset: 'six-cube-shelf'),
     presets: cubeShelfPresets,
+  ),
+  'table': ParametricArchetypeUiMeta(
+    id: 'table',
+    name: 'Table',
+    category: 'Tables',
+    minWidthMm: 300,
+    maxWidthMm: 4000,
+    minDepthMm: 250,
+    maxDepthMm: 2000,
+    minHeightMm: 250,
+    maxHeightMm: 1200,
+    defaultSpec: tableSpec(preset: 'four-person-table'),
+    presets: tablePresets,
+  ),
+  'desk': ParametricArchetypeUiMeta(
+    id: 'desk',
+    name: 'Desk',
+    category: 'Office',
+    minWidthMm: 700,
+    maxWidthMm: 3200,
+    minDepthMm: 450,
+    maxDepthMm: 2200,
+    minHeightMm: 600,
+    maxHeightMm: 1300,
+    defaultSpec: deskSpec(preset: 'standard-desk'),
+    presets: deskPresets,
+  ),
+  'bed': ParametricArchetypeUiMeta(
+    id: 'bed',
+    name: 'Bed',
+    category: 'Beds',
+    minWidthMm: 700,
+    maxWidthMm: 2600,
+    minDepthMm: 1400,
+    maxDepthMm: 2500,
+    minHeightMm: 550,
+    maxHeightMm: 2100,
+    defaultSpec: bedSpec(preset: 'queen-bed'),
+    presets: bedPresets,
+  ),
+  'sofa': ParametricArchetypeUiMeta(
+    id: 'sofa',
+    name: 'Sofa & sectional',
+    category: 'Sofas',
+    minWidthMm: 700,
+    maxWidthMm: 4200,
+    minDepthMm: 700,
+    maxDepthMm: 2600,
+    minHeightMm: 550,
+    maxHeightMm: 1300,
+    defaultSpec: sofaSpec(preset: 'three-seat-sofa'),
+    presets: sofaPresets,
+  ),
+  'chair': ParametricArchetypeUiMeta(
+    id: 'chair',
+    name: 'Chair',
+    category: 'Seating',
+    minWidthMm: 300,
+    maxWidthMm: 1200,
+    minDepthMm: 300,
+    maxDepthMm: 1200,
+    minHeightMm: 500,
+    maxHeightMm: 1300,
+    defaultSpec: chairSpec(preset: 'dining-chair'),
+    presets: chairPresets,
+  ),
+  'bench': ParametricArchetypeUiMeta(
+    id: 'bench',
+    name: 'Bench',
+    category: 'Seating',
+    minWidthMm: 600,
+    maxWidthMm: 2800,
+    minDepthMm: 300,
+    maxDepthMm: 750,
+    minHeightMm: 350,
+    maxHeightMm: 1000,
+    defaultSpec: benchSpec(preset: 'two-seat-bench'),
+    presets: benchPresets,
+  ),
+  'stool': ParametricArchetypeUiMeta(
+    id: 'stool',
+    name: 'Stool',
+    category: 'Seating',
+    minWidthMm: 280,
+    maxWidthMm: 700,
+    minDepthMm: 280,
+    maxDepthMm: 650,
+    minHeightMm: 240,
+    maxHeightMm: 900,
+    defaultSpec: stoolSpec(preset: 'kitchen-stool'),
+    presets: stoolPresets,
+  ),
+  'ottoman': ParametricArchetypeUiMeta(
+    id: 'ottoman',
+    name: 'Ottoman & pouf',
+    category: 'Seating',
+    minWidthMm: 350,
+    maxWidthMm: 1600,
+    minDepthMm: 350,
+    maxDepthMm: 1200,
+    minHeightMm: 250,
+    maxHeightMm: 600,
+    defaultSpec: ottomanSpec(preset: 'square-ottoman'),
+    presets: ottomanPresets,
+  ),
+  'rug': ParametricArchetypeUiMeta(
+    id: 'rug',
+    name: 'Area rug',
+    category: 'Textiles and decor',
+    minWidthMm: 500,
+    maxWidthMm: 6000,
+    minDepthMm: 500,
+    maxDepthMm: 6000,
+    minHeightMm: 5,
+    maxHeightMm: 40,
+    defaultSpec: rugSpec(preset: 'rectangular-area-rug'),
+    presets: rugPresets,
+  ),
+  'curtain': ParametricArchetypeUiMeta(
+    id: 'curtain',
+    name: 'Curtains',
+    category: 'Textiles and decor',
+    minWidthMm: 600,
+    maxWidthMm: 5000,
+    minDepthMm: 60,
+    maxDepthMm: 300,
+    minHeightMm: 800,
+    maxHeightMm: 3500,
+    defaultSpec: curtainSpec(preset: 'window-curtains'),
+    presets: curtainPresets,
+  ),
+  'wall-decor': ParametricArchetypeUiMeta(
+    id: 'wall-decor',
+    name: 'Mirror & wall art',
+    category: 'Textiles and decor',
+    minWidthMm: 200,
+    maxWidthMm: 2800,
+    minDepthMm: 15,
+    maxDepthMm: 120,
+    minHeightMm: 200,
+    maxHeightMm: 2400,
+    defaultSpec: wallDecorSpec(preset: 'framed-wall-art'),
+    presets: wallDecorPresets,
   ),
 };
 
@@ -718,6 +1932,242 @@ List<LibraryModel> parametricCatalogModels() => [
       '2x4',
       '4x4',
       'storage',
+      'parametric',
+    ],
+  ),
+  LibraryModel(
+    name: 'Table',
+    sourceDescription:
+        'Parametric · Dining, coffee, side, console & round tables',
+    parametricArchetype: 'table',
+    parametricPreset: 'four-person-table',
+    parametricSpec: tableSpec(preset: 'four-person-table'),
+    parametricDimensionsMm: const [1200, 800, 750],
+    parametricCategory: 'Tables',
+    searchTerms: const [
+      'table',
+      'dining table',
+      'coffee table',
+      'side table',
+      'end table',
+      'console table',
+      'round table',
+      'counter table',
+      'meeting table',
+      'work table',
+      'utility table',
+      'tables',
+      'parametric',
+    ],
+  ),
+  LibraryModel(
+    name: 'Desk',
+    sourceDescription:
+        'Parametric · Straight, standing & left/right L-return desks',
+    parametricArchetype: 'desk',
+    parametricPreset: 'standard-desk',
+    parametricSpec: deskSpec(preset: 'standard-desk'),
+    parametricDimensionsMm: const [1200, 600, 740],
+    parametricCategory: 'Office',
+    searchTerms: const [
+      'desk',
+      'office desk',
+      'writing desk',
+      'computer desk',
+      'corner desk',
+      'l desk',
+      'l-shaped desk',
+      'standing desk',
+      'sit stand',
+      'office',
+      'parametric',
+    ],
+  ),
+  LibraryModel(
+    name: 'Bed',
+    sourceDescription:
+        'Parametric · Single to super king, daybed, bunk & storage',
+    parametricArchetype: 'bed',
+    parametricPreset: 'queen-bed',
+    parametricSpec: bedSpec(preset: 'queen-bed'),
+    parametricDimensionsMm: const [1650, 2150, 1000],
+    parametricCategory: 'Beds',
+    searchTerms: const [
+      'bed',
+      'single bed',
+      'twin bed',
+      'double bed',
+      'queen bed',
+      'king bed',
+      'super king',
+      'daybed',
+      'bunk bed',
+      'child bed',
+      'beds',
+      'bedroom',
+      'parametric',
+    ],
+  ),
+  LibraryModel(
+    name: 'Sofa & sectional',
+    sourceDescription:
+        'Parametric · Loveseat to 4-seat, left/right L-sectional & chaise',
+    parametricArchetype: 'sofa',
+    parametricPreset: 'three-seat-sofa',
+    parametricSpec: sofaSpec(preset: 'three-seat-sofa'),
+    parametricDimensionsMm: const [2200, 900, 850],
+    parametricCategory: 'Sofas',
+    searchTerms: const [
+      'sofa',
+      'couch',
+      'loveseat',
+      'sectional',
+      'l sofa',
+      'corner sofa',
+      'settee',
+      'chaise',
+      'chaise lounge',
+      'living room',
+      'seating',
+      'parametric',
+    ],
+  ),
+  LibraryModel(
+    name: 'Chair',
+    sourceDescription:
+        'Parametric · Dining, armchair, lounge, bar & swivel desk chairs',
+    parametricArchetype: 'chair',
+    parametricPreset: 'dining-chair',
+    parametricSpec: chairSpec(preset: 'dining-chair'),
+    parametricDimensionsMm: const [450, 500, 850],
+    parametricCategory: 'Seating',
+    searchTerms: const [
+      'chair',
+      'dining chair',
+      'armchair',
+      'lounge chair',
+      'accent chair',
+      'bar chair',
+      'desk chair',
+      'office chair',
+      'task chair',
+      'seating',
+      'parametric',
+    ],
+  ),
+  LibraryModel(
+    name: 'Bench',
+    sourceDescription:
+        'Parametric · Dining, upholstered entry & backrest benches',
+    parametricArchetype: 'bench',
+    parametricPreset: 'two-seat-bench',
+    parametricSpec: benchSpec(preset: 'two-seat-bench'),
+    parametricDimensionsMm: const [1100, 400, 450],
+    parametricCategory: 'Seating',
+    searchTerms: const [
+      'bench',
+      'entry bench',
+      'dining bench',
+      'hallway bench',
+      'garden bench',
+      'seating',
+      'parametric',
+    ],
+  ),
+  LibraryModel(
+    name: 'Stool',
+    sourceDescription:
+        'Parametric · Kitchen, counter bar & upholstered footstools',
+    parametricArchetype: 'stool',
+    parametricPreset: 'kitchen-stool',
+    parametricSpec: stoolSpec(preset: 'kitchen-stool'),
+    parametricDimensionsMm: const [380, 380, 450],
+    parametricCategory: 'Seating',
+    searchTerms: const [
+      'stool',
+      'bar stool',
+      'counter stool',
+      'kitchen stool',
+      'footstool',
+      'seating',
+      'parametric',
+    ],
+  ),
+  LibraryModel(
+    name: 'Ottoman & pouf',
+    sourceDescription:
+        'Parametric · Square, wide tufted ottoman & round floor pouf',
+    parametricArchetype: 'ottoman',
+    parametricPreset: 'square-ottoman',
+    parametricSpec: ottomanSpec(preset: 'square-ottoman'),
+    parametricDimensionsMm: const [600, 600, 420],
+    parametricCategory: 'Seating',
+    searchTerms: const [
+      'ottoman',
+      'pouf',
+      'floor pouf',
+      'footrest',
+      'hassock',
+      'seating',
+      'parametric',
+    ],
+  ),
+  LibraryModel(
+    name: 'Area rug',
+    sourceDescription: 'Parametric · Rectangular or round rug in any room size',
+    parametricArchetype: 'rug',
+    parametricPreset: 'rectangular-area-rug',
+    parametricSpec: rugSpec(preset: 'rectangular-area-rug'),
+    parametricDimensionsMm: const [2000, 1400, 12],
+    parametricCategory: 'Textiles and decor',
+    searchTerms: const [
+      'rug',
+      'area rug',
+      'carpet',
+      'mat',
+      'runner',
+      'round rug',
+      'decor',
+      'parametric',
+    ],
+  ),
+  LibraryModel(
+    name: 'Curtains',
+    sourceDescription: 'Parametric · Double or single window drapery with rod',
+    parametricArchetype: 'curtain',
+    parametricPreset: 'window-curtains',
+    parametricSpec: curtainSpec(preset: 'window-curtains'),
+    parametricDimensionsMm: const [1800, 120, 2200],
+    parametricCategory: 'Textiles and decor',
+    searchTerms: const [
+      'curtain',
+      'curtains',
+      'drapes',
+      'drapery',
+      'window curtains',
+      'decor',
+      'parametric',
+    ],
+  ),
+  LibraryModel(
+    name: 'Mirror & wall art',
+    sourceDescription:
+        'Parametric · Rectangular or round framed art & wall mirrors',
+    parametricArchetype: 'wall-decor',
+    parametricPreset: 'framed-wall-art',
+    parametricSpec: wallDecorSpec(preset: 'framed-wall-art'),
+    parametricDimensionsMm: const [800, 40, 600],
+    parametricCategory: 'Textiles and decor',
+    searchTerms: const [
+      'mirror',
+      'wall mirror',
+      'round mirror',
+      'wall art',
+      'framed art',
+      'painting',
+      'poster',
+      'picture frame',
+      'decor',
       'parametric',
     ],
   ),

@@ -11,6 +11,7 @@ import 'package:domowik_editor/measurement_units.dart';
 import 'package:domowik_editor/parametric_inspector.dart';
 import 'package:domowik_editor/plan_viewport.dart';
 import 'package:domowik_editor/platform/model_drop.dart';
+import 'package:domowik_editor/room_placement.dart';
 import 'package:domowik_editor/studio_rail.dart';
 import 'package:domowik_editor/user_config.dart';
 
@@ -204,17 +205,24 @@ void main() {
     },
   );
 
-  test('Furnish presentation exposes 6 Storage cards, hides only first-party v1 aliases, and supports synonym search', () {
+  test('Furnish presentation exposes all 17 parametric cards (6 Storage), hides only first-party v1 aliases, and supports synonym search', () {
     final paramModels = parametricCatalogModels();
-    expect(paramModels.length, 6);
-    expect(paramModels.map((m) => m.parametricArchetype).toList(), const [
-      'wardrobe',
-      'sideboard',
-      'dresser',
-      'nightstand',
-      'bookcase',
-      'cube-shelf',
-    ]);
+    expect(paramModels.length, 17);
+    expect(hiddenFirstPartyCatalogAliasIds.length, 88);
+    expect(
+      paramModels
+          .where((m) => m.parametricCategory == 'Storage')
+          .map((m) => m.parametricArchetype)
+          .toList(),
+      const [
+        'wardrobe',
+        'sideboard',
+        'dresser',
+        'nightstand',
+        'bookcase',
+        'cube-shelf',
+      ],
+    );
 
     CatalogModel fakeCatalogEntry({
       required String id,
@@ -614,6 +622,255 @@ void main() {
       );
       await tester.pump();
       expect(deletedId, 'custom-1');
+    },
+  );
+
+  testWidgets(
+    'ParametricInspectorPanel renders Phase 3 controls for sofa sectional and L-desk',
+    (tester) async {
+      Map<String, Object?>? lastSpec;
+      final sofaAsset = AssetFootprint.fromJson({
+        'id': '01950000-0000-7000-8000-000000000021',
+        'levelId': '01950000-0000-7000-8000-000000000002',
+        'digest': null,
+        'sourceKind': 'parametric',
+        'renderKey': 'parametric:v1:sofa:2600:1600:850',
+        'parametric': sofaSpec(
+          preset: 'left-sectional',
+          widthMm: 2600,
+          depthMm: 1600,
+          heightMm: 850,
+          chaise: 'left',
+        ),
+        'parametricSummary': {'resolvedSeats': 3},
+        'planSymbol': {'lines': []},
+        'materialColors': const <String, String>{},
+        'name': 'Sectional Sofa',
+        'positionMm': [2000.0, 2000.0],
+        'dimensionsMm': [2600.0, 1600.0],
+        'scaleUniform': 1.0,
+        'heightMm': 850.0,
+        'rotationDeg': 0.0,
+        'pose3d': [0.0, 0.0, 0.0],
+        'cornersMm': [
+          [700.0, 1200.0],
+          [3300.0, 1200.0],
+          [3300.0, 2800.0],
+          [700.0, 2800.0],
+        ],
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: SizedBox(
+                width: 320,
+                child: ParametricInspectorPanel(
+                  asset: sofaAsset,
+                  units: UnitSystem.metric,
+                  disabled: false,
+                  onUpdateSpec: (spec) => lastSpec = spec,
+                  onApplyFinish: (_) {},
+                  onEditCustomColors: () {},
+                  onReplaceModel: () {},
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      expect(find.textContaining('3 seats · Left chaise'), findsOneWidget);
+      await tester.tap(
+        find.byKey(const ValueKey('parametric-preset-right-sectional')),
+      );
+      await tester.pump();
+      expect(lastSpec!['chaise'], 'right');
+
+      await tester.tap(
+        find.byKey(const ValueKey('parametric-customize-toggle')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Seats'), findsOneWidget);
+      expect(find.text('Left chaise'), findsOneWidget);
+      expect(find.text('Arms'), findsOneWidget);
+    },
+  );
+
+  test('RoomFragmentSource.modelDigestsExcluding skips convertible parametric GLBs and retains private/shared/out-of-range GLBs', () {
+    const sofaDigest =
+        'sha256:1111111111111111111111111111111111111111111111111111111111111111';
+    const privateDigest =
+        'sha256:2222222222222222222222222222222222222222222222222222222222222222';
+    const oversizedDigest =
+        'sha256:3333333333333333333333333333333333333333333333333333333333333333';
+    const surfaceTableDigest =
+        'sha256:4444444444444444444444444444444444444444444444444444444444444444';
+    const thickRugDigest =
+        'sha256:5555555555555555555555555555555555555555555555555555555555555555';
+    const validRugDigest =
+        'sha256:6666666666666666666666666666666666666666666666666666666666666666';
+    const sharedDigest =
+        'sha256:7777777777777777777777777777777777777777777777777777777777777777';
+
+    final fragment = RoomFragmentSource(
+      fileName: 'living.domo-room.json',
+      name: 'Living',
+      vertexCount: 4,
+      openingCount: 1,
+      itemCount: 8,
+      json: {
+        'schemaVersion': 2,
+        'items': [
+          // Convertible sectional -> SKIP
+          {
+            'catalogId': 'left-sectional',
+            'digest': sofaDigest,
+            'dimensionsMm': [2400, 1500, 850],
+            'placement': {'kind': 'floor'},
+          },
+          // Private GLB (no catalogId) -> KEEP
+          {
+            'digest': privateDigest,
+            'dimensionsMm': [800, 800, 900],
+            'placement': {'kind': 'floor'},
+          },
+          // Out-of-bounds L-desk (depth 600 < 900) -> KEEP
+          {
+            'catalogId': 'left-corner-desk',
+            'digest': oversizedDigest,
+            'dimensionsMm': [1400, 600, 740],
+            'placement': {'kind': 'floor'},
+          },
+          // FloorSurface side-table -> KEEP (non-rug surface must not convert)
+          {
+            'catalogId': 'side-table',
+            'digest': surfaceTableDigest,
+            'dimensionsMm': [500, 500, 500],
+            'placement': {'kind': 'floorSurface', 'thicknessMm': 8},
+          },
+          // FloorSurface rug > 40 mm -> KEEP
+          {
+            'catalogId': 'rectangular-area-rug',
+            'digest': thickRugDigest,
+            'dimensionsMm': [2000, 1400, 10],
+            'placement': {'kind': 'floorSurface', 'thicknessMm': 100},
+          },
+          // Valid FloorSurface rug -> SKIP
+          {
+            'catalogId': 'rectangular-area-rug',
+            'digest': validRugDigest,
+            'dimensionsMm': [2000, 1400, 12],
+            'placement': {'kind': 'floorSurface', 'thicknessMm': 15},
+          },
+          // Shared digest: one convertible item + one private item -> KEEP!
+          {
+            'catalogId': 'dining-chair',
+            'digest': sharedDigest,
+            'dimensionsMm': [450, 500, 850],
+            'placement': {'kind': 'floor'},
+          },
+          {
+            'digest': sharedDigest,
+            'dimensionsMm': [450, 500, 850],
+            'placement': {'kind': 'floor'},
+          },
+        ],
+      },
+    );
+
+    final toFetch = fragment.modelDigestsExcluding(
+      isRoomFragmentItemConvertibleToParametric,
+    );
+    expect(
+      toFetch,
+      equals([
+        privateDigest,
+        oversizedDigest,
+        surfaceTableDigest,
+        thickRugDigest,
+        sharedDigest,
+      ]),
+    );
+  });
+
+  testWidgets(
+    'ParametricInspectorPanel enforces mode-specific bounds and preserves untouched fractional dimensions',
+    (tester) async {
+      Map<String, Object?>? lastSpec;
+      final bunkAsset = AssetFootprint.fromJson({
+        'id': '01950000-0000-7000-8000-000000000022',
+        'levelId': '01950000-0000-7000-8000-000000000002',
+        'digest': null,
+        'sourceKind': 'parametric',
+        'renderKey': 'parametric:v1:bed:1012.3:2154.7:1750',
+        'parametric': bedSpec(
+          widthMm: 1012.3,
+          depthMm: 2154.7,
+          heightMm: 1750,
+          style: 'bunk',
+        ),
+        'parametricSummary': const <String, Object?>{},
+        'planSymbol': {'lines': []},
+        'materialColors': const <String, String>{},
+        'name': 'Scanned Bunk',
+        'positionMm': [2000.0, 2000.0],
+        'dimensionsMm': [1012.3, 2154.7],
+        'scaleUniform': 1.0,
+        'heightMm': 1750.0,
+        'rotationDeg': 0.0,
+        'pose3d': [0.0, 0.0, 0.0],
+        'cornersMm': [
+          [1493.85, 922.65],
+          [2506.15, 922.65],
+          [2506.15, 3077.35],
+          [1493.85, 3077.35],
+        ],
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: SizedBox(
+                width: 320,
+                child: ParametricInspectorPanel(
+                  asset: bunkAsset,
+                  units: UnitSystem.metric,
+                  disabled: false,
+                  onUpdateSpec: (spec) => lastSpec = spec,
+                  onApplyFinish: (_) {},
+                  onEditCustomColors: () {},
+                  onReplaceModel: () {},
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      // Metric uses mm: 1000 mm height must be rejected locally for a bunk bed (min 1400 mm)!
+      await tester.enterText(
+        find.byKey(const ValueKey('parametric-height')),
+        '1000',
+      );
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pump();
+      expect(lastSpec, isNull);
+      expect(find.textContaining('H 1400'), findsOneWidget);
+
+      // Valid height edit (1800 mm) commits height without rounding untouched width/depth!
+      await tester.enterText(
+        find.byKey(const ValueKey('parametric-height')),
+        '1800',
+      );
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pump();
+      expect(lastSpec, isNotNull);
+      expect(lastSpec!['heightMm'], 1800.0);
+      expect(lastSpec!['widthMm'], 1012.3);
+      expect(lastSpec!['depthMm'], 2154.7);
     },
   );
 }

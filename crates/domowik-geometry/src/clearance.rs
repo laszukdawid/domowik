@@ -421,7 +421,8 @@ impl Aabb {
     }
 }
 
-/// Resolved 2.5D oriented box in plan space + vertical interval `[z_min_mm, z_max_mm]`.
+/// Resolved 2.5D oriented box (or inscribed regular convex ellipse polygon when
+/// `round_segments >= 8`) in plan space + vertical interval `[z_min_mm, z_max_mm]`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct OrientedBox {
     center: Point,
@@ -433,6 +434,9 @@ struct OrientedBox {
     v: (f64, f64),
     z_min_mm: f64,
     z_max_mm: f64,
+    /// `0` for rectangular box; `>= 8` for inscribed round/elliptical polygon
+    /// matching the parametric mesh & plan outline segment count.
+    round_segments: usize,
 }
 
 impl OrientedBox {
@@ -469,7 +473,38 @@ impl OrientedBox {
             v: (-sin, cos),
             z_min_mm: elevation_mm,
             z_max_mm: elevation_mm + height_mm,
+            round_segments: 0,
         })
+    }
+
+    fn with_round_segments(mut self, segs: usize) -> Self {
+        self.round_segments = if segs >= 8 { segs } else { 0 };
+        self
+    }
+
+    #[inline]
+    fn is_round(&self) -> bool {
+        self.round_segments >= 8
+    }
+
+    /// World-space CCW footprint boundary vertices: 4 corners for a box, or
+    /// `round_segments` vertices inscribed in the ellipse for round furniture.
+    fn footprint_vertices(&self) -> Vec<Point> {
+        if !self.is_round() {
+            return self.corners().to_vec();
+        }
+        let n = self.round_segments;
+        let mut pts = Vec::with_capacity(n);
+        for i in 0..n {
+            let a = std::f64::consts::TAU * (i as f64) / (n as f64);
+            let lx = self.half_w * a.cos();
+            let ly = self.half_d * a.sin();
+            pts.push(Point::new(
+                self.center.x + self.u.0 * lx + self.v.0 * ly,
+                self.center.y + self.u.1 * lx + self.v.1 * ly,
+            ));
+        }
+        pts
     }
 
     #[inline]
@@ -504,6 +539,22 @@ impl OrientedBox {
     }
 
     fn contains_point(&self, p: Point) -> bool {
+        if self.is_round() {
+            let verts = self.footprint_vertices();
+            let n = verts.len();
+            for i in 0..n {
+                let a = verts[i];
+                let b = verts[(i + 1) % n];
+                let dx = b.x - a.x;
+                let dy = b.y - a.y;
+                let len = dx.hypot(dy);
+                let cross = dx * (p.y - a.y) - dy * (p.x - a.x);
+                if cross < -1e-6 * len {
+                    return false;
+                }
+            }
+            return true;
+        }
         let rx = p.x - self.center.x;
         let ry = p.y - self.center.y;
         let lx = rx * self.u.0 + ry * self.u.1;
@@ -512,6 +563,22 @@ impl OrientedBox {
     }
 
     fn strictly_contains_point(&self, p: Point) -> bool {
+        if self.is_round() {
+            let verts = self.footprint_vertices();
+            let n = verts.len();
+            for i in 0..n {
+                let a = verts[i];
+                let b = verts[(i + 1) % n];
+                let dx = b.x - a.x;
+                let dy = b.y - a.y;
+                let len = dx.hypot(dy);
+                let cross = dx * (p.y - a.y) - dy * (p.x - a.x);
+                if cross <= PENETRATION_EPS_MM * len {
+                    return false;
+                }
+            }
+            return true;
+        }
         let rx = p.x - self.center.x;
         let ry = p.y - self.center.y;
         let lx = rx * self.u.0 + ry * self.u.1;
@@ -520,6 +587,24 @@ impl OrientedBox {
     }
 
     fn closest_point(&self, p: Point) -> Point {
+        if self.is_round() {
+            if self.contains_point(p) {
+                return p;
+            }
+            let verts = self.footprint_vertices();
+            let n = verts.len();
+            let mut best = self.center;
+            let mut best_d2 = f64::INFINITY;
+            for i in 0..n {
+                let q = closest_point_on_segment(p, verts[i], verts[(i + 1) % n]);
+                let d2 = dist2(p, q);
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best = q;
+                }
+            }
+            return best;
+        }
         let rx = p.x - self.center.x;
         let ry = p.y - self.center.y;
         let lx = (rx * self.u.0 + ry * self.u.1).clamp(-self.half_w, self.half_w);
@@ -541,6 +626,21 @@ impl OrientedBox {
 
     #[inline]
     fn project_interval(&self, axis: (f64, f64)) -> (f64, f64) {
+        if self.is_round() {
+            let verts = self.footprint_vertices();
+            let mut min_p = f64::INFINITY;
+            let mut max_p = f64::NEG_INFINITY;
+            for pt in verts {
+                let v = pt.x * axis.0 + pt.y * axis.1;
+                if v < min_p {
+                    min_p = v;
+                }
+                if v > max_p {
+                    max_p = v;
+                }
+            }
+            return (min_p, max_p);
+        }
         let c = self.center.x * axis.0 + self.center.y * axis.1;
         let r = self.half_w * (self.u.0 * axis.0 + self.u.1 * axis.1).abs()
             + self.half_d * (self.v.0 * axis.0 + self.v.1 * axis.1).abs();
@@ -550,6 +650,36 @@ impl OrientedBox {
     /// Returns the boundary support feature (either a single corner or a full
     /// edge `[p0, p1]`) maximizing `p · dir`, along with `max_proj`.
     fn support_feature(&self, dir: (f64, f64)) -> (f64, Point, Point) {
+        if self.is_round() {
+            let verts = self.footprint_vertices();
+            let mut max_p = f64::NEG_INFINITY;
+            for &pt in &verts {
+                let v = pt.x * dir.0 + pt.y * dir.1;
+                if v > max_p {
+                    max_p = v;
+                }
+            }
+            let tangent = (-dir.1, dir.0);
+            let mut min_t = f64::INFINITY;
+            let mut max_t = f64::NEG_INFINITY;
+            let mut p_min = self.center;
+            let mut p_max = self.center;
+            for &pt in &verts {
+                let v = pt.x * dir.0 + pt.y * dir.1;
+                if v >= max_p - 1e-6 {
+                    let tv = pt.x * tangent.0 + pt.y * tangent.1;
+                    if tv < min_t {
+                        min_t = tv;
+                        p_min = pt;
+                    }
+                    if tv > max_t {
+                        max_t = tv;
+                        p_max = pt;
+                    }
+                }
+            }
+            return (max_p, p_min, p_max);
+        }
         let corners = self.corners();
         let projs = corners.map(|c| c.x * dir.0 + c.y * dir.1);
         let max_p = projs.into_iter().fold(f64::NEG_INFINITY, f64::max);
@@ -715,11 +845,8 @@ impl DoorSector {
     /// Returns `Some((exact_mtv_penetration_mm, target_pt, sector_pt))` iff
     /// `int(obb) ∩ int(sector)` is non-empty beyond `PENETRATION_EPS_MM`.
     fn check_collision_convex(&self, obb: &OrientedBox) -> Option<(f64, Point, Point)> {
-        let mut axes: Vec<(f64, f64)> = Vec::with_capacity(16);
-        // 1. OBB face normals.
-        axes.push(obb.u);
-        axes.push(obb.v);
-
+        let verts = obb.footprint_vertices();
+        let mut axes: Vec<(f64, f64)> = Vec::with_capacity(verts.len() * 4 + 4);
         let mut push_axis = |dx: f64, dy: f64| {
             let len = dx.hypot(dy);
             if len > 1e-9 {
@@ -727,14 +854,26 @@ impl DoorSector {
             }
         };
 
+        // 1. Footprint face normals.
+        if obb.is_round() {
+            let n = verts.len();
+            for i in 0..n {
+                let a = verts[i];
+                let b = verts[(i + 1) % n];
+                push_axis(b.y - a.y, -(b.x - a.x));
+            }
+        } else {
+            push_axis(obb.u.0, obb.u.1);
+            push_axis(obb.v.0, obb.v.1);
+        }
+
         // 2. Sector radial edge normals.
         push_axis(-(self.free.y - self.hinge.y), self.free.x - self.hinge.x);
         push_axis(-(self.tip.y - self.hinge.y), self.tip.x - self.hinge.x);
 
-        // 3. OBB corner to sector vertex/center axes (covers arc normals and
+        // 3. Footprint vertex to sector vertex/center axes (covers arc normals and
         //    all possible vertex-vertex separating axes).
-        let corners = obb.corners();
-        for c in corners {
+        for c in verts {
             push_axis(c.x - self.hinge.x, c.y - self.hinge.y);
             push_axis(c.x - self.free.x, c.y - self.free.y);
             push_axis(c.x - self.tip.x, c.y - self.tip.y);
@@ -866,6 +1005,88 @@ fn resolve_asset_dimensions(
         resolved.unscaled_mm[1],
         resolved.unscaled_mm[2],
         resolved.is_approximate(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_asset_boxes_at(
+    asset: &AssetInstance,
+    center: Point,
+    rotation_deg: f64,
+    elevation_mm: f64,
+    w: f64,
+    d: f64,
+    h: f64,
+    scale: f64,
+) -> Vec<OrientedBox> {
+    if let Some(spec) = asset.parametric() {
+        let local_boxes = spec.footprint_boxes_local_mm();
+        if local_boxes.len() > 1 {
+            let (sin, cos) = rotation_deg.rem_euclid(360.0).to_radians().sin_cos();
+            let mut out = Vec::with_capacity(local_boxes.len());
+            for lb in local_boxes {
+                let lx = lb.center_mm[0] * scale;
+                let ly = lb.center_mm[1] * scale;
+                let world_center = Point::new(
+                    center.x + (cos * lx - sin * ly),
+                    center.y + (sin * lx + cos * ly),
+                );
+                if let Some(obb) = OrientedBox::from_pose(
+                    world_center,
+                    lb.width_mm * scale,
+                    lb.depth_mm * scale,
+                    rotation_deg,
+                    elevation_mm,
+                    h * scale,
+                ) {
+                    out.push(obb);
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+    }
+    let round_segs = asset
+        .parametric()
+        .filter(|s| s.is_round_horizontal())
+        .map(domowik_format::ParametricAsset::round_footprint_segments)
+        .unwrap_or(0);
+    OrientedBox::from_pose(
+        center,
+        w * scale,
+        d * scale,
+        rotation_deg,
+        elevation_mm,
+        h * scale,
+    )
+    .map(|b| b.with_round_segments(round_segs))
+    .into_iter()
+    .collect()
+}
+
+fn resolve_asset_boxes(
+    doc: &Document,
+    asset: &AssetInstance,
+    dims_overrides: Option<&HashMap<Uuid, AssetDimensions>>,
+) -> Vec<OrientedBox> {
+    let (w, d, h, _) = resolve_asset_dimensions(asset, dims_overrides);
+    let scale = if asset.transform.scale_uniform.is_finite() && asset.transform.scale_uniform > 0.0
+    {
+        asset.transform.scale_uniform
+    } else {
+        return Vec::new();
+    };
+    let pose = resolve_asset_pose(doc, asset, d, h);
+    resolve_asset_boxes_at(
+        asset,
+        Point::from(pose.translation_mm),
+        pose.rotation_deg,
+        pose.elevation_mm,
+        w,
+        d,
+        h,
+        scale,
     )
 }
 
@@ -1151,14 +1372,17 @@ impl LevelContext {
         let mut assets_by_x: Vec<ObstacleAssetEntry> = doc
             .asset_instances_on_level(level_id)
             .filter(|a| !is_excluded_from_walking_height(a))
-            .filter_map(|a| {
-                let obb = resolve_asset_box(doc, a, dims_overrides)?;
-                Some(ObstacleAssetEntry {
-                    id: a.id,
-                    label: asset_label(a),
-                    aabb: obb.aabb(),
-                    obb,
-                })
+            .flat_map(|a| {
+                let label = asset_label(a);
+                let id = a.id;
+                resolve_asset_boxes(doc, a, dims_overrides)
+                    .into_iter()
+                    .map(move |obb| ObstacleAssetEntry {
+                        id,
+                        label: label.clone(),
+                        aabb: obb.aabb(),
+                        obb,
+                    })
             })
             .collect();
         assets_by_x.sort_by(|a, b| a.aabb.min_x.total_cmp(&b.aabb.min_x).then(a.id.cmp(&b.id)));
@@ -1206,7 +1430,10 @@ pub fn measure_asset_clearances(
     if asset.level_id != level_id {
         return None;
     }
-    let target_box = resolve_asset_box(doc, asset, dims_overrides)?;
+    let target_boxes = resolve_asset_boxes(doc, asset, dims_overrides);
+    if target_boxes.is_empty() {
+        return None;
+    }
     let host_wall_id = asset
         .attachment
         .as_ref()
@@ -1215,16 +1442,16 @@ pub fn measure_asset_clearances(
         doc,
         level_rooms,
         level_id,
-        Some(target_box.center),
+        Some(target_boxes[0].center),
         Some(asset),
         Some(asset.id),
         false,
         dims_overrides,
     );
     let ctx = LevelContext::build(doc, level_id, dims_overrides);
-    Some(evaluate_box(
+    Some(evaluate_boxes(
         &ctx,
-        target_box,
+        &target_boxes,
         Some(asset.id),
         Some(asset_label(asset)),
         Some(asset.id),
@@ -1266,14 +1493,19 @@ pub fn check_asset_proposed_pose(
     let base_pose = resolve_asset_pose(doc, asset, d, h);
     let rotation_deg = proposed.rotation_deg.unwrap_or(base_pose.rotation_deg);
     let elevation_mm = proposed.elevation_mm.unwrap_or(base_pose.elevation_mm);
-    let target_box = OrientedBox::from_pose(
+    let target_boxes = resolve_asset_boxes_at(
+        asset,
         proposed.center_mm,
-        w * scale,
-        d * scale,
         rotation_deg,
         elevation_mm,
-        h * scale,
-    )?;
+        w,
+        d,
+        h,
+        scale,
+    );
+    if target_boxes.is_empty() {
+        return None;
+    }
     let host_wall_id = asset
         .attachment
         .as_ref()
@@ -1282,16 +1514,16 @@ pub fn check_asset_proposed_pose(
         doc,
         level_rooms,
         level_id,
-        Some(target_box.center),
+        Some(proposed.center_mm),
         Some(asset),
         Some(asset.id),
         false,
         dims_overrides,
     );
     let ctx = LevelContext::build(doc, level_id, dims_overrides);
-    Some(evaluate_box(
+    Some(evaluate_boxes(
         &ctx,
-        target_box,
+        &target_boxes,
         Some(asset.id),
         Some(asset_label(asset)),
         Some(asset.id),
@@ -1362,9 +1594,9 @@ pub fn check_candidate_placement_with_approximation(
         dims_overrides,
     );
     let ctx = LevelContext::build(doc, level_id, dims_overrides);
-    Some(evaluate_box(
+    Some(evaluate_boxes(
         &ctx,
-        target_box,
+        &[target_box],
         None,
         None,
         candidate.ignore_asset_id,
@@ -1429,16 +1661,17 @@ pub fn level_clearance_report(
     let mut seen_asset_pairs: HashSet<(Uuid, Uuid)> = HashSet::new();
 
     for asset in eligible_assets {
-        let Some(target_box) = resolve_asset_box(doc, asset, dims_overrides) else {
+        let target_boxes = resolve_asset_boxes(doc, asset, dims_overrides);
+        if target_boxes.is_empty() {
             continue;
-        };
+        }
         let host_wall_id = asset
             .attachment
             .as_ref()
             .and_then(AssetAttachment::host_wall_id);
-        let rep = evaluate_box(
+        let rep = evaluate_boxes(
             &ctx,
-            target_box,
+            &target_boxes,
             Some(asset.id),
             Some(asset_label(asset)),
             Some(asset.id),
@@ -1537,8 +1770,115 @@ fn insert_bounded_witness(
     true
 }
 
+fn insert_or_improve_witness(
+    list: &mut Vec<ClearanceWitness>,
+    witness: ClearanceWitness,
+    cap: usize,
+) -> bool {
+    if let Some(existing) = list
+        .iter_mut()
+        .find(|w| w.obstacle_kind == witness.obstacle_kind)
+    {
+        if compare_witnesses(&witness, existing) == Ordering::Less {
+            *existing = witness;
+        }
+        return false;
+    }
+    insert_bounded_witness(list, witness, cap)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn evaluate_box(
+fn evaluate_boxes(
+    ctx: &LevelContext,
+    target_boxes: &[OrientedBox],
+    target_asset_id: Option<Uuid>,
+    asset_label_opt: Option<String>,
+    ignore_asset_id: Option<Uuid>,
+    skip_host_wall_id: Option<Uuid>,
+    threshold_mm: f64,
+    provenance: MeasurementProvenance,
+    max_neighbor_checks: usize,
+    max_issues: usize,
+) -> AssetClearanceReport {
+    if target_boxes.len() == 1 {
+        let mut hit_doors = HashSet::new();
+        return evaluate_box_with_door_ids(
+            ctx,
+            target_boxes[0],
+            target_asset_id,
+            asset_label_opt,
+            ignore_asset_id,
+            skip_host_wall_id,
+            threshold_mm,
+            provenance,
+            max_neighbor_checks,
+            max_issues,
+            &mut hit_doors,
+        );
+    }
+    let mut nearest_witness: Option<ClearanceWitness> = None;
+    let mut issues: Vec<ClearanceWitness> = Vec::new();
+    let mut door_swing_collisions: Vec<ClearanceWitness> = Vec::new();
+    let mut hit_doors: HashSet<Uuid> = HashSet::new();
+    let mut truncated = false;
+    for &tb in target_boxes {
+        let rep = evaluate_box_with_door_ids(
+            ctx,
+            tb,
+            target_asset_id,
+            asset_label_opt.clone(),
+            ignore_asset_id,
+            skip_host_wall_id,
+            threshold_mm,
+            provenance,
+            max_neighbor_checks,
+            max_issues,
+            &mut hit_doors,
+        );
+        if rep.truncated {
+            truncated = true;
+        }
+        if let Some(nw) = rep.nearest_witness {
+            if nearest_witness
+                .as_ref()
+                .is_none_or(|cur| compare_witnesses(&nw, cur) == Ordering::Less)
+            {
+                nearest_witness = Some(nw);
+            }
+        }
+        for w in rep.issues {
+            if insert_or_improve_witness(&mut issues, w, max_issues) {
+                truncated = true;
+            }
+        }
+        for d in rep.door_swing_collisions {
+            if insert_or_improve_witness(&mut door_swing_collisions, d, MAX_WITNESSES_PER_ASSET) {
+                truncated = true;
+            }
+        }
+    }
+    issues.sort_by(compare_witnesses);
+    door_swing_collisions.sort_by(compare_witnesses);
+    let status = issues
+        .iter()
+        .fold(ClearanceStatus::Pass, |acc, w| acc.worst(w.status));
+    let door_swing_collision_count = hit_doors.len();
+    AssetClearanceReport {
+        asset_id: target_asset_id,
+        asset_label: asset_label_opt,
+        threshold_mm,
+        status,
+        provenance,
+        nearest_witness,
+        issues,
+        door_swing_collisions,
+        door_swing_collision_count,
+        truncated,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_box_with_door_ids(
     ctx: &LevelContext,
     target_box: OrientedBox,
     target_asset_id: Option<Uuid>,
@@ -1549,6 +1889,7 @@ fn evaluate_box(
     provenance: MeasurementProvenance,
     max_neighbor_checks: usize,
     max_issues: usize,
+    hit_doors: &mut HashSet<Uuid>,
 ) -> AssetClearanceReport {
     let target_aabb = target_box.aabb();
     let mut issues: Vec<ClearanceWitness> = Vec::new();
@@ -1567,7 +1908,7 @@ fn evaluate_box(
         {
             *nearest = Some(w.clone());
         }
-        if w.status != ClearanceStatus::Pass && insert_bounded_witness(issues, w, max_issues) {
+        if w.status != ClearanceStatus::Pass && insert_or_improve_witness(issues, w, max_issues) {
             *truncated = true;
         }
     };
@@ -1720,6 +2061,7 @@ fn evaluate_box(
                 threshold_mm,
                 status: ClearanceStatus::Blocked,
             };
+            hit_doors.insert(door.id);
             door_swing_collision_count += 1;
             if insert_bounded_witness(
                 &mut door_swing_collisions,
@@ -2116,14 +2458,30 @@ fn obb_segment_distance(obb: &OrientedBox, a: Point, b: Point) -> (f64, Point, P
     let mut best_d = f64::INFINITY;
     let mut best_p = obb.center;
     let mut best_q = a;
-    for (e0, e1) in obb.edges() {
-        let (d, p, q) = segment_to_segment_distance(e0, e1, a, b);
-        if d < best_d {
-            best_d = d;
-            best_p = p;
-            best_q = q;
-            if best_d == 0.0 {
-                break;
+    if obb.is_round() {
+        let verts = obb.footprint_vertices();
+        let n = verts.len();
+        for i in 0..n {
+            let (d, p, q) = segment_to_segment_distance(verts[i], verts[(i + 1) % n], a, b);
+            if d < best_d {
+                best_d = d;
+                best_p = p;
+                best_q = q;
+                if best_d == 0.0 {
+                    break;
+                }
+            }
+        }
+    } else {
+        for (e0, e1) in obb.edges() {
+            let (d, p, q) = segment_to_segment_distance(e0, e1, a, b);
+            if d < best_d {
+                best_d = d;
+                best_p = p;
+                best_q = q;
+                if best_d == 0.0 {
+                    break;
+                }
             }
         }
     }
@@ -2196,13 +2554,16 @@ fn clip_support_features(
     (p_target, p_obs)
 }
 
-/// Signed distance between two oriented 2D boxes:
+/// Signed distance between two oriented 2D shapes (boxes or round convex polygons):
 /// - positive gap with exact closest boundary witness points when separated;
 /// - `0.0` when flush-touching;
 /// - negative minimum penetration depth (`-overlap_mm`) with exact clipped
 ///   support contact points lying on the respective facing boundaries of `a`
 ///   and `b` when strictly overlapping (including full containment).
 fn obb_signed_distance(a: &OrientedBox, b: &OrientedBox) -> (f64, Point, Point) {
+    if a.is_round() || b.is_round() {
+        return convex_footprint_signed_distance(a, b);
+    }
     let axes = [a.u, a.v, b.u, b.v];
     let dx = b.center.x - a.center.x;
     let dy = b.center.y - a.center.y;
@@ -2258,6 +2619,79 @@ fn obb_signed_distance(a: &OrientedBox, b: &OrientedBox) -> (f64, Point, Point) 
     (-min_overlap, p_target, p_obs)
 }
 
+/// Exact SAT + separation signed distance when at least one operand is a round
+/// convex polygon (`round_segments >= 8`).
+fn convex_footprint_signed_distance(a: &OrientedBox, b: &OrientedBox) -> (f64, Point, Point) {
+    let va = a.footprint_vertices();
+    let vb = b.footprint_vertices();
+    let mut axes: Vec<(f64, f64)> = Vec::with_capacity(va.len() + vb.len());
+    let mut push_poly_normals = |verts: &[Point]| {
+        let n = verts.len();
+        for i in 0..n {
+            let p0 = verts[i];
+            let p1 = verts[(i + 1) % n];
+            let nx = p1.y - p0.y;
+            let ny = -(p1.x - p0.x);
+            let len = nx.hypot(ny);
+            if len > 1e-9 {
+                axes.push((nx / len, ny / len));
+            }
+        }
+    };
+    push_poly_normals(&va);
+    push_poly_normals(&vb);
+
+    let mut min_overlap = f64::INFINITY;
+    let mut best_n = a.u;
+    let mut separated = false;
+
+    for axis in axes {
+        let (a_min, a_max) = a.project_interval(axis);
+        let (b_min, b_max) = b.project_interval(axis);
+        let overlap_pos = a_max - b_min; // move `a` along `-axis`
+        let overlap_neg = b_max - a_min; // move `a` along `+axis`
+        if overlap_pos <= PENETRATION_EPS_MM || overlap_neg <= PENETRATION_EPS_MM {
+            separated = true;
+            break;
+        }
+        if overlap_pos < min_overlap {
+            min_overlap = overlap_pos;
+            best_n = axis;
+        }
+        if overlap_neg < min_overlap {
+            min_overlap = overlap_neg;
+            best_n = (-axis.0, -axis.1);
+        }
+    }
+
+    if separated {
+        let mut best_d = f64::INFINITY;
+        let mut best_pa = a.center;
+        let mut best_pb = b.center;
+        let na = va.len();
+        let nb = vb.len();
+        for i in 0..na {
+            let a0 = va[i];
+            let a1 = va[(i + 1) % na];
+            for j in 0..nb {
+                let (d, pa, pb) = segment_to_segment_distance(a0, a1, vb[j], vb[(j + 1) % nb]);
+                if d < best_d {
+                    best_d = d;
+                    best_pa = pa;
+                    best_pb = pb;
+                }
+            }
+        }
+        return (best_d, best_pa, best_pb);
+    }
+
+    let (a_max, a0, a1) = a.support_feature(best_n);
+    let (b_neg_min, b0, b1) = b.support_feature((-best_n.0, -best_n.1));
+    let b_min = -b_neg_min;
+    let (p_target, p_obs) = clip_support_features(best_n, a_max, a0, a1, b_min, b0, b1);
+    (-min_overlap, p_target, p_obs)
+}
+
 fn polygon_contains(p: Point, poly: &Polygon) -> Containment {
     match classify_point(p, &poly.outer) {
         Containment::Outside => Containment::Outside,
@@ -2306,19 +2740,23 @@ fn obb_polygon_penetration(obb: &OrientedBox, poly: &Polygon) -> Option<(f64, Po
         }
     };
 
-    for c in obb.corners() {
+    let verts = obb.footprint_vertices();
+    let nv = verts.len();
+    for &c in &verts {
         test_point_in_poly(c);
     }
     test_point_in_poly(obb.center);
 
-    // Check edge intersections to catch an OBB crossing straight through a thin wall
-    // even when all four OBB corners lie outside the wall solid.
-    for (e0, e1) in obb.edges() {
+    // Check edge intersections to catch an OBB/polygon crossing straight through a thin wall
+    // even when all vertices lie outside the wall solid.
+    for i in 0..nv {
+        let e0 = verts[i];
+        let e1 = verts[(i + 1) % nv];
         let mut ts = vec![0.0, 1.0];
         for ring in std::iter::once(&poly.outer).chain(poly.holes.iter()) {
-            for i in 0..ring.len() {
-                let a = ring[i];
-                let b = ring[(i + 1) % ring.len()];
+            for j in 0..ring.len() {
+                let a = ring[j];
+                let b = ring[(j + 1) % ring.len()];
                 if let Some((t, _)) = segment_intersection_params(e0, e1, a, b) {
                     if t > 0.0 && t < 1.0 {
                         ts.push(t);
@@ -2334,15 +2772,15 @@ fn obb_polygon_penetration(obb: &OrientedBox, poly: &Polygon) -> Option<(f64, Po
         }
     }
 
-    // Also check polygon vertices strictly inside the OBB (e.g. an L-corner protruding into a box).
+    // Also check polygon vertices strictly inside the footprint (e.g. an L-corner protruding in).
     for ring in std::iter::once(&poly.outer).chain(poly.holes.iter()) {
         for &v in ring {
             if obb.strictly_contains_point(v) {
                 let target_pt = obb.closest_point(v);
                 let mut edge_d = f64::INFINITY;
                 let mut edge_pt = target_pt;
-                for (e0, e1) in obb.edges() {
-                    let q = closest_point_on_segment(v, e0, e1);
+                for i in 0..nv {
+                    let q = closest_point_on_segment(v, verts[i], verts[(i + 1) % nv]);
                     let d = v.distance_to(q);
                     if d < edge_d {
                         edge_d = d;
@@ -3588,5 +4026,173 @@ mod tests {
             measure_asset_clearances(&doc, &lr, level_id, wid, 800.0, Some(&dims)).expect("report");
         assert_eq!(rep.door_swing_collision_count, 0);
         assert!(rep.door_swing_collisions.is_empty());
+    }
+
+    #[test]
+    fn parametric_l_sectional_cutout_does_not_falsely_collide_with_coffee_table() {
+        let mut doc = Document::new();
+        let level = Level::new("Living");
+        let level_id = level.id;
+        doc.levels.push(level);
+
+        // Left-chaise sectional centered at (2000, 2000), W=2600 (x in [700, 3300]),
+        // D=1600 (y in [1200, 2800]); main run along back y in [1200, ~2128],
+        // left chaise extends forward to y=2800 at x in [700, ~1584].
+        // Open cutout is on the front-right: x in [1584, 3300], y in [2128, 2800]!
+        let sofa_spec =
+            domowik_format::ParametricAsset::from_archetype("sofa", Some("left-sectional"))
+                .unwrap();
+        let sofa_id = Uuid::now_v7();
+        let sofa = AssetInstance::from_parametric(
+            sofa_id,
+            level_id,
+            sofa_spec,
+            [2000.0, 2000.0],
+            0.0,
+            Some("Sectional".into()),
+            None,
+            None,
+        );
+        doc.asset_instances.push(sofa);
+
+        // Coffee table tucked cleanly inside the open front-right cutout at (2550, 2550), 500x400:
+        // x in [2300, 2800], y in [2350, 2750] -> >200 mm clear of both the main run and chaise!
+        let table_spec =
+            domowik_format::ParametricAsset::from_archetype("table", Some("side-table")).unwrap();
+        let table_id = Uuid::now_v7();
+        let table = AssetInstance::from_parametric(
+            table_id,
+            level_id,
+            table_spec,
+            [2550.0, 2550.0],
+            0.0,
+            Some("Coffee Table".into()),
+            None,
+            None,
+        );
+        doc.asset_instances.push(table);
+
+        let lr = rooms::project_level(&doc, level_id);
+        let rep = measure_asset_clearances(&doc, &lr, level_id, table_id, 150.0, None).unwrap();
+        assert_eq!(
+            rep.status,
+            ClearanceStatus::Pass,
+            "table inside L-sectional cutout must NOT collide: {rep:?}"
+        );
+        assert!(rep.nearest_witness.as_ref().unwrap().min_distance_mm > 150.0);
+
+        // Moving the same table onto the left chaise wing at (1100, 2550) MUST be Blocked!
+        let proposed = ProposedAssetPose {
+            center_mm: Point::new(1100.0, 2550.0),
+            rotation_deg: None,
+            elevation_mm: None,
+        };
+        let blocked =
+            check_asset_proposed_pose(&doc, &lr, level_id, table_id, &proposed, 150.0, None)
+                .unwrap();
+        assert_eq!(blocked.status, ClearanceStatus::Blocked);
+        assert!(blocked.nearest_witness.as_ref().unwrap().min_distance_mm < 0.0);
+    }
+
+    #[test]
+    fn round_table_uses_inscribed_polygon_not_bounding_rectangle_for_clearance() {
+        let mut doc = Document::new();
+        let level = Level::new("Dining");
+        let level_id = level.id;
+        doc.levels.push(level);
+
+        let mut table_spec =
+            domowik_format::ParametricAsset::from_archetype("table", Some("round-dining-table"))
+                .unwrap();
+        table_spec.set_dimensions_mm(1000.0, 1000.0, 750.0);
+        let table = AssetInstance::from_parametric(
+            Uuid::now_v7(),
+            level_id,
+            table_spec,
+            [0.0, 0.0],
+            0.0,
+            Some("Round Table".into()),
+            None,
+            None,
+        );
+        doc.asset_instances.push(table);
+
+        let lr = rooms::project_level(&doc, level_id);
+        // A 20 mm × 20 mm candidate at local (430, 430) sits inside the 1,000 mm
+        // bounding square ([-500, 500]^2) but clears the 1,000 mm round table mesh!
+        let cand = CandidatePlacement {
+            center_mm: Point::new(430.0, 430.0),
+            width_mm: 20.0,
+            depth_mm: 20.0,
+            height_mm: 750.0,
+            rotation_deg: 0.0,
+            elevation_mm: 0.0,
+            threshold_mm: 50.0,
+            ignore_asset_id: None,
+        };
+        let rep = check_candidate_placement(&doc, &lr, level_id, &cand, None).unwrap();
+        assert_eq!(
+            rep.status,
+            ClearanceStatus::Pass,
+            "corner outside round table must pass clearance: {rep:?}"
+        );
+        assert!(rep.nearest_witness.as_ref().unwrap().min_distance_mm > 50.0);
+
+        // Moving the candidate inside the circle at (300, 300) MUST still be Blocked!
+        let inside = CandidatePlacement {
+            center_mm: Point::new(300.0, 300.0),
+            ..cand
+        };
+        let blocked = check_candidate_placement(&doc, &lr, level_id, &inside, None).unwrap();
+        assert_eq!(blocked.status, ClearanceStatus::Blocked);
+    }
+
+    #[test]
+    fn l_sectional_reports_exact_unbounded_door_swing_collision_count_past_cap() {
+        let mut doc = Document::new();
+        let level = Level::new("Hall");
+        let level_id = level.id;
+        doc.levels.push(level);
+
+        // Long wall along y=0 with 72 hinged doors swinging into +Y where the
+        // L-sectional main run sits, so >64 doors collide with the multi-box asset.
+        let wall = Wall::new(
+            level_id,
+            Point::new(0.0, 0.0),
+            Point::new(80000.0, 0.0),
+            200.0,
+            2700.0,
+        );
+        let wall_id = wall.id;
+        doc.walls.push(wall);
+        for i in 0..72 {
+            let u = (2000.0 + (i as f64) * 30.0) / 80000.0;
+            let mut door = Opening::door(wall_id, u, 900.0, 2100.0, 200.0);
+            door.opens_toward = Side::Left;
+            door.swing_deg = 90.0;
+            doc.openings.push(door);
+        }
+
+        let sofa_spec =
+            domowik_format::ParametricAsset::from_archetype("sofa", Some("left-sectional"))
+                .unwrap();
+        let sofa_id = Uuid::now_v7();
+        let sofa = AssetInstance::from_parametric(
+            sofa_id,
+            level_id,
+            sofa_spec,
+            [3100.0, 1000.0],
+            0.0,
+            Some("Sectional".into()),
+            None,
+            None,
+        );
+        doc.asset_instances.push(sofa);
+
+        let lr = rooms::project_level(&doc, level_id);
+        let rep = measure_asset_clearances(&doc, &lr, level_id, sofa_id, 800.0, None).unwrap();
+        assert_eq!(rep.door_swing_collision_count, 72);
+        assert_eq!(rep.door_swing_collisions.len(), MAX_WITNESSES_PER_ASSET);
+        assert!(rep.truncated);
     }
 }

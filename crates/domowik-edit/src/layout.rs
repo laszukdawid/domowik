@@ -238,6 +238,9 @@ pub fn snap_point_to_wall_attachment(
     }
     let mut best: Option<(f64, Uuid, Side, f64)> = None;
     for wall in doc.walls_on_level(level_id) {
+        if !wall.height_mm.is_finite() || elevation_mm >= wall.height_mm {
+            continue;
+        }
         let a = wall.start();
         let b = wall.end();
         let dx = b.x - a.x;

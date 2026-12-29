@@ -2704,6 +2704,9 @@ pub struct PlaceRoomArgs {
     pub json: bool,
     /// Directory of item models named `<64 lowercase hex>.glb`.
     pub assets: Option<std::path::PathBuf>,
+    /// Convert recognized first-party `catalogId` items to parametric furniture
+    /// at exact measured dimensions (preserving private/custom GLBs verbatim).
+    pub prefer_parametric: bool,
 }
 
 /// Places a `.domo-room.json` [`domowik_edit::room_placement::RoomFragment`]
@@ -2746,7 +2749,7 @@ pub fn cmd_place_room(path: &Path, fragment_path: &Path, args: &PlaceRoomArgs) -
         Some(dir) => read_room_asset(dir, digest),
         None => Err("no --assets directory was given".to_owned()),
     };
-    let placed = edit::place_room_with_assets(
+    let placed = edit::place_room_with_assets_and_options(
         &mut plan,
         fragment,
         args.level.as_deref(),
@@ -2757,6 +2760,7 @@ pub fn cmd_place_room(path: &Path, fragment_path: &Path, args: &PlaceRoomArgs) -
             resolve: &mut resolve,
             inspect: &domowik_models::inspect_glb,
         }),
+        args.prefer_parametric,
     )?;
     if !args.dry_run {
         plan.save()?;

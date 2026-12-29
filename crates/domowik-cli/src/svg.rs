@@ -291,8 +291,14 @@ pub fn render_level_diagnostics(
             ]
         };
         let (hw, hd) = (w * 0.5, d * 0.5);
-        let corners = [rot(-hw, -hd), rot(hw, -hd), rot(hw, hd), rot(-hw, hd)];
-        let pts = corners
+        let symbol = inst
+            .parametric()
+            .map(domowik_models::parametric::plan_symbol);
+        let outline_pts: Vec<[f64; 2]> = match symbol.as_ref().and_then(|s| s.outline.as_ref()) {
+            Some(poly) if poly.len() >= 3 => poly.iter().map(|p| rot(p[0] * w, p[1] * d)).collect(),
+            _ => vec![rot(-hw, -hd), rot(hw, -hd), rot(hw, hd), rot(-hw, hd)],
+        };
+        let pts = outline_pts
             .iter()
             .map(|p| format!("{},{}", fmt(p[0]), fmt(p[1])))
             .collect::<Vec<_>>()
@@ -320,8 +326,7 @@ pub fn render_level_diagnostics(
             r##"<polygon data-entity="{}" points="{pts}" fill="{fill}" stroke="#645a4c" stroke-width="14"><title>{title}</title></polygon>"##,
             inst.id
         );
-        if let Some(spec) = inst.parametric() {
-            let symbol = domowik_models::parametric::plan_symbol(spec);
+        if let Some(symbol) = symbol {
             for [a, b] in symbol.lines {
                 let p0 = rot(a[0] * w, a[1] * d);
                 let p1 = rot(b[0] * w, b[1] * d);

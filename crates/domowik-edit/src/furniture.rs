@@ -126,9 +126,18 @@ pub fn update_parametric(
         }
     }
 
+    let next_default_att = spec.default_attachment();
+    let attachment_needs_sync = matches!(
+        (&asset.attachment, &next_default_att),
+        (
+            Some(AssetAttachment::FloorSurface { thickness_mm: old_t }),
+            AssetAttachment::FloorSurface { thickness_mm: new_t },
+        ) if (old_t - new_t).abs() > 1e-6
+    );
     if asset.parametric() == Some(&spec)
         && (display_name.is_none() || asset.display_name == display_name)
         && (asset.transform.scale_uniform - 1.0).abs() <= 1e-9
+        && !attachment_needs_sync
     {
         return Ok(Vec::new());
     }
@@ -147,6 +156,13 @@ pub fn update_parametric(
         })
         .map_err(|e| e.to_string())?,
     );
+    if attachment_needs_sync {
+        fields.insert(
+            "attachment".into(),
+            serde_json::to_value(&next_default_att).map_err(|e| e.to_string())?,
+        );
+        preview.attachment = Some(next_default_att);
+    }
     if asset.unknown.contains_key("editorFootprintMm") {
         fields.insert("editorFootprintMm".into(), Value::Null);
     }
@@ -317,26 +333,49 @@ pub fn replace_asset_source(
             if let Some(name) = display_name {
                 fields.insert("displayName".into(), Value::String(name));
             }
-            // Replacing a flat floor-surface rug with standing furniture (e.g. a
-            // wardrobe) must convert the attachment to Floor and reset the Rug role
-            // so the furniture is never flattened to rug thickness.
-            if matches!(asset.attachment, Some(AssetAttachment::FloorSurface { .. }))
-                && !spec.default_attachment().is_floor_surface()
-            {
-                let next_att = spec.default_attachment();
-                fields.insert(
-                    "attachment".into(),
-                    serde_json::to_value(&next_att).map_err(|e| e.to_string())?,
+            // Sync FloorSurface <-> standing semantics in BOTH directions:
+            // - rug -> standing furniture converts FloorSurface to Floor and clears Rug role;
+            // - standing/wall item -> rug sets FloorSurface (matching rug thickness) and Rug role;
+            // - rug -> rug syncs FloorSurface thickness to the new rug height.
+            let next_att = spec.default_attachment();
+            let next_role = spec.default_role();
+            if next_att.is_floor_surface() {
+                let needs_att = !matches!(
+                    (&asset.attachment, &next_att),
+                    (
+                        Some(AssetAttachment::FloorSurface { thickness_mm: old_t }),
+                        AssetAttachment::FloorSurface { thickness_mm: new_t },
+                    ) if (old_t - new_t).abs() <= 1e-6
                 );
-                preview.attachment = Some(next_att);
-            }
-            if asset.role == Some(AssetRole::Rug) && !spec.default_role().is_floor_surface() {
-                let next_role = spec.default_role();
-                fields.insert(
-                    "role".into(),
-                    serde_json::to_value(next_role).map_err(|e| e.to_string())?,
-                );
-                preview.role = Some(next_role);
+                if needs_att {
+                    fields.insert(
+                        "attachment".into(),
+                        serde_json::to_value(&next_att).map_err(|e| e.to_string())?,
+                    );
+                    preview.attachment = Some(next_att);
+                }
+                if asset.role != Some(next_role) {
+                    fields.insert(
+                        "role".into(),
+                        serde_json::to_value(next_role).map_err(|e| e.to_string())?,
+                    );
+                    preview.role = Some(next_role);
+                }
+            } else {
+                if matches!(asset.attachment, Some(AssetAttachment::FloorSurface { .. })) {
+                    fields.insert(
+                        "attachment".into(),
+                        serde_json::to_value(&next_att).map_err(|e| e.to_string())?,
+                    );
+                    preview.attachment = Some(next_att);
+                }
+                if asset.role == Some(AssetRole::Rug) {
+                    fields.insert(
+                        "role".into(),
+                        serde_json::to_value(next_role).map_err(|e| e.to_string())?,
+                    );
+                    preview.role = Some(next_role);
+                }
             }
 
             preview.source = AssetSource::Parametric {
@@ -350,7 +389,7 @@ pub fn replace_asset_source(
         }
     }
 
-    if matches!(asset.attachment, Some(AssetAttachment::Wall { .. })) {
+    if matches!(preview.attachment, Some(AssetAttachment::Wall { .. })) {
         let dims = resolve_asset_dimensions(&preview, None, [1000.0, 1000.0], Some(1000.0));
         let pose = resolve_asset_pose_with_dims(doc, &preview, dims);
         preview.transform.translation_mm = pose.translation_mm;
@@ -387,44 +426,119 @@ pub struct ParametricEdgeResizeResult {
     pub clamped: bool,
 }
 
-fn relax_spec_for_edge_resize(spec: &mut ParametricAsset, is_width: bool) {
+fn relax_spec_for_edge_resize(spec: &mut ParametricAsset, is_width: bool) -> bool {
     if spec.validate().is_ok() {
-        return;
+        return false;
     }
+    let mut adjusted = false;
     match &mut spec.kind {
         ParametricKind::Wardrobe(w) => {
             if is_width && !matches!(w.doors, AutoCount::Auto) {
                 w.doors = AutoCount::Auto;
+                adjusted = true;
             }
             if w.validate().is_err() && w.door_mechanism == domowik_format::DoorMechanism::Sliding {
                 let min_sliding_w = 2.0 * domowik_format::WardrobeParams::MIN_DOOR_WIDTH_MM + 40.0;
                 if w.width_mm < min_sliding_w {
                     w.width_mm = min_sliding_w;
+                    adjusted = true;
                 }
             }
         }
         ParametricKind::Sideboard(s) => {
             if is_width && !matches!(s.bays, AutoCount::Auto) {
                 s.bays = AutoCount::Auto;
+                adjusted = true;
             }
         }
         ParametricKind::Dresser(d) => {
             if is_width && !matches!(d.columns, AutoCount::Auto) {
                 d.columns = AutoCount::Auto;
+                adjusted = true;
             }
         }
         ParametricKind::Bookcase(b) => {
             if is_width && !matches!(b.bays, AutoCount::Auto) {
                 b.bays = AutoCount::Auto;
+                adjusted = true;
             }
         }
         ParametricKind::CubeShelf(c) => {
             if is_width && !matches!(c.columns, AutoCount::Auto) {
                 c.columns = AutoCount::Auto;
+                adjusted = true;
             }
         }
-        ParametricKind::Nightstand(_) => {}
+        ParametricKind::Desk(d) => {
+            if d.style == domowik_format::DeskStyle::LReturn {
+                if is_width {
+                    if let Some(rw) = d.return_width_mm {
+                        let max_rw = (d.width_mm - 450.0).max(350.0);
+                        let clamped_rw = rw.clamp(350.0, max_rw);
+                        if (clamped_rw - rw).abs() > 1e-6 {
+                            d.return_width_mm = Some(clamped_rw);
+                            adjusted = true;
+                        }
+                    }
+                } else if let Some(md) = d.main_depth_mm {
+                    let max_md = (d.depth_mm - 300.0).max(400.0);
+                    let clamped_md = md.clamp(400.0, max_md);
+                    if (clamped_md - md).abs() > 1e-6 {
+                        d.main_depth_mm = Some(clamped_md);
+                        adjusted = true;
+                    }
+                }
+            } else if is_width
+                && d.style == domowik_format::DeskStyle::Straight
+                && d.pedestal_drawers
+                && d.width_mm < 900.0
+            {
+                d.pedestal_drawers = false;
+                adjusted = true;
+            }
+        }
+        ParametricKind::Sofa(s) => {
+            if is_width {
+                if s.chaise != domowik_format::ChaiseSide::None {
+                    if let Some(cw) = s.chaise_width_mm {
+                        let max_cw = (s.width_mm - 650.0).max(650.0);
+                        let clamped_cw = cw.clamp(650.0, max_cw);
+                        if (clamped_cw - cw).abs() > 1e-6 {
+                            s.chaise_width_mm = Some(clamped_cw);
+                            adjusted = true;
+                        }
+                    }
+                }
+                if !matches!(s.seats, AutoCount::Auto) {
+                    let inner_w = s.width_mm - 2.0 * s.arm_width_mm();
+                    if inner_w / f64::from(s.resolved_seats()) < 360.0 {
+                        s.seats = AutoCount::Auto;
+                        adjusted = true;
+                    }
+                }
+            } else if s.chaise != domowik_format::ChaiseSide::None {
+                if let Some(md) = s.main_depth_mm {
+                    let max_md = (s.depth_mm - 300.0).max(700.0);
+                    let clamped_md = md.clamp(700.0, max_md);
+                    if (clamped_md - md).abs() > 1e-6 {
+                        s.main_depth_mm = Some(clamped_md);
+                        adjusted = true;
+                    }
+                }
+            }
+        }
+        ParametricKind::Nightstand(_)
+        | ParametricKind::Table(_)
+        | ParametricKind::Bed(_)
+        | ParametricKind::Chair(_)
+        | ParametricKind::Bench(_)
+        | ParametricKind::Stool(_)
+        | ParametricKind::Ottoman(_)
+        | ParametricKind::Rug(_)
+        | ParametricKind::Curtain(_)
+        | ParametricKind::WallDecor(_) => {}
     }
+    adjusted
 }
 
 fn footprint_corners(
@@ -578,7 +692,9 @@ pub fn compute_parametric_edge_resize(
         (old_w, clamped_span)
     };
     next_spec.set_dimensions_mm(next_w, next_d, old_h);
-    relax_spec_for_edge_resize(&mut next_spec, is_width);
+    if relax_spec_for_edge_resize(&mut next_spec, is_width) {
+        clamped = true;
+    }
     let [validated_w, validated_d, validated_h] = next_spec.dimensions_mm();
     if (validated_w - next_w).abs() > 1e-6 || (validated_d - next_d).abs() > 1e-6 {
         clamped = true;
@@ -958,5 +1074,139 @@ mod tests {
         assert!((clamped_left.dimensions_mm[0] - 1400.0).abs() < 1e-6);
         assert!((clamped_left.translation_mm[0] - 0.0).abs() < 1e-6);
         assert!((clamped_left.corners_mm[1][0] - 700.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn edge_resize_preserves_valid_sofa_seats_and_clamps_chaise_with_clamped_flag() {
+        let doc = Document::with_ground_floor();
+        let level_id = doc.levels[0].id;
+        let mut session =
+            Session::open_snapshot(Uuid::now_v7(), doc, &Default::default(), &[], vec![]).unwrap();
+
+        let sofa_spec = ParametricAsset::sofa(
+            domowik_format::SofaParams {
+                width_mm: 2600.0,
+                depth_mm: 1600.0,
+                height_mm: 850.0,
+                seats: AutoCount::Fixed(2),
+                chaise: domowik_format::ChaiseSide::Left,
+                main_depth_mm: None,
+                chaise_width_mm: Some(1600.0),
+                ..Default::default()
+            },
+            None,
+        );
+        let (sofa_id, ops) = place_parametric(
+            session.document(),
+            level_id,
+            sofa_spec,
+            [2000.0, 2000.0],
+            0.0,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        session.commit(ops).unwrap();
+
+        // Anchor is Left edge at x = 2000 - 1300 = 700. Drag Right edge to x = 2900 (width = 2200).
+        let res = compute_parametric_edge_resize(
+            session.document(),
+            sofa_id,
+            ResizeEdge::Right,
+            [2900.0, 2000.0],
+            Some(10.0),
+        )
+        .unwrap();
+        assert!(
+            res.clamped,
+            "clamping chaise_width_mm must flag clamped=true"
+        );
+        let ParametricKind::Sofa(ref s) = res.spec.kind else {
+            panic!("expected sofa");
+        };
+        assert_eq!(s.width_mm, 2200.0);
+        assert_eq!(
+            s.seats,
+            AutoCount::Fixed(2),
+            "valid Fixed(2) seats must be kept"
+        );
+        assert_eq!(
+            s.chaise_width_mm,
+            Some(1550.0),
+            "chaise_width_mm must clamp tightly to width - 650 rather than resetting to Auto"
+        );
+    }
+
+    #[test]
+    fn rug_height_edit_and_standing_to_rug_replacement_sync_floor_surface_attachment() {
+        let doc = Document::with_ground_floor();
+        let level_id = doc.levels[0].id;
+        let mut session =
+            Session::open_snapshot(Uuid::now_v7(), doc, &Default::default(), &[], vec![]).unwrap();
+
+        let rug_spec =
+            ParametricAsset::from_archetype("rug", Some("rectangular-area-rug")).unwrap();
+        let (rug_id, ops) = place_parametric(
+            session.document(),
+            level_id,
+            rug_spec.clone(),
+            [1500.0, 1500.0],
+            0.0,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        session.commit(ops).unwrap();
+
+        let mut thicker = rug_spec;
+        thicker.set_dimensions_mm(2000.0, 1400.0, 32.0);
+        let edit_ops = update_parametric(session.document(), rug_id, thicker, None).unwrap();
+        session.commit(edit_ops).unwrap();
+        let updated_rug = session.document().asset_instance(rug_id).unwrap();
+        assert_eq!(
+            updated_rug.attachment,
+            Some(AssetAttachment::FloorSurface { thickness_mm: 32.0 })
+        );
+        let resolved = resolve_asset_dimensions(updated_rug, None, [1000.0, 1000.0], None);
+        assert!((resolved.scaled_mm[2] - 32.0).abs() < 1e-6);
+
+        // Replacing a floor-standing chair with a rug sets FloorSurface + Rug role.
+        let chair_spec = ParametricAsset::from_archetype("chair", Some("dining-chair")).unwrap();
+        let (chair_id, cops) = place_parametric(
+            session.document(),
+            level_id,
+            chair_spec,
+            [2500.0, 2500.0],
+            0.0,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        session.commit(cops).unwrap();
+
+        let replacement_rug =
+            ParametricAsset::from_archetype("rug", Some("round-area-rug")).unwrap();
+        let rep_ops = replace_asset_source(
+            session.document(),
+            chair_id,
+            None,
+            ReplaceSourceTarget::Parametric {
+                spec: replacement_rug,
+                rotation_delta_deg: 0.0,
+                display_name: Some("Area rug".into()),
+            },
+        )
+        .unwrap();
+        session.commit(rep_ops).unwrap();
+
+        let now_rug = session.document().asset_instance(chair_id).unwrap();
+        assert_eq!(
+            now_rug.attachment,
+            Some(AssetAttachment::FloorSurface { thickness_mm: 12.0 })
+        );
+        assert_eq!(now_rug.role, Some(AssetRole::Rug));
     }
 }

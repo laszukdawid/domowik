@@ -11,8 +11,10 @@
 //! and placement directly.
 
 use crate::layout::{AssetAttachment, AssetRole};
+use crate::parametric_living::*;
 use crate::{is_well_formed_digest, PLACEHOLDER_ASSET_DIGEST};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::f64::consts::PI;
 use std::fmt;
 
 /// Current generator revision for parametric furniture specifications.
@@ -1009,6 +1011,17 @@ pub enum ParametricKind {
     Nightstand(NightstandParams),
     Bookcase(BookcaseParams),
     CubeShelf(CubeShelfParams),
+    Table(TableParams),
+    Desk(DeskParams),
+    Bed(BedParams),
+    Sofa(SofaParams),
+    Chair(ChairParams),
+    Bench(BenchParams),
+    Stool(StoolParams),
+    Ottoman(OttomanParams),
+    Rug(RugParams),
+    Curtain(CurtainParams),
+    WallDecor(WallDecorParams),
 }
 
 /// Versioned parametric furniture specification stored inside `AssetSource::Parametric`.
@@ -1073,6 +1086,94 @@ impl ParametricAsset {
             revision: PARAMETRIC_REVISION_V1,
             preset,
             kind: ParametricKind::CubeShelf(params),
+        }
+    }
+
+    pub fn table(params: TableParams, preset: Option<String>) -> Self {
+        Self {
+            revision: PARAMETRIC_REVISION_V1,
+            preset,
+            kind: ParametricKind::Table(params),
+        }
+    }
+
+    pub fn desk(params: DeskParams, preset: Option<String>) -> Self {
+        Self {
+            revision: PARAMETRIC_REVISION_V1,
+            preset,
+            kind: ParametricKind::Desk(params),
+        }
+    }
+
+    pub fn bed(params: BedParams, preset: Option<String>) -> Self {
+        Self {
+            revision: PARAMETRIC_REVISION_V1,
+            preset,
+            kind: ParametricKind::Bed(params),
+        }
+    }
+
+    pub fn sofa(params: SofaParams, preset: Option<String>) -> Self {
+        Self {
+            revision: PARAMETRIC_REVISION_V1,
+            preset,
+            kind: ParametricKind::Sofa(params),
+        }
+    }
+
+    pub fn chair(params: ChairParams, preset: Option<String>) -> Self {
+        Self {
+            revision: PARAMETRIC_REVISION_V1,
+            preset,
+            kind: ParametricKind::Chair(params),
+        }
+    }
+
+    pub fn bench(params: BenchParams, preset: Option<String>) -> Self {
+        Self {
+            revision: PARAMETRIC_REVISION_V1,
+            preset,
+            kind: ParametricKind::Bench(params),
+        }
+    }
+
+    pub fn stool(params: StoolParams, preset: Option<String>) -> Self {
+        Self {
+            revision: PARAMETRIC_REVISION_V1,
+            preset,
+            kind: ParametricKind::Stool(params),
+        }
+    }
+
+    pub fn ottoman(params: OttomanParams, preset: Option<String>) -> Self {
+        Self {
+            revision: PARAMETRIC_REVISION_V1,
+            preset,
+            kind: ParametricKind::Ottoman(params),
+        }
+    }
+
+    pub fn rug(params: RugParams, preset: Option<String>) -> Self {
+        Self {
+            revision: PARAMETRIC_REVISION_V1,
+            preset,
+            kind: ParametricKind::Rug(params),
+        }
+    }
+
+    pub fn curtain(params: CurtainParams, preset: Option<String>) -> Self {
+        Self {
+            revision: PARAMETRIC_REVISION_V1,
+            preset,
+            kind: ParametricKind::Curtain(params),
+        }
+    }
+
+    pub fn wall_decor(params: WallDecorParams, preset: Option<String>) -> Self {
+        Self {
+            revision: PARAMETRIC_REVISION_V1,
+            preset,
+            kind: ParametricKind::WallDecor(params),
         }
     }
 
@@ -1273,36 +1374,670 @@ impl ParametricAsset {
                 };
                 Some(Self::cube_shelf(params, preset_id))
             }
+            "table" => {
+                let mut params = TableParams::default();
+                let preset_id = match preset {
+                    Some("small-dining-table") => {
+                        params.width_mm = 800.0;
+                        params.depth_mm = 700.0;
+                        params.height_mm = 750.0;
+                        Some("small-dining-table".to_owned())
+                    }
+                    Some("four-person-table" | "dining") | None => {
+                        params.width_mm = 1200.0;
+                        params.depth_mm = 800.0;
+                        params.height_mm = 750.0;
+                        Some("four-person-table".to_owned())
+                    }
+                    Some("six-person-table") => {
+                        params.width_mm = 1800.0;
+                        params.depth_mm = 900.0;
+                        params.height_mm = 750.0;
+                        Some("six-person-table".to_owned())
+                    }
+                    Some("eight-person-table") => {
+                        params.width_mm = 2400.0;
+                        params.depth_mm = 1000.0;
+                        params.height_mm = 750.0;
+                        params.leg_style = TableLegStyle::Trestle;
+                        Some("eight-person-table".to_owned())
+                    }
+                    Some("round-dining-table" | "round") => {
+                        params.width_mm = 1200.0;
+                        params.depth_mm = 1200.0;
+                        params.height_mm = 750.0;
+                        params.shape = FootprintShape::Round;
+                        params.leg_style = TableLegStyle::Pedestal;
+                        Some("round-dining-table".to_owned())
+                    }
+                    Some("counter-table") => {
+                        params.width_mm = 1400.0;
+                        params.depth_mm = 700.0;
+                        params.height_mm = 950.0;
+                        Some("counter-table".to_owned())
+                    }
+                    Some("coffee-table" | "coffee") => {
+                        params.width_mm = 1100.0;
+                        params.depth_mm = 600.0;
+                        params.height_mm = 420.0;
+                        params.lower_shelf = true;
+                        Some("coffee-table".to_owned())
+                    }
+                    Some("square-coffee-table") => {
+                        params.width_mm = 800.0;
+                        params.depth_mm = 800.0;
+                        params.height_mm = 400.0;
+                        params.lower_shelf = true;
+                        Some("square-coffee-table".to_owned())
+                    }
+                    Some("low-coffee-table") => {
+                        params.width_mm = 1200.0;
+                        params.depth_mm = 650.0;
+                        params.height_mm = 300.0;
+                        params.lower_shelf = true;
+                        Some("low-coffee-table".to_owned())
+                    }
+                    Some("side-table") => {
+                        params.width_mm = 450.0;
+                        params.depth_mm = 450.0;
+                        params.height_mm = 520.0;
+                        params.shape = FootprintShape::Round;
+                        params.lower_shelf = true;
+                        Some("side-table".to_owned())
+                    }
+                    Some("tall-side-table") => {
+                        params.width_mm = 400.0;
+                        params.depth_mm = 400.0;
+                        params.height_mm = 650.0;
+                        params.shape = FootprintShape::Round;
+                        params.lower_shelf = true;
+                        Some("tall-side-table".to_owned())
+                    }
+                    Some("console-table") => {
+                        params.width_mm = 1200.0;
+                        params.depth_mm = 350.0;
+                        params.height_mm = 800.0;
+                        params.lower_shelf = true;
+                        Some("console-table".to_owned())
+                    }
+                    Some("narrow-console") => {
+                        params.width_mm = 900.0;
+                        params.depth_mm = 280.0;
+                        params.height_mm = 750.0;
+                        params.lower_shelf = true;
+                        Some("narrow-console".to_owned())
+                    }
+                    Some("child-table") => {
+                        params.width_mm = 700.0;
+                        params.depth_mm = 600.0;
+                        params.height_mm = 500.0;
+                        Some("child-table".to_owned())
+                    }
+                    Some("utility-table") => {
+                        params.width_mm = 1500.0;
+                        params.depth_mm = 600.0;
+                        params.height_mm = 740.0;
+                        params.leg_style = TableLegStyle::Straight;
+                        Some("utility-table".to_owned())
+                    }
+                    Some("large-work-table") => {
+                        params.width_mm = 2000.0;
+                        params.depth_mm = 900.0;
+                        params.height_mm = 760.0;
+                        params.leg_style = TableLegStyle::Straight;
+                        Some("large-work-table".to_owned())
+                    }
+                    Some("meeting-table") => {
+                        params.width_mm = 2200.0;
+                        params.depth_mm = 1000.0;
+                        params.height_mm = 740.0;
+                        params.leg_style = TableLegStyle::Trestle;
+                        Some("meeting-table".to_owned())
+                    }
+                    Some(_) => return None,
+                };
+                Some(Self::table(params, preset_id))
+            }
+            "desk" => {
+                let mut params = DeskParams::default();
+                let preset_id = match preset {
+                    Some("compact-desk" | "compact") => {
+                        params.width_mm = 900.0;
+                        params.depth_mm = 500.0;
+                        params.height_mm = 740.0;
+                        Some("compact-desk".to_owned())
+                    }
+                    Some("standard-desk" | "standard") | None => {
+                        params.width_mm = 1200.0;
+                        params.depth_mm = 600.0;
+                        params.height_mm = 740.0;
+                        params.pedestal_drawers = true;
+                        Some("standard-desk".to_owned())
+                    }
+                    Some("wide-desk" | "wide") => {
+                        params.width_mm = 1600.0;
+                        params.depth_mm = 750.0;
+                        params.height_mm = 750.0;
+                        params.pedestal_drawers = true;
+                        Some("wide-desk".to_owned())
+                    }
+                    Some("left-corner-desk" | "left-l") => {
+                        params.width_mm = 1600.0;
+                        params.depth_mm = 1200.0;
+                        params.height_mm = 750.0;
+                        params.style = DeskStyle::LReturn;
+                        params.handing = Handing::Left;
+                        params.pedestal_drawers = true;
+                        Some("left-corner-desk".to_owned())
+                    }
+                    Some("right-corner-desk" | "right-l") => {
+                        params.width_mm = 1600.0;
+                        params.depth_mm = 1200.0;
+                        params.height_mm = 750.0;
+                        params.style = DeskStyle::LReturn;
+                        params.handing = Handing::Right;
+                        params.pedestal_drawers = true;
+                        Some("right-corner-desk".to_owned())
+                    }
+                    Some("standing-desk" | "standing") => {
+                        params.width_mm = 1400.0;
+                        params.depth_mm = 700.0;
+                        params.height_mm = 1100.0;
+                        params.style = DeskStyle::Standing;
+                        Some("standing-desk".to_owned())
+                    }
+                    Some(_) => return None,
+                };
+                Some(Self::desk(params, preset_id))
+            }
+            "bed" => {
+                let mut params = BedParams::default();
+                let preset_id = match preset {
+                    Some("child-bed") => {
+                        params.width_mm = 800.0;
+                        params.depth_mm = 1700.0;
+                        params.height_mm = 750.0;
+                        Some("child-bed".to_owned())
+                    }
+                    Some("single-bed" | "single") => {
+                        params.width_mm = 950.0;
+                        params.depth_mm = 2100.0;
+                        params.height_mm = 900.0;
+                        Some("single-bed".to_owned())
+                    }
+                    Some("long-single-bed") => {
+                        params.width_mm = 1000.0;
+                        params.depth_mm = 2250.0;
+                        params.height_mm = 900.0;
+                        Some("long-single-bed".to_owned())
+                    }
+                    Some("double-bed" | "double") => {
+                        params.width_mm = 1450.0;
+                        params.depth_mm = 2100.0;
+                        params.height_mm = 950.0;
+                        Some("double-bed".to_owned())
+                    }
+                    Some("queen-bed" | "queen") | None => {
+                        params.width_mm = 1650.0;
+                        params.depth_mm = 2150.0;
+                        params.height_mm = 1000.0;
+                        params.headboard = HeadboardStyle::Upholstered;
+                        Some("queen-bed".to_owned())
+                    }
+                    Some("king-bed" | "king") => {
+                        params.width_mm = 1850.0;
+                        params.depth_mm = 2150.0;
+                        params.height_mm = 1000.0;
+                        params.headboard = HeadboardStyle::Upholstered;
+                        Some("king-bed".to_owned())
+                    }
+                    Some("super-king-bed") => {
+                        params.width_mm = 2050.0;
+                        params.depth_mm = 2150.0;
+                        params.height_mm = 1100.0;
+                        params.headboard = HeadboardStyle::Upholstered;
+                        Some("super-king-bed".to_owned())
+                    }
+                    Some("daybed") => {
+                        params.width_mm = 950.0;
+                        params.depth_mm = 2100.0;
+                        params.height_mm = 800.0;
+                        params.style = BedStyle::Daybed;
+                        params.headboard = HeadboardStyle::Slatted;
+                        Some("daybed".to_owned())
+                    }
+                    Some("bunk-bed" | "bunk") => {
+                        params.width_mm = 1000.0;
+                        params.depth_mm = 2150.0;
+                        params.height_mm = 1750.0;
+                        params.style = BedStyle::Bunk;
+                        params.headboard = HeadboardStyle::Slatted;
+                        Some("bunk-bed".to_owned())
+                    }
+                    Some(_) => return None,
+                };
+                Some(Self::bed(params, preset_id))
+            }
+            "sofa" => {
+                let mut params = SofaParams::default();
+                let preset_id = match preset {
+                    Some("compact-loveseat" | "loveseat") => {
+                        params.width_mm = 1400.0;
+                        params.depth_mm = 800.0;
+                        params.height_mm = 800.0;
+                        Some("compact-loveseat".to_owned())
+                    }
+                    Some("two-seat-sofa" | "two-seat") => {
+                        params.width_mm = 1700.0;
+                        params.depth_mm = 900.0;
+                        params.height_mm = 850.0;
+                        Some("two-seat-sofa".to_owned())
+                    }
+                    Some("wide-two-seat-sofa") => {
+                        params.width_mm = 1900.0;
+                        params.depth_mm = 950.0;
+                        params.height_mm = 850.0;
+                        params.seats = AutoCount::Fixed(2);
+                        Some("wide-two-seat-sofa".to_owned())
+                    }
+                    Some("three-seat-sofa" | "three-seat") | None => {
+                        params.width_mm = 2200.0;
+                        params.depth_mm = 900.0;
+                        params.height_mm = 850.0;
+                        Some("three-seat-sofa".to_owned())
+                    }
+                    Some("four-seat-sofa" | "four-seat") => {
+                        params.width_mm = 2800.0;
+                        params.depth_mm = 950.0;
+                        params.height_mm = 850.0;
+                        Some("four-seat-sofa".to_owned())
+                    }
+                    Some("high-back-sofa") => {
+                        params.width_mm = 1600.0;
+                        params.depth_mm = 850.0;
+                        params.height_mm = 1050.0;
+                        Some("high-back-sofa".to_owned())
+                    }
+                    Some("low-sofa") => {
+                        params.width_mm = 2100.0;
+                        params.depth_mm = 1000.0;
+                        params.height_mm = 650.0;
+                        params.base_style = BaseStyle::Plinth;
+                        Some("low-sofa".to_owned())
+                    }
+                    Some("left-sectional") => {
+                        params.width_mm = 2600.0;
+                        params.depth_mm = 1600.0;
+                        params.height_mm = 850.0;
+                        params.chaise = ChaiseSide::Left;
+                        Some("left-sectional".to_owned())
+                    }
+                    Some("right-sectional") => {
+                        params.width_mm = 2600.0;
+                        params.depth_mm = 1600.0;
+                        params.height_mm = 850.0;
+                        params.chaise = ChaiseSide::Right;
+                        Some("right-sectional".to_owned())
+                    }
+                    Some("chaise-lounge") => {
+                        params.width_mm = 800.0;
+                        params.depth_mm = 1650.0;
+                        params.height_mm = 800.0;
+                        params.seats = AutoCount::Fixed(1);
+                        params.arm_style = SofaArmStyle::Armless;
+                        Some("chaise-lounge".to_owned())
+                    }
+                    Some(_) => return None,
+                };
+                Some(Self::sofa(params, preset_id))
+            }
+            "chair" => {
+                let mut params = ChairParams::default();
+                let preset_id = match preset {
+                    Some("dining-chair" | "dining") | None => {
+                        params.width_mm = 450.0;
+                        params.depth_mm = 500.0;
+                        params.height_mm = 850.0;
+                        params.style = ChairStyle::Dining;
+                        Some("dining-chair".to_owned())
+                    }
+                    Some("slat-back-chair") => {
+                        params.width_mm = 460.0;
+                        params.depth_mm = 520.0;
+                        params.height_mm = 900.0;
+                        params.style = ChairStyle::SlatBack;
+                        Some("slat-back-chair".to_owned())
+                    }
+                    Some("upholstered-chair") => {
+                        params.width_mm = 500.0;
+                        params.depth_mm = 550.0;
+                        params.height_mm = 880.0;
+                        params.style = ChairStyle::Upholstered;
+                        Some("upholstered-chair".to_owned())
+                    }
+                    Some("dining-armchair" | "armchair") => {
+                        params.width_mm = 580.0;
+                        params.depth_mm = 560.0;
+                        params.height_mm = 900.0;
+                        params.style = ChairStyle::Armchair;
+                        Some("dining-armchair".to_owned())
+                    }
+                    Some("lounge-chair" | "lounge") => {
+                        params.width_mm = 780.0;
+                        params.depth_mm = 820.0;
+                        params.height_mm = 850.0;
+                        params.style = ChairStyle::Lounge;
+                        Some("lounge-chair".to_owned())
+                    }
+                    Some("low-lounge-chair") => {
+                        params.width_mm = 720.0;
+                        params.depth_mm = 800.0;
+                        params.height_mm = 680.0;
+                        params.style = ChairStyle::Lounge;
+                        Some("low-lounge-chair".to_owned())
+                    }
+                    Some("bar-chair" | "bar") => {
+                        params.width_mm = 440.0;
+                        params.depth_mm = 480.0;
+                        params.height_mm = 1050.0;
+                        params.style = ChairStyle::Bar;
+                        Some("bar-chair".to_owned())
+                    }
+                    Some("desk-chair" | "task") => {
+                        params.width_mm = 520.0;
+                        params.depth_mm = 550.0;
+                        params.height_mm = 900.0;
+                        params.style = ChairStyle::Task;
+                        Some("desk-chair".to_owned())
+                    }
+                    Some("task-armchair") => {
+                        params.width_mm = 620.0;
+                        params.depth_mm = 600.0;
+                        params.height_mm = 1000.0;
+                        params.style = ChairStyle::Task;
+                        Some("task-armchair".to_owned())
+                    }
+                    Some("visitor-chair") => {
+                        params.width_mm = 520.0;
+                        params.depth_mm = 570.0;
+                        params.height_mm = 800.0;
+                        params.style = ChairStyle::SlatBack;
+                        Some("visitor-chair".to_owned())
+                    }
+                    Some("child-chair") => {
+                        params.width_mm = 320.0;
+                        params.depth_mm = 350.0;
+                        params.height_mm = 600.0;
+                        params.style = ChairStyle::Dining;
+                        Some("child-chair".to_owned())
+                    }
+                    Some(_) => return None,
+                };
+                Some(Self::chair(params, preset_id))
+            }
+            "bench" => {
+                let mut params = BenchParams::default();
+                let preset_id = match preset {
+                    Some("two-seat-bench" | "standard") | None => {
+                        params.width_mm = 1100.0;
+                        params.depth_mm = 400.0;
+                        params.height_mm = 450.0;
+                        params.style = BenchStyle::Plain;
+                        Some("two-seat-bench".to_owned())
+                    }
+                    Some("three-seat-bench") => {
+                        params.width_mm = 1600.0;
+                        params.depth_mm = 420.0;
+                        params.height_mm = 450.0;
+                        params.style = BenchStyle::Plain;
+                        Some("three-seat-bench".to_owned())
+                    }
+                    Some("entry-bench") => {
+                        params.width_mm = 1000.0;
+                        params.depth_mm = 420.0;
+                        params.height_mm = 480.0;
+                        params.style = BenchStyle::Upholstered;
+                        Some("entry-bench".to_owned())
+                    }
+                    Some("garden-bench") => {
+                        params.width_mm = 1500.0;
+                        params.depth_mm = 500.0;
+                        params.height_mm = 800.0;
+                        params.style = BenchStyle::Backrest;
+                        Some("garden-bench".to_owned())
+                    }
+                    Some(_) => return None,
+                };
+                Some(Self::bench(params, preset_id))
+            }
+            "stool" => {
+                let mut params = StoolParams::default();
+                let preset_id = match preset {
+                    Some("kitchen-stool" | "wood") | None => {
+                        params.width_mm = 380.0;
+                        params.depth_mm = 380.0;
+                        params.height_mm = 450.0;
+                        params.style = StoolStyle::Wood;
+                        Some("kitchen-stool".to_owned())
+                    }
+                    Some("counter-stool" | "counter") => {
+                        params.width_mm = 400.0;
+                        params.depth_mm = 400.0;
+                        params.height_mm = 650.0;
+                        params.style = StoolStyle::Counter;
+                        Some("counter-stool".to_owned())
+                    }
+                    Some("footstool") => {
+                        params.width_mm = 450.0;
+                        params.depth_mm = 350.0;
+                        params.height_mm = 300.0;
+                        params.style = StoolStyle::Footstool;
+                        Some("footstool".to_owned())
+                    }
+                    Some(_) => return None,
+                };
+                Some(Self::stool(params, preset_id))
+            }
+            "ottoman" => {
+                let mut params = OttomanParams::default();
+                let preset_id = match preset {
+                    Some("square-ottoman" | "square") | None => {
+                        params.width_mm = 600.0;
+                        params.depth_mm = 600.0;
+                        params.height_mm = 420.0;
+                        params.shape = FootprintShape::Rectangular;
+                        params.tufted = true;
+                        Some("square-ottoman".to_owned())
+                    }
+                    Some("wide-ottoman" | "wide") => {
+                        params.width_mm = 1000.0;
+                        params.depth_mm = 600.0;
+                        params.height_mm = 420.0;
+                        params.shape = FootprintShape::Rectangular;
+                        params.tufted = true;
+                        Some("wide-ottoman".to_owned())
+                    }
+                    Some("floor-pouf" | "pouf" | "round") => {
+                        params.width_mm = 550.0;
+                        params.depth_mm = 550.0;
+                        params.height_mm = 320.0;
+                        params.shape = FootprintShape::Round;
+                        params.tufted = false;
+                        Some("floor-pouf".to_owned())
+                    }
+                    Some(_) => return None,
+                };
+                Some(Self::ottoman(params, preset_id))
+            }
+            "rug" => {
+                let mut params = RugParams::default();
+                let preset_id = match preset {
+                    Some("rectangular-area-rug" | "standard") | None => {
+                        params.width_mm = 2000.0;
+                        params.depth_mm = 1400.0;
+                        params.height_mm = 12.0;
+                        params.shape = FootprintShape::Rectangular;
+                        Some("rectangular-area-rug".to_owned())
+                    }
+                    Some("large-area-rug" | "large") => {
+                        params.width_mm = 3000.0;
+                        params.depth_mm = 2000.0;
+                        params.height_mm = 12.0;
+                        params.shape = FootprintShape::Rectangular;
+                        Some("large-area-rug".to_owned())
+                    }
+                    Some("round-area-rug" | "round") => {
+                        params.width_mm = 1600.0;
+                        params.depth_mm = 1600.0;
+                        params.height_mm = 12.0;
+                        params.shape = FootprintShape::Round;
+                        Some("round-area-rug".to_owned())
+                    }
+                    Some(_) => return None,
+                };
+                Some(Self::rug(params, preset_id))
+            }
+            "curtain" => {
+                let mut params = CurtainParams::default();
+                let preset_id = match preset {
+                    Some("window-curtains" | "double") | None => {
+                        params.width_mm = 1800.0;
+                        params.depth_mm = 120.0;
+                        params.height_mm = 2200.0;
+                        params.panels = CurtainPanels::Double;
+                        Some("window-curtains".to_owned())
+                    }
+                    Some("single-curtain" | "single") => {
+                        params.width_mm = 1100.0;
+                        params.depth_mm = 120.0;
+                        params.height_mm = 2200.0;
+                        params.panels = CurtainPanels::Single;
+                        Some("single-curtain".to_owned())
+                    }
+                    Some(_) => return None,
+                };
+                Some(Self::curtain(params, preset_id))
+            }
+            "wall-decor" => {
+                let mut params = WallDecorParams::default();
+                let preset_id = match preset {
+                    Some("framed-wall-art" | "art") | None => {
+                        params.width_mm = 800.0;
+                        params.depth_mm = 40.0;
+                        params.height_mm = 600.0;
+                        params.style = WallDecorStyle::FramedArt;
+                        params.shape = FootprintShape::Rectangular;
+                        Some("framed-wall-art".to_owned())
+                    }
+                    Some("wall-mirror" | "mirror") => {
+                        params.width_mm = 700.0;
+                        params.depth_mm = 40.0;
+                        params.height_mm = 1000.0;
+                        params.style = WallDecorStyle::Mirror;
+                        params.shape = FootprintShape::Rectangular;
+                        Some("wall-mirror".to_owned())
+                    }
+                    Some("round-mirror") => {
+                        params.width_mm = 800.0;
+                        params.depth_mm = 35.0;
+                        params.height_mm = 800.0;
+                        params.style = WallDecorStyle::Mirror;
+                        params.shape = FootprintShape::Round;
+                        Some("round-mirror".to_owned())
+                    }
+                    Some(_) => return None,
+                };
+                Some(Self::wall_decor(params, preset_id))
+            }
+            _ => None,
+        }
+    }
+
+    fn legacy_base_spec(catalog_id: &str) -> Option<Self> {
+        match catalog_id {
+            // Storage (20)
+            "single-wardrobe" | "double-wardrobe" | "triple-wardrobe" | "low-wardrobe" => {
+                Self::from_archetype("wardrobe", Some(catalog_id))
+            }
+            "compact-sideboard" | "wide-sideboard" | "shoe-cabinet" | "compact-tv-stand"
+            | "wide-tv-stand" => Self::from_archetype("sideboard", Some(catalog_id)),
+            "three-drawer-dresser" | "wide-dresser" | "tall-drawer-chest" => {
+                Self::from_archetype("dresser", Some(catalog_id))
+            }
+            "small-nightstand" | "wide-nightstand" => {
+                Self::from_archetype("nightstand", Some(catalog_id))
+            }
+            "two-shelf-bookcase" | "three-shelf-bookcase" | "tall-bookcase" | "low-bookcase" => {
+                Self::from_archetype("bookcase", Some(catalog_id))
+            }
+            "four-cube-shelf" | "six-cube-shelf" => {
+                Self::from_archetype("cube-shelf", Some(catalog_id))
+            }
+            // Tables (16)
+            "small-dining-table"
+            | "four-person-table"
+            | "six-person-table"
+            | "eight-person-table"
+            | "counter-table"
+            | "coffee-table"
+            | "square-coffee-table"
+            | "low-coffee-table"
+            | "side-table"
+            | "tall-side-table"
+            | "console-table"
+            | "narrow-console"
+            | "child-table"
+            | "utility-table"
+            | "large-work-table"
+            | "meeting-table" => Self::from_archetype("table", Some(catalog_id)),
+            // Desks (6)
+            "compact-desk" | "standard-desk" | "wide-desk" | "left-corner-desk"
+            | "right-corner-desk" | "standing-desk" => {
+                Self::from_archetype("desk", Some(catalog_id))
+            }
+            // Beds (9; crib remains static)
+            "child-bed" | "single-bed" | "long-single-bed" | "double-bed" | "queen-bed"
+            | "king-bed" | "super-king-bed" | "daybed" | "bunk-bed" => {
+                Self::from_archetype("bed", Some(catalog_id))
+            }
+            // Sofas & sectionals (10)
+            "compact-loveseat" | "two-seat-sofa" | "wide-two-seat-sofa" | "three-seat-sofa"
+            | "four-seat-sofa" | "high-back-sofa" | "low-sofa" | "left-sectional"
+            | "right-sectional" | "chaise-lounge" => Self::from_archetype("sofa", Some(catalog_id)),
+            // Seating: chairs, benches, stools, ottomans (21)
+            "dining-chair" | "slat-back-chair" | "upholstered-chair" | "dining-armchair"
+            | "lounge-chair" | "low-lounge-chair" | "bar-chair" | "desk-chair"
+            | "task-armchair" | "visitor-chair" | "child-chair" => {
+                Self::from_archetype("chair", Some(catalog_id))
+            }
+            "two-seat-bench" | "three-seat-bench" | "entry-bench" | "garden-bench" => {
+                Self::from_archetype("bench", Some(catalog_id))
+            }
+            "kitchen-stool" | "counter-stool" | "footstool" => {
+                Self::from_archetype("stool", Some(catalog_id))
+            }
+            "square-ottoman" | "wide-ottoman" | "floor-pouf" => {
+                Self::from_archetype("ottoman", Some(catalog_id))
+            }
+            // Rugs, curtains, wall decor (6)
+            "rectangular-area-rug" | "large-area-rug" | "round-area-rug" => {
+                Self::from_archetype("rug", Some(catalog_id))
+            }
+            "window-curtains" => Self::from_archetype("curtain", Some(catalog_id)),
+            "wall-mirror" | "framed-wall-art" => {
+                Self::from_archetype("wall-decor", Some(catalog_id))
+            }
             _ => None,
         }
     }
 
     /// Maps a legacy first-party `catalog/v1` slug to its parametric equivalent,
-    /// optionally overriding overall exterior dimensions (e.g. from Room Survey).
+    /// optionally clamping override exterior dimensions into the archetype range.
     pub fn from_legacy_catalog_id(
         catalog_id: &str,
         measured_dims_mm: Option<[f64; 3]>,
     ) -> Option<Self> {
-        let mut spec = match catalog_id {
-            "single-wardrobe" | "double-wardrobe" | "triple-wardrobe" | "low-wardrobe" => {
-                Self::from_archetype("wardrobe", Some(catalog_id))?
-            }
-            "compact-sideboard" | "wide-sideboard" | "shoe-cabinet" | "compact-tv-stand"
-            | "wide-tv-stand" => Self::from_archetype("sideboard", Some(catalog_id))?,
-            "three-drawer-dresser" | "wide-dresser" | "tall-drawer-chest" => {
-                Self::from_archetype("dresser", Some(catalog_id))?
-            }
-            "small-nightstand" | "wide-nightstand" => {
-                Self::from_archetype("nightstand", Some(catalog_id))?
-            }
-            "two-shelf-bookcase" | "three-shelf-bookcase" | "tall-bookcase" | "low-bookcase" => {
-                Self::from_archetype("bookcase", Some(catalog_id))?
-            }
-            "four-cube-shelf" | "six-cube-shelf" => {
-                Self::from_archetype("cube-shelf", Some(catalog_id))?
-            }
-            _ => return None,
-        };
+        let mut spec = Self::legacy_base_spec(catalog_id)?;
         if let Some([w, d, h]) = measured_dims_mm {
             let (wr, dr, hr) = spec.dimensions_bounds_mm();
             let clamped = [
@@ -1318,7 +2053,52 @@ impl ParametricAsset {
                 spec.set_dimensions_mm(clamped[0], clamped[1], clamped[2]);
                 spec.preset = None;
             }
+            if let ParametricKind::Sofa(ref mut s) = spec.kind {
+                s.seats = AutoCount::Auto;
+            }
+            if let ParametricKind::Desk(ref mut d) = spec.kind {
+                if d.style == DeskStyle::Straight && d.width_mm < 900.0 {
+                    d.pedestal_drawers = false;
+                }
+            }
         }
+        spec.validate().ok()?;
+        Some(spec)
+    }
+
+    /// Maps a legacy first-party `catalog/v1` slug to a parametric specification
+    /// at **exact** measured dimensions without silently clamping or distorting
+    /// scan measurements. Returns `None` if `catalog_id` is unrecognized or if
+    /// the measured extents lie outside the archetype's valid structural bounds.
+    pub fn from_legacy_catalog_id_exact(
+        catalog_id: &str,
+        measured_dims_mm: [f64; 3],
+    ) -> Option<Self> {
+        if !measured_dims_mm
+            .iter()
+            .all(|v| v.is_finite() && *v > 0.0 && *v <= crate::DIMENSION_CAP_MM)
+        {
+            return None;
+        }
+        let mut spec = Self::legacy_base_spec(catalog_id)?;
+        let prior = spec.dimensions_mm();
+        spec.set_dimensions_mm(
+            measured_dims_mm[0],
+            measured_dims_mm[1],
+            measured_dims_mm[2],
+        );
+        if measured_dims_mm != prior {
+            spec.preset = None;
+            if let ParametricKind::Sofa(ref mut s) = spec.kind {
+                s.seats = AutoCount::Auto;
+            }
+            if let ParametricKind::Desk(ref mut d) = spec.kind {
+                if d.style == DeskStyle::Straight && d.width_mm < 900.0 {
+                    d.pedestal_drawers = false;
+                }
+            }
+        }
+        spec.validate().ok()?;
         Some(spec)
     }
 
@@ -1331,6 +2111,17 @@ impl ParametricAsset {
             ParametricKind::Nightstand(_) => "nightstand",
             ParametricKind::Bookcase(_) => "bookcase",
             ParametricKind::CubeShelf(_) => "cube-shelf",
+            ParametricKind::Table(_) => "table",
+            ParametricKind::Desk(_) => "desk",
+            ParametricKind::Bed(_) => "bed",
+            ParametricKind::Sofa(_) => "sofa",
+            ParametricKind::Chair(_) => "chair",
+            ParametricKind::Bench(_) => "bench",
+            ParametricKind::Stool(_) => "stool",
+            ParametricKind::Ottoman(_) => "ottoman",
+            ParametricKind::Rug(_) => "rug",
+            ParametricKind::Curtain(_) => "curtain",
+            ParametricKind::WallDecor(_) => "wall-decor",
         }
     }
 
@@ -1346,30 +2137,85 @@ impl ParametricAsset {
             ParametricKind::Nightstand(_) => "Nightstand",
             ParametricKind::Bookcase(_) => "Bookcase",
             ParametricKind::CubeShelf(_) => "Cube Shelf",
+            ParametricKind::Table(t) => {
+                if t.height_mm <= 480.0 {
+                    "Coffee Table"
+                } else if t.depth_mm <= 400.0 && t.width_mm >= 700.0 {
+                    "Console Table"
+                } else {
+                    "Table"
+                }
+            }
+            ParametricKind::Desk(d) => match d.style {
+                DeskStyle::Standing => "Standing Desk",
+                DeskStyle::LReturn => "Corner Desk",
+                DeskStyle::Straight => "Desk",
+            },
+            ParametricKind::Bed(b) => match b.style {
+                BedStyle::Bunk => "Bunk Bed",
+                BedStyle::Daybed => "Daybed",
+                BedStyle::Standard => "Bed",
+            },
+            ParametricKind::Sofa(s) => match s.chaise {
+                ChaiseSide::None => "Sofa",
+                ChaiseSide::Left | ChaiseSide::Right => "Sectional Sofa",
+            },
+            ParametricKind::Chair(c) => match c.style {
+                ChairStyle::Lounge => "Lounge Chair",
+                ChairStyle::Armchair => "Armchair",
+                ChairStyle::Bar => "Bar Chair",
+                ChairStyle::Task => "Desk Chair",
+                _ => "Chair",
+            },
+            ParametricKind::Bench(_) => "Bench",
+            ParametricKind::Stool(s) => match s.style {
+                StoolStyle::Footstool => "Footstool",
+                StoolStyle::Counter => "Counter Stool",
+                StoolStyle::Wood => "Stool",
+            },
+            ParametricKind::Ottoman(o) => match o.shape {
+                FootprintShape::Round => "Pouf",
+                FootprintShape::Rectangular => "Ottoman",
+            },
+            ParametricKind::Rug(_) => "Area Rug",
+            ParametricKind::Curtain(_) => "Curtains",
+            ParametricKind::WallDecor(w) => match w.style {
+                WallDecorStyle::Mirror => "Wall Mirror",
+                WallDecorStyle::FramedArt => "Wall Art",
+            },
         }
     }
 
     /// Default semantic [`AssetRole`] for 2D layers and symbols.
     pub fn default_role(&self) -> AssetRole {
         match &self.kind {
-            ParametricKind::Wardrobe(_)
-            | ParametricKind::Sideboard(_)
-            | ParametricKind::Dresser(_)
-            | ParametricKind::Nightstand(_)
-            | ParametricKind::Bookcase(_)
-            | ParametricKind::CubeShelf(_) => AssetRole::Furniture,
+            ParametricKind::Rug(_) => AssetRole::Rug,
+            ParametricKind::Curtain(_) => AssetRole::Curtain,
+            ParametricKind::WallDecor(_) => AssetRole::Decor,
+            _ => AssetRole::Furniture,
         }
     }
 
     /// Default authoritative [`AssetAttachment`].
     pub fn default_attachment(&self) -> AssetAttachment {
         match &self.kind {
-            ParametricKind::Wardrobe(_)
-            | ParametricKind::Sideboard(_)
-            | ParametricKind::Dresser(_)
-            | ParametricKind::Nightstand(_)
-            | ParametricKind::Bookcase(_)
-            | ParametricKind::CubeShelf(_) => AssetAttachment::Floor,
+            ParametricKind::Rug(r) => AssetAttachment::FloorSurface {
+                thickness_mm: r.height_mm.clamp(5.0, 40.0),
+            },
+            _ => AssetAttachment::Floor,
+        }
+    }
+
+    /// Suggested default wall-mount elevation in mm when placing near a wall
+    /// (used by curtains and wall decor).
+    pub fn default_wall_elevation_mm(&self) -> Option<f64> {
+        match &self.kind {
+            ParametricKind::Curtain(_) => Some(100.0),
+            ParametricKind::WallDecor(w) => match w.style {
+                WallDecorStyle::Mirror => Some(1200.0),
+                WallDecorStyle::FramedArt => Some(1450.0),
+            },
+            _ => None,
         }
     }
 
@@ -1421,6 +2267,99 @@ impl ParametricAsset {
                     CubeShelfParams::MAX_HEIGHT_MM,
                 ],
             ),
+            ParametricKind::Table(_) => (
+                [TableParams::MIN_WIDTH_MM, TableParams::MAX_WIDTH_MM],
+                [TableParams::MIN_DEPTH_MM, TableParams::MAX_DEPTH_MM],
+                [TableParams::MIN_HEIGHT_MM, TableParams::MAX_HEIGHT_MM],
+            ),
+            ParametricKind::Desk(d) => (
+                [
+                    if d.style == DeskStyle::LReturn {
+                        DeskParams::MIN_L_WIDTH_MM
+                    } else {
+                        DeskParams::MIN_WIDTH_MM
+                    },
+                    DeskParams::MAX_WIDTH_MM,
+                ],
+                [
+                    if d.style == DeskStyle::LReturn {
+                        DeskParams::MIN_L_DEPTH_MM
+                    } else {
+                        DeskParams::MIN_DEPTH_MM
+                    },
+                    DeskParams::MAX_DEPTH_MM,
+                ],
+                [DeskParams::MIN_HEIGHT_MM, DeskParams::MAX_HEIGHT_MM],
+            ),
+            ParametricKind::Bed(b) => (
+                [BedParams::MIN_WIDTH_MM, BedParams::MAX_WIDTH_MM],
+                [BedParams::MIN_DEPTH_MM, BedParams::MAX_DEPTH_MM],
+                [
+                    if b.style == BedStyle::Bunk {
+                        BedParams::MIN_BUNK_HEIGHT_MM
+                    } else {
+                        BedParams::MIN_HEIGHT_MM
+                    },
+                    BedParams::MAX_HEIGHT_MM,
+                ],
+            ),
+            ParametricKind::Sofa(s) => (
+                [
+                    if s.chaise != ChaiseSide::None {
+                        SofaParams::MIN_SECTIONAL_WIDTH_MM
+                    } else {
+                        SofaParams::MIN_WIDTH_MM
+                    },
+                    SofaParams::MAX_WIDTH_MM,
+                ],
+                [
+                    if s.chaise != ChaiseSide::None {
+                        SofaParams::MIN_SECTIONAL_DEPTH_MM
+                    } else {
+                        SofaParams::MIN_DEPTH_MM
+                    },
+                    SofaParams::MAX_DEPTH_MM,
+                ],
+                [SofaParams::MIN_HEIGHT_MM, SofaParams::MAX_HEIGHT_MM],
+            ),
+            ParametricKind::Chair(_) => (
+                [ChairParams::MIN_WIDTH_MM, ChairParams::MAX_WIDTH_MM],
+                [ChairParams::MIN_DEPTH_MM, ChairParams::MAX_DEPTH_MM],
+                [ChairParams::MIN_HEIGHT_MM, ChairParams::MAX_HEIGHT_MM],
+            ),
+            ParametricKind::Bench(_) => (
+                [BenchParams::MIN_WIDTH_MM, BenchParams::MAX_WIDTH_MM],
+                [BenchParams::MIN_DEPTH_MM, BenchParams::MAX_DEPTH_MM],
+                [BenchParams::MIN_HEIGHT_MM, BenchParams::MAX_HEIGHT_MM],
+            ),
+            ParametricKind::Stool(_) => (
+                [StoolParams::MIN_WIDTH_MM, StoolParams::MAX_WIDTH_MM],
+                [StoolParams::MIN_DEPTH_MM, StoolParams::MAX_DEPTH_MM],
+                [StoolParams::MIN_HEIGHT_MM, StoolParams::MAX_HEIGHT_MM],
+            ),
+            ParametricKind::Ottoman(_) => (
+                [OttomanParams::MIN_WIDTH_MM, OttomanParams::MAX_WIDTH_MM],
+                [OttomanParams::MIN_DEPTH_MM, OttomanParams::MAX_DEPTH_MM],
+                [OttomanParams::MIN_HEIGHT_MM, OttomanParams::MAX_HEIGHT_MM],
+            ),
+            ParametricKind::Rug(_) => (
+                [RugParams::MIN_WIDTH_MM, RugParams::MAX_WIDTH_MM],
+                [RugParams::MIN_DEPTH_MM, RugParams::MAX_DEPTH_MM],
+                [RugParams::MIN_HEIGHT_MM, RugParams::MAX_HEIGHT_MM],
+            ),
+            ParametricKind::Curtain(_) => (
+                [CurtainParams::MIN_WIDTH_MM, CurtainParams::MAX_WIDTH_MM],
+                [CurtainParams::MIN_DEPTH_MM, CurtainParams::MAX_DEPTH_MM],
+                [CurtainParams::MIN_HEIGHT_MM, CurtainParams::MAX_HEIGHT_MM],
+            ),
+            ParametricKind::WallDecor(_) => (
+                [WallDecorParams::MIN_WIDTH_MM, WallDecorParams::MAX_WIDTH_MM],
+                [WallDecorParams::MIN_DEPTH_MM, WallDecorParams::MAX_DEPTH_MM],
+                [
+                    WallDecorParams::MIN_HEIGHT_MM,
+                    WallDecorParams::MAX_HEIGHT_MM,
+                ],
+            ),
         }
     }
 
@@ -1433,6 +2372,17 @@ impl ParametricAsset {
             ParametricKind::Nightstand(n) => [n.width_mm, n.depth_mm, n.height_mm],
             ParametricKind::Bookcase(b) => [b.width_mm, b.depth_mm, b.height_mm],
             ParametricKind::CubeShelf(c) => [c.width_mm, c.depth_mm, c.height_mm],
+            ParametricKind::Table(t) => [t.width_mm, t.depth_mm, t.height_mm],
+            ParametricKind::Desk(d) => [d.width_mm, d.depth_mm, d.height_mm],
+            ParametricKind::Bed(b) => [b.width_mm, b.depth_mm, b.height_mm],
+            ParametricKind::Sofa(s) => [s.width_mm, s.depth_mm, s.height_mm],
+            ParametricKind::Chair(c) => [c.width_mm, c.depth_mm, c.height_mm],
+            ParametricKind::Bench(b) => [b.width_mm, b.depth_mm, b.height_mm],
+            ParametricKind::Stool(s) => [s.width_mm, s.depth_mm, s.height_mm],
+            ParametricKind::Ottoman(o) => [o.width_mm, o.depth_mm, o.height_mm],
+            ParametricKind::Rug(r) => [r.width_mm, r.depth_mm, r.height_mm],
+            ParametricKind::Curtain(c) => [c.width_mm, c.depth_mm, c.height_mm],
+            ParametricKind::WallDecor(w) => [w.width_mm, w.depth_mm, w.height_mm],
         }
     }
 
@@ -1469,6 +2419,180 @@ impl ParametricAsset {
                 c.depth_mm = depth_mm;
                 c.height_mm = height_mm;
             }
+            ParametricKind::Table(t) => {
+                t.width_mm = width_mm;
+                t.depth_mm = depth_mm;
+                t.height_mm = height_mm;
+            }
+            ParametricKind::Desk(d) => {
+                d.width_mm = width_mm;
+                d.depth_mm = depth_mm;
+                d.height_mm = height_mm;
+            }
+            ParametricKind::Bed(b) => {
+                b.width_mm = width_mm;
+                b.depth_mm = depth_mm;
+                b.height_mm = height_mm;
+            }
+            ParametricKind::Sofa(s) => {
+                s.width_mm = width_mm;
+                s.depth_mm = depth_mm;
+                s.height_mm = height_mm;
+            }
+            ParametricKind::Chair(c) => {
+                c.width_mm = width_mm;
+                c.depth_mm = depth_mm;
+                c.height_mm = height_mm;
+            }
+            ParametricKind::Bench(b) => {
+                b.width_mm = width_mm;
+                b.depth_mm = depth_mm;
+                b.height_mm = height_mm;
+            }
+            ParametricKind::Stool(s) => {
+                s.width_mm = width_mm;
+                s.depth_mm = depth_mm;
+                s.height_mm = height_mm;
+            }
+            ParametricKind::Ottoman(o) => {
+                o.width_mm = width_mm;
+                o.depth_mm = depth_mm;
+                o.height_mm = height_mm;
+            }
+            ParametricKind::Rug(r) => {
+                r.width_mm = width_mm;
+                r.depth_mm = depth_mm;
+                r.height_mm = height_mm;
+            }
+            ParametricKind::Curtain(c) => {
+                c.width_mm = width_mm;
+                c.depth_mm = depth_mm;
+                c.height_mm = height_mm;
+            }
+            ParametricKind::WallDecor(w) => {
+                w.width_mm = width_mm;
+                w.depth_mm = depth_mm;
+                w.height_mm = height_mm;
+            }
+        }
+    }
+
+    /// Exact local 2D footprint box decomposition in plan coordinates (`+X` right,
+    /// `+Y` front). Rectangular items return 1 box; L-shaped sectionals and L-return
+    /// desks return 2 non-overlapping boxes so clearance queries leave the open
+    /// cutout unobstructed.
+    pub fn footprint_boxes_local_mm(&self) -> Vec<LocalBoxMm> {
+        let [w, d, _] = self.dimensions_mm();
+        match &self.kind {
+            ParametricKind::Desk(desk) if desk.style == DeskStyle::LReturn => {
+                let main_d = desk.resolved_main_depth_mm();
+                let wing_w = desk.resolved_return_width_mm();
+                let wing_d = (d - main_d).max(1.0);
+                let wing_cx = match desk.handing {
+                    Handing::Left => -w * 0.5 + wing_w * 0.5,
+                    Handing::Right => w * 0.5 - wing_w * 0.5,
+                };
+                vec![
+                    LocalBoxMm {
+                        center_mm: [0.0, -d * 0.5 + main_d * 0.5],
+                        width_mm: w,
+                        depth_mm: main_d,
+                    },
+                    LocalBoxMm {
+                        center_mm: [wing_cx, -d * 0.5 + main_d + wing_d * 0.5],
+                        width_mm: wing_w,
+                        depth_mm: wing_d,
+                    },
+                ]
+            }
+            ParametricKind::Sofa(sofa) if sofa.chaise != ChaiseSide::None => {
+                let main_d = sofa.resolved_main_depth_mm();
+                let wing_w = sofa.resolved_chaise_width_mm();
+                let wing_d = (d - main_d).max(1.0);
+                let wing_cx = match sofa.chaise {
+                    ChaiseSide::Left => -w * 0.5 + wing_w * 0.5,
+                    ChaiseSide::Right => w * 0.5 - wing_w * 0.5,
+                    ChaiseSide::None => 0.0,
+                };
+                vec![
+                    LocalBoxMm {
+                        center_mm: [0.0, -d * 0.5 + main_d * 0.5],
+                        width_mm: w,
+                        depth_mm: main_d,
+                    },
+                    LocalBoxMm {
+                        center_mm: [wing_cx, -d * 0.5 + main_d + wing_d * 0.5],
+                        width_mm: wing_w,
+                        depth_mm: wing_d,
+                    },
+                ]
+            }
+            _ => vec![LocalBoxMm {
+                center_mm: [0.0, 0.0],
+                width_mm: w,
+                depth_mm: d,
+            }],
+        }
+    }
+
+    /// True when this item's horizontal 2D plan footprint is circular/elliptical.
+    pub fn is_round_horizontal(&self) -> bool {
+        match &self.kind {
+            ParametricKind::Table(t) => t.shape == FootprintShape::Round,
+            ParametricKind::Ottoman(o) => o.shape == FootprintShape::Round,
+            ParametricKind::Rug(r) => r.shape == FootprintShape::Round,
+            ParametricKind::Stool(s) => s.style != StoolStyle::Footstool,
+            _ => false,
+        }
+    }
+
+    /// Canonical segment count shared by 3D mesh synthesis and 2D plan outlines
+    /// for horizontally round/elliptical archetypes (always a multiple of 4).
+    pub fn round_footprint_segments(&self) -> usize {
+        match &self.kind {
+            ParametricKind::Table(t) => match t.detail {
+                DetailLevel::Simple => 12,
+                DetailLevel::Standard => 16,
+                DetailLevel::Detailed => 20,
+            },
+            ParametricKind::Rug(r) => match r.detail {
+                DetailLevel::Simple => 16,
+                DetailLevel::Standard => 24,
+                DetailLevel::Detailed => 28,
+            },
+            ParametricKind::Ottoman(_) => 20,
+            ParametricKind::Stool(_) => 16,
+            _ => 16,
+        }
+    }
+
+    /// Optional non-rectangular CCW 2D outline polygon in normalized `[-0.5, 0.5]^2`
+    /// local plan space (`+Y` = front) for L-shapes and round horizontal furniture.
+    pub fn footprint_polygon_normalized(&self) -> Option<Vec<[f64; 2]>> {
+        let [w, d, _] = self.dimensions_mm();
+        if w <= 1e-6 || d <= 1e-6 {
+            return None;
+        }
+        match &self.kind {
+            ParametricKind::Desk(desk) if desk.style == DeskStyle::LReturn => {
+                let my = -0.5 + (desk.resolved_main_depth_mm() / d).clamp(0.1, 0.9);
+                let wf = (desk.resolved_return_width_mm() / w).clamp(0.1, 0.9);
+                Some(l_polygon_normalized(desk.handing, my, wf))
+            }
+            ParametricKind::Sofa(sofa) if sofa.chaise != ChaiseSide::None => {
+                let my = -0.5 + (sofa.resolved_main_depth_mm() / d).clamp(0.1, 0.9);
+                let wf = (sofa.resolved_chaise_width_mm() / w).clamp(0.1, 0.9);
+                let handing = if sofa.chaise == ChaiseSide::Left {
+                    Handing::Left
+                } else {
+                    Handing::Right
+                };
+                Some(l_polygon_normalized(handing, my, wf))
+            }
+            _ if self.is_round_horizontal() => {
+                Some(ellipse_polygon_normalized(self.round_footprint_segments()))
+            }
+            _ => None,
         }
     }
 
@@ -1492,6 +2616,17 @@ impl ParametricAsset {
             ParametricKind::Nightstand(n) => n.validate(),
             ParametricKind::Bookcase(b) => b.validate(),
             ParametricKind::CubeShelf(c) => c.validate(),
+            ParametricKind::Table(t) => t.validate(),
+            ParametricKind::Desk(d) => d.validate(),
+            ParametricKind::Bed(b) => b.validate(),
+            ParametricKind::Sofa(s) => s.validate(),
+            ParametricKind::Chair(c) => c.validate(),
+            ParametricKind::Bench(b) => b.validate(),
+            ParametricKind::Stool(s) => s.validate(),
+            ParametricKind::Ottoman(o) => o.validate(),
+            ParametricKind::Rug(r) => r.validate(),
+            ParametricKind::Curtain(c) => c.validate(),
+            ParametricKind::WallDecor(w) => w.validate(),
         }
     }
 
@@ -1627,6 +2762,127 @@ impl ParametricAsset {
                     c.detail.as_str(),
                 )
             }
+            ParametricKind::Table(t) => format!(
+                "parametric:v{}:table:w{}:d{}:h{}:sh={}:lg={}:ls={}:dt={}",
+                self.revision,
+                canon_mm(t.width_mm),
+                canon_mm(t.depth_mm),
+                canon_mm(t.height_mm),
+                t.shape.as_str(),
+                t.leg_style.as_str(),
+                u8::from(t.lower_shelf),
+                t.detail.as_str(),
+            ),
+            ParametricKind::Desk(d) => format!(
+                "parametric:v{}:desk:w{}:d{}:h{}:st={}:hd={}:md={}:rw={}:pd={}:dt={}",
+                self.revision,
+                canon_mm(d.width_mm),
+                canon_mm(d.depth_mm),
+                canon_mm(d.height_mm),
+                d.style.as_str(),
+                d.handing.as_str(),
+                canon_mm(d.resolved_main_depth_mm()),
+                canon_mm(d.resolved_return_width_mm()),
+                u8::from(d.pedestal_drawers),
+                d.detail.as_str(),
+            ),
+            ParametricKind::Bed(b) => format!(
+                "parametric:v{}:bed:w{}:d{}:h{}:st={}:hb={}:sd={}:dt={}",
+                self.revision,
+                canon_mm(b.width_mm),
+                canon_mm(b.depth_mm),
+                canon_mm(b.height_mm),
+                b.style.as_str(),
+                b.headboard.as_str(),
+                u8::from(b.storage_drawers),
+                b.detail.as_str(),
+            ),
+            ParametricKind::Sofa(s) => {
+                let seats = match s.seats {
+                    AutoCount::Auto => format!("a{}", s.resolved_seats()),
+                    AutoCount::Fixed(n) => format!("f{n}"),
+                };
+                format!(
+                    "parametric:v{}:sofa:w{}:d{}:h{}:st={}:ch={}:md={}:cw={}:ar={}:b={}:dt={}",
+                    self.revision,
+                    canon_mm(s.width_mm),
+                    canon_mm(s.depth_mm),
+                    canon_mm(s.height_mm),
+                    seats,
+                    s.chaise.as_str(),
+                    canon_mm(s.resolved_main_depth_mm()),
+                    canon_mm(s.resolved_chaise_width_mm()),
+                    s.arm_style.as_str(),
+                    s.base_style.as_str(),
+                    s.detail.as_str(),
+                )
+            }
+            ParametricKind::Chair(c) => format!(
+                "parametric:v{}:chair:w{}:d{}:h{}:st={}:dt={}",
+                self.revision,
+                canon_mm(c.width_mm),
+                canon_mm(c.depth_mm),
+                canon_mm(c.height_mm),
+                c.style.as_str(),
+                c.detail.as_str(),
+            ),
+            ParametricKind::Bench(b) => format!(
+                "parametric:v{}:bench:w{}:d{}:h{}:st={}:dt={}",
+                self.revision,
+                canon_mm(b.width_mm),
+                canon_mm(b.depth_mm),
+                canon_mm(b.height_mm),
+                b.style.as_str(),
+                b.detail.as_str(),
+            ),
+            ParametricKind::Stool(s) => format!(
+                "parametric:v{}:stool:w{}:d{}:h{}:st={}:dt={}",
+                self.revision,
+                canon_mm(s.width_mm),
+                canon_mm(s.depth_mm),
+                canon_mm(s.height_mm),
+                s.style.as_str(),
+                s.detail.as_str(),
+            ),
+            ParametricKind::Ottoman(o) => format!(
+                "parametric:v{}:ottoman:w{}:d{}:h{}:sh={}:tf={}:dt={}",
+                self.revision,
+                canon_mm(o.width_mm),
+                canon_mm(o.depth_mm),
+                canon_mm(o.height_mm),
+                o.shape.as_str(),
+                u8::from(o.tufted),
+                o.detail.as_str(),
+            ),
+            ParametricKind::Rug(r) => format!(
+                "parametric:v{}:rug:w{}:d{}:h{}:sh={}:bd={}:dt={}",
+                self.revision,
+                canon_mm(r.width_mm),
+                canon_mm(r.depth_mm),
+                canon_mm(r.height_mm),
+                r.shape.as_str(),
+                u8::from(r.border),
+                r.detail.as_str(),
+            ),
+            ParametricKind::Curtain(c) => format!(
+                "parametric:v{}:curtain:w{}:d{}:h{}:pn={}:dt={}",
+                self.revision,
+                canon_mm(c.width_mm),
+                canon_mm(c.depth_mm),
+                canon_mm(c.height_mm),
+                c.panels.as_str(),
+                c.detail.as_str(),
+            ),
+            ParametricKind::WallDecor(w) => format!(
+                "parametric:v{}:wall-decor:w{}:d{}:h{}:st={}:sh={}:dt={}",
+                self.revision,
+                canon_mm(w.width_mm),
+                canon_mm(w.depth_mm),
+                canon_mm(w.height_mm),
+                w.style.as_str(),
+                w.shape.as_str(),
+                w.detail.as_str(),
+            ),
         }
     }
 
@@ -1707,6 +2963,101 @@ impl ParametricAsset {
                 "backPanel": c.back_panel,
                 "baseStyle": c.base_style,
                 "detail": c.detail,
+            }),
+            ParametricKind::Table(t) => serde_json::json!({
+                "archetype": "table",
+                "revision": self.revision,
+                "dimensionsMm": [t.width_mm, t.depth_mm, t.height_mm],
+                "shape": t.shape,
+                "legStyle": t.leg_style,
+                "lowerShelf": t.lower_shelf,
+                "detail": t.detail,
+            }),
+            ParametricKind::Desk(d) => serde_json::json!({
+                "archetype": "desk",
+                "revision": self.revision,
+                "dimensionsMm": [d.width_mm, d.depth_mm, d.height_mm],
+                "style": d.style,
+                "handing": d.handing,
+                "resolvedMainDepthMm": d.resolved_main_depth_mm(),
+                "resolvedReturnWidthMm": d.resolved_return_width_mm(),
+                "pedestalDrawers": d.pedestal_drawers,
+                "detail": d.detail,
+            }),
+            ParametricKind::Bed(b) => serde_json::json!({
+                "archetype": "bed",
+                "revision": self.revision,
+                "dimensionsMm": [b.width_mm, b.depth_mm, b.height_mm],
+                "style": b.style,
+                "headboard": b.headboard,
+                "storageDrawers": b.storage_drawers,
+                "resolvedPillows": b.resolved_pillows(),
+                "detail": b.detail,
+            }),
+            ParametricKind::Sofa(s) => serde_json::json!({
+                "archetype": "sofa",
+                "revision": self.revision,
+                "dimensionsMm": [s.width_mm, s.depth_mm, s.height_mm],
+                "resolvedSeats": s.resolved_seats(),
+                "seatsIsAuto": matches!(s.seats, AutoCount::Auto),
+                "chaise": s.chaise,
+                "resolvedMainDepthMm": s.resolved_main_depth_mm(),
+                "resolvedChaiseWidthMm": s.resolved_chaise_width_mm(),
+                "armStyle": s.arm_style,
+                "baseStyle": s.base_style,
+                "detail": s.detail,
+            }),
+            ParametricKind::Chair(c) => serde_json::json!({
+                "archetype": "chair",
+                "revision": self.revision,
+                "dimensionsMm": [c.width_mm, c.depth_mm, c.height_mm],
+                "style": c.style,
+                "detail": c.detail,
+            }),
+            ParametricKind::Bench(b) => serde_json::json!({
+                "archetype": "bench",
+                "revision": self.revision,
+                "dimensionsMm": [b.width_mm, b.depth_mm, b.height_mm],
+                "style": b.style,
+                "detail": b.detail,
+            }),
+            ParametricKind::Stool(s) => serde_json::json!({
+                "archetype": "stool",
+                "revision": self.revision,
+                "dimensionsMm": [s.width_mm, s.depth_mm, s.height_mm],
+                "style": s.style,
+                "detail": s.detail,
+            }),
+            ParametricKind::Ottoman(o) => serde_json::json!({
+                "archetype": "ottoman",
+                "revision": self.revision,
+                "dimensionsMm": [o.width_mm, o.depth_mm, o.height_mm],
+                "shape": o.shape,
+                "tufted": o.tufted,
+                "detail": o.detail,
+            }),
+            ParametricKind::Rug(r) => serde_json::json!({
+                "archetype": "rug",
+                "revision": self.revision,
+                "dimensionsMm": [r.width_mm, r.depth_mm, r.height_mm],
+                "shape": r.shape,
+                "border": r.border,
+                "detail": r.detail,
+            }),
+            ParametricKind::Curtain(c) => serde_json::json!({
+                "archetype": "curtain",
+                "revision": self.revision,
+                "dimensionsMm": [c.width_mm, c.depth_mm, c.height_mm],
+                "panels": c.panels,
+                "detail": c.detail,
+            }),
+            ParametricKind::WallDecor(w) => serde_json::json!({
+                "archetype": "wall-decor",
+                "revision": self.revision,
+                "dimensionsMm": [w.width_mm, w.depth_mm, w.height_mm],
+                "style": w.style,
+                "shape": w.shape,
+                "detail": w.detail,
             }),
         }
     }
@@ -1941,6 +3292,607 @@ const CUBE_SHELF_PRESETS: &[ParametricPresetInfo] = &[
     },
 ];
 
+const TABLE_PRESETS: &[ParametricPresetInfo] = &[
+    ParametricPresetInfo {
+        id: "small-dining-table",
+        label: "2-Seat Dining",
+        width_mm: 800.0,
+        depth_mm: 700.0,
+        height_mm: 750.0,
+        legacy_catalog_id: Some("small-dining-table"),
+    },
+    ParametricPresetInfo {
+        id: "four-person-table",
+        label: "4-Seat Dining",
+        width_mm: 1200.0,
+        depth_mm: 800.0,
+        height_mm: 750.0,
+        legacy_catalog_id: Some("four-person-table"),
+    },
+    ParametricPresetInfo {
+        id: "six-person-table",
+        label: "6-Seat Dining",
+        width_mm: 1800.0,
+        depth_mm: 900.0,
+        height_mm: 750.0,
+        legacy_catalog_id: Some("six-person-table"),
+    },
+    ParametricPresetInfo {
+        id: "eight-person-table",
+        label: "8-Seat Dining",
+        width_mm: 2400.0,
+        depth_mm: 1000.0,
+        height_mm: 750.0,
+        legacy_catalog_id: Some("eight-person-table"),
+    },
+    ParametricPresetInfo {
+        id: "round-dining-table",
+        label: "Round Dining",
+        width_mm: 1200.0,
+        depth_mm: 1200.0,
+        height_mm: 750.0,
+        legacy_catalog_id: None,
+    },
+    ParametricPresetInfo {
+        id: "counter-table",
+        label: "Counter Table",
+        width_mm: 1400.0,
+        depth_mm: 700.0,
+        height_mm: 950.0,
+        legacy_catalog_id: Some("counter-table"),
+    },
+    ParametricPresetInfo {
+        id: "coffee-table",
+        label: "Coffee Table",
+        width_mm: 1100.0,
+        depth_mm: 600.0,
+        height_mm: 420.0,
+        legacy_catalog_id: Some("coffee-table"),
+    },
+    ParametricPresetInfo {
+        id: "square-coffee-table",
+        label: "Square Coffee",
+        width_mm: 800.0,
+        depth_mm: 800.0,
+        height_mm: 400.0,
+        legacy_catalog_id: Some("square-coffee-table"),
+    },
+    ParametricPresetInfo {
+        id: "low-coffee-table",
+        label: "Low Coffee",
+        width_mm: 1200.0,
+        depth_mm: 650.0,
+        height_mm: 300.0,
+        legacy_catalog_id: Some("low-coffee-table"),
+    },
+    ParametricPresetInfo {
+        id: "side-table",
+        label: "Side Table",
+        width_mm: 450.0,
+        depth_mm: 450.0,
+        height_mm: 520.0,
+        legacy_catalog_id: Some("side-table"),
+    },
+    ParametricPresetInfo {
+        id: "tall-side-table",
+        label: "Tall Side",
+        width_mm: 400.0,
+        depth_mm: 400.0,
+        height_mm: 650.0,
+        legacy_catalog_id: Some("tall-side-table"),
+    },
+    ParametricPresetInfo {
+        id: "console-table",
+        label: "Console",
+        width_mm: 1200.0,
+        depth_mm: 350.0,
+        height_mm: 800.0,
+        legacy_catalog_id: Some("console-table"),
+    },
+    ParametricPresetInfo {
+        id: "narrow-console",
+        label: "Narrow Console",
+        width_mm: 900.0,
+        depth_mm: 280.0,
+        height_mm: 750.0,
+        legacy_catalog_id: Some("narrow-console"),
+    },
+    ParametricPresetInfo {
+        id: "child-table",
+        label: "Child Table",
+        width_mm: 700.0,
+        depth_mm: 600.0,
+        height_mm: 500.0,
+        legacy_catalog_id: Some("child-table"),
+    },
+    ParametricPresetInfo {
+        id: "utility-table",
+        label: "Utility",
+        width_mm: 1500.0,
+        depth_mm: 600.0,
+        height_mm: 740.0,
+        legacy_catalog_id: Some("utility-table"),
+    },
+    ParametricPresetInfo {
+        id: "large-work-table",
+        label: "Work Table",
+        width_mm: 2000.0,
+        depth_mm: 900.0,
+        height_mm: 760.0,
+        legacy_catalog_id: Some("large-work-table"),
+    },
+    ParametricPresetInfo {
+        id: "meeting-table",
+        label: "Meeting Table",
+        width_mm: 2200.0,
+        depth_mm: 1000.0,
+        height_mm: 740.0,
+        legacy_catalog_id: Some("meeting-table"),
+    },
+];
+
+const DESK_PRESETS: &[ParametricPresetInfo] = &[
+    ParametricPresetInfo {
+        id: "compact-desk",
+        label: "Compact",
+        width_mm: 900.0,
+        depth_mm: 500.0,
+        height_mm: 740.0,
+        legacy_catalog_id: Some("compact-desk"),
+    },
+    ParametricPresetInfo {
+        id: "standard-desk",
+        label: "Standard",
+        width_mm: 1200.0,
+        depth_mm: 600.0,
+        height_mm: 740.0,
+        legacy_catalog_id: Some("standard-desk"),
+    },
+    ParametricPresetInfo {
+        id: "wide-desk",
+        label: "Wide",
+        width_mm: 1600.0,
+        depth_mm: 750.0,
+        height_mm: 750.0,
+        legacy_catalog_id: Some("wide-desk"),
+    },
+    ParametricPresetInfo {
+        id: "left-corner-desk",
+        label: "Left L-Desk",
+        width_mm: 1600.0,
+        depth_mm: 1200.0,
+        height_mm: 750.0,
+        legacy_catalog_id: Some("left-corner-desk"),
+    },
+    ParametricPresetInfo {
+        id: "right-corner-desk",
+        label: "Right L-Desk",
+        width_mm: 1600.0,
+        depth_mm: 1200.0,
+        height_mm: 750.0,
+        legacy_catalog_id: Some("right-corner-desk"),
+    },
+    ParametricPresetInfo {
+        id: "standing-desk",
+        label: "Standing",
+        width_mm: 1400.0,
+        depth_mm: 700.0,
+        height_mm: 1100.0,
+        legacy_catalog_id: Some("standing-desk"),
+    },
+];
+
+const BED_PRESETS: &[ParametricPresetInfo] = &[
+    ParametricPresetInfo {
+        id: "child-bed",
+        label: "Child",
+        width_mm: 800.0,
+        depth_mm: 1700.0,
+        height_mm: 750.0,
+        legacy_catalog_id: Some("child-bed"),
+    },
+    ParametricPresetInfo {
+        id: "single-bed",
+        label: "Single",
+        width_mm: 950.0,
+        depth_mm: 2100.0,
+        height_mm: 900.0,
+        legacy_catalog_id: Some("single-bed"),
+    },
+    ParametricPresetInfo {
+        id: "long-single-bed",
+        label: "Long Single",
+        width_mm: 1000.0,
+        depth_mm: 2250.0,
+        height_mm: 900.0,
+        legacy_catalog_id: Some("long-single-bed"),
+    },
+    ParametricPresetInfo {
+        id: "double-bed",
+        label: "Double",
+        width_mm: 1450.0,
+        depth_mm: 2100.0,
+        height_mm: 950.0,
+        legacy_catalog_id: Some("double-bed"),
+    },
+    ParametricPresetInfo {
+        id: "queen-bed",
+        label: "Queen",
+        width_mm: 1650.0,
+        depth_mm: 2150.0,
+        height_mm: 1000.0,
+        legacy_catalog_id: Some("queen-bed"),
+    },
+    ParametricPresetInfo {
+        id: "king-bed",
+        label: "King",
+        width_mm: 1850.0,
+        depth_mm: 2150.0,
+        height_mm: 1000.0,
+        legacy_catalog_id: Some("king-bed"),
+    },
+    ParametricPresetInfo {
+        id: "super-king-bed",
+        label: "Super King",
+        width_mm: 2050.0,
+        depth_mm: 2150.0,
+        height_mm: 1100.0,
+        legacy_catalog_id: Some("super-king-bed"),
+    },
+    ParametricPresetInfo {
+        id: "daybed",
+        label: "Daybed",
+        width_mm: 950.0,
+        depth_mm: 2100.0,
+        height_mm: 800.0,
+        legacy_catalog_id: Some("daybed"),
+    },
+    ParametricPresetInfo {
+        id: "bunk-bed",
+        label: "Bunk Bed",
+        width_mm: 1000.0,
+        depth_mm: 2150.0,
+        height_mm: 1750.0,
+        legacy_catalog_id: Some("bunk-bed"),
+    },
+];
+
+const SOFA_PRESETS: &[ParametricPresetInfo] = &[
+    ParametricPresetInfo {
+        id: "compact-loveseat",
+        label: "Loveseat",
+        width_mm: 1400.0,
+        depth_mm: 800.0,
+        height_mm: 800.0,
+        legacy_catalog_id: Some("compact-loveseat"),
+    },
+    ParametricPresetInfo {
+        id: "two-seat-sofa",
+        label: "2-Seat",
+        width_mm: 1700.0,
+        depth_mm: 900.0,
+        height_mm: 850.0,
+        legacy_catalog_id: Some("two-seat-sofa"),
+    },
+    ParametricPresetInfo {
+        id: "wide-two-seat-sofa",
+        label: "Wide 2-Seat",
+        width_mm: 1900.0,
+        depth_mm: 950.0,
+        height_mm: 850.0,
+        legacy_catalog_id: Some("wide-two-seat-sofa"),
+    },
+    ParametricPresetInfo {
+        id: "three-seat-sofa",
+        label: "3-Seat",
+        width_mm: 2200.0,
+        depth_mm: 900.0,
+        height_mm: 850.0,
+        legacy_catalog_id: Some("three-seat-sofa"),
+    },
+    ParametricPresetInfo {
+        id: "four-seat-sofa",
+        label: "4-Seat",
+        width_mm: 2800.0,
+        depth_mm: 950.0,
+        height_mm: 850.0,
+        legacy_catalog_id: Some("four-seat-sofa"),
+    },
+    ParametricPresetInfo {
+        id: "high-back-sofa",
+        label: "High-Back",
+        width_mm: 1600.0,
+        depth_mm: 850.0,
+        height_mm: 1050.0,
+        legacy_catalog_id: Some("high-back-sofa"),
+    },
+    ParametricPresetInfo {
+        id: "low-sofa",
+        label: "Low Sofa",
+        width_mm: 2100.0,
+        depth_mm: 1000.0,
+        height_mm: 650.0,
+        legacy_catalog_id: Some("low-sofa"),
+    },
+    ParametricPresetInfo {
+        id: "left-sectional",
+        label: "Left Sectional",
+        width_mm: 2600.0,
+        depth_mm: 1600.0,
+        height_mm: 850.0,
+        legacy_catalog_id: Some("left-sectional"),
+    },
+    ParametricPresetInfo {
+        id: "right-sectional",
+        label: "Right Sectional",
+        width_mm: 2600.0,
+        depth_mm: 1600.0,
+        height_mm: 850.0,
+        legacy_catalog_id: Some("right-sectional"),
+    },
+    ParametricPresetInfo {
+        id: "chaise-lounge",
+        label: "Chaise",
+        width_mm: 800.0,
+        depth_mm: 1650.0,
+        height_mm: 800.0,
+        legacy_catalog_id: Some("chaise-lounge"),
+    },
+];
+
+const CHAIR_PRESETS: &[ParametricPresetInfo] = &[
+    ParametricPresetInfo {
+        id: "dining-chair",
+        label: "Dining",
+        width_mm: 450.0,
+        depth_mm: 500.0,
+        height_mm: 850.0,
+        legacy_catalog_id: Some("dining-chair"),
+    },
+    ParametricPresetInfo {
+        id: "slat-back-chair",
+        label: "Slat Back",
+        width_mm: 460.0,
+        depth_mm: 520.0,
+        height_mm: 900.0,
+        legacy_catalog_id: Some("slat-back-chair"),
+    },
+    ParametricPresetInfo {
+        id: "upholstered-chair",
+        label: "Upholstered",
+        width_mm: 500.0,
+        depth_mm: 550.0,
+        height_mm: 880.0,
+        legacy_catalog_id: Some("upholstered-chair"),
+    },
+    ParametricPresetInfo {
+        id: "dining-armchair",
+        label: "Armchair",
+        width_mm: 580.0,
+        depth_mm: 560.0,
+        height_mm: 900.0,
+        legacy_catalog_id: Some("dining-armchair"),
+    },
+    ParametricPresetInfo {
+        id: "lounge-chair",
+        label: "Lounge",
+        width_mm: 780.0,
+        depth_mm: 820.0,
+        height_mm: 850.0,
+        legacy_catalog_id: Some("lounge-chair"),
+    },
+    ParametricPresetInfo {
+        id: "low-lounge-chair",
+        label: "Low Lounge",
+        width_mm: 720.0,
+        depth_mm: 800.0,
+        height_mm: 680.0,
+        legacy_catalog_id: Some("low-lounge-chair"),
+    },
+    ParametricPresetInfo {
+        id: "bar-chair",
+        label: "Bar Chair",
+        width_mm: 440.0,
+        depth_mm: 480.0,
+        height_mm: 1050.0,
+        legacy_catalog_id: Some("bar-chair"),
+    },
+    ParametricPresetInfo {
+        id: "desk-chair",
+        label: "Desk Chair",
+        width_mm: 520.0,
+        depth_mm: 550.0,
+        height_mm: 900.0,
+        legacy_catalog_id: Some("desk-chair"),
+    },
+    ParametricPresetInfo {
+        id: "task-armchair",
+        label: "Task Chair",
+        width_mm: 620.0,
+        depth_mm: 600.0,
+        height_mm: 1000.0,
+        legacy_catalog_id: Some("task-armchair"),
+    },
+    ParametricPresetInfo {
+        id: "visitor-chair",
+        label: "Visitor",
+        width_mm: 520.0,
+        depth_mm: 570.0,
+        height_mm: 800.0,
+        legacy_catalog_id: Some("visitor-chair"),
+    },
+    ParametricPresetInfo {
+        id: "child-chair",
+        label: "Child",
+        width_mm: 320.0,
+        depth_mm: 350.0,
+        height_mm: 600.0,
+        legacy_catalog_id: Some("child-chair"),
+    },
+];
+
+const BENCH_PRESETS: &[ParametricPresetInfo] = &[
+    ParametricPresetInfo {
+        id: "two-seat-bench",
+        label: "2-Seat",
+        width_mm: 1100.0,
+        depth_mm: 400.0,
+        height_mm: 450.0,
+        legacy_catalog_id: Some("two-seat-bench"),
+    },
+    ParametricPresetInfo {
+        id: "three-seat-bench",
+        label: "3-Seat",
+        width_mm: 1600.0,
+        depth_mm: 420.0,
+        height_mm: 450.0,
+        legacy_catalog_id: Some("three-seat-bench"),
+    },
+    ParametricPresetInfo {
+        id: "entry-bench",
+        label: "Entry",
+        width_mm: 1000.0,
+        depth_mm: 420.0,
+        height_mm: 480.0,
+        legacy_catalog_id: Some("entry-bench"),
+    },
+    ParametricPresetInfo {
+        id: "garden-bench",
+        label: "Backrest",
+        width_mm: 1500.0,
+        depth_mm: 500.0,
+        height_mm: 800.0,
+        legacy_catalog_id: Some("garden-bench"),
+    },
+];
+
+const STOOL_PRESETS: &[ParametricPresetInfo] = &[
+    ParametricPresetInfo {
+        id: "kitchen-stool",
+        label: "Kitchen",
+        width_mm: 380.0,
+        depth_mm: 380.0,
+        height_mm: 450.0,
+        legacy_catalog_id: Some("kitchen-stool"),
+    },
+    ParametricPresetInfo {
+        id: "counter-stool",
+        label: "Counter",
+        width_mm: 400.0,
+        depth_mm: 400.0,
+        height_mm: 650.0,
+        legacy_catalog_id: Some("counter-stool"),
+    },
+    ParametricPresetInfo {
+        id: "footstool",
+        label: "Footstool",
+        width_mm: 450.0,
+        depth_mm: 350.0,
+        height_mm: 300.0,
+        legacy_catalog_id: Some("footstool"),
+    },
+];
+
+const OTTOMAN_PRESETS: &[ParametricPresetInfo] = &[
+    ParametricPresetInfo {
+        id: "square-ottoman",
+        label: "Square",
+        width_mm: 600.0,
+        depth_mm: 600.0,
+        height_mm: 420.0,
+        legacy_catalog_id: Some("square-ottoman"),
+    },
+    ParametricPresetInfo {
+        id: "wide-ottoman",
+        label: "Wide",
+        width_mm: 1000.0,
+        depth_mm: 600.0,
+        height_mm: 420.0,
+        legacy_catalog_id: Some("wide-ottoman"),
+    },
+    ParametricPresetInfo {
+        id: "floor-pouf",
+        label: "Round Pouf",
+        width_mm: 550.0,
+        depth_mm: 550.0,
+        height_mm: 320.0,
+        legacy_catalog_id: Some("floor-pouf"),
+    },
+];
+
+const RUG_PRESETS: &[ParametricPresetInfo] = &[
+    ParametricPresetInfo {
+        id: "rectangular-area-rug",
+        label: "Medium",
+        width_mm: 2000.0,
+        depth_mm: 1400.0,
+        height_mm: 12.0,
+        legacy_catalog_id: Some("rectangular-area-rug"),
+    },
+    ParametricPresetInfo {
+        id: "large-area-rug",
+        label: "Large",
+        width_mm: 3000.0,
+        depth_mm: 2000.0,
+        height_mm: 12.0,
+        legacy_catalog_id: Some("large-area-rug"),
+    },
+    ParametricPresetInfo {
+        id: "round-area-rug",
+        label: "Round",
+        width_mm: 1600.0,
+        depth_mm: 1600.0,
+        height_mm: 12.0,
+        legacy_catalog_id: Some("round-area-rug"),
+    },
+];
+
+const CURTAIN_PRESETS: &[ParametricPresetInfo] = &[
+    ParametricPresetInfo {
+        id: "window-curtains",
+        label: "Double Panel",
+        width_mm: 1800.0,
+        depth_mm: 120.0,
+        height_mm: 2200.0,
+        legacy_catalog_id: Some("window-curtains"),
+    },
+    ParametricPresetInfo {
+        id: "single-curtain",
+        label: "Single Panel",
+        width_mm: 1100.0,
+        depth_mm: 120.0,
+        height_mm: 2200.0,
+        legacy_catalog_id: None,
+    },
+];
+
+const WALL_DECOR_PRESETS: &[ParametricPresetInfo] = &[
+    ParametricPresetInfo {
+        id: "framed-wall-art",
+        label: "Framed Art",
+        width_mm: 800.0,
+        depth_mm: 40.0,
+        height_mm: 600.0,
+        legacy_catalog_id: Some("framed-wall-art"),
+    },
+    ParametricPresetInfo {
+        id: "wall-mirror",
+        label: "Wall Mirror",
+        width_mm: 700.0,
+        depth_mm: 40.0,
+        height_mm: 1000.0,
+        legacy_catalog_id: Some("wall-mirror"),
+    },
+    ParametricPresetInfo {
+        id: "round-mirror",
+        label: "Round Mirror",
+        width_mm: 800.0,
+        depth_mm: 35.0,
+        height_mm: 800.0,
+        legacy_catalog_id: None,
+    },
+];
+
 /// Registry of all supported parametric furniture archetypes.
 pub fn parametric_archetypes() -> &'static [ParametricArchetypeInfo] {
     static ALL: &[ParametricArchetypeInfo] = &[
@@ -2086,6 +4038,225 @@ pub fn parametric_archetypes() -> &'static [ParametricArchetypeInfo] {
             ],
             presets: CUBE_SHELF_PRESETS,
         },
+        ParametricArchetypeInfo {
+            id: "table",
+            name: "Table",
+            category: "Tables",
+            revision: PARAMETRIC_REVISION_V1,
+            width_range_mm: [TableParams::MIN_WIDTH_MM, TableParams::MAX_WIDTH_MM],
+            depth_range_mm: [TableParams::MIN_DEPTH_MM, TableParams::MAX_DEPTH_MM],
+            height_range_mm: [TableParams::MIN_HEIGHT_MM, TableParams::MAX_HEIGHT_MM],
+            material_slots: &["top", "legs", "frame"],
+            search_aliases: &[
+                "table",
+                "dining table",
+                "coffee table",
+                "side table",
+                "end table",
+                "console table",
+                "round table",
+                "counter table",
+                "meeting table",
+                "work table",
+            ],
+            presets: TABLE_PRESETS,
+        },
+        ParametricArchetypeInfo {
+            id: "desk",
+            name: "Desk",
+            category: "Office",
+            revision: PARAMETRIC_REVISION_V1,
+            width_range_mm: [DeskParams::MIN_WIDTH_MM, DeskParams::MAX_WIDTH_MM],
+            depth_range_mm: [DeskParams::MIN_DEPTH_MM, DeskParams::MAX_DEPTH_MM],
+            height_range_mm: [DeskParams::MIN_HEIGHT_MM, DeskParams::MAX_HEIGHT_MM],
+            material_slots: &["top", "legs", "frame", "drawers", "handles"],
+            search_aliases: &[
+                "desk",
+                "office desk",
+                "writing desk",
+                "computer desk",
+                "corner desk",
+                "l-desk",
+                "l-shaped desk",
+                "standing desk",
+                "sit-stand desk",
+            ],
+            presets: DESK_PRESETS,
+        },
+        ParametricArchetypeInfo {
+            id: "bed",
+            name: "Bed",
+            category: "Beds",
+            revision: PARAMETRIC_REVISION_V1,
+            width_range_mm: [BedParams::MIN_WIDTH_MM, BedParams::MAX_WIDTH_MM],
+            depth_range_mm: [BedParams::MIN_DEPTH_MM, BedParams::MAX_DEPTH_MM],
+            height_range_mm: [BedParams::MIN_HEIGHT_MM, BedParams::MAX_HEIGHT_MM],
+            material_slots: &["frame", "headboard", "mattress", "bedding", "pillows"],
+            search_aliases: &[
+                "bed",
+                "single bed",
+                "twin bed",
+                "double bed",
+                "full bed",
+                "queen bed",
+                "king bed",
+                "super king",
+                "daybed",
+                "bunk bed",
+                "child bed",
+            ],
+            presets: BED_PRESETS,
+        },
+        ParametricArchetypeInfo {
+            id: "sofa",
+            name: "Sofa & Sectional",
+            category: "Sofas",
+            revision: PARAMETRIC_REVISION_V1,
+            width_range_mm: [SofaParams::MIN_WIDTH_MM, SofaParams::MAX_WIDTH_MM],
+            depth_range_mm: [SofaParams::MIN_DEPTH_MM, SofaParams::MAX_DEPTH_MM],
+            height_range_mm: [SofaParams::MIN_HEIGHT_MM, SofaParams::MAX_HEIGHT_MM],
+            material_slots: &["upholstery", "cushions", "base", "frame"],
+            search_aliases: &[
+                "sofa",
+                "couch",
+                "loveseat",
+                "sectional",
+                "l-sofa",
+                "corner sofa",
+                "settee",
+                "chaise",
+                "chaise lounge",
+                "three-seat sofa",
+                "two-seat sofa",
+            ],
+            presets: SOFA_PRESETS,
+        },
+        ParametricArchetypeInfo {
+            id: "chair",
+            name: "Chair",
+            category: "Seating",
+            revision: PARAMETRIC_REVISION_V1,
+            width_range_mm: [ChairParams::MIN_WIDTH_MM, ChairParams::MAX_WIDTH_MM],
+            depth_range_mm: [ChairParams::MIN_DEPTH_MM, ChairParams::MAX_DEPTH_MM],
+            height_range_mm: [ChairParams::MIN_HEIGHT_MM, ChairParams::MAX_HEIGHT_MM],
+            material_slots: &["frame", "upholstery", "base"],
+            search_aliases: &[
+                "chair",
+                "dining chair",
+                "armchair",
+                "lounge chair",
+                "accent chair",
+                "bar chair",
+                "desk chair",
+                "office chair",
+                "task chair",
+                "visitor chair",
+            ],
+            presets: CHAIR_PRESETS,
+        },
+        ParametricArchetypeInfo {
+            id: "bench",
+            name: "Bench",
+            category: "Seating",
+            revision: PARAMETRIC_REVISION_V1,
+            width_range_mm: [BenchParams::MIN_WIDTH_MM, BenchParams::MAX_WIDTH_MM],
+            depth_range_mm: [BenchParams::MIN_DEPTH_MM, BenchParams::MAX_DEPTH_MM],
+            height_range_mm: [BenchParams::MIN_HEIGHT_MM, BenchParams::MAX_HEIGHT_MM],
+            material_slots: &["frame", "upholstery", "legs"],
+            search_aliases: &[
+                "bench",
+                "entry bench",
+                "dining bench",
+                "hallway bench",
+                "garden bench",
+            ],
+            presets: BENCH_PRESETS,
+        },
+        ParametricArchetypeInfo {
+            id: "stool",
+            name: "Stool",
+            category: "Seating",
+            revision: PARAMETRIC_REVISION_V1,
+            width_range_mm: [StoolParams::MIN_WIDTH_MM, StoolParams::MAX_WIDTH_MM],
+            depth_range_mm: [StoolParams::MIN_DEPTH_MM, StoolParams::MAX_DEPTH_MM],
+            height_range_mm: [StoolParams::MIN_HEIGHT_MM, StoolParams::MAX_HEIGHT_MM],
+            material_slots: &["top", "upholstery", "legs", "frame"],
+            search_aliases: &[
+                "stool",
+                "bar stool",
+                "counter stool",
+                "kitchen stool",
+                "footstool",
+            ],
+            presets: STOOL_PRESETS,
+        },
+        ParametricArchetypeInfo {
+            id: "ottoman",
+            name: "Ottoman & Pouf",
+            category: "Seating",
+            revision: PARAMETRIC_REVISION_V1,
+            width_range_mm: [OttomanParams::MIN_WIDTH_MM, OttomanParams::MAX_WIDTH_MM],
+            depth_range_mm: [OttomanParams::MIN_DEPTH_MM, OttomanParams::MAX_DEPTH_MM],
+            height_range_mm: [OttomanParams::MIN_HEIGHT_MM, OttomanParams::MAX_HEIGHT_MM],
+            material_slots: &["upholstery", "base"],
+            search_aliases: &["ottoman", "pouf", "floor pouf", "footrest", "hassock"],
+            presets: OTTOMAN_PRESETS,
+        },
+        ParametricArchetypeInfo {
+            id: "rug",
+            name: "Area Rug",
+            category: "Textiles and decor",
+            revision: PARAMETRIC_REVISION_V1,
+            width_range_mm: [RugParams::MIN_WIDTH_MM, RugParams::MAX_WIDTH_MM],
+            depth_range_mm: [RugParams::MIN_DEPTH_MM, RugParams::MAX_DEPTH_MM],
+            height_range_mm: [RugParams::MIN_HEIGHT_MM, RugParams::MAX_HEIGHT_MM],
+            material_slots: &["rug", "border"],
+            search_aliases: &["rug", "area rug", "carpet", "mat", "runner", "round rug"],
+            presets: RUG_PRESETS,
+        },
+        ParametricArchetypeInfo {
+            id: "curtain",
+            name: "Curtains",
+            category: "Textiles and decor",
+            revision: PARAMETRIC_REVISION_V1,
+            width_range_mm: [CurtainParams::MIN_WIDTH_MM, CurtainParams::MAX_WIDTH_MM],
+            depth_range_mm: [CurtainParams::MIN_DEPTH_MM, CurtainParams::MAX_DEPTH_MM],
+            height_range_mm: [CurtainParams::MIN_HEIGHT_MM, CurtainParams::MAX_HEIGHT_MM],
+            material_slots: &["fabric", "rod", "rings"],
+            search_aliases: &[
+                "curtain",
+                "curtains",
+                "drapes",
+                "drapery",
+                "window curtains",
+            ],
+            presets: CURTAIN_PRESETS,
+        },
+        ParametricArchetypeInfo {
+            id: "wall-decor",
+            name: "Mirror & Wall Art",
+            category: "Textiles and decor",
+            revision: PARAMETRIC_REVISION_V1,
+            width_range_mm: [WallDecorParams::MIN_WIDTH_MM, WallDecorParams::MAX_WIDTH_MM],
+            depth_range_mm: [WallDecorParams::MIN_DEPTH_MM, WallDecorParams::MAX_DEPTH_MM],
+            height_range_mm: [
+                WallDecorParams::MIN_HEIGHT_MM,
+                WallDecorParams::MAX_HEIGHT_MM,
+            ],
+            material_slots: &["frame", "canvas", "glass", "mat"],
+            search_aliases: &[
+                "mirror",
+                "wall mirror",
+                "round mirror",
+                "wall art",
+                "framed art",
+                "painting",
+                "poster",
+                "picture frame",
+                "decor",
+            ],
+            presets: WALL_DECOR_PRESETS,
+        },
     ];
     ALL
 }
@@ -2095,7 +4266,43 @@ pub fn describe_parametric_archetype(id: &str) -> Option<&'static ParametricArch
     parametric_archetypes().iter().find(|a| a.id == id)
 }
 
-fn check_range(field: &str, value: f64, min: f64, max: f64) -> Result<(), String> {
+fn l_polygon_normalized(handing: Handing, my: f64, wing_frac: f64) -> Vec<[f64; 2]> {
+    match handing {
+        Handing::Left => {
+            let wx = -0.5 + wing_frac;
+            vec![
+                [-0.5, -0.5],
+                [0.5, -0.5],
+                [0.5, my],
+                [wx, my],
+                [wx, 0.5],
+                [-0.5, 0.5],
+            ]
+        }
+        Handing::Right => {
+            let wx = 0.5 - wing_frac;
+            vec![
+                [-0.5, -0.5],
+                [0.5, -0.5],
+                [0.5, 0.5],
+                [wx, 0.5],
+                [wx, my],
+                [-0.5, my],
+            ]
+        }
+    }
+}
+
+fn ellipse_polygon_normalized(segments: usize) -> Vec<[f64; 2]> {
+    (0..segments)
+        .map(|i| {
+            let a = 2.0 * PI * (i as f64) / (segments as f64);
+            [0.5 * a.cos(), 0.5 * a.sin()]
+        })
+        .collect()
+}
+
+pub(crate) fn check_range(field: &str, value: f64, min: f64, max: f64) -> Result<(), String> {
     if !value.is_finite() || value < min || value > max {
         return Err(format!(
             "{field} is {value} mm; must be finite and in [{min}, {max}]"
@@ -2167,7 +4374,7 @@ mod tests {
     #[test]
     fn all_storage_archetypes_presets_and_legacy_aliases_validate_and_round_trip() {
         let archetypes = parametric_archetypes();
-        assert_eq!(archetypes.len(), 6);
+        assert_eq!(archetypes.len(), 17);
         for arch in archetypes {
             let def = ParametricAsset::from_archetype(arch.id, None).expect("default");
             def.validate().expect("default validates");
@@ -2183,8 +4390,43 @@ mod tests {
                     spec.dimensions_mm(),
                     [preset.width_mm, preset.depth_mm, preset.height_mm]
                 );
+                if let Some(legacy_id) = preset.legacy_catalog_id {
+                    let mapped = ParametricAsset::from_legacy_catalog_id(legacy_id, None)
+                        .unwrap_or_else(|| panic!("missing legacy alias: {legacy_id}"));
+                    mapped.validate().expect("mapped legacy alias validates");
+                }
             }
         }
+
+        // Non-rectangular footprints: L-sectional & L-desk emit 2 exact boxes & 6-vertex polygon.
+        for (arch, preset) in [
+            ("sofa", "left-sectional"),
+            ("sofa", "right-sectional"),
+            ("desk", "left-corner-desk"),
+            ("desk", "right-corner-desk"),
+        ] {
+            let spec = ParametricAsset::from_archetype(arch, Some(preset)).unwrap();
+            assert_eq!(spec.footprint_boxes_local_mm().len(), 2);
+            let poly = spec.footprint_polygon_normalized().expect("L polygon");
+            assert_eq!(poly.len(), 6);
+        }
+
+        // Exact legacy mapping refuses out-of-range measurements without silent clamping.
+        assert!(ParametricAsset::from_legacy_catalog_id_exact(
+            "double-wardrobe",
+            [1500.0, 580.0, 2200.0]
+        )
+        .is_some());
+        assert!(ParametricAsset::from_legacy_catalog_id_exact(
+            "double-wardrobe",
+            [9000.0, 600.0, 2100.0]
+        )
+        .is_none());
+        assert!(ParametricAsset::from_legacy_catalog_id_exact(
+            "refrigerator",
+            [650.0, 700.0, 1850.0]
+        )
+        .is_none());
 
         // All 20 first-party catalog/v1 Storage IDs map to valid parametric specs.
         for legacy_id in [
