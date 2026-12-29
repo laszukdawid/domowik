@@ -81,8 +81,11 @@ class RoomFragmentSource {
       if (needsDigest &&
           resolvedDigest != null &&
           _digestPattern.hasMatch(resolvedDigest) &&
+          raw.keys.every((k) => k is String) &&
           !(skip?.call(raw) ?? false)) {
-        final cloned = Map<String, Object?>.from(raw.cast<String, Object?>());
+        final cloned = <String, Object?>{
+          for (final entry in raw.entries) entry.key as String: entry.value,
+        };
         cloned['digest'] = resolvedDigest;
         nextItems.add(cloned);
         changed = true;

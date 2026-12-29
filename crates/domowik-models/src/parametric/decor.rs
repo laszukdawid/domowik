@@ -400,7 +400,7 @@ pub(crate) fn build_light_switch(p: &LightSwitchParams, b: &mut MeshBuilder) -> 
             SwitchStyle::Decora => {
                 let bezel_w = (slot_w * 0.68).clamp(0.016, 0.038);
                 let bezel_h = (h * 0.56).clamp(0.028, 0.068);
-                let bezel_d = avail_d * 0.26;
+                let bezel_d = avail_d * 0.48;
                 b.add_box(
                     gx,
                     h * 0.5,
@@ -494,7 +494,7 @@ pub(crate) fn build_light_switch(p: &LightSwitchParams, b: &mut MeshBuilder) -> 
             }
             SwitchStyle::EuRocker => {
                 let outer_s = (slot_w * 0.78).min(h * 0.72).max(0.022);
-                let rim_d = avail_d * 0.34;
+                let rim_d = avail_d * 0.55;
                 b.add_box(
                     gx,
                     h * 0.5,

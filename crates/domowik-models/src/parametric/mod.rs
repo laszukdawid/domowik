@@ -1305,6 +1305,46 @@ mod tests {
                 }
             }
         }
+        // Explicit fixed gang counts at exact minimum gang widths (40 mm per gang)
+        for gangs in 1u8..=4 {
+            let min_w = (f64::from(gangs) * 40.0).max(LightSwitchParams::MIN_WIDTH_MM);
+            for style in [
+                SwitchStyle::Decora,
+                SwitchStyle::Toggle,
+                SwitchStyle::EuRocker,
+                SwitchStyle::Dimmer,
+            ] {
+                cases.push(ParametricAsset::light_switch(
+                    LightSwitchParams {
+                        width_mm: min_w,
+                        depth_mm: LightSwitchParams::MIN_DEPTH_MM,
+                        height_mm: LightSwitchParams::MIN_HEIGHT_MM,
+                        style,
+                        gangs: AutoCount::Fixed(gangs),
+                        detail: DetailLevel::Detailed,
+                    },
+                    None,
+                ));
+            }
+            for style in [
+                ReceptacleStyle::DuplexNa,
+                ReceptacleStyle::GfciNa,
+                ReceptacleStyle::SchukoEu,
+                ReceptacleStyle::UsbNa,
+            ] {
+                cases.push(ParametricAsset::receptacle(
+                    ReceptacleParams {
+                        width_mm: min_w,
+                        depth_mm: ReceptacleParams::MIN_DEPTH_MM,
+                        height_mm: ReceptacleParams::MIN_HEIGHT_MM,
+                        style,
+                        gangs: AutoCount::Fixed(gangs),
+                        detail: DetailLevel::Detailed,
+                    },
+                    None,
+                ));
+            }
+        }
 
         assert!(cases.len() >= 1000, "expected >= 1000 sweep cases");
         for spec in cases {

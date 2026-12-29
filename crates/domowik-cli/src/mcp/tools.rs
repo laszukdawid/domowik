@@ -1159,9 +1159,11 @@ fn parse_mcp_parametric_patch(
         Some("toggle") => Some(domowik_format::SwitchStyle::Toggle),
         Some("euRocker" | "eu-rocker") => Some(domowik_format::SwitchStyle::EuRocker),
         Some("dimmer") => Some(domowik_format::SwitchStyle::Dimmer),
-        Some(other) => return Err(CommandError::usage(format!(
+        Some(other) => {
+            return Err(CommandError::usage(format!(
             "unknown switch_style {other:?}; expected 'decora', 'toggle', 'euRocker', or 'dimmer'"
-        ))),
+        )))
+        }
     };
     let receptacle_style = match a.receptacle_style.as_deref() {
         None => None,
