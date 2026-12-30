@@ -12,6 +12,91 @@ enum SplitOrientation { vertical, horizontal }
 /// Visual presentation of the model chooser; never document state.
 enum AssetLibraryView { list, grid }
 
+/// A device-local user-saved parametric furniture preset (never persisted inside
+/// `.domo` documents; stored in [UserConfigStore]).
+class SavedParametricPreset {
+  const SavedParametricPreset({
+    required this.id,
+    required this.name,
+    required this.archetype,
+    required this.spec,
+    this.materialColors = const {},
+  });
+
+  final String id;
+  final String name;
+  final String archetype;
+  final Map<String, Object?> spec;
+  final Map<String, String> materialColors;
+
+  Map<String, Object?> toJson() => {
+    'id': id,
+    'name': name,
+    'archetype': archetype,
+    'spec': spec,
+    if (materialColors.isNotEmpty) 'materialColors': materialColors,
+  };
+
+  static final RegExp _hexColor = RegExp(r'^#[0-9A-Fa-f]{6}$');
+
+  static bool _validDim(Object? v) =>
+      v is num && v.isFinite && v >= 50.0 && v <= 20000.0;
+
+  static SavedParametricPreset? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final id = raw['id'];
+    final name = raw['name'];
+    final archetype = raw['archetype'];
+    final spec = raw['spec'];
+    if (id is! String ||
+        id.isEmpty ||
+        id.length > 80 ||
+        name is! String ||
+        name.trim().isEmpty ||
+        name.length > 80 ||
+        archetype is! String ||
+        archetype.isEmpty ||
+        archetype.length > 40 ||
+        spec is! Map) {
+      return null;
+    }
+    final cleanSpec = <String, Object?>{
+      for (final e in spec.entries)
+        if (e.key is String) e.key as String: e.value,
+    };
+    if (cleanSpec['archetype'] != archetype ||
+        cleanSpec['revision'] != 1 ||
+        !_validDim(cleanSpec['widthMm']) ||
+        !_validDim(cleanSpec['depthMm']) ||
+        !_validDim(cleanSpec['heightMm'])) {
+      return null;
+    }
+    final colorsRaw = raw['materialColors'];
+    final colors = <String, String>{};
+    if (colorsRaw != null) {
+      if (colorsRaw is! Map) return null;
+      for (final e in colorsRaw.entries) {
+        if (e.key is! String ||
+            (e.key as String).isEmpty ||
+            (e.key as String).length > 64 ||
+            e.value is! String ||
+            !_hexColor.hasMatch(e.value as String) ||
+            colors.length >= 16) {
+          return null;
+        }
+        colors[e.key as String] = (e.value as String).toUpperCase();
+      }
+    }
+    return SavedParametricPreset(
+      id: id,
+      name: name.trim(),
+      archetype: archetype,
+      spec: Map<String, Object?>.unmodifiable(cleanSpec),
+      materialColors: Map<String, String>.unmodifiable(colors),
+    );
+  }
+}
+
 /// Workspace modes shared by local preferences and the editor's view selector.
 const planViewModes = {
   '2d': '2D plan',
@@ -39,9 +124,13 @@ class UserConfigStore {
 
   /// Bounds device-local, opt-in view-mode overrides independently of floors.
   static const int maxRememberedViewModes = 64;
+
+  /// Bounds device-local reusable parametric furniture presets.
+  static const int maxSavedParametricPresets = 64;
   Map<String, Object?> _data = {'version': 1, 'assetDirectories': <String>[]};
   Map<String, String> _lastActiveLevels = const {};
   Map<String, String> _rememberedViewModes = const {};
+  List<SavedParametricPreset> _savedParametricPresets = const [];
   bool _writable = true;
   Future<void>? _pendingSave;
   UnitSystem get unitSystem => _data['unitSystem'] == 'imperial'
@@ -77,6 +166,10 @@ class UserConfigStore {
   /// in insertion order, which is most-recent-update last.
   Map<String, String> get lastActiveLevels =>
       Map.unmodifiable(_lastActiveLevels);
+
+  /// Device-local reusable parametric furniture presets, never stored in `.domo`.
+  List<SavedParametricPreset> get savedParametricPresets =>
+      List.unmodifiable(_savedParametricPresets);
 
   /// The platform's per-user store: a file on desktop, browser storage on
   /// the web (issue 0088).
@@ -171,6 +264,23 @@ class UserConfigStore {
       );
       if (oldestFirst.isNotEmpty) data['lastActiveLevels'] = oldestFirst;
       _lastActiveLevels = oldestFirst;
+      final savedRaw = data.remove('savedParametricPresets');
+      final validPresets = <SavedParametricPreset>[];
+      final seenPresetIds = <String>{};
+      if (savedRaw is List) {
+        for (final item in savedRaw) {
+          final parsed = SavedParametricPreset.fromJson(item);
+          if (parsed == null || !seenPresetIds.add(parsed.id)) continue;
+          validPresets.add(parsed);
+          if (validPresets.length == maxSavedParametricPresets) break;
+        }
+      }
+      _savedParametricPresets = List.unmodifiable(validPresets);
+      if (_savedParametricPresets.isNotEmpty) {
+        data['savedParametricPresets'] = [
+          for (final p in _savedParametricPresets) p.toJson(),
+        ];
+      }
       _data = {...data, 'assetDirectories': dirs};
     } catch (_) {
       _writable = false;
@@ -274,6 +384,43 @@ class UserConfigStore {
   /// document's hint is dropped. This may throw exactly as the other savers
   /// do when the stored document is unwritable; the editor treats a failed
   /// hint as device-local and never fails the activation that triggered it.
+  Future<void> saveParametricPreset(SavedParametricPreset preset) async {
+    final normalized = SavedParametricPreset.fromJson(preset.toJson());
+    if (normalized == null) {
+      throw const FormatException('Invalid parametric preset');
+    }
+    await _save(() {
+      if (_savedParametricPresets.any((p) => p.id == normalized.id)) {
+        throw const FormatException('Duplicate parametric preset ID');
+      }
+      final next = [..._savedParametricPresets, normalized];
+      while (next.length > maxSavedParametricPresets) {
+        next.removeAt(0);
+      }
+      return {
+        ..._data,
+        'savedParametricPresets': [for (final p in next) p.toJson()],
+      };
+    });
+  }
+
+  Future<void> deleteParametricPreset(String presetId) async {
+    await _save(() {
+      final next = [
+        for (final existing in _savedParametricPresets)
+          if (existing.id != presetId) existing,
+      ];
+      if (next.length == _savedParametricPresets.length) return null;
+      final copy = Map<String, Object?>.of(_data);
+      if (next.isEmpty) {
+        copy.remove('savedParametricPresets');
+      } else {
+        copy['savedParametricPresets'] = [for (final p in next) p.toJson()];
+      }
+      return copy;
+    });
+  }
+
   Future<void> saveLastActiveLevel(String? documentKey, String levelId) async {
     if (documentKey == null || documentKey.isEmpty || levelId.isEmpty) {
       return;
@@ -334,5 +481,16 @@ class UserConfigStore {
     _rememberedViewModes = views is Map<String, String>
         ? Map<String, String>.of(views)
         : const {};
+    final presetsRaw = data['savedParametricPresets'];
+    if (presetsRaw is List) {
+      final parsed = <SavedParametricPreset>[];
+      for (final item in presetsRaw) {
+        final p = SavedParametricPreset.fromJson(item);
+        if (p != null) parsed.add(p);
+      }
+      _savedParametricPresets = List.unmodifiable(parsed);
+    } else {
+      _savedParametricPresets = const [];
+    }
   }
 }

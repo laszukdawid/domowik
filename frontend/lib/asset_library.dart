@@ -20,7 +20,17 @@ class AssetFootprint {
   AssetFootprint.fromJson(Map<String, Object?> j)
     : id = j['id'] as String,
       levelId = j['levelId'] as String,
-      digest = j['digest'] as String,
+      digest = j['digest'] as String?,
+      sourceKind =
+          j['sourceKind'] as String? ??
+          (j['digest'] != null ? 'model' : 'placeholder'),
+      renderKey =
+          j['renderKey'] as String? ??
+          (j['digest'] as String? ?? j['id'] as String),
+      parametric = (j['parametric'] as Map?)?.cast<String, Object?>(),
+      parametricSummary = (j['parametricSummary'] as Map?)
+          ?.cast<String, Object?>(),
+      planSymbol = (j['planSymbol'] as Map?)?.cast<String, Object?>(),
       materialColors = Map<String, String>.unmodifiable(
         (j['materialColors'] as Map?)?.cast<String, String>() ?? const {},
       ),
@@ -40,17 +50,24 @@ class AssetFootprint {
       isFloorSurface = j['isFloorSurface'] == true,
       corners = (j['cornersMm'] as List).map(_point).toList();
 
-  final String id, levelId, name, digest;
+  final String id, levelId, name, sourceKind, renderKey;
+  final String? digest;
+  final Map<String, Object?>? parametric;
+  final Map<String, Object?>? parametricSummary;
+  final Map<String, Object?>? planSymbol;
   final Map<String, String> materialColors;
   final Map<String, Object?>? attachment;
   final String? role;
   final String layer;
   final bool isFloorSurface;
+  bool get isParametric => sourceKind == 'parametric' && parametric != null;
+  bool get isPlaceholder =>
+      sourceKind == 'placeholder' || (!isParametric && digest == null);
   late final String previewKey = _previewKey();
   String _previewKey() {
-    if (materialColors.isEmpty) return digest;
+    if (materialColors.isEmpty) return renderKey;
     final keys = materialColors.keys.toList()..sort();
-    return '$digest:${jsonEncode({for (final key in keys) key: materialColors[key]})}';
+    return '$renderKey:${jsonEncode({for (final key in keys) key: materialColors[key]})}';
   }
 
   final Offset position;
@@ -87,11 +104,28 @@ class LibraryModel {
     this.sourceDirectory,
     this.sourceDescription,
     this.catalog,
+    this.parametricArchetype,
+    this.parametricPreset,
+    this.parametricSpec,
+    this.parametricDimensionsMm,
+    this.parametricCategory,
+    this.searchTerms = const [],
   });
   final String name;
   final String? file, digest, sourceDescription;
   final String? sourceDirectory;
   final CatalogModel? catalog;
+  final String? parametricArchetype;
+  final String? parametricPreset;
+  final Map<String, Object?>? parametricSpec;
+  final List<double>? parametricDimensionsMm;
+  final String? parametricCategory;
+  final List<String> searchTerms;
+
+  bool get isParametric => parametricSpec != null;
+  String get selectionKey => parametricSpec != null
+      ? 'parametric:${parametricArchetype ?? name}:${parametricPreset ?? 'default'}'
+      : (digest ?? file ?? name);
 }
 
 class AssetChoice {
@@ -514,7 +548,7 @@ class _AssetLibraryDialogState extends State<AssetLibraryDialog> {
                             m.sourceDescription ??
                             'Embedded in this plan';
                         return ListTile(
-                          key: ValueKey<String>(m.file ?? m.digest!),
+                          key: ValueKey<String>(m.file ?? m.selectionKey),
                           dense: true,
                           leading: SizedBox.square(
                             dimension: 48,
@@ -560,7 +594,7 @@ class _AssetLibraryDialogState extends State<AssetLibraryDialog> {
 
   Widget _thumbnail(LibraryModel model) => AssetThumbnail(
     cache: _thumbnails,
-    assetKey: model.file ?? model.digest!,
+    assetKey: model.file ?? model.selectionKey,
     name: model.name,
     load: widget.onPreview == null ? null : () => widget.onPreview!(model),
   );
@@ -573,7 +607,7 @@ class _AssetLibraryDialogState extends State<AssetLibraryDialog> {
     return Semantics(
       selected: selected,
       child: Card(
-        key: ValueKey<String>(model.file ?? model.digest!),
+        key: ValueKey<String>(model.file ?? model.selectionKey),
         color: selected ? colors.secondaryContainer : null,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(8),

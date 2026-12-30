@@ -1,7 +1,10 @@
 //! Original issue-0109 Euler pose convention. Units are mm/degrees; rotations
 //! are right-handed plan X, Y, Z, applied in that order about the cuboid center.
 //! This is a view transform, not an exact geometry predicate.
-use domowik_format::{layout::resolve_asset_pose, AssetAttachment, AssetInstance, Document};
+use domowik_format::{
+    layout::{resolve_asset_dimensions_for_scene, resolve_asset_pose_with_dims},
+    AssetAttachment, AssetInstance, Document,
+};
 
 /// Renderer-neutral placement inputs shared by full scene builds and warm
 /// pose-only updates. Position/scales are metres; angles are plan X/Y/Z degrees.
@@ -43,31 +46,10 @@ fn placement_resolved(
     level_mm: f64,
     height_ratio: f64,
 ) -> Placement {
-    let dims = a
-        .unknown
-        .get("editorFootprintMm")
-        .and_then(|v| serde_json::from_value::<[f64; 2]>(v.clone()).ok())
-        .filter(|p| p.iter().all(|v| v.is_finite() && *v > 0.))
-        .unwrap_or([1000.; 2]);
-    let floor_surface_thickness = match a.attachment {
-        Some(AssetAttachment::FloorSurface { thickness_mm })
-            if thickness_mm.is_finite() && thickness_mm > 0. =>
-        {
-            Some(thickness_mm)
-        }
-        _ => None,
-    };
-    let explicit_height = a
-        .unknown
-        .get("editorHeightMm")
-        .and_then(serde_json::Value::as_f64)
-        .filter(|h| h.is_finite() && *h > 0. && *h <= 1_000_000.);
-    // Authoritative FloorSurface thickness overrides editorHeightMm so rug thickness edits apply.
-    let effective_height_mm = floor_surface_thickness
-        .or(explicit_height)
-        .unwrap_or(dims[0] * height_ratio);
-    let vertical = if floor_surface_thickness.is_some() || explicit_height.is_some() {
-        effective_height_mm / height_ratio
+    let resolved_dims = resolve_asset_dimensions_for_scene(a, height_ratio);
+    let dims = [resolved_dims.unscaled_mm[0], resolved_dims.unscaled_mm[1]];
+    let vertical = if resolved_dims.explicit_vertical {
+        resolved_dims.unscaled_mm[2] / height_ratio
     } else {
         dims[0]
     };
@@ -79,7 +61,7 @@ fn placement_resolved(
     };
     let (translation_mm, yaw_deg, elevation_mm) = match doc {
         Some(d) if a.attachment.is_some() => {
-            let p = resolve_asset_pose(d, a, dims[1], effective_height_mm);
+            let p = resolve_asset_pose_with_dims(d, a, resolved_dims);
             (p.translation_mm, p.rotation_deg, p.elevation_mm)
         }
         _ => (
@@ -88,7 +70,7 @@ fn placement_resolved(
             legacy_elevation,
         ),
     };
-    let uniform = a.transform.scale_uniform;
+    let uniform = resolved_dims.scale_uniform;
     Placement {
         position_m: [
             (translation_mm[0] - origin_mm[0]) / 1000.,

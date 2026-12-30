@@ -1043,6 +1043,17 @@ pub fn prior_values(
         let prior = before.get(name).cloned().unwrap_or(Value::Null);
         out.insert(name.clone(), prior);
     }
+    // `AssetInstance` source transitions toggle mutually exclusive `"digest"`
+    // and `"source"` fields; capture both whenever either changes so undo
+    // never produces an entity carrying both or neither.
+    if matches!(entity, Entity::AssetInstance(_))
+        && (fields.contains_key("digest") || fields.contains_key("source"))
+    {
+        for key in ["digest", "source"] {
+            out.entry(key.to_owned())
+                .or_insert_with(|| before.get(key).cloned().unwrap_or(Value::Null));
+        }
+    }
     out
 }
 
@@ -2412,7 +2423,10 @@ mod tests {
         let asset = AssetInstance {
             id: Uuid::now_v7(),
             level_id,
-            digest: format!("sha256:{}", "9a".repeat(32)),
+            source: domowik_format::AssetSource::from_legacy_digest(format!(
+                "sha256:{}",
+                "9a".repeat(32)
+            )),
             transform: Default::default(),
             display_name: None,
             attachment: None,
@@ -2484,7 +2498,10 @@ mod tests {
             ops.push(Operation::create(Entity::AssetInstance(AssetInstance {
                 id: Uuid::from_u128(0x30 + i),
                 level_id,
-                digest: format!("sha256:{}", "9a".repeat(32)),
+                source: domowik_format::AssetSource::from_legacy_digest(format!(
+                    "sha256:{}",
+                    "9a".repeat(32)
+                )),
                 transform: InstanceTransform {
                     translation_mm: [at, 0.0],
                     ..Default::default()

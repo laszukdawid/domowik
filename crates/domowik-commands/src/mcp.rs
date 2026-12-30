@@ -1754,7 +1754,10 @@ mod tests {
         doc.asset_instances.push(AssetInstance {
             id: desk_id,
             level_id,
-            digest: format!("sha256:{}", "c".repeat(64)),
+            source: domowik_format::AssetSource::from_legacy_digest(format!(
+                "sha256:{}",
+                "c".repeat(64)
+            )),
             transform: InstanceTransform {
                 translation_mm: [2000.0, 1500.0],
                 scale_uniform: 1.0,

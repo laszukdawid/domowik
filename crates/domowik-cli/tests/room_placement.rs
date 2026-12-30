@@ -789,6 +789,7 @@ fn cli_three_room_assembly_dry_run_and_second_storey_isolation() {
             dry_run: true,
             json: true,
             assets: None,
+            prefer_parametric: false,
         },
     )
     .expect("dry run succeeds");
@@ -812,6 +813,7 @@ fn cli_three_room_assembly_dry_run_and_second_storey_isolation() {
             dry_run: false,
             json: false,
             assets: None,
+            prefer_parametric: false,
         },
     )
     .expect("commit room 1");
@@ -851,6 +853,7 @@ fn cli_three_room_assembly_dry_run_and_second_storey_isolation() {
             dry_run: false,
             json: true,
             assets: None,
+            prefer_parametric: false,
         },
     )
     .expect("commit room 2");
@@ -881,6 +884,7 @@ fn cli_three_room_assembly_dry_run_and_second_storey_isolation() {
             dry_run: false,
             json: false,
             assets: None,
+            prefer_parametric: false,
         },
     )
     .expect("place on second storey");

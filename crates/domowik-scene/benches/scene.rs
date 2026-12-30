@@ -26,12 +26,12 @@ fn bench(c: &mut Criterion) {
         })
     });
     let level = doc.levels[0].id;
-    let digest = format!("sha256:{}", "0".repeat(64));
+    let digest = format!("sha256:{}", "1".repeat(64));
     for i in 0..1000 {
         doc.asset_instances.push(domowik_format::AssetInstance {
             id: uuid::Uuid::now_v7(),
             level_id: level,
-            digest: digest.clone(),
+            source: domowik_format::AssetSource::from_legacy_digest(digest.clone()),
             transform: domowik_format::InstanceTransform {
                 translation_mm: [(i % 50) as f64 * 1000., (i / 50) as f64 * 1000.],
                 ..Default::default()
@@ -129,7 +129,7 @@ fn export(c: &mut Criterion) {
         doc.asset_instances.push(domowik_format::AssetInstance {
             id: uuid::Uuid::now_v7(),
             level_id: level,
-            digest: digest.clone(),
+            source: domowik_format::AssetSource::from_legacy_digest(digest.clone()),
             transform: domowik_format::InstanceTransform {
                 translation_mm: [
                     (i % 20) as f64 * 2000. + 500.,

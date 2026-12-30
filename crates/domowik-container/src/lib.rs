@@ -425,7 +425,166 @@ pub const EMITTED_SCHEMA: &str = "0.1";
 /// ED-0051; the Rust reader keeps them apart from the start.
 pub const ARCHITECTURE_SCHEMA: &str = "0.2";
 pub const LAYOUT_SCHEMA: &str = "0.3";
-pub const SUPPORTED_SCHEMAS: &[&str] = &[EMITTED_SCHEMA, ARCHITECTURE_SCHEMA, LAYOUT_SCHEMA];
+pub const PARAMETRIC_SCHEMA: &str = "0.4";
+pub const SUPPORTED_SCHEMAS: &[&str] = &[
+    EMITTED_SCHEMA,
+    ARCHITECTURE_SCHEMA,
+    LAYOUT_SCHEMA,
+    PARAMETRIC_SCHEMA,
+];
+
+/// Cumulative capability tiers for supported development core schemas.
+///
+/// Each higher tier strictly includes every capability of earlier tiers so
+/// introducing a new schema label never rejects documents combining earlier
+/// architecture/layout capabilities with newer features.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SchemaLevel {
+    V0_1,
+    V0_2,
+    V0_3,
+    V0_4,
+}
+
+impl SchemaLevel {
+    pub const ALL: &'static [Self] = &[Self::V0_1, Self::V0_2, Self::V0_3, Self::V0_4];
+
+    pub fn parse(label: &str) -> Option<Self> {
+        match label {
+            EMITTED_SCHEMA => Some(Self::V0_1),
+            ARCHITECTURE_SCHEMA => Some(Self::V0_2),
+            LAYOUT_SCHEMA => Some(Self::V0_3),
+            PARAMETRIC_SCHEMA => Some(Self::V0_4),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::V0_1 => EMITTED_SCHEMA,
+            Self::V0_2 => ARCHITECTURE_SCHEMA,
+            Self::V0_3 => LAYOUT_SCHEMA,
+            Self::V0_4 => PARAMETRIC_SCHEMA,
+        }
+    }
+
+    pub fn supports_architecture(self) -> bool {
+        self >= Self::V0_2
+    }
+
+    pub fn supports_layout(self) -> bool {
+        self >= Self::V0_3
+    }
+
+    pub fn supports_parametric(self) -> bool {
+        self >= Self::V0_4
+    }
+
+    fn supported_labels_where(pred: impl Fn(Self) -> bool) -> String {
+        Self::ALL
+            .iter()
+            .copied()
+            .filter(|&level| pred(level))
+            .map(Self::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+fn parametric_used(snapshot: &Document, batches: &[Batch]) -> bool {
+    if domowik_format::has_parametric_assets(snapshot) {
+        return true;
+    }
+    let mut assets: std::collections::HashSet<Uuid> =
+        snapshot.asset_instances.iter().map(|a| a.id).collect();
+    for batch in batches {
+        for op in &batch.operations {
+            match &op.kind {
+                domowik_document::operation::OperationKind::CreateEntity {
+                    entity: domowik_format::Entity::AssetInstance(a),
+                } => {
+                    assets.insert(a.id);
+                    if a.is_parametric() {
+                        return true;
+                    }
+                }
+                domowik_document::operation::OperationKind::SetFields { fields }
+                    if assets.contains(&op.entity_id)
+                        && (fields.get("source").is_some_and(|v| {
+                            serde_json::from_value::<domowik_format::AssetSourceWire>(v.clone())
+                                .is_ok()
+                        }) || fields.get("digest").is_some_and(serde_json::Value::is_null)) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+fn required_schema_level(snapshot: &Document, batches: &[Batch]) -> SchemaLevel {
+    if parametric_used(snapshot, batches) {
+        SchemaLevel::V0_4
+    } else if layout_used(snapshot, batches) {
+        SchemaLevel::V0_3
+    } else if architecture_used(snapshot, batches) {
+        SchemaLevel::V0_2
+    } else {
+        SchemaLevel::V0_1
+    }
+}
+
+/// Returns the effective `MAJOR.MINOR` format version that saving `snapshot`
+/// and `batches` against a manifest declaring `declared` would write.
+pub fn effective_format_version(declared: &str, snapshot: &Document, batches: &[Batch]) -> String {
+    if let Some(current) = SchemaLevel::parse(declared) {
+        let required = required_schema_level(snapshot, batches);
+        current.max(required).as_str().to_owned()
+    } else {
+        declared.to_owned()
+    }
+}
+
+/// Enumerates the referenced-blob universe `U(P)` (FORMAT-SPEC §7.4,
+/// ASSET-STRATEGY §10.5) from existing manifest roots, descriptor keys,
+/// level background images, and model-backed furniture instances.
+///
+/// Reserved non-blob sentinels ([`domowik_format::PLACEHOLDER_ASSET_DIGEST`])
+/// are excluded so unhydrated placeholders never masquerade as missing blobs.
+pub fn referenced_blob_digests(
+    doc: &Document,
+    descriptors: &serde_json::Map<String, serde_json::Value>,
+    manifest_roots: &[AssetRoot],
+) -> BTreeSet<String> {
+    let mut universe = BTreeSet::new();
+    for root in manifest_roots {
+        if root.digest != domowik_format::PLACEHOLDER_ASSET_DIGEST {
+            universe.insert(root.digest.clone());
+        }
+    }
+    for digest in descriptors.keys() {
+        if domowik_format::is_well_formed_digest(digest)
+            && digest != domowik_format::PLACEHOLDER_ASSET_DIGEST
+        {
+            universe.insert(digest.clone());
+        }
+    }
+    for level in &doc.levels {
+        for image in &level.background_images {
+            if image.digest != domowik_format::PLACEHOLDER_ASSET_DIGEST {
+                universe.insert(image.digest.clone());
+            }
+        }
+    }
+    for inst in &doc.asset_instances {
+        if let Some(digest) = inst.model_digest() {
+            universe.insert(digest.to_owned());
+        }
+    }
+    universe
+}
 
 fn architecture_used(snapshot: &Document, batches: &[Batch]) -> bool {
     snapshot.has_architecture()
@@ -1450,43 +1609,45 @@ impl Package {
         // Where each digest is used. Built once rather than per digest,
         // because a plan with many levels and many images would otherwise be
         // quadratic for a diagnostic nobody reads on the happy path.
-        let mut users: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-        for level in &self.snapshot.levels {
+        let mut users: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let projected = self.project().ok().map(|p| p.document);
+        let active_doc = projected.as_ref().unwrap_or(&self.snapshot);
+        for level in &active_doc.levels {
             for image in &level.background_images {
-                users
-                    .entry(image.digest.as_str())
-                    .or_default()
-                    .push(level.name.clone());
+                if image.digest != domowik_format::PLACEHOLDER_ASSET_DIGEST {
+                    users
+                        .entry(image.digest.clone())
+                        .or_default()
+                        .push(level.name.clone());
+                }
+            }
+        }
+        for inst in &active_doc.asset_instances {
+            if let Some(digest) = inst.model_digest() {
+                users.entry(digest.to_owned()).or_default().push(
+                    inst.display_name
+                        .clone()
+                        .unwrap_or_else(|| format!("asset {}", inst.id)),
+                );
             }
         }
 
-        // U(P) is the table PLUS what the document references: a reference
-        // this version understands might predate the table, and the table
-        // alone is not enough. That is invariant I2's point, and it is the
-        // same union `Plan::save` rebuilds.
-        let mut universe: Vec<&str> = self
-            .manifest
-            .asset_root
-            .iter()
-            .map(|r| r.digest.as_str())
-            .collect();
-        for digest in users.keys() {
-            if !universe.contains(digest) {
-                universe.push(digest);
-            }
-        }
-        universe.sort_unstable();
-        universe.dedup();
+        // U(P) is the unified referenced-blob universe across manifest roots,
+        // descriptors, background images, and model-backed furniture instances.
+        let universe =
+            referenced_blob_digests(active_doc, &self.descriptors, &self.manifest.asset_root);
 
         let mut unresolved = Vec::new();
         for digest in universe {
-            if resolved(digest) {
+            if resolved(&digest) {
                 continue;
             }
+            let requirement = self.requirement_of(&digest);
+            let used_by = users.get(&digest).cloned().unwrap_or_default();
             unresolved.push(UnresolvedAsset {
-                digest: digest.to_owned(),
-                requirement: self.requirement_of(digest),
-                used_by: users.get(digest).cloned().unwrap_or_default(),
+                digest,
+                requirement,
+                used_by,
             });
         }
 
@@ -1910,24 +2071,14 @@ impl Plan {
         }
         let mut manifest = self.manifest.clone();
         // The asset-root table enumerates U(P) (§6, §7.4). Rebuilt on every
-        // save from what the document references PLUS what the table already
-        // held, because invariant I2 requires preserving blobs referenced by
-        // data this version does not understand — and a reference living in an
-        // entity's `unknown` map is exactly that case.
-        let mut roots: Vec<AssetRoot> = manifest.asset_root.clone();
-        for level in &self.session.document().levels {
-            for image in &level.background_images {
-                if !roots.iter().any(|r| r.digest == image.digest) {
-                    roots.push(AssetRoot::new(image.digest.clone()));
-                }
-            }
-        }
-        // §7.4: ascending by digest. Sorting here rather than trusting the
-        // order a caller happened to build is what makes the table's ordering
-        // a property of the format instead of a property of the call site.
-        roots.sort_by(|a, b| a.digest.cmp(&b.digest));
-        roots.dedup_by(|a, b| a.digest == b.digest);
-        manifest.asset_root = roots;
+        // save from what the document and descriptor table reference PLUS what
+        // the table already held, preserving any unknown per-root metadata (I2).
+        let universe = referenced_blob_digests(
+            self.session.document(),
+            &self.descriptors,
+            &manifest.asset_root,
+        );
+        manifest.set_asset_digests(universe);
 
         let pkg = Package {
             manifest,
@@ -1950,6 +2101,56 @@ impl Plan {
     pub fn commit_and_save(&mut self, operations: Vec<Operation>) -> Result<(), ContainerError> {
         self.session()?.commit(operations)?;
         self.save()
+    }
+
+    /// Removes `digest` (its document reference `ops`, descriptor, embedded
+    /// bytes, and manifest root entry) and saves.
+    ///
+    /// Implements BEHAVIOR-SPEC §9.6 recovery: even if the plan opened
+    /// `ReadOnlyDegraded` because `digest` was a missing required/undeclared
+    /// asset, removing `digest` is allowed so long as no *other* blocking
+    /// unresolved asset remains. Returns whether a descriptor was removed.
+    pub fn remove_asset_and_save(
+        &mut self,
+        digest: &str,
+        ops: Vec<Operation>,
+    ) -> Result<bool, ContainerError> {
+        let other_blocking: Vec<String> = self
+            .unresolved
+            .iter()
+            .filter(|a| a.blocks_editing() && a.digest != digest)
+            .map(|a| {
+                if a.used_by.is_empty() {
+                    a.digest.clone()
+                } else {
+                    format!("{} (used by {})", a.digest, a.used_by.join(", "))
+                }
+            })
+            .collect();
+        if !other_blocking.is_empty() {
+            return Err(ContainerError::ReadOnlyDegraded {
+                path: self
+                    .path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "<unsaved>".to_owned()),
+                assets: other_blocking.join("; "),
+            });
+        }
+        if !ops.is_empty() {
+            self.session.commit(ops)?;
+        }
+        let had_descriptor = self.descriptors.remove(digest).is_some();
+        self.assets.remove(digest);
+        self.manifest.asset_root.retain(|r| r.digest != digest);
+        self.unresolved.retain(|u| u.digest != digest);
+        self.mode = if self.unresolved.iter().any(UnresolvedAsset::blocks_editing) {
+            OpenMode::ReadOnlyDegraded
+        } else {
+            OpenMode::Editable
+        };
+        self.save()?;
+        Ok(had_descriptor)
     }
 }
 
@@ -2317,15 +2518,11 @@ fn prepare_archive_entries(
     let mut manifest = package.manifest.clone();
     // Essential construction/layout semantics must not be saved under an older
     // schema, even when the entities survive only in undo/replay history.
-    if (manifest.format_version == EMITTED_SCHEMA || manifest.format_version == ARCHITECTURE_SCHEMA)
-        && layout_used(&package.snapshot, &package.batches)
-    {
-        manifest.format_version = LAYOUT_SCHEMA.into();
-    } else if manifest.format_version == EMITTED_SCHEMA
-        && architecture_used(&package.snapshot, &package.batches)
-    {
-        manifest.format_version = ARCHITECTURE_SCHEMA.into();
-    }
+    manifest.format_version = effective_format_version(
+        &manifest.format_version,
+        &package.snapshot,
+        &package.batches,
+    );
     manifest.entries = entries
         .iter()
         .map(|(name, bytes)| {
@@ -2728,13 +2925,13 @@ fn read_package_from<R: Read + Seek>(
     // names both versions when it refuses. There is no ordering here and no
     // "newer than" comparison to make — §8.1 V1 makes the identifier an opaque
     // label a writer STATES, so membership is the only honest test.
-    if !SUPPORTED_SCHEMAS.contains(&manifest.format_version.as_str()) {
+    let Some(level) = SchemaLevel::parse(&manifest.format_version) else {
         return Err(ContainerError::UnsupportedVersion {
             path: display,
             found: manifest.format_version,
             supported: SUPPORTED_SCHEMAS.join(", "),
         });
-    }
+    };
 
     // §7.4's authoritative integrity layer, BEFORE anything is parsed for
     // meaning. Structural integrity precedes semantics: a forged entry should
@@ -2791,21 +2988,25 @@ fn read_package_from<R: Read + Seek>(
 
     let (batches, assets) = read_ops_and_blobs(&mut archive, &display, limits)?;
 
-    if manifest.format_version == EMITTED_SCHEMA
-        && architecture_used(&snapshot_section.document, &batches)
-    {
+    if !level.supports_architecture() && architecture_used(&snapshot_section.document, &batches) {
         return Err(ContainerError::UnsupportedVersion {
             path: display,
             found: format!("{} with architectural entities", manifest.format_version),
-            supported: format!("{ARCHITECTURE_SCHEMA}, {LAYOUT_SCHEMA}"),
+            supported: SchemaLevel::supported_labels_where(SchemaLevel::supports_architecture),
         });
     }
-    if manifest.format_version != LAYOUT_SCHEMA && layout_used(&snapshot_section.document, &batches)
-    {
+    if !level.supports_layout() && layout_used(&snapshot_section.document, &batches) {
         return Err(ContainerError::UnsupportedVersion {
             path: display,
             found: format!("{} with layout extensions", manifest.format_version),
-            supported: LAYOUT_SCHEMA.into(),
+            supported: SchemaLevel::supported_labels_where(SchemaLevel::supports_layout),
+        });
+    }
+    if !level.supports_parametric() && parametric_used(&snapshot_section.document, &batches) {
+        return Err(ContainerError::UnsupportedVersion {
+            path: display,
+            found: format!("{} with parametric asset sources", manifest.format_version),
+            supported: SchemaLevel::supported_labels_where(SchemaLevel::supports_parametric),
         });
     }
     Ok(Package {
@@ -3690,7 +3891,7 @@ mod tests {
             Err(ContainerError::UnsupportedVersion { .. })
         ));
         let mut future = pkg.clone();
-        future.manifest.format_version = "0.4".into();
+        future.manifest.format_version = "0.5".into();
         let original = std::fs::read(&path).unwrap();
         assert!(write_package(&path, &future).is_err());
         assert_eq!(
@@ -3889,7 +4090,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("future.domo");
         let mut pkg = sample();
-        pkg.manifest.format_version = "0.4".to_owned();
+        pkg.manifest.format_version = "0.5".to_owned();
 
         // Written by hand: `write_package` now REFUSES to produce a package
         // its own reader cannot read (§9.7 S2), so the artifact this test
@@ -3903,7 +4104,7 @@ mod tests {
                 // §8.2 V3 requires the diagnostic to name BOTH versions, so
                 // both are asserted; a message naming only one leaves its
                 // reader unable to tell which end is wrong.
-                assert_eq!(found, "0.4");
+                assert_eq!(found, "0.5");
                 assert_eq!(supported, SUPPORTED_SCHEMAS.join(", "));
             }
             other => panic!("expected UnsupportedVersion, got {other:?}"),
@@ -4228,7 +4429,7 @@ mod tests {
         write_package(&path, &Package::new(Document::with_ground_floor())).expect("write");
 
         let mut future = Package::new(Document::default());
-        future.manifest.format_version = "0.4".to_owned();
+        future.manifest.format_version = "0.5".to_owned();
         let err = write_package(&path, &future).expect_err("must refuse");
         assert!(
             matches!(err, ContainerError::CandidateInvalid { .. }),
@@ -4946,5 +5147,149 @@ mod snapshot_metadata_l23 {
             measured >= 255,
             "depth-128 metadata member must be counted rather than bypassed: {measured}"
         );
+    }
+
+    #[test]
+    fn referenced_blob_digests_includes_furniture_and_skips_placeholder() {
+        let mut doc = Document::with_ground_floor();
+        let level_id = doc.levels[0].id;
+        let model_digest = digest_of(b"glb-model-bytes");
+        let desc_only_digest = digest_of(b"library-only-bytes");
+
+        doc.asset_instances.push(domowik_format::AssetInstance {
+            id: Uuid::now_v7(),
+            level_id,
+            source: domowik_format::AssetSource::from_legacy_digest(model_digest.clone()),
+            transform: domowik_format::InstanceTransform::default(),
+            display_name: Some("Chair".into()),
+            attachment: None,
+            role: None,
+            unknown: Default::default(),
+        });
+        doc.asset_instances.push(domowik_format::AssetInstance {
+            id: Uuid::now_v7(),
+            level_id,
+            source: domowik_format::AssetSource::Placeholder,
+            transform: domowik_format::InstanceTransform::default(),
+            display_name: Some("Placeholder".into()),
+            attachment: None,
+            role: None,
+            unknown: Default::default(),
+        });
+
+        let mut descriptors = serde_json::Map::new();
+        descriptors.insert(desc_only_digest.clone(), serde_json::json!({}));
+        descriptors.insert(
+            domowik_format::PLACEHOLDER_ASSET_DIGEST.to_owned(),
+            serde_json::json!({}),
+        );
+
+        let universe = referenced_blob_digests(&doc, &descriptors, &[]);
+        assert!(universe.contains(&model_digest));
+        assert!(universe.contains(&desc_only_digest));
+        assert!(!universe.contains(domowik_format::PLACEHOLDER_ASSET_DIGEST));
+
+        // SchemaLevel capabilities are cumulative.
+        assert!(!SchemaLevel::V0_1.supports_architecture());
+        assert!(!SchemaLevel::V0_1.supports_layout());
+        assert!(SchemaLevel::V0_2.supports_architecture());
+        assert!(!SchemaLevel::V0_2.supports_layout());
+        assert!(SchemaLevel::V0_3.supports_architecture());
+        assert!(SchemaLevel::V0_3.supports_layout());
+    }
+
+    #[test]
+    fn mixed_architecture_and_layout_round_trips_under_layout_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed.domo");
+        let mut doc = Document::with_ground_floor();
+        let level_id = doc.levels[0].id;
+        let wall = domowik_format::Wall::new(
+            level_id,
+            domowik_format::Point::new(0.0, 0.0),
+            domowik_format::Point::new(4000.0, 0.0),
+            200.0,
+            2600.0,
+        );
+        let wall_id = wall.id;
+        let mut win = domowik_format::Opening::window(wall_id, 0.5, 1000.0, 1200.0, 900.0, 200.0);
+        win.window_sill = Some(domowik_format::WindowSill::standard());
+        doc.walls.push(wall);
+        doc.openings.push(win);
+        doc.construction_bodies
+            .push(domowik_format::ConstructionBody {
+                id: Uuid::now_v7(),
+                level_id,
+                name: "Landing".into(),
+                role: domowik_format::BodyRole::Platform,
+                footprint: domowik_format::RectFootprint {
+                    start_mm: [0.0, 0.0],
+                    end_mm: [2000.0, 0.0],
+                    width_mm: 1000.0,
+                },
+                bottom_offsets_mm: [-200.0, -200.0],
+                thickness_mm: 200.0,
+                unknown: Default::default(),
+            });
+        let session =
+            Session::open_snapshot(Uuid::now_v7(), doc, &BTreeMap::new(), &[], Vec::new()).unwrap();
+        let mut plan = Plan::unsaved(session);
+        plan.save_as(&path).unwrap();
+
+        let pkg = read_package(&path).unwrap();
+        assert_eq!(pkg.manifest.format_version, LAYOUT_SCHEMA);
+        let reopened = Plan::open(&path).unwrap();
+        assert_eq!(reopened.document().construction_bodies.len(), 1);
+        assert!(reopened.document().openings[0].window_sill.is_some());
+    }
+
+    #[test]
+    fn remove_asset_and_save_repairs_dangling_required_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("degraded.domo");
+        let missing = digest_of(b"missing-required-glb");
+        let mut doc = Document::with_ground_floor();
+        let level_id = doc.levels[0].id;
+        let inst_id = Uuid::now_v7();
+        doc.asset_instances.push(domowik_format::AssetInstance {
+            id: inst_id,
+            level_id,
+            source: domowik_format::AssetSource::from_legacy_digest(missing.clone()),
+            transform: domowik_format::InstanceTransform::default(),
+            display_name: Some("Missing Chair".into()),
+            attachment: None,
+            role: None,
+            unknown: Default::default(),
+        });
+        let mut pkg = Package::new(doc);
+        pkg.manifest
+            .asset_root
+            .push(AssetRoot::new(missing.clone()));
+        pkg.descriptors.insert(
+            missing.clone(),
+            serde_json::json!({
+                "digest": missing,
+                "byteLength": 100,
+                "mediaType": "model/gltf-binary",
+                "purpose": "furniture-model",
+                "encoding": "identity",
+                "requirement": "required",
+                "provenance": {}
+            }),
+        );
+        write_package(&path, &pkg).unwrap();
+
+        let mut plan = Plan::open(&path).unwrap();
+        assert_eq!(plan.mode(), OpenMode::ReadOnlyDegraded);
+        let had_desc = plan
+            .remove_asset_and_save(&missing, vec![Operation::delete(inst_id)])
+            .unwrap();
+        assert!(had_desc);
+        assert_eq!(plan.mode(), OpenMode::Editable);
+
+        let reopened = Plan::open(&path).unwrap();
+        assert_eq!(reopened.mode(), OpenMode::Editable);
+        assert!(reopened.document().asset_instances.is_empty());
+        assert!(reopened.manifest.asset_root.is_empty());
     }
 }

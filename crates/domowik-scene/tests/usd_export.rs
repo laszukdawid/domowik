@@ -23,7 +23,7 @@ fn instance(level: Uuid, digest: &str, x: f64, colors: Option<&str>) -> AssetIns
     AssetInstance {
         id: Uuid::now_v7(),
         level_id: level,
-        digest: digest.into(),
+        source: domowik_format::AssetSource::from_legacy_digest(digest),
         transform: InstanceTransform {
             translation_mm: [x, 1500.],
             ..Default::default()
@@ -243,7 +243,7 @@ fn undecodable_models_are_named_and_aggregate_budget_is_enforced() {
     let mut doc = Document::with_ground_floor();
     let level = doc.levels[0].id;
     let mut assets = BTreeMap::new();
-    for m in 0..18 {
+    for m in 1..=18 {
         let mut obj = String::new();
         for i in 0..20_002 {
             let t = (i * 17 + m) as f64 * 0.618_034;

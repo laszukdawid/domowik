@@ -76,9 +76,17 @@ impl ModelMesh {
     /// mesh owns its arrays; no mutation of shared meshes or GPU state occurs.
     pub fn recolored(&self, colors: &MaterialColors) -> Self {
         let mut mesh = self.clone();
+        let has_default_slot = self.materials.iter().any(|m| m.key == "default");
         for (i, triangle) in mesh.vertices.as_chunks_mut::<30>().0.iter_mut().enumerate() {
             let key = &self.materials[self.triangle_materials[i]].key;
-            if let Some(color) = colors.get(key) {
+            let resolved = colors.get(key).copied().or_else(|| {
+                if !has_default_slot {
+                    crate::parametric::resolve_slot_color(key, colors)
+                } else {
+                    None
+                }
+            });
+            if let Some(color) = resolved {
                 for vertex in triangle.as_chunks_mut::<10>().0 {
                     vertex[6..9].copy_from_slice(&color.rgb());
                 }

@@ -65,6 +65,7 @@ class ThreeDPlacementSpec {
     required this.name,
     required this.activeLevelId,
     this.digest,
+    this.parametricSpec,
     this.defaultAttachment,
     this.defaultElevationMm,
     this.wallMount = false,
@@ -76,6 +77,7 @@ class ThreeDPlacementSpec {
   final String name;
   final String activeLevelId;
   final String? digest;
+  final Map<String, Object?>? parametricSpec;
   final String? defaultAttachment;
   final double? defaultElevationMm;
   final bool wallMount;
@@ -97,9 +99,15 @@ class ThreeDPlacementSpec {
             b != null &&
             a.length == b.length &&
             [for (var i = 0; i < a.length; i++) a[i] == b[i]].every((v) => v));
+    final sameParametric =
+        identical(parametricSpec, other.parametricSpec) ||
+        (parametricSpec != null &&
+            other.parametricSpec != null &&
+            jsonEncode(parametricSpec) == jsonEncode(other.parametricSpec));
     return name == other.name &&
         activeLevelId == other.activeLevelId &&
         digest == other.digest &&
+        sameParametric &&
         defaultAttachment == other.defaultAttachment &&
         defaultElevationMm == other.defaultElevationMm &&
         wallMount == other.wallMount &&
@@ -113,6 +121,7 @@ class ThreeDPlacementSpec {
     name,
     activeLevelId,
     digest,
+    parametricSpec == null ? null : jsonEncode(parametricSpec),
     defaultAttachment,
     defaultElevationMm,
     wallMount,
@@ -878,6 +887,7 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
       'rotationDeg': spec.rotationDeg,
       if (spec.dimensionsMm != null) 'dimensionsMm': spec.dimensionsMm,
       if (spec.digest != null) 'digest': spec.digest,
+      if (spec.parametricSpec != null) 'parametricSpec': spec.parametricSpec,
       if (preview) 'preview': true,
     };
   }

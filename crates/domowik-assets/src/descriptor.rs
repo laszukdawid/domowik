@@ -629,6 +629,30 @@ impl DescriptorTable {
     }
 }
 
+/// Canonical descriptor purpose for placed/library 3D furniture models.
+pub const FURNITURE_MODEL_PURPOSE: &str = "furniture-model";
+
+/// Media types recognized as supported 3D furniture models across editor, CLI,
+/// MCP, room placement, and hosted services.
+pub const SUPPORTED_MODEL_MEDIA_TYPES: &[&str] = &[
+    "model/gltf-binary",
+    "model/obj",
+    "application/zip",
+    "model/vnd.usdz+zip",
+    "model/vnd.pixar.usd",
+];
+
+/// Returns true when a descriptor `purpose` names a furniture model (including
+/// the legacy `"model"` token emitted by older local MCP imports).
+pub fn is_furniture_model_purpose(purpose: &str) -> bool {
+    matches!(purpose, FURNITURE_MODEL_PURPOSE | "model")
+}
+
+/// Returns true when `media_type` is one of [`SUPPORTED_MODEL_MEDIA_TYPES`].
+pub fn is_supported_model_media_type(media_type: &str) -> bool {
+    SUPPORTED_MODEL_MEDIA_TYPES.contains(&media_type)
+}
+
 /// Media types this crate can recognise from a file's leading bytes.
 ///
 /// Sniffed from CONTENT, never from a filename extension. A descriptor's
@@ -657,10 +681,128 @@ pub fn sniff_media_type(bytes: &[u8]) -> &'static str {
     if bytes.starts_with(b"<svg") || bytes.starts_with(b"<?xml") {
         return "image/svg+xml";
     }
+    if bytes.starts_with(b"glTF") {
+        return "model/gltf-binary";
+    }
+    if bytes.starts_with(b"PXR-USDC") || bytes.starts_with(b"#usda ") {
+        return "model/vnd.pixar.usd";
+    }
     "application/octet-stream"
 }
 
+/// Sniffs a supported 3D furniture model media type from content bytes first,
+/// consulting an optional filename extension for container/text formats (`.usdz`
+/// vs `.zip`, `.obj`, `.usd`). Returns `None` for unsupported formats.
+pub fn sniff_model_media_type(bytes: &[u8], file_name: Option<&str>) -> Option<&'static str> {
+    if bytes.starts_with(b"glTF") {
+        return Some("model/gltf-binary");
+    }
+    if bytes.starts_with(b"PXR-USDC") || bytes.starts_with(b"#usda ") {
+        return Some("model/vnd.pixar.usd");
+    }
+    let ext = file_name
+        .and_then(|n| std::path::Path::new(n).extension())
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
+    if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") {
+        return Some(match ext.as_deref() {
+            Some("usdz") => "model/vnd.usdz+zip",
+            _ => "application/zip",
+        });
+    }
+    match ext.as_deref() {
+        Some("glb") => Some("model/gltf-binary"),
+        Some("obj") => Some("model/obj"),
+        Some("zip") => Some("application/zip"),
+        Some("usdz") => Some("model/vnd.usdz+zip"),
+        Some("usd" | "usda" | "usdc") => Some("model/vnd.pixar.usd"),
+        _ => None,
+    }
+}
+
+/// Extracts optional `(author, source_url, license)` attribution from a glTF
+/// `asset` JSON object (`asset.copyright` and `asset.extras`).
+///
+/// When attribution fields are present without an explicit `extras.license`,
+/// emits SPDX `NOASSERTION` rather than inventing a licence.
+pub fn extract_glb_attribution(
+    asset: &serde_json::Value,
+) -> (Option<String>, Option<String>, Option<License>) {
+    let text = |value: Option<&serde_json::Value>| {
+        value
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let extra = |key: &str| text(asset.get("extras").and_then(|e| e.get(key)));
+    let copyright = text(asset.get("copyright"));
+    let (credit, notice, changes) = (extra("credit"), extra("notice"), extra("changes"));
+    let license = match extra("license") {
+        Some(expression) => Some(expression),
+        None if copyright.is_some()
+            || credit.is_some()
+            || notice.is_some()
+            || changes.is_some() =>
+        {
+            Some("NOASSERTION".to_owned())
+        }
+        None => None,
+    }
+    .map(|expression| License {
+        expression,
+        copyright,
+        credit,
+        notice,
+        changes,
+    });
+    (extra("author"), extra("sourceUrl"), license)
+}
+
 impl AssetDescriptor {
+    /// Unified descriptor builder for imported 3D furniture models across
+    /// editor, CLI, local MCP, and room placement.
+    ///
+    /// Uses canonical `purpose = "furniture-model"`, `encoding = "identity"`,
+    /// `requirement = Optional`, and content-sniffed (with extension fallback)
+    /// model media type. Optional GLB `asset` metadata populates license,
+    /// author, and source attribution when present.
+    #[allow(clippy::too_many_arguments)]
+    pub fn for_model_import(
+        digest: impl Into<String>,
+        bytes: &[u8],
+        file_name: Option<&str>,
+        display_name: Option<String>,
+        source_description: Option<String>,
+        acquired_at: Option<String>,
+        glb_asset: Option<&serde_json::Value>,
+    ) -> Option<Self> {
+        let media_type = sniff_model_media_type(bytes, file_name)?;
+        let (author, source_url, license) = glb_asset
+            .map(extract_glb_attribution)
+            .unwrap_or((None, None, None));
+        Some(Self {
+            digest: digest.into(),
+            byte_length: bytes.len() as u64,
+            media_type: media_type.to_owned(),
+            purpose: FURNITURE_MODEL_PURPOSE.to_owned(),
+            encoding: "identity".to_owned(),
+            requirement: Requirement::Optional,
+            provenance: Provenance {
+                display_name,
+                source_description: source_url
+                    .or(source_description)
+                    .or_else(|| Some("user import".to_owned())),
+                author,
+                acquired_at,
+            },
+            license,
+            placeholder_dimensions: None,
+            hints: Vec::new(),
+            unknown: serde_json::Map::new(),
+        })
+    }
+
     /// A descriptor for a freshly imported file.
     ///
     /// `digest` and `byte_length` come from the import that produced them, not

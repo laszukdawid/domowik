@@ -683,3 +683,77 @@ fn attribution_fields_round_trip_and_are_length_checked() {
         }
     )));
 }
+
+#[test]
+fn unified_model_import_descriptor_sniffs_media_types_and_extracts_glb_attribution() {
+    use domowik_assets::{
+        is_furniture_model_purpose, sniff_model_media_type, FURNITURE_MODEL_PURPOSE,
+    };
+
+    assert!(is_furniture_model_purpose("furniture-model"));
+    assert!(is_furniture_model_purpose("model"));
+    assert!(!is_furniture_model_purpose("background-image"));
+
+    assert_eq!(
+        sniff_model_media_type(b"glTF\x02\0\0\0", Some("chair.bin")),
+        Some("model/gltf-binary")
+    );
+    assert_eq!(
+        sniff_model_media_type(b"PXR-USDC...", Some("table.usd")),
+        Some("model/vnd.pixar.usd")
+    );
+    assert_eq!(
+        sniff_model_media_type(b"#usda 1.0\n", None),
+        Some("model/vnd.pixar.usd")
+    );
+    assert_eq!(
+        sniff_model_media_type(b"PK\x03\x04...", Some("lamp.usdz")),
+        Some("model/vnd.usdz+zip")
+    );
+    assert_eq!(
+        sniff_model_media_type(b"PK\x03\x04...", Some("chair.zip")),
+        Some("application/zip")
+    );
+    assert_eq!(
+        sniff_model_media_type(b"v 0 0 0\n", Some("mesh.obj")),
+        Some("model/obj")
+    );
+    assert_eq!(sniff_model_media_type(b"random", Some("notes.txt")), None);
+
+    let bytes = b"glTF\x02\0\0\0payload";
+    let digest = domowik_container::digest_of(bytes);
+    let glb_asset = serde_json::json!({
+        "copyright": "© 2026 Studio Maker",
+        "extras": {
+            "license": "CC-BY-4.0",
+            "author": "Studio Maker",
+            "credit": "Wardrobe by Studio Maker",
+            "notice": "Attribution required",
+            "sourceUrl": "https://example.org/wardrobe"
+        }
+    });
+    let desc = AssetDescriptor::for_model_import(
+        digest.clone(),
+        bytes,
+        Some("wardrobe.glb"),
+        Some("Wardrobe".into()),
+        None,
+        Some("2026-12-29T00:00:00Z".into()),
+        Some(&glb_asset),
+    )
+    .expect("valid model descriptor");
+    assert!(desc.validate().is_empty());
+    assert_eq!(desc.purpose, FURNITURE_MODEL_PURPOSE);
+    assert_eq!(desc.media_type, "model/gltf-binary");
+    assert_eq!(desc.encoding, "identity");
+    assert_eq!(desc.requirement, Requirement::Optional);
+    assert_eq!(desc.provenance.author.as_deref(), Some("Studio Maker"));
+    assert_eq!(
+        desc.provenance.source_description.as_deref(),
+        Some("https://example.org/wardrobe")
+    );
+    let lic = desc.license.expect("license extracted");
+    assert_eq!(lic.expression, "CC-BY-4.0");
+    assert_eq!(lic.copyright.as_deref(), Some("© 2026 Studio Maker"));
+    assert_eq!(lic.credit.as_deref(), Some("Wardrobe by Studio Maker"));
+}

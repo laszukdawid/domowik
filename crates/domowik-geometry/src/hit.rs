@@ -1764,7 +1764,10 @@ mod tests {
         let instance = AssetInstance {
             id: Uuid::from_u128(0x9),
             level_id: level,
-            digest: format!("sha256:{}", "9a".repeat(32)),
+            source: domowik_format::AssetSource::from_legacy_digest(format!(
+                "sha256:{}",
+                "9a".repeat(32)
+            )),
             transform: InstanceTransform {
                 translation_mm: [2000.0, 0.0],
                 ..Default::default()
@@ -1941,7 +1944,10 @@ mod tests {
         let transformed = AssetInstance {
             id: Uuid::from_u128(0xA),
             level_id: level,
-            digest: format!("sha256:{}", "9a".repeat(32)),
+            source: domowik_format::AssetSource::from_legacy_digest(format!(
+                "sha256:{}",
+                "9a".repeat(32)
+            )),
             transform: InstanceTransform {
                 translation_mm: [2000.0, 0.0],
                 scale_uniform: 3.0,

@@ -18,6 +18,7 @@ import 'package:flutter/foundation.dart' show listEquals, setEquals;
 import 'package:flutter/material.dart';
 
 import 'editor_fonts.dart';
+import 'furniture_resize.dart';
 import 'plan_viewport.dart';
 import 'stair_resize.dart';
 import 'measurement_units.dart';
@@ -563,6 +564,8 @@ class PlanPainter extends CustomPainter {
     this.clearanceOverlay,
     this.resizingStairId,
     this.showStairResizeHandles = true,
+    this.furnitureResizePreview,
+    this.showFurnitureResizeHandles = true,
     this.visibleLayers = const {'furniture', 'lighting', 'electrical'},
   });
 
@@ -589,7 +592,38 @@ class PlanPainter extends CustomPainter {
   final AssetClearanceResult? clearanceOverlay;
   final String? resizingStairId;
   final bool showStairResizeHandles;
+  final FurnitureResizePreview? furnitureResizePreview;
+  final bool showFurnitureResizeHandles;
   final Set<String> visibleLayers;
+
+  List<FurnitureResizeHandle> get furnitureHandles {
+    if (!showFurnitureResizeHandles ||
+        selected == null ||
+        selectedIds.length > 1 ||
+        groupPreview != null ||
+        rotatingAssetId != null) {
+      return const [];
+    }
+    final asset = assets
+        .where(
+          (a) =>
+              a.id == selected &&
+              a.isParametric &&
+              visibleLayers.contains(a.layer),
+        )
+        .firstOrNull;
+    if (asset == null) return const [];
+    final overrideCorners =
+        furnitureResizePreview != null &&
+            furnitureResizePreview!.instanceId == asset.id
+        ? furnitureResizePreview!.cornersMm
+        : null;
+    return furnitureResizeHandles(
+      asset,
+      view,
+      overrideCornersMm: overrideCorners,
+    );
+  }
 
   List<StairResizeHandle> get stairHandles {
     if (!showStairResizeHandles ||
@@ -825,6 +859,97 @@ class PlanPainter extends CustomPainter {
           ..strokeWidth = 2,
       );
     }
+    if (furnitureResizePreview case final preview?) {
+      if (preview.cornersMm.length == 4) {
+        final screenCorners = [for (final c in preview.cornersMm) toScreen(c)];
+        final Path path;
+        final outline = preview.outlineNormalized;
+        if (outline != null && outline.length >= 3) {
+          final p0 = screenCorners[0];
+          final ux = screenCorners[1] - p0;
+          final uy = screenCorners[3] - p0;
+          final poly = <Offset>[
+            for (final pt in outline)
+              p0 + ux * (pt.dx + 0.5) + uy * (pt.dy + 0.5),
+          ];
+          path = Path()..addPolygon(poly, true);
+        } else {
+          path = Path()..addPolygon(screenCorners, true);
+        }
+        canvas.drawPath(
+          path,
+          Paint()..color = const Color(0xFF1F6FEB).withValues(alpha: 0.14),
+        );
+        canvas.drawPath(
+          path,
+          Paint()
+            ..color = preview.clamped
+                ? const Color(0xFFD97706)
+                : const Color(0xFF1F6FEB)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 2.0,
+        );
+        final center = toScreen(
+          (preview.cornersMm[0] + preview.cornersMm[2]) / 2,
+        );
+        final label =
+            '${units.length(preview.widthMm)} × ${units.length(preview.depthMm)}';
+        final tp = TextPainter(
+          text: TextSpan(
+            text: label,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 11.5,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          textDirection: TextDirection.ltr,
+        )..layout();
+        final badge = RRect.fromRectAndRadius(
+          Rect.fromCenter(
+            center: Offset(center.dx, center.dy - 26),
+            width: tp.width + 14,
+            height: tp.height + 8,
+          ),
+          const Radius.circular(6),
+        );
+        canvas.drawRRect(
+          badge,
+          Paint()
+            ..color = preview.clamped
+                ? const Color(0xFFB45309)
+                : const Color(0xFF1F2937),
+        );
+        tp.paint(
+          canvas,
+          Offset(
+            badge.center.dx - tp.width / 2,
+            badge.center.dy - tp.height / 2,
+          ),
+        );
+      }
+    }
+    for (final handle in furnitureHandles) {
+      final isActive =
+          furnitureResizePreview != null &&
+          furnitureResizePreview!.edge == handle.edge;
+      final rect = Rect.fromCenter(
+        center: handle.position,
+        width: isActive ? 11 : 9,
+        height: isActive ? 11 : 9,
+      );
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(rect, const Radius.circular(2.5)),
+        Paint()..color = isActive ? const Color(0xFF1F6FEB) : Colors.white,
+      );
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(rect, const Radius.circular(2.5)),
+        Paint()
+          ..color = const Color(0xFF1F6FEB)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2,
+      );
+    }
     final handle = assetRotationHandle;
     if (handle != null) {
       final asset = assets.firstWhere((a) => a.id == rotatingAssetId);
@@ -868,7 +993,7 @@ class PlanPainter extends CustomPainter {
       if (points.length != 4 ||
           points.any((p) => !p.dx.isFinite || !p.dy.isFinite))
         continue;
-      final path = Path()..addPolygon(points, true);
+      final path = _assetOutlinePath(asset, points);
       final chosen =
           active && (selected == asset.id || selectedIds.contains(asset.id));
       final screenCenter = toScreen(asset.position + delta);
@@ -934,6 +1059,7 @@ class PlanPainter extends CustomPainter {
             ..style = PaintingStyle.stroke
             ..strokeWidth = chosen ? 2 : 1,
         );
+      _paintParametricPlanSymbol(canvas, asset, points, opacity, chosen);
       final center = image == null
           ? toScreen(asset.position + delta)
           : Offset(
@@ -959,6 +1085,81 @@ class PlanPainter extends CustomPainter {
       )..layout(maxWidth: 180);
       label.paint(canvas, center - Offset(label.width / 2, label.height / 2));
       label.dispose();
+    }
+  }
+
+  /// Builds the exact 2D perimeter path for an asset, honoring non-rectangular
+  /// Rust-authored outlines (`planSymbol.outline`, e.g. L-sectionals, L-desks,
+  /// and round tables/rugs) when present.
+  Path _assetOutlinePath(AssetFootprint asset, List<Offset> points) {
+    final outline = asset.planSymbol?['outline'] as List?;
+    if (outline != null && outline.length >= 3 && points.length == 4) {
+      final p0 = points[0];
+      final ux = points[1] - p0;
+      final uy = points[3] - p0;
+      final poly = <Offset>[];
+      for (final pt in outline) {
+        if (pt is List && pt.length >= 2 && pt[0] is num && pt[1] is num) {
+          final nx = (pt[0] as num).toDouble();
+          final ny = (pt[1] as num).toDouble();
+          final mapped = p0 + ux * (nx + 0.5) + uy * (ny + 0.5);
+          if (mapped.dx.isFinite && mapped.dy.isFinite) {
+            poly.add(mapped);
+          }
+        }
+      }
+      if (poly.length >= 3) {
+        return Path()..addPolygon(poly, true);
+      }
+    }
+    return Path()..addPolygon(points, true);
+  }
+
+  /// Paints shared Rust-authored architectural 2D schematic lines for parametric
+  /// furniture (`planSymbol.lines` in normalized `[-0.5, 0.5]` local space).
+  void _paintParametricPlanSymbol(
+    Canvas canvas,
+    AssetFootprint asset,
+    List<Offset> points,
+    double opacity,
+    bool chosen,
+  ) {
+    final symbol = asset.planSymbol;
+    if (symbol == null || points.length != 4) return;
+    final lines = symbol['lines'] as List?;
+    if (lines == null || lines.isEmpty) return;
+    final p0 = points[0];
+    final ux = points[1] - p0;
+    final uy = points[3] - p0;
+    // Skip fine schematic ticks when footprint is very small on screen.
+    if (ux.distance < 14 && uy.distance < 14) return;
+    Offset mapLocal(double nx, double ny) =>
+        p0 + ux * (nx + 0.5) + uy * (ny + 0.5);
+    final paint = Paint()
+      ..color = _fade(
+        chosen ? const Color(0xFF1F6358) : const Color(0xFF4F473D),
+        opacity * 0.72,
+      )
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = chosen ? 1.3 : 1.0
+      ..strokeCap = StrokeCap.round;
+    for (final raw in lines) {
+      List? a;
+      List? b;
+      if (raw is List && raw.length >= 2) {
+        a = raw[0] as List?;
+        b = raw[1] as List?;
+      } else if (raw is Map) {
+        a = raw['a'] as List?;
+        b = raw['b'] as List?;
+      }
+      if (a == null || b == null || a.length < 2 || b.length < 2) continue;
+      final start = mapLocal(
+        (a[0] as num).toDouble(),
+        (a[1] as num).toDouble(),
+      );
+      final end = mapLocal((b[0] as num).toDouble(), (b[1] as num).toDouble());
+      canvas.drawLine(start, end, paint);
     }
   }
 
@@ -1028,6 +1229,24 @@ class PlanPainter extends CustomPainter {
         center + const Offset(13, -7),
         ink,
       );
+      final gangs = (asset.parametricSummary?['resolvedGangs'] as num?)
+          ?.toInt();
+      if (gangs != null && gangs > 1) {
+        final tp = TextPainter(
+          text: TextSpan(
+            text: '$gangs',
+            style: TextStyle(
+              fontFamily: editorFontFamily,
+              fontSize: 8.5,
+              fontWeight: FontWeight.w700,
+              color: ink.color,
+            ),
+          ),
+          textDirection: TextDirection.ltr,
+        )..layout();
+        tp.paint(canvas, center + const Offset(6, 1));
+        tp.dispose();
+      }
       return true;
     }
     if (role == 'receptacle') {
@@ -1043,6 +1262,24 @@ class PlanPainter extends CustomPainter {
         center + const Offset(2.2, 5.5),
         ink,
       );
+      final gangs = (asset.parametricSummary?['resolvedGangs'] as num?)
+          ?.toInt();
+      if (gangs != null && gangs > 1) {
+        final tp = TextPainter(
+          text: TextSpan(
+            text: '$gangs',
+            style: TextStyle(
+              fontFamily: editorFontFamily,
+              fontSize: 8.5,
+              fontWeight: FontWeight.w700,
+              color: ink.color,
+            ),
+          ),
+          textDirection: TextDirection.ltr,
+        )..layout();
+        tp.paint(canvas, center + const Offset(6.5, 1));
+        tp.dispose();
+      }
       return true;
     }
     // Thermostat badge ("T")
@@ -2859,6 +3096,8 @@ class PlanPainter extends CustomPainter {
       old.clearanceOverlay != clearanceOverlay ||
       old.resizingStairId != resizingStairId ||
       old.showStairResizeHandles != showStairResizeHandles ||
+      old.furnitureResizePreview != furnitureResizePreview ||
+      old.showFurnitureResizeHandles != showFurnitureResizeHandles ||
       old.units != units ||
       old.assets != assets ||
       old.assetPreview != assetPreview ||

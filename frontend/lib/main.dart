@@ -29,6 +29,7 @@ import 'core/platform_core.dart';
 import 'platform/entry.dart';
 import 'platform/file_dialogs.dart';
 import 'platform/host.dart';
+import 'platform/model_drop.dart';
 import 'platform/model_import.dart';
 import 'platform/room_import.dart';
 import 'platform/catalog_host.dart';
@@ -39,6 +40,9 @@ import 'hosted_library.dart';
 import 'hosted_live_sync.dart';
 import 'hosted_workflow.dart';
 import 'asset_item_card.dart';
+import 'furnish_catalog.dart';
+import 'furniture_resize.dart';
+import 'parametric_inspector.dart';
 import 'property_planner.dart';
 import 'catalog.dart';
 import 'clearance_overlay.dart';
@@ -138,6 +142,7 @@ class DomowikApp extends StatelessWidget {
 enum _DragMode {
   staircase,
   stairResize,
+  furnitureResize,
   none,
   draw,
   endpoint,
@@ -368,6 +373,12 @@ class _PlanPageState extends State<PlanPage>
   Offset? _stairStart;
   List<PlanConstruction> _stairPreview = const [];
   String? _resizingStairId, _stairResizeEdge;
+  String? _resizingFurnitureId, _furnitureResizeEdge;
+  Offset _furnitureGrabOffsetMm = Offset.zero;
+  double? _furnitureResizeSnapMm = 10.0;
+  FurnitureResizePreview? _furnitureResizePreview;
+  ModelDropSubscription? _modelDropSub;
+  bool _modelDropHover = false;
   Offset? _stairHoverScreen;
   bool _stairPreviewReevalScheduled = false;
   String? _expandedStaircaseId;
@@ -624,6 +635,21 @@ class _PlanPageState extends State<PlanPage>
           }
         });
     WidgetsBinding.instance.addObserver(this);
+    _modelDropSub = registerModelDropListener(
+      canAcceptDrop: (pos) => _captureModelDropTarget(pos) != null,
+      captureDropContext: _captureModelDropTarget,
+      onHoverChanged: (hover) {
+        if (mounted && _modelDropHover != hover) {
+          setState(() => _modelDropHover = hover);
+        }
+      },
+      onDrop: (file) {
+        if (mounted) unawaited(_handleDroppedModel(file));
+      },
+      onError: (msg) {
+        if (mounted) setState(() => _setStatus(msg, isError: true));
+      },
+    );
     _modifierMask = _readModifierMask();
     HardwareKeyboard.instance.addHandler(_observeSelectionKeys);
     GestureBinding.instance.pointerRouter.addGlobalRoute(
@@ -1208,6 +1234,8 @@ class _PlanPageState extends State<PlanPage>
   @override
   void dispose() {
     _catalogClient?.close();
+    _modelDropSub?.dispose();
+    _modelDropSub = null;
     _unsubscribeRoomDraftChanges?.call();
     _unsubscribeRoomDraftChanges = null;
     _roomDraftsDialogRefresh = null;
@@ -1264,8 +1292,15 @@ class _PlanPageState extends State<PlanPage>
     if (next != _modifierMask) {
       final shiftChanged = ((next ^ _modifierMask) & shiftModifier) != 0;
       final controlChanged = ((next ^ _modifierMask) & controlModifier) != 0;
+      final altChanged = ((next ^ _modifierMask) & altModifier) != 0;
       _modifierMask = next;
       _selection.observeContext(_selectionContext);
+      if (altChanged &&
+          _mode == _DragMode.furnitureResize &&
+          _dragClassified &&
+          _pointerPosition != null) {
+        _updateFurnitureResizePreview(_view.toPlan(_pointerPosition!));
+      }
       if (shiftChanged &&
           _mode == _DragMode.assetRotate &&
           _dragClassified &&
@@ -1696,6 +1731,17 @@ class _PlanPageState extends State<PlanPage>
 
   Future<Uint8List> _previewLibraryModel(LibraryModel model) async {
     final handle = _handle;
+    if (model.parametricSpec case final spec?) {
+      final core = _bridge;
+      if (!mounted || core == null || _handle != handle) {
+        throw StateError('The plan is no longer open');
+      }
+      final result = await core.assetsInBackground(handle, {
+        'kind': 'thumbnail',
+        'spec': spec,
+      }) as Map<String, Object?>;
+      return Uint8List.fromList((result['png'] as List).cast<int>());
+    }
     if (model.catalog case final entry?) {
       return _catalogClient!.preview(entry);
     }
@@ -1870,7 +1916,7 @@ class _PlanPageState extends State<PlanPage>
         if (!imported || !mounted || _handle != handle) return;
       }
     }
-    final digest = selected.model.digest;
+    final recentKey = selected.model.selectionKey;
     setState(() {
       _startCardDismissedForPlan = true;
       _clearRoomPlacement();
@@ -1883,12 +1929,10 @@ class _PlanPageState extends State<PlanPage>
         _catalogDrawerOpen = false;
       }
       _hoverCursor = SystemMouseCursors.basic;
-      if (digest != null) {
-        _recentAssetDigests.remove(digest);
-        _recentAssetDigests.insert(0, digest);
-        if (_recentAssetDigests.length > 8) {
-          _recentAssetDigests.removeRange(8, _recentAssetDigests.length);
-        }
+      _recentAssetDigests.remove(recentKey);
+      _recentAssetDigests.insert(0, recentKey);
+      if (_recentAssetDigests.length > 8) {
+        _recentAssetDigests.removeRange(8, _recentAssetDigests.length);
       }
     });
     _resolveArmedAssetDimensions(selected.model);
@@ -1923,6 +1967,17 @@ class _PlanPageState extends State<PlanPage>
   }
 
   void _resolveArmedAssetDimensions(LibraryModel model) {
+    final parametricDims = model.parametricDimensionsMm;
+    if (parametricDims != null && parametricDims.length >= 3) {
+      setState(() {
+        _assetPlaceDimensionsMm = [
+          parametricDims[0].toDouble(),
+          parametricDims[1].toDouble(),
+          parametricDims[2].toDouble(),
+        ];
+      });
+      return;
+    }
     final catalogDims = model.catalog?.dimensionsMm;
     if (catalogDims != null && catalogDims.length >= 3) {
       setState(() {
@@ -1981,22 +2036,50 @@ class _PlanPageState extends State<PlanPage>
     final choice = _assetChoice;
     if (choice == null) return null;
     final catalog = choice.model.catalog;
-    final defaultAttachment = catalog?.defaultAttachment;
+    final archetype = choice.model.parametricArchetype;
+    String? defaultAttachment = catalog?.defaultAttachment;
+    double? defaultElevationMm = catalog?.defaultElevationMm?.toDouble();
+    if (defaultAttachment == null && choice.model.parametricSpec != null) {
+      if (archetype == 'rug') {
+        defaultAttachment = 'floorSurface';
+      } else if (archetype == 'curtain') {
+        defaultAttachment = 'wall';
+        defaultElevationMm = 100.0;
+      } else if (archetype == 'wall-decor') {
+        defaultAttachment = 'wall';
+        final style = choice.model.parametricSpec?['style'];
+        defaultElevationMm = style == 'framedArt' ? 1450.0 : 1200.0;
+      } else if (archetype == 'light-switch') {
+        defaultAttachment = 'wall';
+        defaultElevationMm = 1150.0;
+      } else if (archetype == 'receptacle') {
+        defaultAttachment = 'wall';
+        defaultElevationMm = 350.0;
+      }
+    }
+    final parametricDims = choice.model.parametricDimensionsMm;
     final dims =
         _assetPlaceDimensionsMm ??
-        (catalog != null && catalog.dimensionsMm.length >= 3
+        (parametricDims != null && parametricDims.length >= 3
             ? [
-                catalog.dimensionsMm[0].toDouble(),
-                catalog.dimensionsMm[1].toDouble(),
-                catalog.dimensionsMm[2].toDouble(),
+                parametricDims[0].toDouble(),
+                parametricDims[1].toDouble(),
+                parametricDims[2].toDouble(),
               ]
-            : null);
+            : (catalog != null && catalog.dimensionsMm.length >= 3
+                  ? [
+                      catalog.dimensionsMm[0].toDouble(),
+                      catalog.dimensionsMm[1].toDouble(),
+                      catalog.dimensionsMm[2].toDouble(),
+                    ]
+                  : null));
     return ThreeDPlacementSpec(
       name: choice.model.name,
       activeLevelId: _levelId!,
       digest: choice.model.digest,
+      parametricSpec: choice.model.parametricSpec,
       defaultAttachment: defaultAttachment,
-      defaultElevationMm: catalog?.defaultElevationMm?.toDouble(),
+      defaultElevationMm: defaultElevationMm,
       wallMount: _assetPlaceWallMount,
       rotationDeg: _assetPlaceRotationDeg,
       dimensionsMm: dims,
@@ -2323,6 +2406,160 @@ class _PlanPageState extends State<PlanPage>
   /// returns the plan's embedded models, or null if nothing was added.
   bool get _modelUploads => widget.modelUploads ?? !hostHasFilesystem;
 
+  Future<void> _quickImportModel({bool closeMobileSheet = false}) async {
+    final handle = _handle;
+    if (closeMobileSheet) {
+      setState(() {
+        _mobilePanel = MobileStudioPanel.none;
+        _catalogDrawerOpen = false;
+      });
+    }
+    if (!_modelUploads) {
+      if (modelDirectoryImportAvailable) {
+        await _uploadModelDirectory(handle);
+      } else {
+        await _openAssetLibrary();
+      }
+      return;
+    }
+    try {
+      final picked = await (widget.modelPicker ?? pickModelFile)();
+      final core = _bridge;
+      if (picked == null || core == null || !mounted || _handle != handle) {
+        return;
+      }
+      final (name, bytes) = picked;
+      final preflight = modelImportSizePreflightWarning(name, bytes.length);
+      final reply = core.importModel(handle, name, bytes);
+      if (!reply.succeeded) {
+        throw CoreException(reply.code, _lastError(core));
+      }
+      final importedDigest =
+          (jsonDecode(reply.text!) as Map<String, Object?>)['digest']
+              as String?;
+      _refresh();
+      if (!mounted || _embeddedModels.isEmpty) return;
+      final target = importedDigest == null
+          ? _embeddedModels.last
+          : _embeddedModels.firstWhere(
+              (m) => m.digest == importedDigest,
+              orElse: () => _embeddedModels.last,
+            );
+      await _armLibraryModel(target, closeMobileSheet: closeMobileSheet);
+      if (mounted && preflight != null) {
+        setState(() => _setStatus(preflight, isError: false));
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(
+          () => _setStatus('Could not import 3D model: $e', isError: true),
+        );
+      }
+    }
+  }
+
+  ({int handle, String levelId, Offset planPoint})? _captureModelDropTarget(
+    Offset clientPosition,
+  ) {
+    if (!mounted ||
+        _bridge == null ||
+        _blockEditWhileLiveSyncing() ||
+        _effectiveViewMode == '3d' ||
+        _viewMode == '3d') {
+      return null;
+    }
+    if (ModalRoute.of(context)?.isCurrent != true) return null;
+    final box = _paintKey.currentContext?.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize || !box.attached) return null;
+    final local = box.globalToLocal(clientPosition);
+    if (local.dx < 0 ||
+        local.dy < 0 ||
+        local.dx > box.size.width ||
+        local.dy > box.size.height) {
+      return null;
+    }
+    final levelId = _levelId;
+    if (levelId == null) return null;
+    final planPt = _view.toPlan(local);
+    if (!_finite(planPt)) return null;
+    return (handle: _handle, levelId: levelId, planPoint: planPt);
+  }
+
+  /// Imports a 3D model dropped onto the active 2D canvas, placing it at the
+  /// synchronously captured plan point only if the same plan and floor are
+  /// still active after file bytes finish loading.
+  Future<void> _handleDroppedModel(DroppedModelFile dropped) async {
+    final target =
+        dropped.dropContext
+            as ({int handle, String levelId, Offset planPoint})? ??
+        (dropped.clientPosition != null
+            ? _captureModelDropTarget(dropped.clientPosition!)
+            : null);
+    final core = _bridge;
+    if (target == null ||
+        core == null ||
+        !mounted ||
+        _blockEditWhileLiveSyncing() ||
+        _handle != target.handle ||
+        _levelId != target.levelId) {
+      return;
+    }
+    if (!isSupportedModelFileName(dropped.name)) {
+      setState(
+        () => _setStatus(
+          'Unsupported file "${dropped.name}". Drop .glb, .usd/.usdz, .obj, or .zip.',
+          isError: true,
+        ),
+      );
+      return;
+    }
+    final preflight = modelImportSizePreflightWarning(
+      dropped.name,
+      dropped.bytes.length,
+      placed: true,
+    );
+    try {
+      final reply = core.importModel(
+        target.handle,
+        dropped.name,
+        dropped.bytes,
+      );
+      if (!reply.succeeded) {
+        throw CoreException(reply.code, _lastError(core));
+      }
+      final importedDigest =
+          (jsonDecode(reply.text!) as Map<String, Object?>)['digest']
+              as String?;
+      _refresh();
+      if (!mounted ||
+          _handle != target.handle ||
+          _levelId != target.levelId ||
+          _embeddedModels.isEmpty) {
+        return;
+      }
+      final model = importedDigest == null
+          ? _embeddedModels.last
+          : _embeddedModels.firstWhere(
+              (m) => m.digest == importedDigest,
+              orElse: () => _embeddedModels.last,
+            );
+      final placed = await _placeChosenAsset(
+        AssetChoice(model),
+        target.planPoint,
+      );
+      if (placed && mounted && preflight != null) {
+        setState(() => _setStatus(preflight, isError: false));
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(
+          () =>
+              _setStatus('Could not import ${dropped.name}: $e', isError: true),
+        );
+      }
+    }
+  }
+
   Future<List<LibraryModel>?> _uploadModel(int handle) async {
     final picked = await (widget.modelPicker ?? pickModelFile)();
     final core = _bridge;
@@ -2330,11 +2567,15 @@ class _PlanPageState extends State<PlanPage>
       return null;
     }
     final (name, bytes) = picked;
+    final preflight = modelImportSizePreflightWarning(name, bytes.length);
     final reply = core.importModel(handle, name, bytes);
     if (!reply.succeeded) {
       throw CoreException(reply.code, _lastError(core));
     }
     _refresh();
+    if (mounted && preflight != null) {
+      setState(() => _setStatus(preflight, isError: false));
+    }
     return _embeddedModels;
   }
 
@@ -2553,8 +2794,36 @@ class _PlanPageState extends State<PlanPage>
     RoomFragmentSource fragment, {
     (HostedRoomDraftClient, AccountSession, String)? draft,
   }) async {
-    final digests = fragment.modelDigests;
-    if (digests.isEmpty) return fragment;
+    var resolved = fragment;
+    Map<String, CatalogModel>? catalogByDigest;
+    final catalogClient = _catalogClient;
+    if (catalogClient != null) {
+      try {
+        final entries = await catalogClient.discover();
+        final digestById = <String, String>{
+          for (final entry in entries) entry.id: entry.digest,
+        };
+        catalogByDigest = <String, CatalogModel>{
+          for (final entry in entries) entry.digest: entry,
+        };
+        // Hydrate catalogId-only static items (e.g. floor-lamp, potted-houseplant)
+        // with their catalog digest so they download real GLBs instead of landing
+        // as placeholder boxes, while leaving parametric-convertible items alone.
+        resolved = fragment.withResolvedCatalogDigests(
+          digestById,
+          skip: isRoomFragmentItemConvertibleToParametric,
+        );
+      } on Object {
+        // Offline or catalog unavailable; proceed with fragment digests only.
+      }
+    }
+    // Skip downloading GLBs for recognized first-party catalog items that
+    // `_commitRoomPreview` (`preferParametric: true`) will convert to native
+    // parametric furniture, preserving the 8 MiB / 30 s budget for private GLBs.
+    final digests = resolved.modelDigestsExcluding(
+      isRoomFragmentItemConvertibleToParametric,
+    );
+    if (digests.isEmpty) return resolved;
     Future<Uint8List?> Function(String hex)? hosted;
     if (draft case (
       final HostedRoomDraftAssetClient client,
@@ -2566,9 +2835,15 @@ class _PlanPageState extends State<PlanPage>
     final models = await fetchRoomModels(
       digests,
       hosted: hosted,
-      catalog: _catalogClient == null ? null : _catalogModel,
+      catalog: catalogClient == null
+          ? null
+          : (digest) async {
+              final entry = catalogByDigest?[digest];
+              if (entry != null) return catalogClient.download(entry);
+              return _catalogModel(digest);
+            },
     );
-    return fragment.withModels(models);
+    return resolved.withModels(models);
   }
 
   /// The catalog model whose digest is [digest], downloaded and checked the
@@ -2810,6 +3085,7 @@ class _PlanPageState extends State<PlanPage>
       _handle,
       jsonEncode({
         'kind': 'placeRoom',
+        'preferParametric': true,
         'request': {
           'levelId': levelId,
           'fragment': fragment.json,
@@ -3332,14 +3608,66 @@ class _PlanPageState extends State<PlanPage>
     );
   }
 
-  Future<void> _placeChosenAsset(
+  Future<bool> _placeChosenAsset(
     AssetChoice choice,
     Offset at, {
     Map<String, Object?>? placement3d,
   }) async {
-    if (_blockEditWhileLiveSyncing()) return;
+    if (_blockEditWhileLiveSyncing()) return false;
     final core = _bridge;
-    if (core == null) return;
+    if (core == null) return false;
+    if (choice.model.parametricSpec case final spec?) {
+      Map<String, String>? savedColors;
+      final presetKey = choice.model.parametricPreset;
+      if (presetKey != null && presetKey.startsWith('saved:')) {
+        final savedId = presetKey.substring('saved:'.length);
+        final saved = _userConfig.savedParametricPresets
+            .where((p) => p.id == savedId)
+            .firstOrNull;
+        if (saved != null && saved.materialColors.isNotEmpty) {
+          savedColors = saved.materialColors;
+        }
+      }
+      final request = <String, Object?>{
+        'kind': 'placeParametric',
+        'levelId': _levelId,
+        'positionMm': [roundPositionMm(at.dx), roundPositionMm(at.dy)],
+        'spec': spec,
+        'displayName': choice.model.name,
+        if (savedColors != null) 'materialColors': savedColors,
+        if (placement3d != null) 'placement3d': placement3d,
+      };
+      return _fileAction(() async {
+        Map<String, Object?>? result;
+        try {
+          result = await core.assetsInBackground(
+            _handle,
+            request,
+          ) as Map<String, Object?>?;
+        } catch (e) {
+          if (mounted) {
+            setState(() => _setStatus('Placement failed: $e', isError: true));
+          }
+          return false;
+        }
+        if (!mounted || result == null) return false;
+        final placedLevelId = result['levelId'] as String?;
+        if (placedLevelId != null && placedLevelId != _levelId) {
+          _activateLevel(placedLevelId);
+        }
+        _setStatus('Placed ${choice.model.name}', isError: false);
+        _refresh();
+        final instanceId = result['instanceId'] as String;
+        _showSelectionInspector();
+        setState(() {
+          _selection.selectForDrag(instanceId);
+          _placing = null;
+          _assetChoice = null;
+          _resetAssetPlacementOptions();
+        });
+        return true;
+      });
+    }
     final catalog = choice.model.catalog;
     final request = <String, Object?>{
       'kind': 'place',
@@ -3363,7 +3691,7 @@ class _PlanPageState extends State<PlanPage>
           'attachment': const {'kind': 'floorSurface', 'thicknessMm': 10.0},
       },
     };
-    await _fileAction(() async {
+    return _fileAction(() async {
       _setStatus('Importing ${choice.model.name}…', isError: false);
       Map<String, Object?>? result;
       try {
@@ -3415,6 +3743,27 @@ class _PlanPageState extends State<PlanPage>
     // Single-item drags, dialog edits and resize pass-throughs all commit at
     // the editor's whole-millimetre placement resolution (roundPositionMm).
     final at = Offset(roundPositionMm(raw.dx), roundPositionMm(raw.dy));
+    if (asset.isParametric && values != null) {
+      final spec = Map<String, Object?>.from(asset.parametric!);
+      final wChanged = (values[2] - asset.widthMm).abs() > 0.01;
+      final dChanged = (values[3] - asset.depthMm).abs() > 0.01;
+      final hChanged =
+          asset.heightMm != null && (values[5] - asset.heightMm!).abs() > 0.01;
+      if (wChanged || dChanged || hChanged) {
+        spec['widthMm'] = values[2].roundToDouble();
+        spec['depthMm'] = values[3].roundToDouble();
+        spec['heightMm'] = values[5].roundToDouble();
+        spec.remove('preset');
+      }
+      _assetMutation({
+        'kind': 'updateParametric',
+        'instanceId': asset.id,
+        'spec': spec,
+        'positionMm': [at.dx, at.dy],
+        'rotationDeg': values[4],
+      }, 'Edit ${asset.name}');
+      return;
+    }
     _assetMutation({
       'kind': 'set',
       'instanceId': asset.id,
@@ -3444,6 +3793,179 @@ class _PlanPageState extends State<PlanPage>
       _setAsset(asset, values: values);
   }
 
+  void _updateParametricAsset(AssetFootprint asset, Map<String, Object?> spec) {
+    _cancelAssetPose();
+    _assetMutation({
+      'kind': 'updateParametric',
+      'instanceId': asset.id,
+      'spec': spec,
+    }, 'Update ${asset.name}');
+  }
+
+  void _applyAssetColors(AssetFootprint asset, Map<String, String> colors) {
+    _cancelAssetPose();
+    _assetMutation({
+      'kind': 'colors',
+      'instanceId': asset.id,
+      'materialColors': colors,
+    }, 'Edit model colors');
+  }
+
+  Future<void> _replaceAsset(AssetFootprint asset) async {
+    _cancelAssetPose();
+    await _fileAction(() async {
+      final handle = _handle;
+      final choice = await showDialog<ReplaceAssetRequest>(
+        context: context,
+        builder: (_) => ReplaceAssetDialog(
+          asset: asset,
+          units: _userConfig.unitSystem,
+          embeddedModels: _embeddedModels,
+          catalogModels: _drawerCatalogModels,
+          directories: _libraryDirectories,
+          onPickModelFile: _modelUploads
+              ? (widget.modelPicker ?? pickModelFile)
+              : null,
+        ),
+      );
+      if (!mounted || choice == null || _handle != handle) return false;
+      final core = _bridge;
+      if (core == null) return false;
+
+      String? resolvedDigest = choice.digest;
+      String? preflightWarning;
+      if (choice.targetKind == 'model') {
+        if (choice.stagedBytes case final bytes?) {
+          preflightWarning = modelImportSizePreflightWarning(
+            choice.stagedFileName ?? 'model.glb',
+            bytes.length,
+            placed: true,
+          );
+          final reply = core.importModel(
+            handle,
+            choice.stagedFileName ?? 'model.glb',
+            bytes,
+          );
+          if (!reply.succeeded) {
+            _setStatus(
+              'Model import failed: ${_lastError(core)}',
+              isError: true,
+            );
+            return false;
+          }
+          final imported = jsonDecode(reply.text!) as Map<String, Object?>;
+          resolvedDigest = imported['digest'] as String?;
+        } else if (choice.catalogModel case final entry?) {
+          final alreadyEmbedded = _embeddedModels.any(
+            (m) => m.digest == entry.digest,
+          );
+          if (!alreadyEmbedded) {
+            _setStatus('Downloading ${entry.name}…', isError: false);
+            try {
+              final bytes = await _catalogClient!.download(entry);
+              if (!mounted || _handle != handle) return false;
+              final reply = core.importModel(
+                handle,
+                'Domowik catalog (Apache-2.0)/${entry.name}.glb',
+                bytes,
+              );
+              if (!reply.succeeded) {
+                throw CoreException(reply.code, _lastError(core));
+              }
+              final imported = jsonDecode(reply.text!) as Map<String, Object?>;
+              if (imported['digest'] != entry.digest) {
+                throw StateError('Imported catalog digest changed');
+              }
+            } catch (e) {
+              if (mounted) {
+                _setStatus(
+                  'Could not download ${entry.name}: $e',
+                  isError: true,
+                );
+              }
+              return false;
+            }
+          }
+          resolvedDigest = entry.digest;
+        }
+      }
+
+      final req = <String, Object?>{
+        'kind': 'replaceSource',
+        'instanceId': asset.id,
+        'targetKind': choice.targetKind,
+        if (resolvedDigest != null) 'digest': resolvedDigest,
+        if (choice.file != null) 'file': choice.file,
+        if (choice.sourceDirectory != null)
+          'sourceDirectory': choice.sourceDirectory,
+        if (choice.spec != null) 'spec': choice.spec,
+        'sizing': choice.sizing,
+        'rotationDeltaDeg': choice.rotationDeltaDeg,
+        if (choice.displayName != null) 'displayName': choice.displayName,
+      };
+      final result = _assetMutation(req, 'Replace model');
+      if (result != null && mounted && preflightWarning != null) {
+        setState(() => _setStatus(preflightWarning!, isError: false));
+      }
+      return result != null;
+    });
+  }
+
+  Future<void> _saveCurrentParametricPreset(
+    AssetFootprint asset,
+    String name,
+  ) async {
+    final spec = asset.parametric;
+    final archetype = spec?['archetype'] as String?;
+    if (spec == null || archetype == null) return;
+    final cleanSpec = Map<String, Object?>.from(spec)..remove('preset');
+    final preset = SavedParametricPreset(
+      id: 'u-${DateTime.now().microsecondsSinceEpoch}',
+      name: name,
+      archetype: archetype,
+      spec: cleanSpec,
+      materialColors: Map<String, String>.from(asset.materialColors),
+    );
+    try {
+      await _userConfig.saveParametricPreset(preset);
+      if (mounted) {
+        setState(
+          () => _setStatus('Saved preset "${preset.name}"', isError: false),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _setStatus('Could not save preset: $e', isError: true));
+      }
+    }
+  }
+
+  void _applySavedParametricPreset(
+    AssetFootprint asset,
+    SavedParametricPreset saved,
+  ) {
+    _cancelAssetPose();
+    _assetMutation({
+      'kind': 'updateParametric',
+      'instanceId': asset.id,
+      'spec': Map<String, Object?>.from(saved.spec),
+      'materialColors': saved.materialColors,
+    }, 'Apply preset "${saved.name}"');
+  }
+
+  Future<void> _deleteSavedParametricPreset(String presetId) async {
+    try {
+      await _userConfig.deleteParametricPreset(presetId);
+      if (mounted) setState(() {});
+    } catch (e) {
+      if (mounted) {
+        setState(
+          () => _setStatus('Could not delete preset: $e', isError: true),
+        );
+      }
+    }
+  }
+
   Future<void> _editAssetColors(AssetFootprint asset) async {
     await _fileAction(() async {
       final core = _bridge;
@@ -3452,7 +3974,7 @@ class _PlanPageState extends State<PlanPage>
       try {
         final raw = await core.assetsInBackground(handle, {
           'kind': 'materials',
-          'digest': asset.digest,
+          'instanceId': asset.id,
         }) as List;
         if (!mounted || _handle != handle) return false;
         final materials = [
@@ -3684,7 +4206,7 @@ class _PlanPageState extends State<PlanPage>
       if (core != null) {
         final size = await core.assetsInBackground(_handle, {
           'kind': 'size',
-          'digest': asset.digest,
+          'instanceId': asset.id,
         }) as Map<String, Object?>;
         return math.max(
           1.0,
@@ -3993,6 +4515,7 @@ class _PlanPageState extends State<PlanPage>
         final asset = visible
             .where(
               (a) =>
+                  !a.isPlaceholder &&
                   !_modelPreviews.containsKey(a.previewKey) &&
                   !_modelPreviewErrors.containsKey(a.previewKey),
             )
@@ -4005,9 +4528,16 @@ class _PlanPageState extends State<PlanPage>
         ui.Image? image;
         String? error;
         try {
+          // Request by immutable source identity (`spec` or `digest`) rather
+          // than mutable `instanceId` so a concurrent source replacement can
+          // never cache the new source's PNG under the previous `previewKey`.
           final payload = await core.assetsInBackground(handle, {
             'kind': 'preview',
-            'digest': asset.digest,
+            if (asset.parametric != null) 'spec': asset.parametric,
+            if (asset.parametric == null && asset.digest != null)
+              'digest': asset.digest,
+            if (asset.parametric == null && asset.digest == null)
+              'instanceId': asset.id,
             'materialColors': asset.materialColors,
           }) as Map<String, Object?>;
           final png = Uint8List.fromList((payload['png'] as List).cast<int>());
@@ -7649,7 +8179,13 @@ class _PlanPageState extends State<PlanPage>
                   });
                 },
                 embedded: _embeddedModels,
-                catalogModels: _drawerCatalogModels,
+                catalogModels: [
+                  ...parametricCatalogModels(),
+                  ...savedPresetLibraryModels(
+                    _userConfig.savedParametricPresets,
+                  ),
+                  ..._drawerCatalogModels,
+                ],
                 catalogLoading: _drawerCatalogLoading,
                 catalogError: _drawerCatalogError,
                 onRetryDiscover: () =>
@@ -7657,7 +8193,7 @@ class _PlanPageState extends State<PlanPage>
                 onPreview: _previewLibraryModel,
                 recentDigests: _recentAssetDigests,
                 activeDigest: _placing == 'asset'
-                    ? _assetChoice?.model.digest
+                    ? _assetChoice?.model.selectionKey
                     : null,
                 onSelectModel: _armLibraryModel,
                 onClose: () => setState(() {
@@ -7667,6 +8203,9 @@ class _PlanPageState extends State<PlanPage>
                   }
                 }),
                 onOpenFullLibrary: _openAssetLibrary,
+                onImportModel: (_modelUploads || modelDirectoryImportAvailable)
+                    ? _quickImportModel
+                    : null,
               )
             : null,
         floatingBottomLeft: _viewOptions(context),
@@ -7929,13 +8468,19 @@ class _PlanPageState extends State<PlanPage>
             });
           },
           embedded: _embeddedModels,
-          catalogModels: _drawerCatalogModels,
+          catalogModels: [
+            ...parametricCatalogModels(),
+            ...savedPresetLibraryModels(_userConfig.savedParametricPresets),
+            ..._drawerCatalogModels,
+          ],
           catalogLoading: _drawerCatalogLoading,
           catalogError: _drawerCatalogError,
           onRetryDiscover: () => _ensureDrawerCatalogDiscovered(force: true),
           onPreview: _previewLibraryModel,
           recentDigests: _recentAssetDigests,
-          activeDigest: _placing == 'asset' ? _assetChoice?.model.digest : null,
+          activeDigest: _placing == 'asset'
+              ? _assetChoice?.model.selectionKey
+              : null,
           onSelectModel: (model) =>
               _armLibraryModel(model, closeMobileSheet: true),
           onClose: () => setState(() {
@@ -7949,6 +8494,9 @@ class _PlanPageState extends State<PlanPage>
             });
             _openAssetLibrary();
           },
+          onImportModel: (_modelUploads || modelDirectoryImportAvailable)
+              ? () => _quickImportModel(closeMobileSheet: true)
+              : null,
         );
       case MobileStudioPanel.view:
         return MobileViewTray(
@@ -8497,6 +9045,112 @@ class _PlanPageState extends State<PlanPage>
     );
   }
 
+  List<FurnitureResizeHandle> get _furnitureHandles {
+    if (_wallChainTool ||
+        _placing != null ||
+        _poseAssetId != null ||
+        _selection.ids.length != 1) {
+      return const [];
+    }
+    final asset = _activeAssets
+        .where(
+          (a) =>
+              a.id == _selected &&
+              a.isParametric &&
+              _visibleLayers.contains(a.layer),
+        )
+        .firstOrNull;
+    if (asset == null) return const [];
+    final overrideCorners =
+        _furnitureResizePreview != null &&
+            _furnitureResizePreview!.instanceId == asset.id
+        ? _furnitureResizePreview!.cornersMm
+        : null;
+    return furnitureResizeHandles(
+      asset,
+      _view,
+      overrideCornersMm: overrideCorners,
+    );
+  }
+
+  FurnitureResizeHandle? _furnitureHandleAt(
+    Offset screen, {
+    bool touch = false,
+  }) {
+    final radius = touch ? 24.0 : 12.0;
+    final handles =
+        _furnitureHandles
+            .where((h) => (h.position - screen).distance <= radius)
+            .toList()
+          ..sort(
+            (a, b) => (a.position - screen).distanceSquared.compareTo(
+              (b.position - screen).distanceSquared,
+            ),
+          );
+    return handles.firstOrNull;
+  }
+
+  MouseCursor _furnitureResizeCursor(FurnitureResizeHandle h) {
+    final d = h.direction;
+    if (d.dx.abs() > d.dy.abs() * 2) return SystemMouseCursors.resizeLeftRight;
+    if (d.dy.abs() > d.dx.abs() * 2) return SystemMouseCursors.resizeUpDown;
+    return d.dx * d.dy >= 0
+        ? SystemMouseCursors.resizeUpLeftDownRight
+        : SystemMouseCursors.resizeUpRightDownLeft;
+  }
+
+  void _updateFurnitureResizePreview(Offset pointerMm) {
+    final id = _resizingFurnitureId;
+    final edge = _furnitureResizeEdge;
+    if (id == null || edge == null || !_finite(pointerMm)) return;
+    final effective = pointerMm + _furnitureGrabOffsetMm;
+    if (!_finite(effective)) return;
+    final snapMm = HardwareKeyboard.instance.isAltPressed ? null : 10.0;
+    _furnitureResizeSnapMm = snapMm;
+    final raw = _assetRequest({
+      'kind': 'resizeParametricPreview',
+      'instanceId': id,
+      'edge': edge,
+      'pointerMm': [effective.dx, effective.dy],
+      if (snapMm != null) 'snapMm': snapMm,
+    });
+    if (raw is! Map<String, Object?>) return;
+    final dims = (raw['dimensionsMm'] as List?)?.cast<num>();
+    final cornersRaw = raw['cornersMm'] as List?;
+    if (dims == null ||
+        dims.length < 2 ||
+        cornersRaw == null ||
+        cornersRaw.length != 4) {
+      return;
+    }
+    final corners = [
+      for (final c in cornersRaw)
+        Offset(((c as List)[0] as num).toDouble(), (c[1] as num).toDouble()),
+    ];
+    List<Offset>? outline;
+    if (raw['outline'] case final List rawOutline when rawOutline.length >= 3) {
+      outline = [
+        for (final pt in rawOutline)
+          if (pt is List && pt.length >= 2 && pt[0] is num && pt[1] is num)
+            Offset((pt[0] as num).toDouble(), (pt[1] as num).toDouble()),
+      ];
+      if (outline.length < 3) outline = null;
+    }
+    setState(() {
+      _furnitureResizePreview = FurnitureResizePreview(
+        instanceId: id,
+        edge: edge,
+        cornersMm: corners,
+        widthMm: dims[0].toDouble(),
+        depthMm: dims[1].toDouble(),
+        clamped: raw['clamped'] == true,
+        outlineNormalized: outline,
+      );
+      _dragPreviewActive = true;
+      _posePreviewRevision++;
+    });
+  }
+
   /// Canvas navigation uses the same transform as painting and gestures.
   ///
   /// Coordinates are converted through the SAME transform the painter used, so
@@ -8521,6 +9175,7 @@ class _PlanPageState extends State<PlanPage>
       if ((_mode == _DragMode.draw ||
               _mode == _DragMode.staircase ||
               _mode == _DragMode.stairResize ||
+              _mode == _DragMode.furnitureResize ||
               _editingDrag ||
               _mode == _DragMode.opening) &&
           _dragClassified &&
@@ -8536,6 +9191,8 @@ class _PlanPageState extends State<PlanPage>
             _updateStairPreview(cursor);
           } else if (_mode == _DragMode.stairResize) {
             _updateStairResizePreview();
+          } else if (_mode == _DragMode.furnitureResize) {
+            _updateFurnitureResizePreview(cursor);
           } else if (_editingDrag) {
             _evaluateEditSnap(cursor);
           } else if (_mode == _DragMode.opening) {
@@ -8696,6 +9353,11 @@ class _PlanPageState extends State<PlanPage>
       _stairHoverScreen = null;
       _resizingStairId = null;
       _stairResizeEdge = null;
+      _resizingFurnitureId = null;
+      _furnitureResizeEdge = null;
+      _furnitureGrabOffsetMm = Offset.zero;
+      _furnitureResizeSnapMm = 10.0;
+      _furnitureResizePreview = null;
       _dragWall = null;
       _dragOpening = null;
       _openingTargetHost = null;
@@ -9076,6 +9738,10 @@ class _PlanPageState extends State<PlanPage>
                 _updateStairPreview(_view.toPlan(event.localPosition));
               if (_mode == _DragMode.stairResize && _dragClassified)
                 _updateStairResizePreview();
+              if (_mode == _DragMode.furnitureResize && _dragClassified)
+                _updateFurnitureResizePreview(
+                  _view.toPlan(event.localPosition),
+                );
             },
             onPointerUp: (event) {
               if (!event.localPosition.dx.isFinite ||
@@ -9173,6 +9839,14 @@ class _PlanPageState extends State<PlanPage>
                     setState(() => _hoverCursor = cursor);
                   return;
                 }
+                final furnitureHandle = _furnitureHandleAt(event.localPosition);
+                if (furnitureHandle != null) {
+                  final cursor = _furnitureResizeCursor(furnitureHandle);
+                  if (cursor != _hoverCursor) {
+                    setState(() => _hoverCursor = cursor);
+                  }
+                  return;
+                }
                 final opening = _derived.openings
                     .where(
                       (o) =>
@@ -9254,6 +9928,11 @@ class _PlanPageState extends State<PlanPage>
                         !_wallChainTool &&
                         _placing == null &&
                         _poseAssetId == null,
+                    furnitureResizePreview: _furnitureResizePreview,
+                    showFurnitureResizeHandles:
+                        !_wallChainTool &&
+                        _placing == null &&
+                        _poseAssetId == null,
                     assetPreview:
                         _mode == _DragMode.asset &&
                             _dragClassified &&
@@ -9284,7 +9963,49 @@ class _PlanPageState extends State<PlanPage>
                     snapPoint: _snapPreview?.point,
                     snapGuide: _snapPreview?.guide,
                   ),
-                  child: const SizedBox.expand(),
+                  child: _modelDropHover
+                      ? IgnorePointer(
+                          child: Container(
+                            key: const ValueKey('model-drop-overlay'),
+                            color: PlannerColors.primary.withValues(
+                              alpha: 0.08,
+                            ),
+                            alignment: Alignment.center,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 18,
+                                vertical: 12,
+                              ),
+                              decoration: BoxDecoration(
+                                color: PlannerColors.surface,
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(
+                                  color: PlannerColors.primary,
+                                  width: 1.5,
+                                ),
+                              ),
+                              child: const Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    Icons.upload_file_outlined,
+                                    color: PlannerColors.primary,
+                                  ),
+                                  SizedBox(width: 8),
+                                  Text(
+                                    'Drop 3D model (.glb, .usdz, .usd, .obj, .zip) to import',
+                                    style: TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w600,
+                                      color: PlannerColors.ink,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        )
+                      : const SizedBox.expand(),
                 ),
               ),
             ),
@@ -9380,6 +10101,23 @@ class _PlanPageState extends State<PlanPage>
       _stairResizeEdge = stairHandle.edge;
       _showSelectionInspector();
       return _DragMode.stairResize;
+    }
+    final furnitureHandle = _furnitureHandleAt(
+      e.localPosition,
+      touch: e.kind == PointerDeviceKind.touch,
+    );
+    if (furnitureHandle != null) {
+      final handlePlan = _view.toPlan(furnitureHandle.position);
+      _resizingFurnitureId = _selected;
+      _furnitureResizeEdge = furnitureHandle.edge;
+      _furnitureGrabOffsetMm = _finite(handlePlan)
+          ? handlePlan - at
+          : Offset.zero;
+      _furnitureResizeSnapMm = HardwareKeyboard.instance.isAltPressed
+          ? null
+          : 10.0;
+      _showSelectionInspector();
+      return _DragMode.furnitureResize;
     }
     final selectedDoor = _derived.openings
         .where((o) => o.id == _selected && o.isDoor)
@@ -10126,6 +10864,10 @@ class _PlanPageState extends State<PlanPage>
     final chaining = _wallChainTool && mode == _DragMode.draw;
     final snapFailed = _snapFailed;
     final stairResizeRequest = _stairResizeRequest;
+    final resizingFurnitureId = _resizingFurnitureId;
+    final furnitureResizeEdge = _furnitureResizeEdge;
+    final furnitureGrabOffset = _furnitureGrabOffsetMm;
+    final furnitureResizeSnapMm = _furnitureResizeSnapMm;
     setState(() {
       _dragFrom = null;
       _dragTo = null;
@@ -10144,6 +10886,11 @@ class _PlanPageState extends State<PlanPage>
       _poseDragInitial = null;
       _resizingStairId = null;
       _stairResizeEdge = null;
+      _resizingFurnitureId = null;
+      _furnitureResizeEdge = null;
+      _furnitureGrabOffsetMm = Offset.zero;
+      _furnitureResizeSnapMm = 10.0;
+      _furnitureResizePreview = null;
       if (mode == _DragMode.stairResize) _stairPreview = const [];
     });
 
@@ -10153,6 +10900,25 @@ class _PlanPageState extends State<PlanPage>
           'kind': 'resizeStaircase',
           'request': stairResizeRequest,
         }, 'resize stairs');
+      }
+      return;
+    }
+    if (mode == _DragMode.furnitureResize) {
+      if (classified &&
+          to != null &&
+          from != to &&
+          resizingFurnitureId != null &&
+          furnitureResizeEdge != null) {
+        final effective = to + furnitureGrabOffset;
+        if (_finite(effective)) {
+          _assetMutation({
+            'kind': 'resizeParametricCommit',
+            'instanceId': resizingFurnitureId,
+            'edge': furnitureResizeEdge,
+            'pointerMm': [effective.dx, effective.dy],
+            if (furnitureResizeSnapMm != null) 'snapMm': furnitureResizeSnapMm,
+          }, 'Resize furniture');
+        }
       }
       return;
     }
@@ -10219,6 +10985,7 @@ class _PlanPageState extends State<PlanPage>
     switch (mode) {
       case _DragMode.staircase:
       case _DragMode.stairResize:
+      case _DragMode.furnitureResize:
         return;
       case _DragMode.asset:
         final asset = _activeAssets.where((a) => a.id == wall).firstOrNull;
@@ -10376,11 +11143,16 @@ class _PlanPageState extends State<PlanPage>
     final choice = _assetChoice;
     final at = _hoverPlanMm;
     if (choice == null || at == null || !_finite(at)) return null;
+    final pDims = choice.model.parametricDimensionsMm;
     final dims = choice.model.catalog?.dimensionsMm;
-    final double? widthMm = (dims != null && dims.length >= 2)
+    final double? widthMm = (pDims != null && pDims.length >= 2)
+        ? pDims[0]
+        : (dims != null && dims.length >= 2)
         ? dims[0].toDouble()
         : null;
-    final double? depthMm = (dims != null && dims.length >= 2)
+    final double? depthMm = (pDims != null && pDims.length >= 2)
+        ? pDims[1]
+        : (dims != null && dims.length >= 2)
         ? dims[1].toDouble()
         : null;
     return AssetPlacementPreview(
@@ -10388,7 +11160,7 @@ class _PlanPageState extends State<PlanPage>
       widthMm: widthMm,
       depthMm: depthMm,
       name: choice.model.name,
-      previewKey: choice.model.digest,
+      previewKey: choice.model.selectionKey,
     );
   }
 
@@ -11568,52 +12340,92 @@ class _PlanPageState extends State<PlanPage>
               icon: const Icon(Icons.threed_rotation, size: 18),
               label: const Text('Position and rotate in 3D'),
             ),
-          if (_modelPreviewErrors[selectedAsset.previewKey] case final error?)
+          if (selectedAsset.isPlaceholder)
+            Text(
+              'Placeholder box · Use Replace model… to attach a 3D model or switch to parametric furniture.',
+              style: theme.textTheme.bodySmall,
+            )
+          else if (_modelPreviewErrors[selectedAsset.previewKey]
+              case final error?)
             Text(
               'Model preview unavailable: $error',
               style: theme.textTheme.bodySmall,
             ),
-          _counter(
-            'Width',
-            _userConfig.unitSystem.length(selectedAsset.widthMm),
-          ),
-          _counter(
-            'Depth',
-            _userConfig.unitSystem.length(selectedAsset.depthMm),
-          ),
-          if (selectedAsset.heightMm != null)
-            _counter(
-              'Height',
-              _userConfig.unitSystem.length(selectedAsset.heightMm!),
+          if (selectedAsset.isParametric) ...[
+            ParametricInspectorPanel(
+              key: ValueKey('parametric-panel-${selectedAsset.id}'),
+              asset: selectedAsset,
+              units: _userConfig.unitSystem,
+              disabled: _poseAssetId != null,
+              savedPresets: _userConfig.savedParametricPresets,
+              onUpdateSpec: (spec) =>
+                  _updateParametricAsset(selectedAsset, spec),
+              onApplyFinish: (colors) =>
+                  _applyAssetColors(selectedAsset, colors),
+              onApplySavedPreset: (saved) =>
+                  _applySavedParametricPreset(selectedAsset, saved),
+              onSavePreset: (name) =>
+                  unawaited(_saveCurrentParametricPreset(selectedAsset, name)),
+              onDeletePreset: (id) =>
+                  unawaited(_deleteSavedParametricPreset(id)),
+              onEditCustomColors: () => _editAssetColors(selectedAsset),
+              onReplaceModel: () => _replaceAsset(selectedAsset),
             ),
-          _counter(
-            'Rotation',
-            '${selectedAsset.rotationDeg.toStringAsFixed(1)}°',
-          ),
-          OutlinedButton.icon(
-            key: const ValueKey('edit-asset'),
-            onPressed: _poseAssetId != null
-                ? null
-                : () => _editAsset(selectedAsset),
-            icon: const Icon(Icons.tune, size: 18),
-            label: const Text('Edit model properties'),
-          ),
-          OutlinedButton.icon(
-            key: const ValueKey('edit-asset-colors'),
-            onPressed: _poseAssetId != null
-                ? null
-                : () => _editAssetColors(selectedAsset),
-            icon: const Icon(Icons.palette_outlined, size: 18),
-            label: const Text('Edit colors'),
-          ),
-          OutlinedButton.icon(
-            key: const ValueKey('resize-asset'),
-            onPressed: _poseAssetId != null
-                ? null
-                : () => _resizeAsset(selectedAsset),
-            icon: const Icon(Icons.open_in_full, size: 18),
-            label: const Text('Resize model'),
-          ),
+            _counter(
+              'Rotation',
+              '${selectedAsset.rotationDeg.toStringAsFixed(1)}°',
+            ),
+          ] else ...[
+            _counter(
+              'Width',
+              _userConfig.unitSystem.length(selectedAsset.widthMm),
+            ),
+            _counter(
+              'Depth',
+              _userConfig.unitSystem.length(selectedAsset.depthMm),
+            ),
+            if (selectedAsset.heightMm != null)
+              _counter(
+                'Height',
+                _userConfig.unitSystem.length(selectedAsset.heightMm!),
+              ),
+            _counter(
+              'Rotation',
+              '${selectedAsset.rotationDeg.toStringAsFixed(1)}°',
+            ),
+            OutlinedButton.icon(
+              key: const ValueKey('edit-asset'),
+              onPressed: _poseAssetId != null
+                  ? null
+                  : () => _editAsset(selectedAsset),
+              icon: const Icon(Icons.tune, size: 18),
+              label: const Text('Edit model properties'),
+            ),
+            OutlinedButton.icon(
+              key: const ValueKey('edit-asset-colors'),
+              onPressed: _poseAssetId != null
+                  ? null
+                  : () => _editAssetColors(selectedAsset),
+              icon: const Icon(Icons.palette_outlined, size: 18),
+              label: const Text('Edit colors'),
+            ),
+            OutlinedButton.icon(
+              key: const ValueKey('resize-asset'),
+              onPressed: _poseAssetId != null
+                  ? null
+                  : () => _resizeAsset(selectedAsset),
+              icon: const Icon(Icons.open_in_full, size: 18),
+              label: const Text('Resize model'),
+            ),
+            OutlinedButton.icon(
+              key: const ValueKey('replace-asset-model'),
+              onPressed: _poseAssetId != null
+                  ? null
+                  : () => _replaceAsset(selectedAsset),
+              icon: const Icon(Icons.swap_horiz, size: 18),
+              label: const Text('Replace model…'),
+            ),
+          ],
           OutlinedButton.icon(
             key: const ValueKey('delete-asset'),
             onPressed: _poseAssetId != null ? null : _deleteSelected,

@@ -158,10 +158,9 @@ void main() {
             () async => Future<void>.delayed(const Duration(milliseconds: 50)),
           );
           await tester.pump();
-          final busy = find
-              .byType(CircularProgressIndicator)
-              .evaluate()
-              .isNotEmpty;
+          final busy =
+              find.byType(CircularProgressIndicator).evaluate().isNotEmpty ||
+              find.bySemanticsLabel('Loading preview').evaluate().isNotEmpty;
           if (!busy && (ready == null || ready())) {
             break;
           }

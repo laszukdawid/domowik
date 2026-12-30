@@ -6,7 +6,6 @@ use std::process::Command;
 
 use domowik_assets::DescriptorTable;
 use domowik_container::Plan;
-use domowik_edit::room_placement::FRAGMENT_PLACEHOLDER_DIGEST;
 use serde_json::{json, Value};
 use tempfile::tempdir;
 
@@ -147,27 +146,25 @@ fn place_room_with_assets_embeds_models_that_reopen_with_their_licence() {
     assert_eq!(plan.assets.get(&chair_digest), Some(&chair));
     assert_eq!(plan.assets.len(), 1);
     domowik_models::inspect_glb(&plan.assets[&chair_digest]).expect("embedded model decodes");
-    let digests: Vec<&str> = plan
+    let model_count = plan
         .document()
         .asset_instances
         .iter()
-        .map(|a| a.digest.as_str())
-        .collect();
-    assert_eq!(
-        digests
-            .iter()
-            .filter(|d| **d == chair_digest.as_str())
-            .count(),
-        2
-    );
-    assert_eq!(
-        digests
-            .iter()
-            .filter(|d| **d == FRAGMENT_PLACEHOLDER_DIGEST)
-            .count(),
-        2
-    );
-    assert!(!digests.contains(&missing_digest.as_str()));
+        .filter(|a| a.model_digest() == Some(chair_digest.as_str()))
+        .count();
+    let placeholder_count = plan
+        .document()
+        .asset_instances
+        .iter()
+        .filter(|a| a.is_placeholder())
+        .count();
+    assert_eq!(model_count, 2);
+    assert_eq!(placeholder_count, 2);
+    assert!(!plan
+        .document()
+        .asset_instances
+        .iter()
+        .any(|a| a.model_digest() == Some(missing_digest.as_str())));
 
     let (table, faults) = DescriptorTable::from_object(plan.descriptors());
     assert!(faults.is_empty(), "{faults:?}");

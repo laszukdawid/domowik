@@ -87,6 +87,19 @@ pub fn render_level_diagnostics(
         min = Point::new(min.x.min(a.x), min.y.min(a.y));
         max = Point::new(max.x.max(b.x), max.y.max(b.y));
     }
+    let mut asset_dim_cache = std::collections::HashMap::new();
+    for inst in doc.asset_instances_on_level(level_id) {
+        let (center, rot_deg, [w, d], _) =
+            crate::png::resolved_asset_2d_pose_cached(doc, inst, assets, &mut asset_dim_cache);
+        let (sin, cos) = rot_deg.rem_euclid(360.0).to_radians().sin_cos();
+        let (hw, hd) = (w * 0.5, d * 0.5);
+        for [lx, ly] in [[-hw, -hd], [hw, -hd], [hw, hd], [-hw, hd]] {
+            let wx = center[0] + lx * cos - ly * sin;
+            let wy = center[1] + lx * sin + ly * cos;
+            min = Point::new(min.x.min(wx), min.y.min(wy));
+            max = Point::new(max.x.max(wx), max.y.max(wy));
+        }
+    }
     let (min_x, min_y) = (min.x - MARGIN_MM, min.y - MARGIN_MM);
     let width = (max.x - min.x) + 2.0 * MARGIN_MM;
     let height = (max.y - min.y) + 2.0 * MARGIN_MM;
@@ -254,6 +267,88 @@ pub fn render_level_diagnostics(
                 svg,
                 r##"<path d="{}" fill="none" stroke="#1b1a18" stroke-width="4"/>"##,
                 path_data(component)
+            );
+        }
+    }
+
+    // Placed furniture and fixtures (shared Rust plan symbols + footprint outlines).
+    for inst in doc.asset_instances_on_level(level_id) {
+        let (center, rot_deg, [w, d], _) =
+            crate::png::resolved_asset_2d_pose_cached(doc, inst, assets, &mut asset_dim_cache);
+        if !center[0].is_finite()
+            || !center[1].is_finite()
+            || !rot_deg.is_finite()
+            || w <= 0.0
+            || d <= 0.0
+        {
+            continue;
+        }
+        let (sin, cos) = rot_deg.rem_euclid(360.0).to_radians().sin_cos();
+        let rot = |lx: f64, ly: f64| -> [f64; 2] {
+            [
+                center[0] + lx * cos - ly * sin,
+                center[1] + lx * sin + ly * cos,
+            ]
+        };
+        let (hw, hd) = (w * 0.5, d * 0.5);
+        let symbol = inst
+            .parametric()
+            .map(domowik_models::parametric::plan_symbol);
+        let outline_pts: Vec<[f64; 2]> = match symbol.as_ref().and_then(|s| s.outline.as_ref()) {
+            Some(poly) if poly.len() >= 3 => poly.iter().map(|p| rot(p[0] * w, p[1] * d)).collect(),
+            _ => vec![rot(-hw, -hd), rot(hw, -hd), rot(hw, hd), rot(-hw, hd)],
+        };
+        let pts = outline_pts
+            .iter()
+            .map(|p| format!("{},{}", fmt(p[0]), fmt(p[1])))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let fill = if matches!(
+            inst.role,
+            Some(
+                domowik_format::AssetRole::Switch
+                    | domowik_format::AssetRole::Receptacle
+                    | domowik_format::AssetRole::LampCeiling
+                    | domowik_format::AssetRole::LampWall
+                    | domowik_format::AssetRole::LampFloor
+                    | domowik_format::AssetRole::LampTable
+                    | domowik_format::AssetRole::Radiator
+                    | domowik_format::AssetRole::Thermostat
+            )
+        ) {
+            "#d6e3ea"
+        } else {
+            "#e4dbcb"
+        };
+        let title = escape(inst.display_name.as_deref().unwrap_or("Furniture"));
+        let _ = writeln!(
+            svg,
+            r##"<polygon data-entity="{}" points="{pts}" fill="{fill}" stroke="#645a4c" stroke-width="14"><title>{title}</title></polygon>"##,
+            inst.id
+        );
+        if let Some(symbol) = symbol {
+            for [a, b] in symbol.lines {
+                let p0 = rot(a[0] * w, a[1] * d);
+                let p1 = rot(b[0] * w, b[1] * d);
+                let _ = writeln!(
+                    svg,
+                    r##"<line x1="{}" y1="{}" x2="{}" y2="{}" stroke="#645a4c" stroke-width="10"/>"##,
+                    fmt(p0[0]),
+                    fmt(p0[1]),
+                    fmt(p1[0]),
+                    fmt(p1[1])
+                );
+            }
+        } else {
+            let p0 = rot(0.0, hd - (d * 0.25).min(150.0));
+            let p1 = rot(0.0, hd);
+            let _ = writeln!(
+                svg,
+                r##"<line x1="{}" y1="{}" x2="{}" y2="{}" stroke="#645a4c" stroke-width="12"/>"##,
+                fmt(p0[0]),
+                fmt(p0[1]),
+                fmt(p1[0]),
+                fmt(p1[1])
             );
         }
     }
