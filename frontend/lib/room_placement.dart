@@ -1210,6 +1210,16 @@ class DoorwayHintInitialPose {
   final Offset doorwayMidpointMm;
 }
 
+/// A derived room polygon (outer ring and any interior holes) used to decide
+/// which side of a host wall faces unmapped exterior space.
+@immutable
+class RoomFootprintPolygon {
+  const RoomFootprintPolygon({required this.outer, this.holes = const []});
+
+  final List<Offset> outer;
+  final List<List<Offset>> holes;
+}
+
 bool _pointInSimplePolygon(Offset pt, List<Offset> ring) {
   if (ring.length < 3) return false;
   var inside = false;
@@ -1224,9 +1234,17 @@ bool _pointInSimplePolygon(Offset pt, List<Offset> ring) {
   return inside;
 }
 
-bool _pointInAnyRoom(Offset pt, List<List<Offset>> rooms) {
-  for (final ring in rooms) {
-    if (_pointInSimplePolygon(pt, ring)) return true;
+bool _pointInRoom(Offset pt, RoomFootprintPolygon room) {
+  if (!_pointInSimplePolygon(pt, room.outer)) return false;
+  for (final hole in room.holes) {
+    if (_pointInSimplePolygon(pt, hole)) return false;
+  }
+  return true;
+}
+
+bool _pointInAnyRoom(Offset pt, List<RoomFootprintPolygon> rooms) {
+  for (final room in rooms) {
+    if (_pointInRoom(pt, room)) return true;
   }
   return false;
 }
@@ -1253,15 +1271,21 @@ double _distanceToRing(Offset p, List<Offset> ring) {
   return best;
 }
 
+/// Near-face probe offset beyond half the host wall thickness: small enough to
+/// stay inside narrow corridors/closets while clearly clearing the wall face.
+double _nearFaceProbeOffsetMm(double hostWallThicknessMm) =>
+    math.max(hostWallThicknessMm, 0.0) * 0.5 + 80.0;
+
 /// Picks the best open doorway on a newly placed room to hint as the target
 /// for "Scan adjacent room".
 ///
-/// Prefers doors whose host wall borders an unmapped exterior side (exactly
-/// one side occupied by an existing room) and that were created or lie along
-/// the newly placed room's boundary. Returns null when no door exists.
+/// Only returns doors whose host wall has an unoccupied side (never recommends
+/// an interior door that already separates two mapped rooms). Prefers newly
+/// created doors along the newly placed room's boundary. Returns null when no
+/// eligible open door exists.
 String? pickOpenDoorwayHint({
   required List<DoorwayHintTarget> doors,
-  required List<List<Offset>> existingRooms,
+  required List<RoomFootprintPolygon> existingRooms,
   List<Offset>? placedRoomRing,
 }) {
   if (doors.isEmpty) return null;
@@ -1272,7 +1296,7 @@ String? pickOpenDoorwayHint({
     if (!len.isFinite || len <= 1e-6) continue;
     final ux = delta.dx / len;
     final uy = delta.dy / len;
-    final probeOffset = math.max(door.hostWallThicknessMm * 0.5 + 250.0, 350.0);
+    final probeOffset = _nearFaceProbeOffsetMm(door.hostWallThicknessMm);
     final leftPt = Offset(
       door.midpointMm.dx - uy * probeOffset,
       door.midpointMm.dy + ux * probeOffset,
@@ -1283,7 +1307,10 @@ String? pickOpenDoorwayHint({
     );
     final leftOccupied = _pointInAnyRoom(leftPt, existingRooms);
     final rightOccupied = _pointInAnyRoom(rightPt, existingRooms);
-    final hasOpenSide = leftOccupied != rightOccupied;
+    // Exclude doors bounded on both sides by mapped rooms: neither side can
+    // accept an adjacent room.
+    if (leftOccupied && rightOccupied) continue;
+    final hasExactlyOneOpenSide = leftOccupied != rightOccupied;
     final onPlacedRoom =
         door.isNewlyCreated ||
         (placedRoomRing != null &&
@@ -1291,7 +1318,8 @@ String? pickOpenDoorwayHint({
             _distanceToRing(door.midpointMm, placedRoomRing) <=
                 math.max(door.hostWallThicknessMm + 250.0, 400.0));
     if (!onPlacedRoom) continue;
-    final rank = (hasOpenSide ? 0 : 2) + (door.isNewlyCreated ? 0 : 1);
+    final rank =
+        (hasExactlyOneOpenSide ? 0 : 2) + (door.isNewlyCreated ? 0 : 1);
     scored.add((rank: rank, id: door.id));
   }
   if (scored.isEmpty) return null;
@@ -1307,13 +1335,15 @@ String? pickOpenDoorwayHint({
 /// [doorway]'s host wall so the core's live `AttachOpening` snap engages
 /// immediately on entry into room placement.
 ///
-/// If [fragment] has no door openings, returns a single pose placing the
-/// fragment's bounding box center just outside [doorway] on the unoccupied
+/// Returns an empty list when both sides of [doorway]'s host wall are already
+/// occupied by mapped rooms or when [doorway] has degenerate host-wall
+/// geometry. If [fragment] has no door openings, returns a single pose placing
+/// the fragment's bounding box center just outside [doorway] on the unoccupied
 /// side.
 List<DoorwayHintInitialPose> computeDoorwayHintInitialPoses({
   required RoomFragmentSource fragment,
   required DoorwayHintTarget doorway,
-  required List<List<Offset>> existingRooms,
+  required List<RoomFootprintPolygon> existingRooms,
   int maxDoorCandidates = 6,
 }) {
   final wallVec = doorway.hostWallEnd - doorway.hostWallStart;
@@ -1324,7 +1354,7 @@ List<DoorwayHintInitialPose> computeDoorwayHintInitialPoses({
   final leftN = Offset(-uy, ux);
   final rightN = Offset(uy, -ux);
 
-  final probe = math.max(doorway.hostWallThicknessMm * 0.5 + 250.0, 350.0);
+  final probe = _nearFaceProbeOffsetMm(doorway.hostWallThicknessMm);
   final leftOccupied = _pointInAnyRoom(
     doorway.midpointMm + leftN * probe,
     existingRooms,
@@ -1333,6 +1363,7 @@ List<DoorwayHintInitialPose> computeDoorwayHintInitialPoses({
     doorway.midpointMm + rightN * probe,
     existingRooms,
   );
+  if (leftOccupied && rightOccupied) return const [];
   final freeN = leftOccupied && !rightOccupied ? rightN : leftN;
   final hostFaceCenter =
       doorway.midpointMm + freeN * (doorway.hostWallThicknessMm * 0.5);
@@ -1433,7 +1464,7 @@ List<DoorwayHintInitialPose> computeDoorwayHintInitialPoses({
 DoorwayHintInitialPose? computeDoorwayHintInitialPose({
   required RoomFragmentSource fragment,
   required DoorwayHintTarget doorway,
-  required List<List<Offset>> existingRooms,
+  required List<RoomFootprintPolygon> existingRooms,
 }) {
   final poses = computeDoorwayHintInitialPoses(
     fragment: fragment,

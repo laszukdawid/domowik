@@ -1085,10 +1085,27 @@ void main() {
       );
       final picked = pickOpenDoorwayHint(
         doors: const [sharedDoor, exteriorDoor],
-        existingRooms: const [roomA, roomB],
+        existingRooms: const [
+          RoomFootprintPolygon(outer: roomA),
+          RoomFootprintPolygon(outer: roomB),
+        ],
         placedRoomRing: roomA,
       );
       expect(picked, 'door-exterior');
+
+      // Door bounded on both sides by mapped rooms is never recommended and
+      // yields no initial poses.
+      expect(
+        pickOpenDoorwayHint(
+          doors: const [sharedDoor],
+          existingRooms: const [
+            RoomFootprintPolygon(outer: roomA),
+            RoomFootprintPolygon(outer: roomB),
+          ],
+          placedRoomRing: roomA,
+        ),
+        isNull,
+      );
 
       final frag = RoomFragmentSource.parseBytes(
         'Hallway.domo-room.json',
@@ -1115,10 +1132,37 @@ void main() {
           ),
         ),
       );
+      expect(
+        computeDoorwayHintInitialPoses(
+          fragment: frag,
+          doorway: sharedDoor,
+          existingRooms: const [
+            RoomFootprintPolygon(outer: roomA),
+            RoomFootprintPolygon(outer: roomB),
+          ],
+        ),
+        isEmpty,
+      );
+
+      // Courtyard hole inside a wrapping room counts as unoccupied space.
+      const wrappingOuter = [
+        Offset(-2000, -2000),
+        Offset(6000, -2000),
+        Offset(6000, 5000),
+        Offset(-2000, 5000),
+      ];
+      const courtyardHole = [
+        Offset(0, -1500),
+        Offset(4000, -1500),
+        Offset(4000, 0),
+        Offset(0, 0),
+      ];
       final poses = computeDoorwayHintInitialPoses(
         fragment: frag,
         doorway: exteriorDoor,
-        existingRooms: const [roomA, roomB],
+        existingRooms: const [
+          RoomFootprintPolygon(outer: wrappingOuter, holes: [courtyardHole]),
+        ],
       );
       expect(poses, isNotEmpty);
       expect(poses.first.rotationDeg, closeTo(180.0, 0.5));
