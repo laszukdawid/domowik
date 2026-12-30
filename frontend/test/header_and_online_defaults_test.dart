@@ -524,10 +524,11 @@ class _WebPropertyAccountClient
   @override
   Future<PlannerCurrentHomeStatus> setCurrentHomePlan(
     AccountSession session,
-    String planId,
-  ) async => PlannerCurrentHomeStatus(
+    String planId, {
+    String? expectedPropertyId,
+  }) async => PlannerCurrentHomeStatus(
     planId: planId,
-    propertyId: 'prop-1',
+    propertyId: expectedPropertyId ?? 'prop-1',
     isCurrentHome: true,
     confirmedRevision: plans[planId]?.revision ?? '1',
   );
@@ -535,8 +536,9 @@ class _WebPropertyAccountClient
   @override
   Future<void> clearCurrentHomePlan(
     AccountSession session,
-    String planId,
-  ) async {}
+    String planId, {
+    String? expectedPropertyId,
+  }) async {}
 
   @override
   Future<PlannerLocateTarget> resolveLocateRef(

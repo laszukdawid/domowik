@@ -5,6 +5,7 @@ import 'dart:io';
 
 import 'package:domowik_bridge_plugin/domowik_bridge_plugin.dart';
 import 'package:domowik_editor/account.dart';
+import 'package:domowik_editor/account_button.dart';
 import 'package:domowik_editor/core/ffi_core.dart';
 import 'package:domowik_editor/file_workflows.dart';
 import 'package:domowik_editor/main.dart';
@@ -27,6 +28,7 @@ class _HostedClient implements AccountClient, HostedPlanClient {
   final savedRevisions = <String>[];
   final savedBytes = <Uint8List>[];
   Completer<HostedPlan>? pendingSave;
+  Completer<HostedPlanDownload>? pendingDownload;
   String? failSaveCode;
   String? failAcquireCode;
   String? failRenewCode;
@@ -195,6 +197,11 @@ class _HostedClient implements AccountClient, HostedPlanClient {
     String planId,
   ) async {
     calls.add('download:$planId');
+    final pending = pendingDownload;
+    if (pending != null) {
+      pendingDownload = null;
+      return pending.future;
+    }
     final plan = plans[planId]!;
     return HostedPlanDownload(
       bytes: Uint8List.fromList(packages[planId]!),
@@ -381,13 +388,15 @@ class _PropertyHostedClient extends _HostedClient
   String? currentHomePlanId;
   final locateTargets = <String, PlannerLocateTarget>{};
   final locateRefRequests = <String>[];
+  int transientLocateFailures = 0;
 
   @override
   Future<PlannerCurrentHomeStatus> setCurrentHomePlan(
     AccountSession session,
-    String planId,
-  ) async {
-    calls.add('setCurrentHome:$planId');
+    String planId, {
+    String? expectedPropertyId,
+  }) async {
+    calls.add('setCurrentHome:$planId:${expectedPropertyId ?? ''}');
     currentHomePlanId = planId;
     for (var i = 0; i < linked.length; i++) {
       final s = linked[i];
@@ -408,9 +417,10 @@ class _PropertyHostedClient extends _HostedClient
   @override
   Future<void> clearCurrentHomePlan(
     AccountSession session,
-    String planId,
-  ) async {
-    calls.add('clearCurrentHome:$planId');
+    String planId, {
+    String? expectedPropertyId,
+  }) async {
+    calls.add('clearCurrentHome:$planId:${expectedPropertyId ?? ''}');
     if (currentHomePlanId == planId) currentHomePlanId = null;
     for (var i = 0; i < linked.length; i++) {
       final s = linked[i];
@@ -430,6 +440,14 @@ class _PropertyHostedClient extends _HostedClient
     String locateRef,
   ) async {
     locateRefRequests.add(locateRef);
+    if (transientLocateFailures > 0) {
+      transientLocateFailures--;
+      throw const AccountException(
+        'temporary planner outage',
+        statusCode: 503,
+        code: 'service-unavailable',
+      );
+    }
     final target = locateTargets[locateRef];
     if (target == null) {
       throw const AccountException(
@@ -1856,6 +1874,106 @@ void main() {
       await tester.pumpAndSettle();
       expect(dirtyClient.calls.where((c) => c.startsWith('download:')), isEmpty);
       expectOfflineTitle('Untitled plan • Unsaved');
+
+      // 4. Malformed ?ref=bad&property=... NEVER falls back to linkedPlans.first.
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      final badRefClient = _PropertyHostedClient(seedBytes);
+      final badRefDraft = badRefClient._newPlan('Remodel Draft', seedBytes);
+      badRefClient.linked.add(
+        PlannerPlanSummary(
+          id: badRefDraft.id,
+          title: badRefDraft.title,
+          isCurrentHome: false,
+        ),
+      );
+      await start(
+        tester,
+        accountClient: badRefClient,
+        propertyHint: badRefClient.propertyId,
+        locateRef: 'bad',
+      );
+      await tester.pumpAndSettle();
+      expect(badRefClient.locateRefRequests, isEmpty);
+      expect(badRefClient.calls.where((c) => c.startsWith('download:')), isEmpty);
+      expect(find.textContaining('invalid reference'), findsOneWidget);
+
+      // 5. Transient 503 on ?ref= preserves a Retry SnackBar action and opens on retry.
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      final retryClient = _PropertyHostedClient(seedBytes)
+        ..transientLocateFailures = 1;
+      final retryPlan = retryClient._newPlan('Our Home', targetBytes);
+      retryClient.linked.add(
+        PlannerPlanSummary(
+          id: retryPlan.id,
+          title: retryPlan.title,
+          isCurrentHome: true,
+        ),
+      );
+      retryClient.locateTargets[validRef] = PlannerLocateTarget(
+        planId: retryPlan.id,
+        propertyId: retryClient.propertyId,
+        levelId: level2Id,
+        entityKind: 'room',
+        entityId: officeRoomId,
+      );
+      await start(
+        tester,
+        accountClient: retryClient,
+        propertyHint: retryClient.propertyId,
+        locateRef: validRef,
+      );
+      await tester.pumpAndSettle();
+      expect(retryClient.locateRefRequests, [validRef]);
+      expect(find.text('Retry'), findsOneWidget);
+      await tap(tester, find.text('Retry'));
+      await tester.pumpAndSettle();
+      expect(retryClient.locateRefRequests, [validRef, validRef]);
+      expectOnlineTitle('Our Home');
+
+      // 6. Account change while ?ref= checkout download is in-flight disposes
+      //    the stale checkout and NEVER installs the previous account's plan.
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      final stalledDownload = Completer<HostedPlanDownload>();
+      final raceClient = _PropertyHostedClient(seedBytes)
+        ..leavesEditor = false
+        ..pendingDownload = stalledDownload;
+      final racePlan = raceClient._newPlan('Old Account Home', targetBytes);
+      raceClient.linked.add(
+        PlannerPlanSummary(
+          id: racePlan.id,
+          title: racePlan.title,
+          isCurrentHome: true,
+        ),
+      );
+      raceClient.locateTargets[validRef] = PlannerLocateTarget(
+        planId: racePlan.id,
+        propertyId: raceClient.propertyId,
+        levelId: level2Id,
+        entityKind: 'room',
+        entityId: officeRoomId,
+      );
+      await start(
+        tester,
+        accountClient: raceClient,
+        propertyHint: raceClient.propertyId,
+        locateRef: validRef,
+      );
+      await tester.pump();
+      expect(raceClient.calls, contains('download:${racePlan.id}'));
+      // Background session change/expiry while the checkout download is pending.
+      tester
+          .widget<AccountButton>(find.byType(AccountButton))
+          .onSessionChanged!(null);
+      await tester.pump();
+      stalledDownload.complete(
+        HostedPlanDownload(bytes: targetBytes, revision: racePlan.revision),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Old Account Home'), findsNothing);
+      expect(raceClient.calls, contains('release:${racePlan.id}'));
     },
   );
 }

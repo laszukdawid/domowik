@@ -255,12 +255,28 @@ class BrowserAccountClient extends HostedPlanProtocol
       if (propertyHint != null) 'property': propertyHint,
       if (locateRef != null) 'ref': locateRef,
     };
-    final response = await _anonymous(
+    HostedResponse response = await _anonymous(
       'POST',
       'auth/sign-in',
       csrf: '1',
       query: query.isEmpty ? null : query,
     );
+    // Older hosted servers reject the newer `ref` parameter with
+    // `400 invalid-sign-in`; retry without `ref` so sign-in never breaks
+    // during a client-first rollout.
+    if (locateRef != null &&
+        response.status == 400 &&
+        response.refused().code == 'invalid-sign-in') {
+      final fallbackQuery = <String, String>{
+        if (propertyHint != null) 'property': propertyHint,
+      };
+      response = await _anonymous(
+        'POST',
+        'auth/sign-in',
+        csrf: '1',
+        query: fallbackQuery.isEmpty ? null : fallbackQuery,
+      );
+    }
     // The page leaves (unless an unsaved-changes prompt keeps it); the
     // session is restored when the editor loads again.
     _navigate(_field(response, 'authorizationUrl'));
@@ -417,22 +433,35 @@ class BrowserAccountClient extends HostedPlanProtocol
   @override
   Future<PlannerCurrentHomeStatus> setCurrentHomePlan(
     AccountSession session,
-    String planId,
-  ) async => PlannerCurrentHomeStatus.fromJson(
+    String planId, {
+    String? expectedPropertyId,
+  }) async => PlannerCurrentHomeStatus.fromJson(
     await requestJson(
       session,
       'PUT',
       '${HostedPlanProtocol.planPath(planId)}/current-home',
+      query: expectedPropertyId == null || expectedPropertyId.isEmpty
+          ? null
+          : {'propertyId': expectedPropertyId},
     ),
   );
 
   @override
-  Future<void> clearCurrentHomePlan(AccountSession session, String planId) =>
-      requestNoContent(
-        session,
-        'DELETE',
-        '${HostedPlanProtocol.planPath(planId)}/current-home',
-      );
+  Future<void> clearCurrentHomePlan(
+    AccountSession session,
+    String planId, {
+    String? expectedPropertyId,
+  }) async {
+    final response = await request(
+      session,
+      'DELETE',
+      '${HostedPlanProtocol.planPath(planId)}/current-home',
+      query: expectedPropertyId == null || expectedPropertyId.isEmpty
+          ? null
+          : {'propertyId': expectedPropertyId},
+    );
+    if (!response.ok) throw response.refused();
+  }
 
   @override
   Future<PlannerLocateTarget> resolveLocateRef(

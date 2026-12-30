@@ -291,7 +291,6 @@ class HostedRoomDraftSummary {
     required this.clearAreaM2,
     required this.createdAt,
     required this.expiresAt,
-    this.contentSha256,
   });
 
   final String id;
@@ -301,7 +300,6 @@ class HostedRoomDraftSummary {
   final double clearAreaM2;
   final String createdAt;
   final String expiresAt;
-  final String? contentSha256;
 }
 
 /// Optional server-advertised external room-source launch capability.
@@ -464,39 +462,6 @@ abstract interface class HostedRoomDraftClient {
   /// Opens a validated same-origin relative path in a separate browser tab or
   /// window when supported by the host.
   Future<bool> openSameOriginRoomSource(String relativePath);
-}
-
-/// Outcome of committing an immutable hosted room draft directly on the server
-/// under the active writer lease (`POST /api/v1/plans/{id}/room-drafts/{draftId}/place`).
-class HostedRoomDraftPlacementResult {
-  const HostedRoomDraftPlacementResult({
-    required this.revision,
-    required this.placementId,
-    this.roomRecordId,
-    this.placedItemIds = const [],
-    this.fallbackAssetCount = 0,
-  });
-
-  final String revision;
-  final String placementId;
-  final String? roomRecordId;
-  final List<String> placedItemIds;
-  final int fallbackAssetCount;
-}
-
-/// Optional server-side room-draft placement capability so hosted plans record
-/// placement provenance atomically inside the server commit transaction.
-abstract interface class HostedRoomDraftPlacementClient {
-  Future<HostedRoomDraftPlacementResult> placeRoomDraft(
-    AccountSession session,
-    String planId,
-    String draftId, {
-    required String leaseId,
-    required String expectedRevision,
-    required String levelId,
-    required Map<String, Object?> placement,
-    bool preferParametric = true,
-  });
 }
 
 /// Optional: the item models a hosted room draft names, fetched with the

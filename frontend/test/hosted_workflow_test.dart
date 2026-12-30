@@ -788,24 +788,4 @@ void main() {
       await wf2.dispose(releaseRemote: false);
     },
   );
-
-  test(
-    'adoptServerRevision advances expectedRevision and rejects non-ready states',
-    () async {
-      final client = _Client();
-      final workflow = _coordinator(client);
-      expect(
-        () => workflow.adoptServerRevision('2'),
-        throwsA(isA<StateError>()),
-      );
-      await workflow.checkout(_plan);
-      expect(workflow.expectedRevision, '1');
-      workflow.adoptServerRevision('4');
-      expect(workflow.expectedRevision, '4');
-      expect(workflow.plan?.revision, '4');
-      await workflow.save(_Document());
-      expect(client.calls.last, 'save:lease-1:4:7');
-      await workflow.dispose();
-    },
-  );
 }

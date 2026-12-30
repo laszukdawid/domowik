@@ -25,12 +25,14 @@ class PlannerPlanSummary {
   const PlannerPlanSummary({
     required this.id,
     required this.title,
-    this.isCurrentHome = false,
+    this.isCurrentHome,
   });
 
   final String id;
   final String title;
-  final bool isCurrentHome;
+
+  /// Null when an older server did not include `isCurrentHome` in the payload.
+  final bool? isCurrentHome;
 
   factory PlannerPlanSummary.fromJson(Object? value) {
     if (value is! Map || value['id'] is! String || value['title'] is! String) {
@@ -41,7 +43,9 @@ class PlannerPlanSummary {
     return PlannerPlanSummary(
       id: value['id'] as String,
       title: value['title'] as String,
-      isCurrentHome: value['isCurrentHome'] == true,
+      isCurrentHome: value['isCurrentHome'] is bool
+          ? value['isCurrentHome'] as bool
+          : null,
     );
   }
 }
@@ -567,9 +571,14 @@ abstract interface class PropertyPlannerClient {
   });
   Future<PlannerCurrentHomeStatus> setCurrentHomePlan(
     AccountSession session,
-    String planId,
-  );
-  Future<void> clearCurrentHomePlan(AccountSession session, String planId);
+    String planId, {
+    String? expectedPropertyId,
+  });
+  Future<void> clearCurrentHomePlan(
+    AccountSession session,
+    String planId, {
+    String? expectedPropertyId,
+  });
   Future<PlannerLocateTarget> resolveLocateRef(
     AccountSession session,
     String locateRef,
@@ -1015,7 +1024,9 @@ class _PropertyPlannerDialogState extends State<_PropertyPlannerDialog> {
 
   Future<void> _setCurrentHome(HostedPlan plan, {required bool enable}) async {
     final session = _session;
-    if (session == null || !_sessionIsCurrent) return;
+    final overview = _overview;
+    if (session == null || overview == null || !_sessionIsCurrent) return;
+    final expectedPropertyId = overview.property.id;
     final generation = ++_generation;
     setState(() {
       _working = true;
@@ -1023,9 +1034,29 @@ class _PropertyPlannerDialogState extends State<_PropertyPlannerDialog> {
     });
     try {
       if (enable) {
-        await widget.client.setCurrentHomePlan(session, plan.id);
+        final status = await widget.client.setCurrentHomePlan(
+          session,
+          plan.id,
+          expectedPropertyId: expectedPropertyId,
+        );
+        if (!_requestIsCurrent(generation)) return;
+        if (status.propertyId != expectedPropertyId) {
+          setState(() => _working = false);
+          await _refresh();
+          if (mounted && _sessionIsCurrent) {
+            setState(() {
+              _error =
+                  'This plan is linked to a different property. Refreshed property plans.';
+            });
+          }
+          return;
+        }
       } else {
-        await widget.client.clearCurrentHomePlan(session, plan.id);
+        await widget.client.clearCurrentHomePlan(
+          session,
+          plan.id,
+          expectedPropertyId: expectedPropertyId,
+        );
       }
       if (!_requestIsCurrent(generation)) return;
       setState(() => _working = false);
@@ -1146,6 +1177,7 @@ class _PropertyPlannerDialogState extends State<_PropertyPlannerDialog> {
     final plan = _plans
         .where((candidate) => candidate.id == summary.id)
         .firstOrNull;
+    final isCurrentHome = summary.isCurrentHome;
     final scheme = Theme.of(context).colorScheme;
     return Card(
       margin: const EdgeInsets.symmetric(vertical: 3),
@@ -1183,37 +1215,39 @@ class _PropertyPlannerDialogState extends State<_PropertyPlannerDialog> {
                                 ?.copyWith(color: scheme.onSurfaceVariant),
                           ),
                         ),
-                        const SizedBox(width: 6),
-                        Flexible(
-                          child: Container(
-                            key: ValueKey('property-plan-badge-${summary.id}'),
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 7,
-                              vertical: 1,
-                            ),
-                            decoration: BoxDecoration(
-                              color: summary.isCurrentHome
-                                  ? scheme.primaryContainer
-                                  : scheme.surfaceContainerHighest,
-                              borderRadius: BorderRadius.circular(10),
-                            ),
-                            child: Text(
-                              summary.isCurrentHome
-                                  ? 'Current Home'
-                                  : 'Draft / Alternative',
-                              overflow: TextOverflow.ellipsis,
-                              style: Theme.of(context).textTheme.labelSmall
-                                  ?.copyWith(
-                                    color: summary.isCurrentHome
-                                        ? scheme.onPrimaryContainer
-                                        : scheme.onSurfaceVariant,
-                                    fontWeight: summary.isCurrentHome
-                                        ? FontWeight.w600
-                                        : FontWeight.w500,
-                                  ),
+                        if (isCurrentHome != null) ...[
+                          const SizedBox(width: 6),
+                          Flexible(
+                            child: Container(
+                              key: ValueKey('property-plan-badge-${summary.id}'),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 7,
+                                vertical: 1,
+                              ),
+                              decoration: BoxDecoration(
+                                color: isCurrentHome
+                                    ? scheme.primaryContainer
+                                    : scheme.surfaceContainerHighest,
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              child: Text(
+                                isCurrentHome
+                                    ? 'Current Home'
+                                    : 'Draft / Alternative',
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context).textTheme.labelSmall
+                                    ?.copyWith(
+                                      color: isCurrentHome
+                                          ? scheme.onPrimaryContainer
+                                          : scheme.onSurfaceVariant,
+                                      fontWeight: isCurrentHome
+                                          ? FontWeight.w600
+                                          : FontWeight.w500,
+                                    ),
+                              ),
                             ),
                           ),
-                        ),
+                        ],
                       ],
                     ),
                   ],
@@ -1221,25 +1255,24 @@ class _PropertyPlannerDialogState extends State<_PropertyPlannerDialog> {
               ),
             ),
           ),
-          if (plan != null)
+          if (plan != null && isCurrentHome != null)
             IconButton(
               key: ValueKey(
-                summary.isCurrentHome
+                isCurrentHome
                     ? 'property-plan-clear-current-${summary.id}'
                     : 'property-plan-set-current-${summary.id}',
               ),
-              tooltip: summary.isCurrentHome
+              tooltip: isCurrentHome
                   ? 'Clear Current Home'
                   : 'Use as Current Home',
               visualDensity: VisualDensity.compact,
               onPressed: _working
                   ? null
-                  : () =>
-                        _setCurrentHome(plan, enable: !summary.isCurrentHome),
+                  : () => _setCurrentHome(plan, enable: !isCurrentHome),
               icon: Icon(
-                summary.isCurrentHome ? Icons.home : Icons.home_outlined,
+                isCurrentHome ? Icons.home : Icons.home_outlined,
                 size: 18,
-                color: summary.isCurrentHome
+                color: isCurrentHome
                     ? scheme.primary
                     : scheme.onSurfaceVariant,
               ),

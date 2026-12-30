@@ -303,10 +303,11 @@ class PlanPageState extends State<PlanPage>
   bool _lastCanvasInspectorOpen = false;
   int _totalStaircaseCount = 0;
   int _totalConstructionBodyCount = 0;
+  bool _initialPlanReady = false;
   bool _initialLocateRefHandled = false;
+  bool _locateRefInFlight = false;
+  bool _pendingLocateRefDeferred = false;
   bool _initialPropertyHintHandled = false;
-  String? _roomFragmentDraftId;
-  bool _serverRoomPlaceInFlight = false;
   late String? _pendingPropertyId = _propertyHint;
   bool _pendingPropertyDiscovery = false;
   String? _activePlanPropertyId;
@@ -364,8 +365,14 @@ class PlanPageState extends State<PlanPage>
       }
       _cancelDrag();
     },
-    onBusyChanged: (_) {
-      if (mounted) setState(() {});
+    onBusyChanged: (busy) {
+      if (mounted) {
+        setState(() {});
+        if (!busy && _pendingLocateRefDeferred) {
+          _pendingLocateRefDeferred = false;
+          unawaited(_maybeConsumeLocateRef());
+        }
+      }
     },
     onError: (error) {
       if (mounted) {
@@ -1539,6 +1546,7 @@ class PlanPageState extends State<PlanPage>
       await _configReady;
       if (!mounted) return;
       await _newPlan(initial: true);
+      _initialPlanReady = true;
       final authError = _serverSwitched
           ? null
           : startupAuthErrorMessage(_startupUri);
@@ -2708,7 +2716,6 @@ class PlanPageState extends State<PlanPage>
     _roomPlacementGen++;
     _clearRoomCommitPulse();
     _roomFragment = null;
-    _roomFragmentDraftId = null;
     _roomPreview = null;
     _paintedRoomPreview = null;
     _roomPreviewRevision = -1;
@@ -2904,7 +2911,6 @@ class PlanPageState extends State<PlanPage>
     RoomFragmentSource fragment, {
     String? statusMessage,
     String? hintDoorwayId,
-    String? draftId,
   }) {
     final core = _bridge;
     final levelId = _levelId;
@@ -2988,7 +2994,6 @@ class PlanPageState extends State<PlanPage>
       _chain.clear();
       _placing = 'room';
       _roomFragment = fragment;
-      _roomFragmentDraftId = draftId;
       _roomRotationDeg = initialRotationDeg;
       _roomCursorMm = initialCursor;
       _roomPendingHoverMm = null;
@@ -3173,265 +3178,6 @@ class PlanPageState extends State<PlanPage>
   }
 
   void _commitRoomPreview(
-    RoomFragmentSource fragment,
-    RoomPreviewState preview,
-  ) {
-    if (_blockEditWhileLiveSyncing()) return;
-    if (_blockEditWhileLiveSyncing()) return;
-    if (_serverRoomPlaceInFlight || _fileActionPending) return;
-    final draftId = _roomFragmentDraftId;
-    final levelId = _levelId;
-    final hostedPlan = _hostedPlan;
-    final workflow = _hostedWorkflow;
-    final accountSession = _accountSession;
-    final planClient = _hostedPlanClient;
-    final Object? rawClient = _accountClient;
-    final placementClient = rawClient is HostedRoomDraftPlacementClient
-        ? rawClient
-        : null;
-    if (draftId != null &&
-        levelId != null &&
-        preview.valid &&
-        hostedPlan != null &&
-        workflow != null &&
-        workflow.state == HostedWorkflowState.ready &&
-        workflow.lease != null &&
-        workflow.expectedRevision != null &&
-        accountSession != null &&
-        planClient != null &&
-        placementClient != null) {
-      unawaited(
-        _commitHostedRoomDraftPlacement(
-          placementClient: placementClient,
-          planClient: planClient,
-          session: accountSession,
-          hostedPlan: hostedPlan,
-          workflow: workflow,
-          draftId: draftId,
-          levelId: levelId,
-          fragment: fragment,
-          preview: preview,
-        ),
-      );
-      return;
-    }
-    _commitLocalRoomPreview(fragment, preview);
-  }
-
-  Future<void> _commitHostedRoomDraftPlacement({
-    required HostedRoomDraftPlacementClient placementClient,
-    required HostedPlanClient planClient,
-    required AccountSession session,
-    required HostedPlan hostedPlan,
-    required HostedWorkflowCoordinator workflow,
-    required String draftId,
-    required String levelId,
-    required RoomFragmentSource fragment,
-    required RoomPreviewState preview,
-  }) async {
-    final planSession = _session;
-    if (planSession == null) return;
-    _serverRoomPlaceInFlight = true;
-    final existingOpeningIds = _derived.openings.map((o) => o.id).toSet();
-    HostedRoomDraftPlacementResult? placed;
-    setState(() {
-      _setStatus('Placing ${fragment.name}...', isError: false);
-    });
-    try {
-      // Save any local unsaved edits first so the server places the room draft
-      // onto the exact document revision the user previewed against.
-      if (_dirty || planSession.isDirty) {
-        final saveResult = await workflow.save(
-          PlanSessionHostedDocument(planSession),
-        );
-        if (!mounted ||
-            !identical(_hostedWorkflow, workflow) ||
-            _hostedPlan?.id != hostedPlan.id) {
-          return;
-        }
-        if (!saveResult.localDocumentClean) {
-          setState(() {
-            _installRoomPreview(preview);
-            _setStatus(
-              'Save your current edits before placing ${fragment.name}.',
-              isError: true,
-            );
-          });
-          return;
-        }
-        if (saveResult.revision.isNotEmpty) {
-          setState(() {
-            _hostedPlan = HostedPlan(
-              id: hostedPlan.id,
-              title: _hostedPlan?.title ?? hostedPlan.title,
-              revision: saveResult.revision,
-              updatedAt: DateTime.now(),
-            );
-          });
-        }
-      }
-      final lease = workflow.lease;
-      final expectedRevision = workflow.expectedRevision;
-      if (lease == null ||
-          expectedRevision == null ||
-          workflow.state != HostedWorkflowState.ready) {
-        if (mounted) {
-          setState(() {
-            _installRoomPreview(preview);
-            _setStatus(
-              'Lost editing lock before placing ${fragment.name}.',
-              isError: true,
-            );
-          });
-        }
-        return;
-      }
-
-      placed = await placementClient.placeRoomDraft(
-        session,
-        hostedPlan.id,
-        draftId,
-        leaseId: lease.leaseId,
-        expectedRevision: expectedRevision,
-        levelId: levelId,
-        placement: preview.resolvedPlacement,
-        preferParametric: true,
-      );
-      if (!mounted ||
-          !identical(_hostedWorkflow, workflow) ||
-          _hostedPlan?.id != hostedPlan.id) {
-        return;
-      }
-
-      final download = await planClient.downloadPlan(session, hostedPlan.id);
-      if (!mounted ||
-          !identical(_hostedWorkflow, workflow) ||
-          _hostedPlan?.id != hostedPlan.id) {
-        return;
-      }
-      final rev = download.revision.isNotEmpty
-          ? download.revision
-          : placed.revision;
-      final updatedPlan = HostedPlan(
-        id: hostedPlan.id,
-        title: _hostedPlan?.title ?? hostedPlan.title,
-        revision: rev,
-        updatedAt: DateTime.now(),
-      );
-      final boxes = placed.fallbackAssetCount;
-      final statusMsg = boxes == 0
-          ? preview.commitStatusSummary
-          : '${preview.commitStatusSummary} · $boxes item '
-                '${boxes == 1 ? 'model' : 'models'} unavailable, shown as boxes';
-      final reloaded = _hotReloadHostedPlanBytes(
-        updatedPlan,
-        download,
-        statusMessage: statusMsg,
-      );
-      if (!reloaded) {
-        if (mounted) {
-          setState(() {
-            _clearRoomPlacement();
-            _setStatus(
-              'Placed ${fragment.name} online, but reloading the updated plan '
-              'failed. Reopen the plan to view it.',
-              isError: true,
-            );
-          });
-        }
-        return;
-      }
-      if (workflow.state == HostedWorkflowState.ready &&
-          workflow.lease != null) {
-        workflow.adoptServerRevision(rev);
-      }
-      if (_levelId != levelId && _levels.any((l) => l.id == levelId)) {
-        _activateLevel(levelId);
-      }
-
-      final newOpeningIds = _derived.openings
-          .map((o) => o.id)
-          .where((id) => !existingOpeningIds.contains(id))
-          .toSet();
-      final canGuideNextScan = _canScanFromPhotos && _accountSession != null;
-      final hintDoorwayId = canGuideNextScan
-          ? pickOpenDoorwayHint(
-              doors: _doorwayHintTargets(
-                newlyCreatedOpeningIds: newOpeningIds,
-              ),
-              existingRooms: [
-                for (final r in _derived.rooms)
-                  RoomFootprintPolygon(outer: r.outer, holes: r.holes),
-              ],
-              placedRoomRing: preview.clearRingMm,
-            )
-          : null;
-      setState(() {
-        if (placed?.roomRecordId case final roomId?) {
-          _selection.selectForDrag(roomId);
-        }
-        _startRoomCommitPulse(preview);
-        _postPlacementScanPrompt = canGuideNextScan
-            ? (
-                roomName: fragment.name,
-                levelId: levelId,
-                hintDoorwayId: hintDoorwayId,
-              )
-            : null;
-        _setStatus(statusMsg, isError: false);
-      });
-    } on AccountException catch (error) {
-      if (!mounted) return;
-      if (placed == null &&
-          error.statusCode == 404 &&
-          error.code == 'no-route' &&
-          identical(_hostedWorkflow, workflow) &&
-          _handle != 0 &&
-          _levelId == levelId) {
-        // Older server without server-side draft placement: fall back cleanly
-        // to local WASM placement.
-        _serverRoomPlaceInFlight = false;
-        _commitLocalRoomPreview(fragment, preview);
-        return;
-      }
-      if (placed != null) {
-        setState(() {
-          _clearRoomPlacement();
-          _setStatus(
-            'Placed ${fragment.name} online, but reloading failed: '
-            '${error.message}. Reopen the plan to view it.',
-            isError: true,
-          );
-        });
-        return;
-      }
-      setState(() {
-        _installRoomPreview(preview);
-        _setStatus('Room placement refused: ${error.message}', isError: true);
-      });
-    } on Object catch (error) {
-      if (!mounted) return;
-      if (placed != null) {
-        setState(() {
-          _clearRoomPlacement();
-          _setStatus(
-            'Placed ${fragment.name} online, but reloading failed: $error. '
-            'Reopen the plan to view it.',
-            isError: true,
-          );
-        });
-        return;
-      }
-      setState(() {
-        _installRoomPreview(preview);
-        _setStatus('Room placement failed: $error', isError: true);
-      });
-    } finally {
-      _serverRoomPlaceInFlight = false;
-    }
-  }
-
-  void _commitLocalRoomPreview(
     RoomFragmentSource fragment,
     RoomPreviewState preview,
   ) {
@@ -3730,7 +3476,7 @@ class PlanPageState extends State<PlanPage>
                   );
                   if (!dialogContext.mounted) return;
                   if (ModalRoute.of(dialogContext)?.isCurrent == true) {
-                    Navigator.of(dialogContext).pop((fragment, room.id));
+                    Navigator.of(dialogContext).pop(fragment);
                   }
                 } catch (e) {
                   if (!dialogContext.mounted) return;
@@ -3778,11 +3524,6 @@ class PlanPageState extends State<PlanPage>
     }
     if (result == 'local') {
       await _importRoomFragment();
-    } else if (result case (
-      final RoomFragmentSource fragment,
-      final String draftId,
-    )) {
-      _beginRoomPlacement(fragment, draftId: draftId);
     } else if (result is RoomFragmentSource) {
       _beginRoomPlacement(result);
     }
@@ -6766,7 +6507,6 @@ class PlanPageState extends State<PlanPage>
         fragment,
         statusMessage: 'Click anywhere to place ${detail.summary.name}',
         hintDoorwayId: effectiveHintDoorwayId,
-        draftId: draftId,
       );
     } on Object catch (error) {
       if (!mounted || gen != _roomPlacementGen) return false;
@@ -7016,36 +6756,85 @@ class PlanPageState extends State<PlanPage>
     widget.propertyHint ?? _startupUri.queryParameters['property'],
   );
 
-  String? get _locateRef => validatedLocateRef(
-    widget.locateRef ?? _startupUri.queryParameters['ref'],
-  );
+  String? get _rawLocateRef {
+    final value = widget.locateRef ?? _startupUri.queryParameters['ref'];
+    if (value == null || value.trim().isEmpty) return null;
+    return value;
+  }
 
   /// When arriving at Planner with a `?ref=locref_...` deep-link reference and
   /// an authenticated session, resolves the opaque target server-side, opens
   /// the exact target plan (prompting to save/discard if another plan has
   /// unsaved edits), switches to the target level, selects the entity, and
-  /// frames it cleanly. On missing/expired/revoked refs, shows a clear error
-  /// and NEVER falls back to `linkedPlans.first`.
+  /// frames it cleanly.
+  ///
+  /// Distinguishes absent, malformed, deferred (busy), and resolved refs so a
+  /// malformed or failed deep link NEVER falls back to `linkedPlans.first`,
+  /// busy states defer cleanly without losing `ref`, and transient errors keep
+  /// an explicit Retry path.
   Future<bool> _maybeConsumeLocateRef() async {
-    if (_initialLocateRefHandled || _serverSwitched) return false;
-    final ref = _locateRef;
+    final rawRef = _rawLocateRef;
+    if (rawRef == null) return false;
+    if (_serverSwitched) return false;
+    if (_initialLocateRefHandled) return true;
+    // Always suppress property auto-open whenever any `ref` param is supplied.
+    _initialPropertyHintHandled = true;
+
+    if (!_initialPlanReady || _session == null || _handle == 0) {
+      // Wait for core and initial plan setup before resolving or displaying
+      // ref errors so `_newPlan(initial: true)` does not overwrite the status.
+      return true;
+    }
+
+    final ref = validatedLocateRef(rawRef);
+    if (ref == null) {
+      _initialLocateRefHandled = true;
+      _stripBrowserQueryParams({'ref'});
+      if (mounted) {
+        setState(
+          () => _setStatus(
+            'Could not open linked target: invalid reference.',
+            isError: true,
+          ),
+        );
+      }
+      return true;
+    }
+
     final accountSession = _accountSession;
     final propertyClient = _propertyPlannerClient;
     final planClient = _hostedPlanClient;
-    if (ref == null ||
-        accountSession == null ||
+    if (accountSession == null ||
+        propertyClient == null ||
+        planClient == null) {
+      // Wait for sign-in without falling back to property auto-open.
+      return true;
+    }
+    if (_locateRefInFlight) return true;
+    if (_fileActionPending || ModalRoute.of(context)?.isCurrent != true) {
+      _pendingLocateRefDeferred = true;
+      _initialPropertyHintHandled = true;
+      return true;
+    }
+
+    await _consumeLocateRef(ref);
+    return true;
+  }
+
+  Future<void> _consumeLocateRef(String ref, {bool isRetry = false}) async {
+    if (_locateRefInFlight || _serverSwitched) return;
+    final accountSession = _accountSession;
+    final propertyClient = _propertyPlannerClient;
+    final planClient = _hostedPlanClient;
+    if (accountSession == null ||
         propertyClient == null ||
         planClient == null ||
         _session == null ||
-        _handle == 0 ||
-        ModalRoute.of(context)?.isCurrent != true) {
-      return false;
+        _handle == 0) {
+      return;
     }
-    _initialLocateRefHandled = true;
-    // Suppress automatic property-plan opening so a failed or expired deep
-    // link can never fall back to `linkedPlans.first`.
+    _locateRefInFlight = true;
     _initialPropertyHintHandled = true;
-    _stripBrowserQueryParams({'ref'});
 
     final sessionRevision = _accountSessionChanges.value;
     final initialActionGeneration = _userDocumentActionGeneration;
@@ -7055,37 +6844,59 @@ class PlanPageState extends State<PlanPage>
         _accountSessionChanges.value == sessionRevision &&
         !_serverSwitched;
 
+    void showRetryableFailure(String message) {
+      _initialLocateRefHandled = true;
+      setState(() => _setStatus(message, isError: true));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(message),
+          action: SnackBarAction(
+            label: 'Retry',
+            onPressed: () => unawaited(_consumeLocateRef(ref, isRetry: true)),
+          ),
+        ),
+      );
+    }
+
     try {
       final target = await propertyClient.resolveLocateRef(accountSession, ref);
       if (!sessionStillCurrent() ||
-          _userDocumentActionGeneration != initialActionGeneration) {
-        return true;
+          (!isRetry &&
+              _userDocumentActionGeneration != initialActionGeneration)) {
+        return;
       }
 
       if (_hostedPlan?.id != target.planId) {
         final plan = await planClient.getPlan(accountSession, target.planId);
         if (!sessionStillCurrent() ||
-            _userDocumentActionGeneration != initialActionGeneration) {
-          return true;
+            (!isRetry &&
+                _userDocumentActionGeneration != initialActionGeneration)) {
+          return;
         }
         final opened = await _requestOpenHostedPlan(
           plan,
           linkedPropertyId: target.propertyId,
+          expectedSession: accountSession,
+          expectedSessionRevision: sessionRevision,
         );
-        if (!sessionStillCurrent()) return true;
+        if (!sessionStillCurrent()) return;
         if (!opened) {
           if (_hostedLibraryActionError case final err?) {
-            setState(
-              () => _setStatus('Could not open linked plan: $err', isError: true),
-            );
+            showRetryableFailure('Could not open linked plan: $err');
+          } else {
+            // User explicitly canceled the leave prompt.
+            _initialLocateRefHandled = true;
+            _stripBrowserQueryParams({'ref'});
           }
-          return true;
+          return;
         }
       }
 
       if (!sessionStillCurrent() || _hostedPlan?.id != target.planId) {
-        return true;
+        return;
       }
+      _initialLocateRefHandled = true;
+      _stripBrowserQueryParams({'ref'});
       final framed = focusEntity(target.levelId, target.entityId);
       if (!framed && mounted) {
         setState(
@@ -7096,13 +6907,29 @@ class PlanPageState extends State<PlanPage>
         );
       }
     } on Object catch (error) {
-      if (!sessionStillCurrent()) return true;
+      if (!sessionStillCurrent()) return;
       final detail = error is AccountException ? error.message : '$error';
-      setState(
-        () => _setStatus('Could not open linked target: $detail', isError: true),
-      );
+      final isTerminal =
+          error is AccountException &&
+          (error.statusCode == 400 ||
+              error.statusCode == 403 ||
+              error.statusCode == 404 ||
+              error.code == 'locate-ref-not-found');
+      if (isTerminal) {
+        _initialLocateRefHandled = true;
+        _stripBrowserQueryParams({'ref'});
+        setState(
+          () => _setStatus(
+            'Could not open linked target: $detail',
+            isError: true,
+          ),
+        );
+      } else {
+        showRetryableFailure('Could not open linked target: $detail');
+      }
+    } finally {
+      _locateRefInFlight = false;
     }
-    return true;
   }
 
   /// When arriving at Planner with a `?property=<id>` hint and a signed-in
@@ -7384,10 +7211,20 @@ class PlanPageState extends State<PlanPage>
   Future<bool> _requestOpenHostedPlan(
     HostedPlan plan, {
     String? linkedPropertyId,
+    AccountSession? expectedSession,
+    int? expectedSessionRevision,
   }) {
     _hostedLibraryActionError = null;
+    final originatingSession = expectedSession ?? _accountSession;
+    final originatingRevision =
+        expectedSessionRevision ?? _accountSessionChanges.value;
     return _fileWorkflow.replace(
-      () => _checkoutHostedPlan(plan, linkedPropertyId: linkedPropertyId),
+      () => _checkoutHostedPlan(
+        plan,
+        linkedPropertyId: linkedPropertyId,
+        expectedSession: originatingSession,
+        expectedSessionRevision: originatingRevision,
+      ),
     );
   }
 
@@ -7682,11 +7519,24 @@ class PlanPageState extends State<PlanPage>
     bool pendingPropertyDiscovery = false,
     bool resolvePropertyLink = true,
     bool isNewBlankPlan = false,
+    AccountSession? expectedSession,
+    int? expectedSessionRevision,
   }) async {
     final client = _hostedPlanClient;
     final accountSession = _accountSession;
     final session = _session;
     if (client == null || accountSession == null || session == null) {
+      return false;
+    }
+    final originatingSession = expectedSession ?? accountSession;
+    final originatingRevision =
+        expectedSessionRevision ?? _accountSessionChanges.value;
+    bool isOriginatingSessionCurrent() =>
+        mounted &&
+        identical(_accountSession, originatingSession) &&
+        _accountSessionChanges.value == originatingRevision &&
+        !_serverSwitched;
+    if (!isOriginatingSessionCurrent()) {
       return false;
     }
     final previous = _hostedWorkflow;
@@ -7705,11 +7555,14 @@ class PlanPageState extends State<PlanPage>
           'Could not confirm release of the current hosted lease. The open plan is preserved; retry after the connection recovers.',
         );
       }
+      if (!isOriginatingSessionCurrent()) {
+        return false;
+      }
     }
-    final candidate = _hostedWorkflowFor(client, accountSession);
+    final candidate = _hostedWorkflowFor(client, originatingSession);
     try {
       final checkout = await candidate.checkout(plan);
-      if (!mounted) {
+      if (!isOriginatingSessionCurrent()) {
         await candidate.dispose();
         return false;
       }
@@ -7723,7 +7576,7 @@ class PlanPageState extends State<PlanPage>
         if (propertyClient != null) {
           try {
             final context = await propertyClient.planPropertyContext(
-              accountSession,
+              originatingSession,
               plan.id,
             );
             resolvedPlanContext = context;
@@ -7737,7 +7590,7 @@ class PlanPageState extends State<PlanPage>
           }
         }
       }
-      if (!mounted) {
+      if (!isOriginatingSessionCurrent()) {
         await candidate.dispose();
         return false;
       }
@@ -7753,14 +7606,16 @@ class PlanPageState extends State<PlanPage>
         });
         ScaffoldMessenger.of(context)
             .showSnackBar(SnackBar(content: Text(message)));
-        if (reopeningSamePlan && previousPlan != null) {
+        if (reopeningSamePlan &&
+            previousPlan != null &&
+            isOriginatingSessionCurrent()) {
           await _restoreHostedLeaseAfterFailedReopen(
             previous,
             previousPlan,
             previousBaseline,
           );
         } else if (suspendedObserver != null &&
-            mounted &&
+            isOriginatingSessionCurrent() &&
             _hostedPlan?.id == suspendedObserver.plan.id) {
           _liveSync.restore(suspendedObserver);
         }
@@ -7772,7 +7627,7 @@ class PlanPageState extends State<PlanPage>
         _resetForPlanReplacement();
         if (resolvedPlanContext != null) {
           _assetItemController.seedPlanContext(
-            accountSession,
+            originatingSession,
             plan.id,
             resolvedPlanContext,
           );
@@ -7806,14 +7661,16 @@ class PlanPageState extends State<PlanPage>
       return true;
     } on Object {
       await candidate.dispose();
-      if (reopeningSamePlan && previousPlan != null) {
+      if (reopeningSamePlan &&
+          previousPlan != null &&
+          isOriginatingSessionCurrent()) {
         await _restoreHostedLeaseAfterFailedReopen(
           previous,
           previousPlan,
           previousBaseline,
         );
       } else if (suspendedObserver != null &&
-          mounted &&
+          isOriginatingSessionCurrent() &&
           _hostedPlan?.id == suspendedObserver.plan.id) {
         _liveSync.restore(suspendedObserver);
       }

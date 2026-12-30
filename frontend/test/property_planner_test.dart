@@ -87,12 +87,15 @@ class _PropertyClient extends Fake implements PropertyPlannerClient {
     linked.removeWhere((plan) => plan.id == planId);
   }
 
+  String? currentHomeResponsePropertyIdOverride;
+
   @override
   Future<PlannerCurrentHomeStatus> setCurrentHomePlan(
     AccountSession session,
-    String planId,
-  ) async {
-    calls.add('set-current-home:$planId');
+    String planId, {
+    String? expectedPropertyId,
+  }) async {
+    calls.add('set-current-home:$planId:${expectedPropertyId ?? ''}');
     for (var i = 0; i < linked.length; i++) {
       final p = linked[i];
       linked[i] = PlannerPlanSummary(
@@ -103,7 +106,7 @@ class _PropertyClient extends Fake implements PropertyPlannerClient {
     }
     return PlannerCurrentHomeStatus(
       planId: planId,
-      propertyId: 'property-1',
+      propertyId: currentHomeResponsePropertyIdOverride ?? 'property-1',
       isCurrentHome: true,
       confirmedRevision: '1',
     );
@@ -112,9 +115,10 @@ class _PropertyClient extends Fake implements PropertyPlannerClient {
   @override
   Future<void> clearCurrentHomePlan(
     AccountSession session,
-    String planId,
-  ) async {
-    calls.add('clear-current-home:$planId');
+    String planId, {
+    String? expectedPropertyId,
+  }) async {
+    calls.add('clear-current-home:$planId:${expectedPropertyId ?? ''}');
     for (var i = 0; i < linked.length; i++) {
       final p = linked[i];
       if (p.id == planId) {
@@ -624,7 +628,7 @@ void main() {
         find.byKey(const ValueKey('property-plan-set-current-plan-2')),
       );
       await tester.pumpAndSettle();
-      expect(client.calls, contains('set-current-home:plan-2'));
+      expect(client.calls, contains('set-current-home:plan-2:property-1'));
       expect(
         find.byKey(const ValueKey('property-plan-clear-current-plan-2')),
         findsOneWidget,
@@ -639,9 +643,67 @@ void main() {
         find.byKey(const ValueKey('property-plan-clear-current-plan-2')),
       );
       await tester.pumpAndSettle();
-      expect(client.calls, contains('clear-current-home:plan-2'));
+      expect(client.calls, contains('clear-current-home:plan-2:property-1'));
       expect(find.text('Current Home'), findsNothing);
       expect(find.text('Draft / Alternative'), findsNWidgets(2));
+
+      // Response propertyId mismatch surfaces an explicit error and refreshes.
+      client.currentHomeResponsePropertyIdOverride = 'property-other';
+      await tester.tap(
+        find.byKey(const ValueKey('property-plan-set-current-plan-1')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining('linked to a different property'),
+        findsOneWidget,
+      );
+    },
+  );
+
+  testWidgets(
+    'Property plans dialog hides Current Home controls when older server omits isCurrentHome',
+    (tester) async {
+      final plans = _Plans();
+      final client = _PropertyClient();
+      client.linked
+        ..clear()
+        ..add(
+          PlannerPlanSummary.fromJson(const {
+            'id': 'plan-1',
+            'title': 'Current',
+          }),
+        );
+      expect(client.linked.single.isCurrentHome, isNull);
+      final sessionChanges = ValueNotifier<int>(0);
+      addTearDown(sessionChanges.dispose);
+
+      await tester.pumpWidget(
+        _app(
+          PropertyPlannerManagerButton(
+            client: client,
+            planClient: plans,
+            session: _session,
+            propertyHint: 'property-1',
+            isSessionCurrent: (s) => identical(s, _session),
+            sessionChanges: sessionChanges,
+            onOpen: (_) async => true,
+          ),
+        ),
+      );
+      await tester.tap(find.byKey(const ValueKey('property-plans-button')));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Current'), findsOneWidget);
+      expect(find.text('Current Home'), findsNothing);
+      expect(find.text('Draft / Alternative'), findsNothing);
+      expect(
+        find.byKey(const ValueKey('property-plan-set-current-plan-1')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('property-plan-clear-current-plan-1')),
+        findsNothing,
+      );
     },
   );
 }
