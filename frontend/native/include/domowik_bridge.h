@@ -221,13 +221,15 @@ int32_t domowik_plan_execute(uint64_t handle, const uint8_t *req,
  * size instead returns dimensionsMm [width,depth,height], physicalUnits and
  * heightRatio from bounded static geometry decode for {digest} or read-only
  * {file,sourceDirectory?}. No source bytes are changed.
- * place optionally accepts a validated sourceDirectory from user config,
- * optional rotationDeg/elevationMm, and optional placement3d (ray-based 3D
+ * place and placeParametric optionally accept placement3d (ray-based 3D
  * surface pinning onto floor/ground, wall face, tabletop, or ceiling resolved
- * against the presented scene with the model's measured dimensions).
- * placement3d queries resolve the same 3D surface target read-only for preview,
- * and with preview:true install a view-only 3D ghost mesh cleared by
- * clearPlacementPreview or commit.
+ * against the presented scene with the model's or parametric spec's exact
+ * dimensions and attachment/elevation/thickness defaults); place also accepts
+ * a validated sourceDirectory and optional rotationDeg/elevationMm.
+ * placement3d queries resolve the same 3D surface target read-only for preview
+ * (accepting optional digest or parametricSpec so preview and commit share one
+ * Rust default resolver), and with preview:true install a view-only 3D ghost
+ * mesh cleared by clearPlacementPreview (with optional ifSeq/keepWarm) or commit.
  * Without dimensionsMm it derives GLB metre dimensions or unitless proportions;
  * unreadable bounds use a labelled 1 m cube. Legacy explicit footprints remain
  * accepted. Size/placement decode is synchronous; import should use a worker.

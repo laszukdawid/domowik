@@ -2038,23 +2038,15 @@ class _PlanPageState extends State<PlanPage>
     final catalog = choice.model.catalog;
     final archetype = choice.model.parametricArchetype;
     String? defaultAttachment = catalog?.defaultAttachment;
-    double? defaultElevationMm = catalog?.defaultElevationMm?.toDouble();
+    final double? defaultElevationMm = catalog?.defaultElevationMm?.toDouble();
     if (defaultAttachment == null && choice.model.parametricSpec != null) {
       if (archetype == 'rug') {
         defaultAttachment = 'floorSurface';
-      } else if (archetype == 'curtain') {
+      } else if (archetype == 'curtain' ||
+          archetype == 'wall-decor' ||
+          archetype == 'light-switch' ||
+          archetype == 'receptacle') {
         defaultAttachment = 'wall';
-        defaultElevationMm = 100.0;
-      } else if (archetype == 'wall-decor') {
-        defaultAttachment = 'wall';
-        final style = choice.model.parametricSpec?['style'];
-        defaultElevationMm = style == 'framedArt' ? 1450.0 : 1200.0;
-      } else if (archetype == 'light-switch') {
-        defaultAttachment = 'wall';
-        defaultElevationMm = 1150.0;
-      } else if (archetype == 'receptacle') {
-        defaultAttachment = 'wall';
-        defaultElevationMm = 350.0;
       }
     }
     final parametricDims = choice.model.parametricDimensionsMm;

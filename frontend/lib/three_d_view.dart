@@ -915,13 +915,20 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
     if (!_loading) _loadScene();
   }
 
-  void _clearNativePlacementGhost({required bool refreshScene}) {
+  void _clearNativePlacementGhost({
+    required bool refreshScene,
+    bool keepWarm = false,
+  }) {
     final seq = _nativePlacementGhostSeq;
     if (seq == null) return;
     _nativePlacementGhostSeq = null;
     final reply = widget.core.assets(
       widget.handle,
-      jsonEncode({'kind': 'clearPlacementPreview', 'ifSeq': seq}),
+      jsonEncode({
+        'kind': 'clearPlacementPreview',
+        'ifSeq': seq,
+        if (keepWarm) 'keepWarm': true,
+      }),
     );
     if (!refreshScene || !reply.succeeded || reply.text == null) return;
     final result = jsonDecode(reply.text!) as Map<String, Object?>;
@@ -1022,8 +1029,9 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
       } else {
         // Clear the native ghost before launching the placement worker so
         // disabling placement during _fileActionPending never contends with
-        // Request::Place on the plan mutex.
-        _clearNativePlacementGhost(refreshScene: true);
+        // Request::Place on the plan mutex, while keeping the decoded/synthesized
+        // mesh warm across the immediate redraw so commit promotes it in place.
+        _clearNativePlacementGhost(refreshScene: true, keepWarm: true);
       }
       onPlace(
         ThreeDPlacementRequest(

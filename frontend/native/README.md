@@ -148,8 +148,9 @@ ABI 28 adds read-only spatial clearance queries (`domowik_plan_clearance`) for
 a placed asset, proposed drag pose, candidate rectangle, or whole level; see
 `include/domowik_bridge.h`.
 
-ABI 29 adds 3D surface-pinned item placement (`placement3d`,
-`clearPlacementPreview`, `place.placement3d`/`rotationDeg`/`elevationMm`,
+ABI 29 adds 3D surface-pinned item placement (`placement3d` with optional
+`parametricSpec`, `clearPlacementPreview` with optional `ifSeq`/`keepWarm`,
+`place.placement3d`/`rotationDeg`/`elevationMm`, `placeParametric.placement3d`,
 read-only file-backed `size`, view-only 3D ghost nodes, and `pick3d` normals);
 see `include/domowik_bridge.h`.
 

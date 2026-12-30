@@ -276,6 +276,10 @@ struct Plan {
     /// budget; kept separate from `scene_model_errors` so transient hover
     /// previews never permanently poison committed placements.
     scene_preview_over_budget: std::collections::BTreeSet<String>,
+    /// Committed model/parametric keys that exceeded the 128 MiB budget under
+    /// temporary cache pressure; cleared whenever cache entries are evicted so
+    /// deleting heavy models allows recovery without reopening the plan.
+    scene_model_over_budget: std::collections::BTreeSet<String>,
     /// Keys in `scene_models` synthesized procedurally from parametric specs.
     /// Unused keys are evicted so parametric edits never exhaust the model cache.
     scene_parametric_keys: std::collections::BTreeSet<String>,
@@ -306,6 +310,10 @@ struct Plan {
     /// Monotonic counter bumped whenever `placement_ghost` is set to `Some`, so
     /// asynchronous clears with `ifSeq` never wipe a newer hover ghost.
     placement_ghost_seq: u64,
+    /// Preview mesh key temporarily retained across a single pre-commit redraw
+    /// when `clearPlacementPreview` is called with `keepWarm: true` on click,
+    /// preventing warm ghost meshes from being evicted right before commit.
+    retained_preview_mesh: Option<(ContentRevision, String)>,
     /// Optional transform-only 3D mesh key override for an active parametric
     /// edge-resize drag (`(revision, instance_id, committed_base_mesh_key)`),
     /// ensuring zero procedural mesh churn during interactive dragging.
@@ -1455,6 +1463,7 @@ unsafe fn register_plan(
             scene_color_variants: Default::default(),
             scene_preview_models: Default::default(),
             scene_preview_over_budget: Default::default(),
+            scene_model_over_budget: Default::default(),
             scene_parametric_keys: Default::default(),
             scene_model_decodes: 0,
             scene_model_errors: Default::default(),
@@ -1462,6 +1471,7 @@ unsafe fn register_plan(
             asset_pose_preview: None,
             placement_ghost: None,
             placement_ghost_seq: 0,
+            retained_preview_mesh: None,
             parametric_resize_mesh_override: None,
             pose_version: 0,
             asset_clipboard: None,

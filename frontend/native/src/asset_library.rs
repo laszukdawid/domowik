@@ -840,6 +840,39 @@ fn resolve_wall_attachment_result(
     })
 }
 
+fn apply_parametric_placement_defaults(
+    query: &mut Placement3dQuery,
+    spec: &domowik_format::ParametricAsset,
+) {
+    if query.default_attachment.is_none() {
+        if let Some(wall_elev) = spec.default_wall_elevation_mm() {
+            query.default_attachment = Some("wall".to_owned());
+            if query.default_elevation_mm.is_none() {
+                query.default_elevation_mm = Some(wall_elev);
+            }
+        } else if let domowik_format::AssetAttachment::FloorSurface { thickness_mm } =
+            spec.default_attachment()
+        {
+            query.default_attachment = Some("floorSurface".to_owned());
+            if query.floor_surface_thickness_mm.is_none() {
+                query.floor_surface_thickness_mm = Some(thickness_mm);
+            }
+        }
+    } else if query.default_attachment.as_deref() == Some("wall")
+        && query.default_elevation_mm.is_none()
+    {
+        query.default_elevation_mm = spec.default_wall_elevation_mm();
+    } else if query.default_attachment.as_deref() == Some("floorSurface")
+        && query.floor_surface_thickness_mm.is_none()
+    {
+        if let domowik_format::AssetAttachment::FloorSurface { thickness_mm } =
+            spec.default_attachment()
+        {
+            query.floor_surface_thickness_mm = Some(thickness_mm);
+        }
+    }
+}
+
 /// Resolves a 3D camera ray against the presented scene (and active level
 /// ground/ceiling plane fallback) into an authoritative placement pose.
 ///
@@ -1237,7 +1270,11 @@ fn resolve_placement_3d(
             Err("Aim at the floor or ceiling to place this fixture".into())
         }
         PlacementMode3d::FloorSurface => {
-            let att = Some(domowik_format::AssetAttachment::FloorSurface { thickness_mm: 10.0 });
+            let thickness_mm = query
+                .floor_surface_thickness_mm
+                .filter(|v| v.is_finite() && *v > 0.0 && *v <= MAX_DIMENSION_MM)
+                .unwrap_or(10.0);
+            let att = Some(domowik_format::AssetAttachment::FloorSurface { thickness_mm });
             if let Some(ref p) = picked {
                 if let Some(hit) = wall_hit_for_pick(p) {
                     let (level_id, pos, yaw_deg) = match hit {
@@ -1710,6 +1747,8 @@ struct Placement3dQuery {
     #[serde(default)]
     default_elevation_mm: Option<f64>,
     #[serde(default)]
+    floor_surface_thickness_mm: Option<f64>,
+    #[serde(default)]
     wall_mount: bool,
     #[serde(default)]
     rotation_deg: f64,
@@ -1945,6 +1984,8 @@ enum Request {
     ClearPlacementPreview {
         #[serde(default)]
         if_seq: Option<u64>,
+        #[serde(default)]
+        keep_warm: bool,
     },
     #[serde(rename_all = "camelCase")]
     Pick3d {
@@ -2426,10 +2467,21 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
         Request::ClearPosePreview => {
             plan.set_pose_preview(None);
         }
-        Request::ClearPlacementPreview { if_seq } => {
+        Request::ClearPlacementPreview { if_seq, keep_warm } => {
             let changed = match if_seq {
                 Some(seq) if plan.placement_ghost_seq != seq => false,
-                _ => plan.placement_ghost.take().is_some(),
+                _ => {
+                    let cleared = plan.placement_ghost.take();
+                    if keep_warm {
+                        plan.retained_preview_mesh = cleared
+                            .as_ref()
+                            .and_then(PlacementGhost::mesh_key)
+                            .map(|key| (plan.content_revision(), key));
+                    } else {
+                        plan.retained_preview_mesh = None;
+                    }
+                    cleared.is_some()
+                }
             };
             return Ok(json!({"changed": changed}));
         }
@@ -2456,7 +2508,7 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
                 direction,
             ));
         }
-        Request::Placement3d(query) => {
+        Request::Placement3d(mut query) => {
             let valid_parametric_spec = match &query.parametric_spec {
                 Some(spec) => {
                     spec.validate()?;
@@ -2464,6 +2516,9 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
                 }
                 None => None,
             };
+            if let Some(ref spec) = valid_parametric_spec {
+                apply_parametric_placement_defaults(&mut query, spec);
+            }
             let explicit_dims = valid_parametric_spec
                 .as_ref()
                 .map(domowik_format::ParametricAsset::dimensions_mm);
@@ -2500,6 +2555,7 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
                 } else {
                     None
                 };
+                plan.retained_preview_mesh = None;
                 plan.placement_ghost = next_ghost;
                 (Some(changed), seq)
             } else {
@@ -3012,6 +3068,7 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
             }
             // Commit first: failure leaves package metadata and content untouched.
             plan.placement_ghost = None;
+            plan.retained_preview_mesh = None;
             plan.session_mut()
                 .map_err(|e| e.to_string())?
                 .commit(vec![Operation::create(Entity::AssetInstance(instance))])
@@ -3084,19 +3141,7 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
             ) = if let Some(query) = placement3d {
                 let dims = resolved_spec.dimensions_mm();
                 let mut effective_query = *query;
-                if effective_query.default_attachment.is_none() {
-                    if let Some(wall_elev) = resolved_spec.default_wall_elevation_mm() {
-                        effective_query.default_attachment = Some("wall".to_owned());
-                        if effective_query.default_elevation_mm.is_none() {
-                            effective_query.default_elevation_mm = Some(wall_elev);
-                        }
-                    } else if matches!(
-                        resolved_spec.default_attachment(),
-                        domowik_format::AssetAttachment::FloorSurface { .. }
-                    ) {
-                        effective_query.default_attachment = Some("floorSurface".to_owned());
-                    }
-                }
+                apply_parametric_placement_defaults(&mut effective_query, &resolved_spec);
                 let res = {
                     let Some(cache) = current_view_scene(
                         plan,
@@ -3111,12 +3156,7 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
                     };
                     resolve_placement_3d(plan, cache, &effective_query, Some(dims))?
                 };
-                let att = match res.attachment {
-                    Some(domowik_format::AssetAttachment::FloorSurface { .. }) => {
-                        Some(resolved_spec.default_attachment())
-                    }
-                    other => other,
-                };
+                let att = res.attachment;
                 let elev = if res.elevation_mm > 0.0 && att.is_none() {
                     Some(res.elevation_mm)
                 } else {
@@ -3198,6 +3238,7 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
                 }
             }
             plan.placement_ghost = None;
+            plan.retained_preview_mesh = None;
             plan.session_mut()
                 .map_err(|e| e.to_string())?
                 .commit(ops)
@@ -3854,7 +3895,11 @@ fn paste_operations(
 /// Evicts preview-only ghost meshes (GLB or procedural parametric) that are no
 /// longer needed by the active placement ghost or any committed asset instance,
 /// and promotes any preview mesh key that has since been committed to the document.
-fn evict_unused_preview_models(plan: &mut Plan, keep_ghost: Option<&str>) -> Vec<String> {
+fn evict_unused_preview_models(
+    plan: &mut Plan,
+    keep_ghost: Option<&str>,
+    allow_retained: bool,
+) -> Vec<String> {
     let mut committed_models: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
     let mut committed_parametric: std::collections::BTreeSet<String> =
@@ -3878,10 +3923,20 @@ fn evict_unused_preview_models(plan: &mut Plan, keep_ghost: Option<&str>) -> Vec
             plan.scene_parametric_keys.insert(key);
         }
     }
+    let current_rev = plan.content_revision();
+    let retained_key = if allow_retained {
+        plan.retained_preview_mesh
+            .as_ref()
+            .filter(|(rev, _)| *rev == current_rev)
+            .map(|(_, k)| k.as_str())
+    } else {
+        plan.retained_preview_mesh = None;
+        None
+    };
     let stale: Vec<String> = plan
         .scene_preview_models
         .iter()
-        .filter(|k| keep_ghost != Some(k.as_str()))
+        .filter(|k| keep_ghost != Some(k.as_str()) && retained_key != Some(k.as_str()))
         .cloned()
         .collect();
     if !stale.is_empty() {
@@ -3891,6 +3946,7 @@ fn evict_unused_preview_models(plan: &mut Plan, keep_ghost: Option<&str>) -> Vec
             plan.scene_model_bounds.remove(key);
         }
         plan.scene_preview_over_budget.clear();
+        plan.scene_model_over_budget.clear();
     }
     stale
 }
@@ -3913,7 +3969,7 @@ pub(crate) fn derive_scene(
             .active_placement_ghost()
             .filter(|g| level_ids.contains(&g.level_id))
             .and_then(PlacementGhost::mesh_key);
-        evict_unused_preview_models(&mut locked, active_ghost_key.as_deref());
+        evict_unused_preview_models(&mut locked, active_ghost_key.as_deref(), true);
         if let Some(mut scene) =
             cached_pose_scene(&mut locked, level_ids, &ghosted_ids, scene_token)
         {
@@ -3977,6 +4033,7 @@ pub(crate) fn derive_scene(
                 locked.scene_model_bounds.remove(&key);
             }
             locked.scene_preview_over_budget.clear();
+            locked.scene_model_over_budget.clear();
         }
         let used_parametric: std::collections::BTreeSet<String> = locked
             .session()
@@ -4000,13 +4057,42 @@ pub(crate) fn derive_scene(
                 locked.scene_model_bounds.remove(&key);
             }
             locked.scene_preview_over_budget.clear();
+            locked.scene_model_over_budget.clear();
         }
         let ghost = locked
             .active_placement_ghost()
             .filter(|g| level_ids.contains(&g.level_id))
             .cloned();
         let active_ghost_key = ghost.as_ref().and_then(PlacementGhost::mesh_key);
-        evict_unused_preview_models(locked, active_ghost_key.as_deref());
+        evict_unused_preview_models(locked, active_ghost_key.as_deref(), true);
+        // Evict decoded GLB/USD models that no committed instance or active/retained
+        // preview references so deleting heavy models frees the 128 MiB cache cleanly.
+        let used_models: std::collections::BTreeSet<String> = locked
+            .session()
+            .document()
+            .asset_instances
+            .iter()
+            .filter_map(|a| a.model_digest().map(str::to_owned))
+            .collect();
+        let stale_models: Vec<String> = locked
+            .scene_models
+            .keys()
+            .filter(|k| {
+                !used_models.contains(*k)
+                    && !locked.scene_color_variants.contains(*k)
+                    && !locked.scene_parametric_keys.contains(*k)
+                    && !locked.scene_preview_models.contains(*k)
+            })
+            .cloned()
+            .collect();
+        if !stale_models.is_empty() {
+            for key in stale_models {
+                locked.scene_models.remove(&key);
+                locked.scene_model_bounds.remove(&key);
+            }
+            locked.scene_preview_over_budget.clear();
+            locked.scene_model_over_budget.clear();
+        }
         let mut doc = locked.session().document().clone();
         let mut preview_ids = Vec::new();
         let pose_version = locked.pose_version;
@@ -4038,6 +4124,7 @@ pub(crate) fn derive_scene(
                     if override_id == a.id {
                         if !locked.scene_models.contains_key(committed_key)
                             && !locked.scene_model_errors.contains_key(committed_key)
+                            && !locked.scene_model_over_budget.contains(committed_key)
                         {
                             if let Some(committed_spec) = locked
                                 .session()
@@ -4056,6 +4143,7 @@ pub(crate) fn derive_scene(
                 let key = spec.geometry_key();
                 if !locked.scene_models.contains_key(&key)
                     && !locked.scene_model_errors.contains_key(&key)
+                    && !locked.scene_model_over_budget.contains(&key)
                 {
                     missing_parametric
                         .entry(key)
@@ -4064,6 +4152,7 @@ pub(crate) fn derive_scene(
             } else if let Some(digest) = a.model_digest() {
                 if !locked.scene_models.contains_key(digest)
                     && !locked.scene_model_errors.contains_key(digest)
+                    && !locked.scene_model_over_budget.contains(digest)
                 {
                     missing_models.insert(digest.to_owned());
                 }
@@ -4146,7 +4235,9 @@ pub(crate) fn derive_scene(
                             // Ghost changed or cleared while decoding: do not retain in cache.
                             continue;
                         }
-                        for evicted in evict_unused_preview_models(&mut locked, Some(&digest)) {
+                        for evicted in
+                            evict_unused_preview_models(&mut locked, Some(&digest), false)
+                        {
                             models.remove(&evicted);
                         }
                     }
@@ -4157,7 +4248,7 @@ pub(crate) fn derive_scene(
                         .sum::<usize>();
                     if is_committed && total + mesh.cache_bytes() > MODEL_CACHE_LIMIT_BYTES {
                         // Committed document assets always reclaim space from transient previews.
-                        for evicted in evict_unused_preview_models(&mut locked, None) {
+                        for evicted in evict_unused_preview_models(&mut locked, None, false) {
                             models.remove(&evicted);
                         }
                         total = locked
@@ -4175,14 +4266,13 @@ pub(crate) fn derive_scene(
                         if is_committed {
                             locked.scene_preview_models.remove(&digest);
                             locked.scene_preview_over_budget.remove(&digest);
+                            locked.scene_model_over_budget.remove(&digest);
                         } else {
                             locked.scene_preview_models.insert(digest.clone());
                         }
                         models.insert(digest, mesh);
                     } else if is_committed {
-                        locked
-                            .scene_model_errors
-                            .insert(digest, "Decoded 3D model cache exceeds 128 MiB".into());
+                        locked.scene_model_over_budget.insert(digest);
                     } else {
                         locked.scene_preview_over_budget.insert(digest);
                     }
@@ -4241,7 +4331,7 @@ pub(crate) fn derive_scene(
                     if !still_active_ghost {
                         continue;
                     }
-                    for evicted in evict_unused_preview_models(&mut locked, Some(&key)) {
+                    for evicted in evict_unused_preview_models(&mut locked, Some(&key), false) {
                         models.remove(&evicted);
                     }
                 }
@@ -4251,7 +4341,7 @@ pub(crate) fn derive_scene(
                     .map(|m| m.cache_bytes())
                     .sum::<usize>();
                 if is_committed && total + mesh.cache_bytes() > MODEL_CACHE_LIMIT_BYTES {
-                    for evicted in evict_unused_preview_models(&mut locked, None) {
+                    for evicted in evict_unused_preview_models(&mut locked, None, false) {
                         models.remove(&evicted);
                     }
                     total = locked
@@ -4264,6 +4354,7 @@ pub(crate) fn derive_scene(
                     if is_committed {
                         locked.scene_preview_models.remove(&key);
                         locked.scene_preview_over_budget.remove(&key);
+                        locked.scene_model_over_budget.remove(&key);
                         locked.scene_parametric_keys.insert(key.clone());
                     } else {
                         locked.scene_preview_models.insert(key.clone());
@@ -4274,9 +4365,7 @@ pub(crate) fn derive_scene(
                     }
                     models.insert(key, mesh);
                 } else if is_committed {
-                    locked
-                        .scene_model_errors
-                        .insert(key, "Decoded 3D model cache exceeds 128 MiB".into());
+                    locked.scene_model_over_budget.insert(key);
                 } else {
                     locked.scene_preview_over_budget.insert(key);
                 }
@@ -4338,7 +4427,7 @@ pub(crate) fn derive_scene(
             let mut total: usize = locked.scene_models.values().map(|m| m.cache_bytes()).sum();
             let size = mesh.cache_bytes();
             if total + size > MODEL_CACHE_LIMIT_BYTES && !locked.scene_preview_models.is_empty() {
-                for evicted in evict_unused_preview_models(&mut locked, None) {
+                for evicted in evict_unused_preview_models(&mut locked, None, false) {
                     models.remove(&evicted);
                 }
                 total = locked.scene_models.values().map(|m| m.cache_bytes()).sum();
@@ -8551,6 +8640,297 @@ def Mesh "Lamp" {
             .unwrap()
             .iter()
             .all(|i| i["id"] != monitor_id));
+
+        assert_eq!(domowik_plan_close(h), status::OK);
+    }
+
+    #[test]
+    fn placement3d_parametric_defaults_rug_thickness_keep_warm_and_cache_recovery() {
+        let (h, level) = create();
+        // Closed 4 m × 4 m room.
+        for (start, end) in [
+            ([0.0, 0.0], [4000.0, 0.0]),
+            ([4000.0, 0.0], [4000.0, 4000.0]),
+            ([4000.0, 4000.0], [0.0, 4000.0]),
+            ([0.0, 4000.0], [0.0, 0.0]),
+        ] {
+            let edit = json!({
+                "kind": "addWall",
+                "levelId": level,
+                "start": start,
+                "end": end,
+                "thicknessMm": 200.0,
+                "heightMm": 2500.0,
+            });
+            let text = serde_json::to_vec(&edit).unwrap();
+            let mut buf = DomowikBuf {
+                data: std::ptr::null_mut(),
+                len: 0,
+                token: 0,
+            };
+            assert_eq!(
+                unsafe { domowik_plan_edit(h, text.as_ptr(), text.len() as u64, &mut buf) },
+                status::OK
+            );
+            assert_eq!(domowik_buffer_free(buf.token), status::OK);
+        }
+
+        let s0 = request(h, json!({"kind": "scene", "levelIds": [level]})).unwrap();
+        let tok0 = s0["sceneToken"].as_u64().unwrap();
+        let pv0 = s0["poseVersion"].as_u64().unwrap();
+
+        // 1. Curtain preview without explicit defaultAttachment MUST reject open ground
+        //    just like commit (single Rust parametric default resolver).
+        let curtain = domowik_format::ParametricAsset::from_archetype("curtain", None).unwrap();
+        let curtain_json = serde_json::to_value(&curtain).unwrap();
+        let curtain_ground = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [level],
+                "activeLevelId": level,
+                "sceneToken": tok0,
+                "poseVersion": pv0,
+                "originM": [0.0, 5.0, 0.0],
+                "direction": [0.0, -1.0, 0.0],
+                "parametricSpec": curtain_json,
+            }),
+        )
+        .unwrap();
+        assert!(
+            curtain_ground["target"].is_null(),
+            "curtain preview on open ground must reject identically to commit"
+        );
+
+        // 2. Parametric 40 mm rug previews and commits with exact 40 mm thickness.
+        let mut rug = domowik_format::ParametricAsset::from_archetype("rug", None).unwrap();
+        rug.set_dimensions_mm(2000.0, 1400.0, 40.0);
+        let rug_json = serde_json::to_value(&rug).unwrap();
+        let rug_prev = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [level],
+                "activeLevelId": level,
+                "sceneToken": tok0,
+                "poseVersion": pv0,
+                "originM": [0.0, 5.0, 0.0],
+                "direction": [0.0, -1.0, 0.0],
+                "parametricSpec": rug_json,
+                "preview": true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(rug_prev["target"]["attachment"]["thicknessMm"], json!(40.0));
+        assert_eq!(rug_prev["target"]["previewFootprintMm"][2], json!(40.0));
+
+        // 3. Flutter click sequence: clearPlacementPreview { keepWarm: true } hides the
+        //    visible ghost immediately while keeping the warm parametric mesh resident
+        //    across an intermediate poseOnly redraw until placeParametric promotes it.
+        let ghost_scene = request(
+            h,
+            json!({"kind": "scene", "levelIds": [level], "poseOnly": true, "sceneToken": tok0}),
+        )
+        .unwrap();
+        let rug_key = rug.geometry_key();
+        let seq = rug_prev["ghostSeq"].as_u64().unwrap();
+        assert_eq!(
+            request(
+                h,
+                json!({"kind": "clearPlacementPreview", "ifSeq": seq, "keepWarm": true})
+            )
+            .unwrap()["changed"],
+            json!(true)
+        );
+        let mid_scene = request(
+            h,
+            json!({"kind": "scene", "levelIds": [level], "poseOnly": true, "sceneToken": ghost_scene["sceneToken"]}),
+        )
+        .unwrap();
+        assert!(mid_scene["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|n| n["id"] != "ghost:placement"));
+        {
+            let (plan_arc, _lease) = resolve(h).unwrap();
+            let locked = plan_arc.lock().unwrap();
+            assert!(
+                locked.scene_models.contains_key(&rug_key),
+                "keepWarm clear must keep mesh warm across pre-commit redraw"
+            );
+        }
+        let placed_rug = request(
+            h,
+            json!({
+                "kind": "placeParametric",
+                "spec": rug_json,
+                "levelId": level,
+                "placement3d": {
+                    "levelIds": [level],
+                    "activeLevelId": level,
+                    "sceneToken": ghost_scene["sceneToken"],
+                    "poseVersion": ghost_scene["poseVersion"],
+                    "originM": [0.0, 5.0, 0.0],
+                    "direction": [0.0, -1.0, 0.0],
+                }
+            }),
+        )
+        .unwrap();
+        let rug_id = placed_rug["instanceId"].as_str().unwrap().to_owned();
+        let rug_inst = placed_rug["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == rug_id)
+            .unwrap();
+        assert_eq!(rug_inst["attachment"]["thicknessMm"], json!(40.0));
+        let _ = request(h, json!({"kind": "scene", "levelIds": [level]})).unwrap();
+        {
+            let (plan_arc, _lease) = resolve(h).unwrap();
+            let locked = plan_arc.lock().unwrap();
+            assert!(locked.scene_parametric_keys.contains(&rug_key));
+            assert!(locked.scene_preview_models.is_empty());
+        }
+
+        // 4. 128 MiB cache recovery: fill cache to within ~4 KiB of 128 MiB using
+        //    textured GLBs, place a sideboard (budget miss -> placeholder cube),
+        //    delete the heavy GLBs, and verify the next scene evicts the deleted
+        //    GLBs and renders the real sideboard mesh.
+        request(h, json!({"kind": "delete", "instanceId": rug_id})).unwrap();
+        let make_png = |w: u32, h: u32| -> Vec<u8> {
+            let mut png_bytes = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+                w,
+                h,
+                image::Rgba([80, 120, 160, 255]),
+            ))
+            .write_to(&mut png_bytes, image::ImageFormat::Png)
+            .unwrap();
+            png_bytes.into_inner()
+        };
+        let png_full = make_png(2048, 2048);
+        let png_tail = make_png(2048, 2047);
+        let make_heavy_glb = |idx: usize, png: &[u8]| -> Vec<u8> {
+            let w = 0.6 + idx as f32 * 0.02;
+            let positions: [[f32; 3]; 4] = [
+                [-w / 2.0, 0.0, -0.3],
+                [w / 2.0, 0.0, -0.3],
+                [w / 2.0, 0.4, 0.3],
+                [-w / 2.0, 0.4, 0.3],
+            ];
+            let uvs: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+            let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
+            let pos_b: Vec<u8> = positions
+                .iter()
+                .flatten()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            let uv_b: Vec<u8> = uvs.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+            let idx_b: Vec<u8> = indices.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut bin = Vec::new();
+            let mut views = Vec::new();
+            let mut push = |data: &[u8]| {
+                bin.resize(bin.len().next_multiple_of(4), 0);
+                let id = views.len();
+                views.push(json!({"buffer": 0, "byteOffset": bin.len(), "byteLength": data.len()}));
+                bin.extend_from_slice(data);
+                id
+            };
+            let v_pos = push(&pos_b);
+            let v_uv = push(&uv_b);
+            let v_idx = push(&idx_b);
+            let v_img = push(png);
+            let j = json!({
+                "asset": {"version": "2.0"},
+                "buffers": [{"byteLength": bin.len()}],
+                "bufferViews": views,
+                "accessors": [
+                    {"bufferView": v_pos, "componentType": 5126, "count": 4, "type": "VEC3"},
+                    {"bufferView": v_uv, "componentType": 5126, "count": 4, "type": "VEC2"},
+                    {"bufferView": v_idx, "componentType": 5123, "count": 6, "type": "SCALAR"},
+                ],
+                "images": [{"bufferView": v_img, "mimeType": "image/png"}],
+                "textures": [{"source": 0}],
+                "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
+                "meshes": [{"primitives": [{
+                    "attributes": {"POSITION": 0, "TEXCOORD_0": 1},
+                    "indices": 2,
+                    "material": 0
+                }]}],
+                "nodes": [{"mesh": 0}],
+                "scenes": [{"nodes": [0]}],
+                "scene": 0,
+            });
+            crate::texture_fixture::pack(&j, &bin)
+        };
+        let mut heavy_ids = Vec::new();
+        for i in 0..8 {
+            let png_ref = if i < 7 { &png_full } else { &png_tail };
+            let d = import(h, &format!("heavy_{i}.glb"), &make_heavy_glb(i, png_ref)).unwrap()
+                ["digest"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let placed = request(
+                h,
+                json!({
+                    "kind": "place",
+                    "digest": d,
+                    "levelId": level,
+                    "positionMm": [500.0 + (i as f64) * 300.0, 500.0],
+                }),
+            )
+            .unwrap();
+            heavy_ids.push(placed["instanceId"].as_str().unwrap().to_owned());
+        }
+        let _ = request(h, json!({"kind": "scene", "levelIds": [level]})).unwrap();
+
+        let sideboard =
+            domowik_format::ParametricAsset::from_archetype("sideboard", Some("compact-sideboard"))
+                .unwrap();
+        let sb_key = sideboard.geometry_key();
+        let sb_placed = request(
+            h,
+            json!({
+                "kind": "placeParametric",
+                "spec": serde_json::to_value(&sideboard).unwrap(),
+                "levelId": level,
+                "positionMm": [2000.0, 3000.0],
+            }),
+        )
+        .unwrap();
+        let sb_id = sb_placed["instanceId"].as_str().unwrap().to_owned();
+        let full_scene = request(h, json!({"kind": "scene", "levelIds": [level]})).unwrap();
+        let full_sb_mesh = full_scene["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == sb_id)
+            .unwrap()["mesh"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(full_sb_mesh, "builtin:cube");
+
+        // Delete all 8 heavy GLBs -> unused GLB meshes are evicted and sideboard recovers its real mesh!
+        for hid in heavy_ids {
+            request(h, json!({"kind": "delete", "instanceId": hid})).unwrap();
+        }
+        let recovered_scene = request(h, json!({"kind": "scene", "levelIds": [level]})).unwrap();
+        let recovered_sb_mesh = recovered_scene["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == sb_id)
+            .unwrap()["mesh"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            recovered_sb_mesh, sb_key,
+            "sideboard must recover real parametric mesh once heavy GLBs are deleted"
+        );
 
         assert_eq!(domowik_plan_close(h), status::OK);
     }
