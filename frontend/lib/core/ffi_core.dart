@@ -167,6 +167,10 @@ class FfiCore implements DomowikCore {
       _request(bridge.planClearance, handle, request);
 
   @override
+  CoreReply alignLevelPreview(int handle, String request) =>
+      _request(bridge.planAlignLevelPreview, handle, request);
+
+  @override
   CoreReply queryAssetClearance(
     int handle,
     String levelId,

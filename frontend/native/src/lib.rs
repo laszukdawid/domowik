@@ -218,7 +218,13 @@ pub mod status {
 /// placement ghost overlays in `scene`/`scene_frame`) plus viewer-facing
 /// surface normals (`normalM`/`surface`) on `pick3d`. Existing symbols,
 /// ownership, panic transport, threading and platform support are unchanged.
-const ABI_VERSION: i32 = 29;
+/// **30** adds read-only rigid multi-floor level alignment preview
+/// (`domowik_plan_align_level_preview`), atomic rigid level alignment
+/// (`alignLevel` in `domowik_plan_edit`), and structured near-miss
+/// `loopClosureDiscrepancies` diagnostics on `domowik_plan_room_preview` and
+/// `placeRoom` reports. Existing symbols, ownership, panic transport,
+/// threading and platform support are unchanged.
+const ABI_VERSION: i32 = 30;
 
 /// An owned byte buffer handed to the caller.
 ///
@@ -1867,6 +1873,7 @@ pub unsafe extern "C" fn domowik_plan_edit(
                     | EditRequest::SetWallFaces { .. }
                     | EditRequest::PaintRoom { .. }
                     | EditRequest::SetWalls { .. }
+                    | EditRequest::AlignLevel { .. }
                     | EditRequest::TranslateSelection { .. }
                     | EditRequest::ResizeStaircase { .. }
                     | EditRequest::SetOpening { .. }
@@ -2081,6 +2088,11 @@ enum EditRequest {
         assets: std::collections::BTreeMap<String, String>,
         #[serde(default, rename = "preferParametric")]
         prefer_parametric: bool,
+    },
+    /// ABI 30: strictly rigid multi-floor horizontal alignment + optional
+    /// confirmed vertical elevation update committed as one undoable batch.
+    AlignLevel {
+        request: domowik_edit::level_align::AlignLevelRequest,
     },
     #[serde(rename_all = "camelCase")]
     AddStaircase {
@@ -2369,6 +2381,9 @@ fn build_edit(doc: &Document, request: &EditRequest) -> Result<Vec<Operation>, S
         }
         // Committed with its models by `room_assets::place_room`.
         EditRequest::PlaceRoom { .. } => Err("placeRoom is not a plain operation batch".into()),
+        EditRequest::AlignLevel { request } => {
+            domowik_edit::level_align::align_level_operations(doc, request).map(|(ops, _)| ops)
+        }
         EditRequest::TranslateSelection { entity_ids, delta } => {
             domowik_edit::translate_selection_operations(
                 doc,
@@ -3450,6 +3465,60 @@ fn clearance_witness_json(w: &domowik_geometry::clearance::ClearanceWitness) -> 
         "obstaclePointMm": [w.obstacle_point_mm.x, w.obstacle_point_mm.y],
         "thresholdMm": w.threshold_mm,
         "status": w.status.as_str(),
+    })
+}
+
+/// ABI 30: read-only rigid multi-floor level alignment preview.
+///
+/// Evaluates the exact rigid `(dx, dy, dYaw)` alignment, anchor residuals,
+/// scale-consistency warning, suggested floor-to-floor rise, and stair
+/// slab-opening clearance diagnostics without mutating the plan, revision,
+/// dirty flag, or history.
+///
+/// # Safety
+///
+/// `req` must be readable for `req_len`; `out` must point to a writable buffer.
+#[no_mangle]
+pub unsafe extern "C" fn domowik_plan_align_level_preview(
+    handle: u64,
+    req: *const u8,
+    req_len: u64,
+    out: *mut DomowikBuf,
+) -> i32 {
+    guard(|| {
+        if out.is_null() {
+            return status::INVALID_ARGUMENT;
+        }
+        let Some((plan, _lease)) = resolve(handle) else {
+            return status::UNKNOWN_HANDLE;
+        };
+        const MAX_ALIGN_REQ_BYTES: u64 = 64 * 1024;
+        if req_len > MAX_ALIGN_REQ_BYTES {
+            return fail(
+                &plan,
+                status::MALFORMED_REQUEST,
+                format!("align level preview request exceeds {MAX_ALIGN_REQ_BYTES} bytes"),
+            );
+        }
+        let Some(bytes) = borrow(req, req_len) else {
+            return status::INVALID_ARGUMENT;
+        };
+        let request: domowik_edit::level_align::AlignLevelRequest =
+            match serde_json::from_slice(bytes) {
+                Ok(r) => r,
+                Err(e) => return fail(&plan, status::MALFORMED_REQUEST, e.to_string()),
+            };
+        let result = {
+            let locked = plan.lock().unwrap_or_else(|e| e.into_inner());
+            domowik_edit::level_align::preview_align_level(locked.session().document(), &request)
+        };
+        match result {
+            Ok(preview) => {
+                let encoded = serde_json::to_vec(&preview).expect("JSON serialises");
+                release(encoded, out)
+            }
+            Err(message) => fail(&plan, status::REJECTED, message),
+        }
     })
 }
 

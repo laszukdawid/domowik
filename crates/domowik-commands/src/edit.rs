@@ -17,6 +17,9 @@ use crate::room_assets::{
 };
 use domowik_container::Plan;
 use domowik_document::operation::{Operation, OperationKind};
+use domowik_edit::level_align::{
+    align_level_operations, preview_align_level, AlignLevelPreview, AlignLevelRequest,
+};
 use domowik_edit::room_placement::{
     place_room_operations_with_options, PlacementAnchor, RoomFragment, RoomPlacementMode,
     RoomPlacementOptions, RoomPlacementReport, RoomPlacementRequest, WallAlign,
@@ -187,6 +190,30 @@ pub fn remove_level(plan: &mut Plan, name: &str, label: &str) -> Result<LevelRem
     };
     let batch_id = commit(plan, vec![Operation::delete(level_id)])?;
     Ok(LevelRemoved { batch_id, level_id })
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LevelAligned {
+    pub batch_id: Option<Uuid>,
+    pub preview: AlignLevelPreview,
+}
+
+/// Read-only preview of a strictly rigid multi-floor level alignment.
+pub fn align_level_preview(plan: &Plan, request: &AlignLevelRequest) -> Result<AlignLevelPreview> {
+    preview_align_level(plan.document(), request).map_err(CommandError::refused)
+}
+
+/// Strictly rigid multi-floor level alignment committed as one atomic undoable batch.
+pub fn align_level(plan: &mut Plan, request: &AlignLevelRequest) -> Result<LevelAligned> {
+    let (ops, preview) =
+        align_level_operations(plan.document(), request).map_err(CommandError::refused)?;
+    let batch_id = if ops.is_empty() {
+        None
+    } else {
+        Some(commit(plan, ops)?)
+    };
+    Ok(LevelAligned { batch_id, preview })
 }
 
 // ----------------------------------------------------------------- walls

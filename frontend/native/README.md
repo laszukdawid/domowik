@@ -20,7 +20,7 @@ See [Getting started](../../docs/GETTING-STARTED.md),
 ## ABI summary (internal, not a stable product contract)
 
 ```c
-int32_t domowik_abi_version(void); /* 29 */
+int32_t domowik_abi_version(void); /* 30 */
 int32_t domowik_plan_create(uint64_t* out_handle);
 int32_t domowik_plan_create_default(uint64_t* out_handle);
 int32_t domowik_plan_execute(uint64_t, const uint8_t*, uint64_t, domowik_buf*);
@@ -35,6 +35,7 @@ int32_t domowik_plan_snap(uint64_t, const uint8_t*, uint64_t, domowik_buf*);
 int32_t domowik_plan_stair_preview(uint64_t, const uint8_t*, uint64_t, domowik_buf*);
 int32_t domowik_plan_room_preview(uint64_t, const uint8_t*, uint64_t, domowik_buf*);
 int32_t domowik_plan_clearance(uint64_t, const uint8_t*, uint64_t, domowik_buf*);
+int32_t domowik_plan_align_level_preview(uint64_t, const uint8_t*, uint64_t, domowik_buf*);
 int32_t domowik_plan_edit(uint64_t, const uint8_t*, uint64_t, domowik_buf*);
 int32_t domowik_plan_derived(uint64_t, const char*, domowik_buf*);
 int32_t domowik_plan_open(const char*, uint64_t* out_handle);

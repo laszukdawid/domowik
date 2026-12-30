@@ -61,6 +61,7 @@ import 'plan_viewport.dart';
 import 'selection_state.dart';
 import 'inspector_metric.dart';
 import 'level_state.dart';
+import 'level_align_dialog.dart';
 import 'level_properties_form.dart';
 import 'opening_properties_form.dart';
 import 'wall_properties_form.dart';
@@ -109,7 +110,7 @@ bool get _firstFrameProbeRequested =>
 /// A mismatch is fatal on purpose. The header says a caller reading a
 /// different number must not proceed, and an app that proceeded anyway would
 /// be interpreting one struct layout as another.
-const int expectedAbi = 29;
+const int expectedAbi = 30;
 
 void main(List<String> arguments) {
   // Native builds may be launched as a headless probe; see platform/entry.dart.
@@ -3568,6 +3569,7 @@ class _PlanPageState extends State<PlanPage>
         preview!.apertureResidualsSummary!,
       if (valid && preview?.primaryWarning != null) preview!.primaryWarning!,
     ];
+    final leadDiscrepancy = valid ? preview?.leadLoopClosureDiscrepancy : null;
     return Positioned(
       top: 12,
       left: 16,
@@ -3689,6 +3691,34 @@ class _PlanPageState extends State<PlanPage>
                       style: Theme.of(context).textTheme.bodySmall?.copyWith(
                         color: Theme.of(context).colorScheme.onSurfaceVariant,
                       ),
+                    ),
+                  ),
+                if (leadDiscrepancy != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Row(
+                      key: const ValueKey('room-placement-loop-closure'),
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.warning_amber_rounded,
+                          size: 15,
+                          color: Colors.amber.shade800,
+                        ),
+                        const SizedBox(width: 4),
+                        Flexible(
+                          child: Text(
+                            leadDiscrepancy.summary,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context).textTheme.bodySmall
+                                ?.copyWith(
+                                  color: Colors.amber.shade900,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                          ),
+                        ),
+                      ],
                     ),
                   ),
               ],
@@ -12557,6 +12587,84 @@ class _PlanPageState extends State<PlanPage>
     }
   }
 
+  Future<void> _alignActiveLevel() async {
+    final bridge = _bridge;
+    final activeId = _levelId;
+    if (bridge == null || activeId == null || _levels.length < 2) return;
+    final movingInfo = _levels.where((l) => l.id == activeId).firstOrNull;
+    if (movingInfo == null) return;
+    final refInfos = _levels.where((l) => l.id != activeId).toList();
+    if (refInfos.isEmpty) return;
+
+    // Default reference to the floor directly below (or nearest by elevation).
+    refInfos.sort((a, b) {
+      final aBelow = a.elevationMm < movingInfo.elevationMm;
+      final bBelow = b.elevationMm < movingInfo.elevationMm;
+      if (aBelow != bBelow) return aBelow ? -1 : 1;
+      return (a.elevationMm - movingInfo.elevationMm).abs().compareTo(
+        (b.elevationMm - movingInfo.elevationMm).abs(),
+      );
+    });
+    final movingOpt = AlignFloorLevelOption(
+      id: movingInfo.id,
+      name: movingInfo.name,
+      elevationMm: movingInfo.elevationMm,
+      walls: _wallsByLevel[movingInfo.id] ?? const [],
+    );
+    final refOpts = [
+      for (final info in refInfos)
+        AlignFloorLevelOption(
+          id: info.id,
+          name: info.name,
+          elevationMm: info.elevationMm,
+          walls: _wallsByLevel[info.id] ?? const [],
+        ),
+    ];
+
+    // Ghost the selected reference floor while the alignment dialog is open,
+    // restoring prior visibility cleanly if cancelled or switched.
+    final priorVis = <String, LevelVisibility>{};
+    String? ghostedRefId;
+    void ghostReference(String refId) {
+      if (ghostedRefId == refId) return;
+      if (ghostedRefId != null && priorVis.containsKey(ghostedRefId)) {
+        _setLevelVisibility(ghostedRefId!, priorVis[ghostedRefId!]!);
+      }
+      priorVis.putIfAbsent(
+        refId,
+        () => _levelView.visibility[refId] ?? LevelVisibility.hidden,
+      );
+      _setLevelVisibility(refId, LevelVisibility.ghosted);
+      ghostedRefId = refId;
+    }
+
+    ghostReference(refOpts.first.id);
+    Map<String, Object?>? req;
+    try {
+      req = await showDialog<Map<String, Object?>>(
+        context: context,
+        builder: (_) => AlignFloorDialog(
+          movingLevel: movingOpt,
+          referenceLevels: refOpts,
+          initialReferenceId: refOpts.first.id,
+          previewBuilder: (r) => queryAlignLevelPreview(bridge, _handle, r),
+          onReferenceChanged: ghostReference,
+        ),
+      );
+    } finally {
+      if (mounted) {
+        for (final entry in priorVis.entries) {
+          if (_levelView.visibility.containsKey(entry.key) &&
+              entry.key != _levelId) {
+            _setLevelVisibility(entry.key, entry.value);
+          }
+        }
+      }
+    }
+    if (req == null || !mounted) return;
+    _gesture({'kind': 'alignLevel', 'request': req}, 'Align floor');
+  }
+
   Widget _controls(BuildContext context) {
     final selectedAsset = _activeAssets
         .where((a) => a.id == _selected)
@@ -12584,6 +12692,13 @@ class _PlanPageState extends State<PlanPage>
           children: [
             Text('Level', style: theme.textTheme.titleSmall),
             const Spacer(),
+            if (_levels.length >= 2)
+              IconButton(
+                key: const ValueKey('align-active-level-button'),
+                onPressed: _alignActiveLevel,
+                icon: const Icon(Icons.align_horizontal_center, size: 18),
+                tooltip: 'Align floor with another storey',
+              ),
             IconButton(
               onPressed: _addLevel,
               icon: const Icon(Icons.add, size: 18),
@@ -12655,6 +12770,9 @@ class _PlanPageState extends State<PlanPage>
                           case 'properties':
                             _editLevelProperties(level);
                             break;
+                          case 'align':
+                            _alignActiveLevel();
+                            break;
                           case 'delete':
                             _deleteLevel(level.id);
                             break;
@@ -12666,6 +12784,12 @@ class _PlanPageState extends State<PlanPage>
                           value: 'properties',
                           child: const Text('Edit properties'),
                         ),
+                        if (level.id == _levelId && _levels.length >= 2)
+                          const PopupMenuItem(
+                            key: ValueKey('align-active-level-menu'),
+                            value: 'align',
+                            child: Text('Align floor'),
+                          ),
                         if (level.id == _levelId) ...[
                           const PopupMenuDivider(),
                           const PopupMenuItem(

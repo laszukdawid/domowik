@@ -107,6 +107,8 @@ static int32_t (*plan_room_preview)(uint64_t, const uint8_t *, uint64_t,
                                     domowik_buf *);
 static int32_t (*plan_clearance)(uint64_t, const uint8_t *, uint64_t,
                                  domowik_buf *);
+static int32_t (*plan_align_level_preview)(uint64_t, const uint8_t *, uint64_t,
+                                           domowik_buf *);
 static int64_t (*debug_hit_index_builds)(uint64_t);
 static int64_t (*debug_snap_index_builds)(uint64_t);
 static int32_t (*last_error)(uint64_t, domowik_buf *);
@@ -250,6 +252,7 @@ int main(int argc, char **argv) {
   RESOLVE(plan_edit, "domowik_plan_edit");
   RESOLVE(plan_room_preview, "domowik_plan_room_preview");
   RESOLVE(plan_clearance, "domowik_plan_clearance");
+  RESOLVE(plan_align_level_preview, "domowik_plan_align_level_preview");
   RESOLVE(debug_hit_index_builds, "domowik_debug_hit_index_builds");
   RESOLVE(debug_snap_index_builds, "domowik_debug_snap_index_builds");
   RESOLVE(last_error, "domowik_last_error");
@@ -261,7 +264,7 @@ int main(int argc, char **argv) {
   RESOLVE(outstanding_buffers, "domowik_outstanding_buffers");
   RESOLVE(open_plans, "domowik_open_plans");
 
-  check_eq(abi_version(), 29, "abi version");
+  check_eq(abi_version(), 30, "abi version");
 
   /* ---- a stateful round trip ---- */
   uint64_t h = 0;

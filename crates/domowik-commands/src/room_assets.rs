@@ -449,11 +449,13 @@ mod tests {
                     height_mm: None,
                     exterior: None,
                     interior_color: None,
+                    calibrated: None,
                 };
                 4
             ],
             openings: Vec::new(),
             floor_finish: None,
+            calibrated: None,
             items,
         }
     }

@@ -411,6 +411,40 @@ enum Command {
         name: String,
     },
 
+    /// Rigidly align one floor horizontally (dx, dy, dYaw, zero stretching) and
+    /// optionally vertically against a reference floor.
+    AlignLevel {
+        /// Plan file.
+        path: PathBuf,
+        /// Name or UUID of the floor to move.
+        #[arg(long)]
+        moving: String,
+        /// Name or UUID of the stationary reference floor.
+        #[arg(long)]
+        reference: String,
+        /// First anchor on moving floor ("x,y" in mm).
+        #[arg(long = "moving-a", value_parser = parse_xy_pair)]
+        moving_a: [f64; 2],
+        /// Second anchor on moving floor ("x,y" in mm).
+        #[arg(long = "moving-b", value_parser = parse_xy_pair)]
+        moving_b: [f64; 2],
+        /// Matching first anchor on reference floor ("x,y" in mm).
+        #[arg(long = "ref-a", value_parser = parse_xy_pair)]
+        ref_a: [f64; 2],
+        /// Matching second anchor on reference floor ("x,y" in mm).
+        #[arg(long = "ref-b", value_parser = parse_xy_pair)]
+        ref_b: [f64; 2],
+        /// Optional confirmed floor-to-floor vertical rise (moving - reference) in mm.
+        #[arg(long = "elevation-delta")]
+        elevation_delta: Option<f64>,
+        /// Preview residuals and warnings without modifying the plan.
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit structured JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Render a level to PNG.
     ExportPng {
         /// Plan file.
@@ -609,6 +643,14 @@ fn parse_point(s: &str) -> std::result::Result<(f64, f64), String> {
         .parse()
         .map_err(|_| format!("{:?} is not a number", y.trim()))?;
     Ok((x, y))
+}
+
+fn parse_xy_pair(s: &str) -> std::result::Result<[f64; 2], String> {
+    let (x, y) = parse_point(s)?;
+    if !x.is_finite() || !y.is_finite() {
+        return Err(format!("coordinates must be finite, got {s:?}"));
+    }
+    Ok([x, y])
 }
 
 #[derive(clap::Args, Debug, Clone)]
@@ -1644,6 +1686,29 @@ fn main() -> ExitCode {
             },
         ),
         Command::RemoveLevel { path, name } => domowik_cli::cmd_remove_level(path, name),
+        Command::AlignLevel {
+            path,
+            moving,
+            reference,
+            moving_a,
+            moving_b,
+            ref_a,
+            ref_b,
+            elevation_delta,
+            dry_run,
+            json,
+        } => domowik_cli::cmd_align_level(
+            path,
+            moving,
+            reference,
+            *moving_a,
+            *moving_b,
+            *ref_a,
+            *ref_b,
+            *elevation_delta,
+            *dry_run,
+            *json,
+        ),
         Command::OrderLevels { path, levels } => domowik_cli::cmd_order_levels(path, levels),
         Command::ExportPng {
             path,

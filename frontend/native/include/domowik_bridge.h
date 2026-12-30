@@ -173,6 +173,17 @@ int32_t domowik_plan_room_preview(uint64_t handle,const uint8_t *req,
 int32_t domowik_plan_clearance(uint64_t handle, const uint8_t *req,
                                uint64_t req_len, domowik_buf *out);
 
+/* ABI 30: read-only rigid multi-floor level alignment preview. Request JSON
+ * (capped at 64 KiB):
+ * {movingLevelId, referenceLevelId, correspondence:{kind:"twoPoint"|"staircase",
+ * ...}, elevationDeltaMm?}. Returns DOMOWIK_OK with JSON {valid, dxMm, dyMm,
+ * rotationDeg, anchorAResidualMm, anchorBResidualMm, maxAnchorResidualMm,
+ * spanDiffMm, spanDiffPct, scaleMismatchWarning?, suggestedElevationDeltaMm,
+ * appliedElevationMm, stairClearanceWarnings, affectedCounts, error?}.
+ * Read-only: never mutates the document, revision, dirty flag, or history. */
+int32_t domowik_plan_align_level_preview(uint64_t handle, const uint8_t *req,
+                                         uint64_t req_len, domowik_buf *out);
+
 /* ABI 18 adds architectural editing through domowik_plan_edit:
  * addStaircase {request:{name,from,to,widthMm,risers,guardHeightMm,cutUpperFloor}},
  * convertRoomToStaircase {roomId,lowerLevelId,upperEdge,goingMm,risers,guardHeightMm},

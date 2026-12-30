@@ -123,6 +123,12 @@ class _FakeCore implements DomowikCore {
   );
 
   @override
+  CoreReply alignLevelPreview(int handle, String request) => const CoreReply(
+    ok,
+    text: '{"valid":false,"movingLevelId":"","referenceLevelId":"","dxMm":0,"dyMm":0,"rotationDeg":0,"anchorAResidualMm":0,"anchorBResidualMm":0,"maxAnchorResidualMm":0,"movingSpanMm":0,"referenceSpanMm":0,"spanDiffMm":0,"spanDiffPct":0,"currentElevationMm":0,"referenceElevationMm":0,"suggestedElevationDeltaMm":2700,"appliedElevationMm":0,"affectedCounts":{"walls":0,"roomRecords":0,"assetInstances":0,"labels":0,"dimensions":0,"constructionBodies":0,"hostedOpenings":0,"levelConnections":0},"error":"unimplemented"}',
+  );
+
+  @override
   CoreReply queryAssetClearance(
     int handle,
     String levelId,
