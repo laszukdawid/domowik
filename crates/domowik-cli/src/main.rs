@@ -413,6 +413,7 @@ enum Command {
 
     /// Rigidly align one floor horizontally (dx, dy, dYaw, zero stretching) and
     /// optionally vertically against a reference floor.
+    #[command(allow_negative_numbers = true)]
     AlignLevel {
         /// Plan file.
         path: PathBuf,
@@ -423,19 +424,19 @@ enum Command {
         #[arg(long)]
         reference: String,
         /// First anchor on moving floor ("x,y" in mm).
-        #[arg(long = "moving-a", value_parser = parse_xy_pair)]
+        #[arg(long = "moving-a", value_parser = parse_xy_pair, allow_hyphen_values = true)]
         moving_a: [f64; 2],
         /// Second anchor on moving floor ("x,y" in mm).
-        #[arg(long = "moving-b", value_parser = parse_xy_pair)]
+        #[arg(long = "moving-b", value_parser = parse_xy_pair, allow_hyphen_values = true)]
         moving_b: [f64; 2],
         /// Matching first anchor on reference floor ("x,y" in mm).
-        #[arg(long = "ref-a", value_parser = parse_xy_pair)]
+        #[arg(long = "ref-a", value_parser = parse_xy_pair, allow_hyphen_values = true)]
         ref_a: [f64; 2],
         /// Matching second anchor on reference floor ("x,y" in mm).
-        #[arg(long = "ref-b", value_parser = parse_xy_pair)]
+        #[arg(long = "ref-b", value_parser = parse_xy_pair, allow_hyphen_values = true)]
         ref_b: [f64; 2],
         /// Optional confirmed floor-to-floor vertical rise (moving - reference) in mm.
-        #[arg(long = "elevation-delta")]
+        #[arg(long = "elevation-delta", allow_hyphen_values = true)]
         elevation_delta: Option<f64>,
         /// Preview residuals and warnings without modifying the plan.
         #[arg(long)]

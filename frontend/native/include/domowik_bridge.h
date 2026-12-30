@@ -70,8 +70,11 @@ typedef struct {
   uint64_t token;
 } domowik_buf;
 
-/* The ABI revision, currently 29. A caller reading a different number must
+/* The ABI revision, currently 30. A caller reading a different number must
  * not proceed.
+ *
+ * 30 adds domowik_plan_align_level_preview, the alignLevel edit kind, and
+ * loopClosureDiscrepancies diagnostics on room-placement previews.
  *
  * 10 is NOT backward-compatible, unlike every export- or field-only bump
  * before it: domowik_plan_edit's SUCCESS response changed shape, from the

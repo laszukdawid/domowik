@@ -369,6 +369,7 @@ dependencies = [
  "domowik-cli",
  "domowik-container",
  "domowik-document",
+ "domowik-edit",
  "domowik-format",
  "domowik-geometry",
  "serde_json",

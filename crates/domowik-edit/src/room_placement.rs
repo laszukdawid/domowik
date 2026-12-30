@@ -4313,6 +4313,11 @@ pub fn detect_loop_closure_discrepancies(
                         if hop.kind != fop.kind {
                             return false;
                         }
+                        // A partial-depth recess on the opposite face of a host wall is
+                        // physically inaccessible from the incoming room's side.
+                        if hop.depth_mm < w.thickness_mm - 0.5 && hop.side != side {
+                            return false;
+                        }
                         let h_top = hop.sill_mm + hop.height_mm;
                         if f_top.min(h_top) <= fop.sill_mm.max(hop.sill_mm) {
                             return false;
@@ -4320,6 +4325,12 @@ pub fn detect_loop_closure_discrepancies(
                         let hc = hop.u * w_len;
                         let h_lo = hc - hop.width_mm * 0.5;
                         let h_hi = hc + hop.width_mm * 0.5;
+                        // Require strictly positive horizontal overlap so horizontally
+                        // disjoint narrow apertures are never falsely paired.
+                        let h_ov = f_hi.min(h_hi) - f_lo.max(h_lo);
+                        if h_ov <= 0.0 {
+                            return false;
+                        }
                         let along_jamb = (f_lo - h_lo).abs().max((f_hi - h_hi).abs());
                         along_jamb <= LOOP_CLOSURE_MAX_GAP_MM
                     })
@@ -4899,6 +4910,125 @@ mod loop_closure_tests {
             .expect("expected window discrepancy");
         assert!(win_disc.host_opening_id.is_some());
         assert!(win_disc.summary.starts_with("This window misses Study"));
+
+        // Horizontally disjoint narrow windows (200 mm wide, 220 mm center-to-center -> 0 overlap)
+        // must NOT pair as a window discrepancy; fall back to wall-only diagnostic.
+        let mut narrow_doc = Document::with_ground_floor();
+        let narrow_lvl = narrow_doc.levels[0].id;
+        let mut host_narrow = rect_frag("Atelier", 4000.0, 3000.0, 150.0, Some(true), false);
+        host_narrow.openings.push(FragmentOpening {
+            kind: OpeningKind::Window,
+            wall_index: 0,
+            near_jamb_mm: 1000.0, // x in [1000, 1200]
+            width_mm: 200.0,
+            height_mm: 1000.0,
+            sill_mm: 900.0,
+            hinge: None,
+            opens_toward: None,
+            swing_deg: None,
+            mechanism: None,
+            window_sill: None,
+        });
+        let host_narrow_edit = place_room_operations(
+            &narrow_doc,
+            &RoomPlacementRequest {
+                level_id: narrow_lvl,
+                fragment: host_narrow,
+                placement: RoomPlacementMode::Free {
+                    position_mm: [0.0, 0.0],
+                    rotation_deg: 0.0,
+                    anchor: PlacementAnchor::Origin,
+                },
+            },
+        )
+        .expect("place atelier");
+        for op in &host_narrow_edit.operations {
+            crate::apply_preview(&mut narrow_doc, op);
+        }
+        // Incoming rotated 180° at (4000, -215): near_jamb_mm=2580 -> x in [1220, 1420], disjoint from [1000, 1200].
+        let mut disjoint_win = rect_frag("Sunroom", 4000.0, 2000.0, 150.0, Some(false), false);
+        disjoint_win.openings.push(FragmentOpening {
+            kind: OpeningKind::Window,
+            wall_index: 0,
+            near_jamb_mm: 2580.0,
+            width_mm: 200.0,
+            height_mm: 1000.0,
+            sill_mm: 900.0,
+            hinge: None,
+            opens_toward: None,
+            swing_deg: None,
+            mechanism: None,
+            window_sill: None,
+        });
+        let disjoint_prev = preview_room_placement_interactive(
+            &narrow_doc,
+            &InteractiveRoomPreviewRequest {
+                level_id: narrow_lvl,
+                fragment: disjoint_win,
+                placement: Some(RoomPlacementMode::Free {
+                    position_mm: [4000.0, -215.0],
+                    rotation_deg: 180.0,
+                    anchor: PlacementAnchor::Origin,
+                }),
+                cursor_mm: None,
+                rotation_deg: 0.0,
+                anchor: PlacementAnchor::Origin,
+                snap: false,
+                snap_radius_mm: 500.0,
+            },
+            |_| Ok(()),
+        )
+        .expect("disjoint preview");
+        let disjoint_disc = disjoint_prev
+            .loop_closure_discrepancies
+            .first()
+            .expect("expected wall-only discrepancy for disjoint narrow windows");
+        assert_eq!(disjoint_disc.host_opening_id, None);
+        assert!(disjoint_disc.summary.starts_with("Wall 1 misses Atelier"));
+
+        // Opposite-face partial-depth recess must also NOT pair with an incoming opening.
+        let mut recess_doc = study_doc.clone();
+        recess_doc.openings[0].depth_mm = 70.0; // partial depth (< 150 mm wall thickness)
+        recess_doc.openings[0].side = Side::Left; // faces into Study (north), away from Patio (south/Right)
+        let mut patio_recess = rect_frag("Patio", 4000.0, 2000.0, 150.0, Some(false), false);
+        patio_recess.openings.push(FragmentOpening {
+            kind: OpeningKind::Window,
+            wall_index: 0,
+            near_jamb_mm: 1800.0,
+            width_mm: 1200.0,
+            height_mm: 1200.0,
+            sill_mm: 900.0,
+            hinge: None,
+            opens_toward: None,
+            swing_deg: None,
+            mechanism: None,
+            window_sill: None,
+        });
+        let recess_prev = preview_room_placement_interactive(
+            &recess_doc,
+            &InteractiveRoomPreviewRequest {
+                level_id: study_lvl,
+                fragment: patio_recess,
+                placement: Some(RoomPlacementMode::Free {
+                    position_mm: [4000.0, -215.0],
+                    rotation_deg: 180.0,
+                    anchor: PlacementAnchor::Origin,
+                }),
+                cursor_mm: None,
+                rotation_deg: 0.0,
+                anchor: PlacementAnchor::Origin,
+                snap: false,
+                snap_radius_mm: 500.0,
+            },
+            |_| Ok(()),
+        )
+        .expect("recess preview");
+        let recess_disc = recess_prev
+            .loop_closure_discrepancies
+            .first()
+            .expect("expected wall-only discrepancy for opposite-face recess");
+        assert_eq!(recess_disc.host_opening_id, None);
+        assert!(recess_disc.summary.starts_with("Wall 1 misses Study"));
     }
 
     #[test]

@@ -130,6 +130,8 @@ pub struct AlignLevelPreview {
     pub applied_elevation_mm: f64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stair_clearance_warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_preservation_note: Option<String>,
     pub affected_counts: AlignLevelAffectedCounts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -226,7 +228,12 @@ impl Rigid2D {
     }
 
     fn is_identity(&self) -> bool {
-        self.dx_mm.abs() < 1e-6 && self.dy_mm.abs() < 1e-6 && self.rotation_deg.abs() < 1e-6
+        // Guard against tiny rotations that still displace distant geometry inside
+        // `[-COORD_BOUND_MM, +COORD_BOUND_MM]` by >= 1e-6 mm.
+        self.dx_mm.abs() < 1e-6
+            && self.dy_mm.abs() < 1e-6
+            && self.rotation_deg.abs() < 1e-9
+            && (self.rotation_deg.to_radians().abs() * COORD_BOUND_MM) < 1e-6
     }
 }
 
@@ -266,12 +273,17 @@ fn resolve_stair_and_conn(
     Ok((stair, conn))
 }
 
-/// Extracts correspondence anchors belonging strictly to `level_id` for `stair_id`:
-/// - When both landings of the stair live on `level_id`, returns `(from, to)`.
+/// Computes the raw derived anchors belonging strictly to `level_id` for `stair_id`
+/// without clamping or enforcing `COORD_BOUND_MM` on the derived landing corners:
+/// - When both landings live on `level_id`, returns `(from, to)`.
 /// - When only one landing lives on `level_id` (cross-level stair), returns the
-///   two corners of that landing edge (`p_on ± (width/2) * perp(flight_dir)`),
-///   so every anchor belongs strictly to `level_id` and spans `stair.width_mm`.
-fn resolve_stair_level_anchors(
+///   two corners of that landing edge (`p_on ± (width/2) * perp(flight_dir)`).
+///
+/// Used both during input correspondence validation (which then enforces coordinate
+/// bounds) and during post-commit residual evaluation (so out-of-bounds derived
+/// corners report their exact residual and fail validation instead of falling back
+/// to the ideal rigid fit).
+fn stair_level_anchors_raw(
     doc: &Document,
     stair_id: Uuid,
     level_id: Uuid,
@@ -284,8 +296,13 @@ fn resolve_stair_level_anchors(
             "staircase {stair_id} does not connect to level {level_id}"
         ));
     }
-    check_point_in_bounds(conn.from.position_mm, "staircase start")?;
-    check_point_in_bounds(conn.to.position_mm, "staircase end")?;
+    if !conn.from.position_mm[0].is_finite()
+        || !conn.from.position_mm[1].is_finite()
+        || !conn.to.position_mm[0].is_finite()
+        || !conn.to.position_mm[1].is_finite()
+    {
+        return Err(format!("staircase {stair_id} endpoints must be finite"));
+    }
     if from_on && to_on {
         return Ok((conn.from.position_mm, conn.to.position_mm));
     }
@@ -315,6 +332,28 @@ fn resolve_stair_level_anchors(
     };
     let edge_a = [p_on[0] - hw * px, p_on[1] - hw * py];
     let edge_b = [p_on[0] + hw * px, p_on[1] + hw * py];
+    if !edge_a[0].is_finite()
+        || !edge_a[1].is_finite()
+        || !edge_b[0].is_finite()
+        || !edge_b[1].is_finite()
+    {
+        return Err(format!(
+            "staircase {stair_id} derived landing corners must be finite"
+        ));
+    }
+    Ok((edge_a, edge_b))
+}
+
+/// Extracts and bounds-checks correspondence anchors belonging strictly to `level_id`.
+fn resolve_stair_level_anchors(
+    doc: &Document,
+    stair_id: Uuid,
+    level_id: Uuid,
+) -> Result<([f64; 2], [f64; 2]), String> {
+    let (_, conn) = resolve_stair_and_conn(doc, stair_id)?;
+    check_point_in_bounds(conn.from.position_mm, "staircase start")?;
+    check_point_in_bounds(conn.to.position_mm, "staircase end")?;
+    let (edge_a, edge_b) = stair_level_anchors_raw(doc, stair_id, level_id)?;
     check_point_in_bounds(edge_a, "staircase landing corner A")?;
     check_point_in_bounds(edge_b, "staircase landing corner B")?;
     Ok((edge_a, edge_b))
@@ -401,11 +440,18 @@ fn resolve_correspondence_anchors(
 /// - Because pre-valid joined endpoints are within `sqrt(2) * 1/1024 mm < 0.0014 mm`
 ///   of one another, this sub-micrometre cell preservation preserves every wall
 ///   length within `< 0.003 mm` without stretching walls or masking already-broken joins.
+struct JoinPreservedEndpoints {
+    endpoints: HashMap<(Uuid, Role), [f64; 2]>,
+    adjusted_count: usize,
+    max_snap_mm: f64,
+    adjusted_pairs: Vec<([f64; 2], [f64; 2])>,
+}
+
 fn transformed_wall_endpoints_preserving_joins(
     doc: &Document,
     moving_id: Uuid,
     tf: Rigid2D,
-) -> Result<HashMap<(Uuid, Role), [f64; 2]>, String> {
+) -> Result<JoinPreservedEndpoints, String> {
     let mut orig_pts: HashMap<(Uuid, Role), [f64; 2]> = HashMap::new();
     let mut xformed_pts: HashMap<(Uuid, Role), [f64; 2]> = HashMap::new();
 
@@ -500,6 +546,9 @@ fn transformed_wall_endpoints_preserving_joins(
         components.entry(root).or_default().push((k.0, role));
     }
 
+    let mut adjusted_count = 0usize;
+    let mut max_snap_mm = 0.0_f64;
+    let mut adjusted_pairs = Vec::new();
     for (canon_key, members) in components {
         if members.len() < 2 {
             continue;
@@ -517,12 +566,31 @@ fn transformed_wall_endpoints_preserving_joins(
         });
         if straddles {
             for m in members {
+                let before_snap = xformed_pts[&m];
+                let delta = Point::from(before_snap).distance_to(canon_pt.into());
+                if delta > 0.0 {
+                    adjusted_count += 1;
+                    max_snap_mm = max_snap_mm.max(delta);
+                    adjusted_pairs.push((orig_pts[&m], canon_pt));
+                }
                 xformed_pts.insert(m, canon_pt);
             }
         }
     }
 
-    Ok(xformed_pts)
+    Ok(JoinPreservedEndpoints {
+        endpoints: xformed_pts,
+        adjusted_count,
+        max_snap_mm,
+        adjusted_pairs,
+    })
+}
+
+struct RigidLevelBatch {
+    ops: Vec<Operation>,
+    counts: AlignLevelAffectedCounts,
+    join_preservation_note: Option<String>,
+    adjusted_pairs: Vec<([f64; 2], [f64; 2])>,
 }
 
 fn build_rigid_level_ops(
@@ -531,7 +599,7 @@ fn build_rigid_level_ops(
     tf: Rigid2D,
     applied_elevation_mm: f64,
     update_elevation: bool,
-) -> Result<(Vec<Operation>, AlignLevelAffectedCounts), String> {
+) -> Result<RigidLevelBatch, String> {
     let moving_id = request.moving_level_id;
     let moving_level = doc
         .level(moving_id)
@@ -574,15 +642,28 @@ fn build_rigid_level_ops(
     }
 
     if tf.is_identity() {
-        return Ok((ops, counts));
+        return Ok(RigidLevelBatch {
+            ops,
+            counts,
+            join_preservation_note: None,
+            adjusted_pairs: Vec::new(),
+        });
     }
 
-    let wall_endpoints = transformed_wall_endpoints_preserving_joins(doc, moving_id, tf)?;
+    let preserved = transformed_wall_endpoints_preserving_joins(doc, moving_id, tf)?;
+    let join_preservation_note = if preserved.adjusted_count > 0 {
+        Some(format!(
+            "Adjusted {} joined wall endpoint(s) by up to {:.4} mm (within the 1/1024 mm topology cell) to preserve existing wall joins.",
+            preserved.adjusted_count, preserved.max_snap_mm
+        ))
+    } else {
+        None
+    };
     let mut walls: Vec<_> = doc.walls_on_level(moving_id).collect();
     walls.sort_by_key(|w| w.id);
     for w in walls {
-        let s = wall_endpoints[&(w.id, Role::Start)];
-        let e = wall_endpoints[&(w.id, Role::End)];
+        let s = preserved.endpoints[&(w.id, Role::Start)];
+        let e = preserved.endpoints[&(w.id, Role::End)];
         let mut fields = Map::new();
         fields.insert("startMm".into(), json!(s));
         fields.insert("endMm".into(), json!(e));
@@ -745,7 +826,12 @@ fn build_rigid_level_ops(
         }
     }
 
-    Ok((ops, counts))
+    Ok(RigidLevelBatch {
+        ops,
+        counts,
+        join_preservation_note,
+        adjusted_pairs: preserved.adjusted_pairs,
+    })
 }
 
 fn point_to_rect_overhang_mm(pt: [f64; 2], rect: &RectFootprint) -> f64 {
@@ -933,29 +1019,73 @@ where
         None => (moving_level.elevation_mm, false),
     };
 
-    let (ops, counts) =
-        build_rigid_level_ops(doc, request, tf, applied_elevation_mm, update_elevation)?;
+    let RigidLevelBatch {
+        ops,
+        counts,
+        join_preservation_note,
+        adjusted_pairs,
+    } = build_rigid_level_ops(doc, request, tf, applied_elevation_mm, update_elevation)?;
 
     let mut preview_doc = doc.clone();
     for op in &ops {
         apply_preview(&mut preview_doc, op);
     }
 
-    // Recompute post-commit anchors directly from the proposed document so
-    // one-ended cross-level stair moves reflect their true landing-edge residual
-    // rather than masking a skewed flight behind zero rigid-fit residual.
+    // Recompute post-commit anchors directly from the proposed document:
+    // - For TwoPoint, reflect any sub-micrometre join-cell canonicalization on
+    //   matching endpoints rather than hiding it behind the ideal transform.
+    // - For Staircase, always evaluate the actual derived landing corners from
+    //   `preview_doc` (never substituting the ideal fit) and reject if the
+    //   derived corners collapse or exceed `COORD_BOUND_MM`.
+    let mut post_anchor_err: Option<String> = None;
     let (a_aligned, b_aligned) = match &request.correspondence {
-        AlignLevelCorrespondence::TwoPoint { .. } => (tf.apply_point(m_a), tf.apply_point(m_b)),
+        AlignLevelCorrespondence::TwoPoint { .. } => {
+            let resolve_pt = |orig: [f64; 2]| -> [f64; 2] {
+                adjusted_pairs
+                    .iter()
+                    .find(|(before, _)| Point::from(*before).distance_to(orig.into()) <= 1e-6)
+                    .map(|(_, after)| *after)
+                    .unwrap_or_else(|| tf.apply_point(orig))
+            };
+            (resolve_pt(m_a), resolve_pt(m_b))
+        }
         AlignLevelCorrespondence::Staircase {
             moving_stair_id, ..
-        } => resolve_stair_level_anchors(&preview_doc, *moving_stair_id, request.moving_level_id)
-            .unwrap_or_else(|_| (tf.apply_point(m_a), tf.apply_point(m_b))),
+        } => match stair_level_anchors_raw(&preview_doc, *moving_stair_id, request.moving_level_id)
+        {
+            Ok((a_after, b_after)) => {
+                if let Err(e) = check_point_in_bounds(a_after, "aligned staircase landing corner A")
+                    .and_then(|_| {
+                        check_point_in_bounds(b_after, "aligned staircase landing corner B")
+                    })
+                {
+                    post_anchor_err = Some(e);
+                }
+                (a_after, b_after)
+            }
+            Err(e) => {
+                post_anchor_err = Some(e);
+                // Fallback only to the actual committed landing endpoint on
+                // `moving_level_id` (always finite, never the unskewed ideal fit)
+                // so JSON diagnostics remain finite while `valid` is false.
+                let landing_pt = resolve_stair_and_conn(&preview_doc, *moving_stair_id)
+                    .map(|(_, c)| {
+                        if c.from.level_id == request.moving_level_id {
+                            c.from.position_mm
+                        } else {
+                            c.to.position_mm
+                        }
+                    })
+                    .unwrap_or_else(|_| tf.apply_point(m_a));
+                (landing_pt, landing_pt)
+            }
+        },
     };
     let anchor_a_residual_mm = Point::from(a_aligned).distance_to(r_a.into());
     let anchor_b_residual_mm = Point::from(b_aligned).distance_to(r_b.into());
     let max_anchor_residual_mm = anchor_a_residual_mm.max(anchor_b_residual_mm);
 
-    let commit_err = validate_commit(&ops).err();
+    let commit_err = post_anchor_err.or_else(|| validate_commit(&ops).err());
     let (valid, error) = if let Some(err) = commit_err {
         (false, Some(err))
     } else {
@@ -998,6 +1128,7 @@ where
         suggested_elevation_delta_mm,
         applied_elevation_mm,
         stair_clearance_warnings,
+        join_preservation_note,
         affected_counts: counts,
         error,
     };
@@ -1498,6 +1629,10 @@ mod tests {
         };
         let (ops, preview) = align_level_operations(&doc, &req).expect("sub-um shift succeeds");
         assert!(preview.valid);
+        assert!(
+            preview.join_preservation_note.is_some(),
+            "sub-micrometre join canonicalization must be disclosed in diagnostics"
+        );
 
         let mut session = Session::open_snapshot(
             Uuid::now_v7(),
@@ -1639,5 +1774,118 @@ mod tests {
         session.undo().expect("undo ok");
         let bg_undone = &session.document().level(l2).unwrap().background_images[0];
         assert_eq!(bg_undone, &doc.level(l2).unwrap().background_images[0]);
+    }
+
+    #[test]
+    fn staircase_derived_corner_exceeding_bounds_reports_real_residual_and_rejects() {
+        let mut doc = Document::with_ground_floor();
+        let l1 = doc.levels[0].id;
+        let mut l2_entity = Level::new("Upper");
+        l2_entity.elevation_mm = 2700.0;
+        let l2 = l2_entity.id;
+        doc.levels.push(l2_entity);
+
+        let conn_id = Uuid::now_v7();
+        let stair_id = Uuid::now_v7();
+        doc.level_connections.push(LevelConnection {
+            id: conn_id,
+            name: "Boundary stairs".into(),
+            from: ConnectionEndpoint {
+                level_id: l1,
+                position_mm: [9_999_500.0, -1000.0],
+                offset_mm: 0.0,
+            },
+            to: ConnectionEndpoint {
+                level_id: l2,
+                position_mm: [9_999_500.0, 0.0],
+                offset_mm: 0.0,
+            },
+            unknown: Default::default(),
+        });
+        doc.staircases.push(Staircase {
+            id: stair_id,
+            name: "Boundary stairs".into(),
+            connection_id: conn_id,
+            width_mm: 800.0,
+            risers: 14,
+            guard_height_mm: 1000.0,
+            opening_ids: vec![],
+            unknown: Default::default(),
+        });
+
+        let req = AlignLevelRequest {
+            moving_level_id: l2,
+            reference_level_id: l1,
+            correspondence: AlignLevelCorrespondence::Staircase {
+                moving_stair_id: stair_id,
+                reference_stair_id: None,
+                reference_start_mm: Some([10_000_000.0, 400.0]),
+                reference_end_mm: Some([10_000_000.0, -400.0]),
+                reverse_direction: false,
+            },
+            elevation_delta_mm: None,
+        };
+        let preview = preview_align_level(&doc, &req).expect("preview returns structured refusal");
+        assert!(
+            !preview.valid,
+            "preview must reject when a derived post-commit landing corner crosses COORD_BOUND_MM"
+        );
+        assert!(
+            preview.max_anchor_residual_mm > 600.0,
+            "must report real skewed landing corner residual (~680.5 mm), got {}",
+            preview.max_anchor_residual_mm
+        );
+        assert!(align_level_operations(&doc, &req).is_err());
+    }
+
+    #[test]
+    fn small_rotation_displacing_distant_wall_is_not_dropped_as_identity() {
+        let mut doc = Document::with_ground_floor();
+        let l1 = doc.levels[0].id;
+        let mut l2_entity = Level::new("Upper");
+        l2_entity.elevation_mm = 2700.0;
+        let l2 = l2_entity.id;
+        doc.levels.push(l2_entity);
+
+        let w = Wall::new(
+            l2,
+            Point::new(9_000_000.0, 0.0),
+            Point::new(9_001_000.0, 0.0),
+            150.0,
+            2500.0,
+        );
+        let w_id = w.id;
+        doc.walls.push(w);
+
+        let angle = 0.000_000_9_f64.to_radians();
+        let req = AlignLevelRequest {
+            moving_level_id: l2,
+            reference_level_id: l1,
+            correspondence: AlignLevelCorrespondence::TwoPoint {
+                moving_a_mm: [0.0, 0.0],
+                moving_b_mm: [1000.0, 0.0],
+                reference_a_mm: [0.0, 0.0],
+                reference_b_mm: [1000.0 * angle.cos(), 1000.0 * angle.sin()],
+            },
+            elevation_delta_mm: None,
+        };
+        let (ops, preview) = align_level_operations(&doc, &req).expect("small rotation applies");
+        assert!(preview.valid);
+        assert!(
+            !ops.is_empty(),
+            "9e-7 deg rotation moves distant wall by 0.141 mm and must not be dropped as no-op"
+        );
+        assert_eq!(preview.affected_counts.walls, 1);
+
+        let mut aligned = doc.clone();
+        for op in &ops {
+            apply_preview(&mut aligned, op);
+        }
+        let moved = aligned.wall(w_id).unwrap();
+        assert!(
+            (moved.start().y - 9_000_000.0 * angle.sin()).abs() < 1e-6,
+            "expected ~0.14137 mm shift, got {}",
+            moved.start().y
+        );
     }
 }

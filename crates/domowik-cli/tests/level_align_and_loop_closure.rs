@@ -342,3 +342,62 @@ fn cli_align_level_dry_run_surfaces_validation_refusal_in_text_and_json() {
         panic!("expected CliError::Report, got {json_err:?}");
     }
 }
+
+#[test]
+fn cli_binary_align_level_accepts_space_separated_negative_coordinates_and_elevation() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("signed_cli.domo");
+    cmd_new(&path, true).expect("create plan");
+
+    let mut plan = Plan::open(&path).expect("open plan");
+    let ground_name = plan.document().levels[0].name.clone();
+    let mut basement = Level::new("Basement");
+    basement.elevation_mm = -2600.0;
+    let basement_id = basement.id;
+    let wb = Wall::new(
+        basement_id,
+        Point::new(-100.0, 0.0),
+        Point::new(4900.0, 0.0),
+        200.0,
+        2400.0,
+    );
+    plan.commit_and_save(vec![
+        Operation::create(Entity::Level(basement)),
+        Operation::create(Entity::Wall(wb)),
+    ])
+    .unwrap();
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_domowik"))
+        .args([
+            "align-level",
+            path.to_str().unwrap(),
+            "--moving",
+            "Basement",
+            "--reference",
+            &ground_name,
+            "--moving-a",
+            "-100,0",
+            "--moving-b",
+            "4900,0",
+            "--ref-a",
+            "0,0",
+            "--ref-b",
+            "5000,0",
+            "--elevation-delta",
+            "-2700",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .expect("run domowik binary");
+    assert!(
+        output.status.success(),
+        "cli failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let parsed: Value =
+        serde_json::from_slice(&output.stdout).expect("valid json from align-level");
+    assert_eq!(parsed["valid"], true);
+    assert!((parsed["dxMm"].as_f64().unwrap() - 100.0).abs() < 1e-4);
+    assert!((parsed["appliedElevationMm"].as_f64().unwrap() + 2700.0).abs() < 1e-4);
+}

@@ -13,6 +13,7 @@ publish = false
 domowik-cli = { path = "../domowik-cli" }
 domowik-container = { path = "../domowik-container" }
 domowik-document = { path = "../domowik-document" }
+domowik-edit = { path = "../domowik-edit" }
 domowik-format = { path = "../domowik-format" }
 domowik-geometry = { path = "../domowik-geometry" }
 serde_json = { workspace = true }
@@ -27,4 +28,8 @@ harness = false
 
 [[bench]]
 name = "builder"
+harness = false
+
+[[bench]]
+name = "multifloor"
 harness = false
