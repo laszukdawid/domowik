@@ -1691,9 +1691,22 @@ def geometry(recipe):
             panel_z = -d * 0.12
             # Weighted desktop foot spanning full depth d
             add(0, base_h / 2, 0, w * 0.42, base_h, d, DARK)
-            # Support neck connecting base to back of display
+            # Support neck + horizontal VESA arm firmly joining neck to back of display housing
             neck_h = max(0.08, panel_y - base_h)
-            add(0, base_h + neck_h / 2, d * 0.18, w * 0.09, neck_h, d * 0.16, METAL)
+            neck_z = d * 0.14
+            neck_d = d * 0.16
+            add(0, base_h + neck_h / 2, neck_z, w * 0.09, neck_h, neck_d, METAL)
+            arm_z0 = panel_z + panel_d / 2 - 0.008
+            arm_z1 = neck_z + neck_d / 2
+            add(
+                0,
+                panel_y,
+                (arm_z0 + arm_z1) / 2,
+                w * 0.16,
+                panel_h * 0.24,
+                max(0.016, arm_z1 - arm_z0),
+                METAL,
+            )
             # Display housing + proud front screen & chin facing -Z
             add(0, panel_y, panel_z, w, panel_h, panel_d, DARK)
             front_z = panel_z - panel_d / 2
@@ -1713,11 +1726,12 @@ def geometry(recipe):
             add(-w / 2 + 0.002, foot_h + body_h * 0.52, 0.02, 0.004, body_h * 0.72, d * 0.72, GLASS_MIRROR)
         elif style == "printer":
             base_h = h * 0.62
-            lid_h = h - base_h
+            lid_top_h = 0.024
+            lid_body_h = h - base_h - lid_top_h
             add(0, base_h / 2, 0.006, w, base_h, d - 0.012, WHITE)
-            # Top scanner/ADF cover reaching full height h
-            add(0, base_h + lid_h / 2, d * 0.04, w * 0.94, lid_h, d * 0.90, LIGHT)
-            add(0, h - 0.012, d * 0.04, w * 0.88, 0.024, d * 0.84, DARK)
+            # Scanner body below a distinct dark top cover (no coplanar top faces)
+            add(0, base_h + lid_body_h / 2, d * 0.04, w * 0.94, lid_body_h, d * 0.90, LIGHT)
+            add(0, h - lid_top_h / 2, d * 0.04, w * 0.88, lid_top_h, d * 0.84, DARK)
             # Front output slot, lower paper tray, and metal pull proud on -Z
             add(0, base_h * 0.78, -d / 2 + 0.007, w * 0.74, base_h * 0.24, 0.010, DARK)
             add(0, base_h * 0.26, -d / 2 + 0.007, w * 0.78, base_h * 0.34, 0.010, LIGHT)

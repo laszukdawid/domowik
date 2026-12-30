@@ -41,10 +41,11 @@ those notices offline. `LICENSE.txt` and
 the inventory, import all 136 models through Rust, and compare decoded physical
 dimensions. Generator/decoder verification is part of `scripts/verify.sh`.
 
-The initial catalog has a 52,963-byte index, 2,135,796 bytes of models and 262,742
-bytes of thumbnails. All images are 256 by 256 pixels. No GLB exceeds 44 KiB and
-no thumbnail exceeds 5 KiB. These are measured uncompressed file sizes for this
-recipe revision, not general limits or a network-latency guarantee.
+The current 136-model catalog has a 74,026-byte index, 2,999,040 bytes of models
+and 349,741 bytes of thumbnails. All images are 256 by 256 pixels. No GLB
+exceeds 44 KiB and no thumbnail exceeds 5 KiB. These are measured uncompressed
+file sizes for this recipe revision, not general limits or a network-latency
+guarantee.
 
 ## Hosting and discovery contract
 
