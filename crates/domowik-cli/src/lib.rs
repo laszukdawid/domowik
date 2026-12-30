@@ -323,6 +323,9 @@ pub fn cmd_align_level(
         for w in &preview.stair_clearance_warnings {
             msg.push_str(&format!("\nWarning: {w}"));
         }
+        if let Some(note) = &preview.join_preservation_note {
+            msg.push_str(&format!("\nNote: {note}"));
+        }
         return Ok(msg);
     }
 
@@ -343,6 +346,9 @@ pub fn cmd_align_level(
     }
     for w in &p.stair_clearance_warnings {
         msg.push_str(&format!("\nWarning: {w}"));
+    }
+    if let Some(note) = &p.join_preservation_note {
+        msg.push_str(&format!("\nNote: {note}"));
     }
     append_warnings(&mut msg, plan.document());
     Ok(msg)

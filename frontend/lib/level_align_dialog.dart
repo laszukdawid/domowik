@@ -30,6 +30,7 @@ class AlignLevelPreviewModel {
     required this.affectedAssets,
     this.scaleMismatchWarning,
     this.stairClearanceWarnings = const [],
+    this.joinPreservationNote,
     this.error,
   });
 
@@ -54,6 +55,7 @@ class AlignLevelPreviewModel {
   final int affectedAssets;
   final String? scaleMismatchWarning;
   final List<String> stairClearanceWarnings;
+  final String? joinPreservationNote;
   final String? error;
 
   static AlignLevelPreviewModel fromJson(Map<String, Object?> j) {
@@ -94,6 +96,7 @@ class AlignLevelPreviewModel {
       affectedAssets: assets,
       scaleMismatchWarning: j['scaleMismatchWarning'] as String?,
       stairClearanceWarnings: stairWarns,
+      joinPreservationNote: j['joinPreservationNote'] as String?,
       error: j['error'] as String?,
     );
   }
@@ -460,6 +463,16 @@ class _AlignFloorDialogState extends State<AlignFloorDialog> {
                           warn,
                           style: theme.textTheme.bodySmall?.copyWith(
                             color: Colors.amber.shade900,
+                          ),
+                        ),
+                      ],
+                      if (preview.joinPreservationNote != null) ...[
+                        const SizedBox(height: 6),
+                        Text(
+                          preview.joinPreservationNote!,
+                          key: const ValueKey('align-floor-join-note'),
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: theme.colorScheme.onSurfaceVariant,
                           ),
                         ),
                       ],

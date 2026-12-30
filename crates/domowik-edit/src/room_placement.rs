@@ -4313,9 +4313,9 @@ pub fn detect_loop_closure_discrepancies(
                         if hop.kind != fop.kind {
                             return false;
                         }
-                        // A partial-depth recess on the opposite face of a host wall is
-                        // physically inaccessible from the incoming room's side.
-                        if hop.depth_mm < w.thickness_mm - 0.5 && hop.side != side {
+                        // A partial-depth recess on the opposite face of a host wall does not
+                        // pierce through to the incoming room's side.
+                        if hop.depth_mm < w.thickness_mm && hop.side != side {
                             return false;
                         }
                         let h_top = hop.sill_mm + hop.height_mm;
