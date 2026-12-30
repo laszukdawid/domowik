@@ -885,6 +885,48 @@ void main() {
         expect(client.calls, contains('release:plan-1:stale-takeover-lease'));
       },
     );
+
+    test(
+      'HTTP 401 on poll stops observation immediately instead of retrying',
+      () async {
+        final client = _FakeHostedClient()
+          ..onGetPlan = () => Future.error(
+            const AccountException(
+              'session expired',
+              statusCode: 401,
+              code: 'unauthenticated',
+            ),
+          );
+        final controller = HostedLiveSyncController(
+          pollInterval: const Duration(milliseconds: 20),
+        );
+        addTearDown(controller.dispose);
+
+        Object? seenError;
+        controller.startObservingDetached(
+          client: client,
+          session: _session,
+          plan: _plan(revision: '1'),
+          currentRevision: '1',
+          reason: HostedObserveReason.lockedElsewhere,
+          onRemoteRevision: (_) async => true,
+          onPollError: (err) => seenError = err,
+        );
+
+        expect(await controller.pollOnce(), isFalse);
+        expect(controller.phase, HostedLiveSyncPhase.idle);
+        expect(controller.isActive, isFalse);
+        expect(seenError, isA<AccountException>());
+        final callsAfter401 = client.calls
+            .where((c) => c.startsWith('getPlan:'))
+            .length;
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+        expect(
+          client.calls.where((c) => c.startsWith('getPlan:')).length,
+          callsAfter401,
+        );
+      },
+    );
   });
 
   group('HostedLiveSyncPill widget', () {

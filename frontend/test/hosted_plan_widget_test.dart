@@ -28,9 +28,12 @@ class _HostedClient implements AccountClient, HostedPlanClient {
   final savedRevisions = <String>[];
   final savedBytes = <Uint8List>[];
   Completer<HostedPlan>? pendingSave;
+  Completer<HostedPlan>? pendingImport;
   Completer<HostedPlanDownload>? pendingDownload;
   Completer<HostedPlanLease>? pendingAcquire;
   String? failSaveCode;
+  String? failGetCode;
+  int? failGetStatusCode;
   String? failAcquireCode;
   bool holdLeaseUntilForce = false;
   String? failRenewCode;
@@ -92,6 +95,13 @@ class _HostedClient implements AccountClient, HostedPlanClient {
   @override
   Future<HostedPlan> getPlan(AccountSession session, String planId) async {
     calls.add('get:$planId');
+    if (failGetCode != null || failGetStatusCode != null) {
+      throw AccountException(
+        'getPlan refused',
+        statusCode: failGetStatusCode,
+        code: failGetCode,
+      );
+    }
     final plan = plans[planId];
     if (plan == null) {
       throw const AccountException('missing plan', code: 'plan-not-found');
@@ -145,6 +155,11 @@ class _HostedClient implements AccountClient, HostedPlanClient {
     Uint8List bytes,
   ) async {
     calls.add('import:$title');
+    final pending = pendingImport;
+    if (pending != null) {
+      pendingImport = null;
+      return pending.future;
+    }
     return _newPlan(title, bytes);
   }
 
@@ -2279,6 +2294,72 @@ void main() {
         findsNothing,
       );
       expect(find.byKey(const ValueKey('ai-live-sync-toggle')), findsNothing);
+
+      // Part 4: Server-returned HTTP 401 on observer poll stops observation,
+      // detaches hosted plan (preserving open bytes), and resets AccountButton.
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      final auth401Client = _HostedClient(seedBytes)
+        ..holdLeaseUntilForce = true;
+      final auth401Plan = auth401Client._newPlan('Expiring Home', seedBytes);
+      await start(tester, accountClient: auth401Client);
+      await openHosted(tester, auth401Plan);
+      expectOnlineTitle('Expiring Home');
+      expect(find.text('Editing elsewhere · rev 1'), findsOneWidget);
+
+      auth401Client
+        ..failGetStatusCode = 401
+        ..failGetCode = 'unauthenticated';
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pumpAndSettle();
+      final getsAfter401 = auth401Client.calls
+          .where((c) => c.startsWith('get:'))
+          .length;
+      await tester.pump(const Duration(seconds: 3));
+      expect(
+        auth401Client.calls.where((c) => c.startsWith('get:')).length,
+        getsAfter401,
+        reason: 'HTTP 401 on poll must stop observation immediately',
+      );
+      expect(
+        find.byKey(const ValueKey('ai-live-sync-active-pill')),
+        findsNothing,
+      );
+      expectOfflineTitle('Expiring Home');
+      expect(find.textContaining('Session expired'), findsOneWidget);
+
+      // Part 5: Account change while Save as new online plan is in-flight
+      // never attaches the previous account's workflow.
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      final saveAsClient = _HostedClient(seedBytes);
+      await start(tester, accountClient: saveAsClient);
+      await drawWall(tester);
+      final pendingImport = Completer<HostedPlan>();
+      saveAsClient.pendingImport = pendingImport;
+      await saveMenu(tester, 'save-as-online');
+      await tester.enterText(
+        find.byKey(const ValueKey('online-plan-title')),
+        'Stale Account Upload',
+      );
+      await tester.tap(find.byKey(const ValueKey('online-title-confirm')));
+      await tester.pump();
+      expect(saveAsClient.calls, contains('import:Stale Account Upload'));
+
+      tester
+          .widget<AccountButton>(find.byType(AccountButton))
+          .onSessionChanged!(const AccountSession(token: 'account-b-token'));
+      await tester.pump();
+      final uploaded = saveAsClient._newPlan('Stale Account Upload', seedBytes);
+      pendingImport.complete(uploaded);
+      await tester.pumpAndSettle();
+
+      expect(
+        saveAsClient.calls.where((c) => c.startsWith('acquire:')),
+        isEmpty,
+        reason: 'stale Save as online must not attach old account workflow',
+      );
+      expectOfflineTitle('Untitled plan • Unsaved');
     },
   );
 }

@@ -314,6 +314,7 @@ class PlanPageState extends State<PlanPage>
   String? _activePlanPropertyId;
   bool _activePlanPropertyLookupFailed = false;
   bool _serverSwitched = false;
+  int _accountResetGeneration = 0;
   int _userDocumentActionGeneration = 0;
   final ValueNotifier<int> _propertyContextChanges = ValueNotifier(0);
   final ValueNotifier<int> _accountSessionChanges = ValueNotifier(0);
@@ -6589,10 +6590,32 @@ class PlanPageState extends State<PlanPage>
     }
   }
 
-  void _accountSessionChanged(AccountSession? session) {
+  bool _isAuthExpiredError(Object error) =>
+      error is AccountException &&
+      (error.statusCode == 401 ||
+          error.code == 'unauthenticated' ||
+          error.code == 'unauthorized' ||
+          error.code == 'session-expired');
+
+  void _handleHostedSessionExpired() {
+    if (!mounted) return;
+    _accountResetGeneration++;
+    _accountSessionChanged(
+      null,
+      statusOverride: 'Session expired — sign in again to reconnect. Your open plan stays loaded locally.',
+    );
+  }
+
+  void _accountSessionChanged(
+    AccountSession? session, {
+    String? statusOverride,
+  }) {
     if (!mounted) return;
     final previousSession = _accountSession;
     final sessionChanged = !identical(previousSession, session);
+    if (!sessionChanged && statusOverride == null) {
+      return;
+    }
     _accountSessionChanges.value++;
     _assetItemController.reset();
     _roomDraftCountGen++;
@@ -6619,12 +6642,15 @@ class PlanPageState extends State<PlanPage>
           _customPlanTitle ??= detachedPlan.title;
           _pendingPropertyId = _serverSwitched ? null : _propertyHint;
           _setStatus(
-            session == null
-                ? 'Signed out — your open plan stays loaded locally.'
-                : 'Account changed — your open plan stays loaded locally.',
-            isError: false,
+            statusOverride ??
+                (session == null
+                    ? 'Signed out — your open plan stays loaded locally.'
+                    : 'Account changed — your open plan stays loaded locally.'),
+            isError: statusOverride != null,
           );
         }
+      } else if (statusOverride != null) {
+        _setStatus(statusOverride, isError: true);
       }
       if (session == null) {
         _hostedRoomDraftCount = 0;
@@ -7424,6 +7450,11 @@ class PlanPageState extends State<PlanPage>
     final sourceHostedPlan = _hostedPlan;
     final originatingRevision = _accountSessionChanges.value;
     final originatingAccountGen = _accountClientGeneration;
+    bool isOriginatingSessionCurrent() =>
+        mounted &&
+        identical(_accountSession, accountSession) &&
+        _accountSessionChanges.value == originatingRevision &&
+        _accountClientGeneration == originatingAccountGen;
     final suspendedObserver = _liveSync.suspend();
     var adoptedNewPlan = false;
     try {
@@ -7438,40 +7469,44 @@ class PlanPageState extends State<PlanPage>
             accountSession,
             sourceHostedPlan.id,
           );
+          if (!isOriginatingSessionCurrent()) return false;
           final resolvedId = context.property.id.isEmpty
               ? null
               : context.property.id;
-          if (mounted && _hostedPlan?.id == sourceHostedPlan.id) {
+          if (_hostedPlan?.id == sourceHostedPlan.id) {
             setState(() {
               _activePlanPropertyLookupFailed = false;
               _activePlanPropertyId = resolvedId;
             });
           }
         } on Object catch (error) {
+          if (!isOriginatingSessionCurrent()) return false;
           if (_isConfirmedPropertyUnlinked(error)) {
-            if (mounted && _hostedPlan?.id == sourceHostedPlan.id) {
+            if (_hostedPlan?.id == sourceHostedPlan.id) {
               setState(() {
                 _activePlanPropertyLookupFailed = false;
                 _activePlanPropertyId = null;
               });
             }
           } else {
-            if (!mounted) return false;
             final detail = error is AccountException ? error.message : '$error';
             final saveUnlinked = await _confirmSaveCopyWithoutPropertyLink(
               detail,
             );
-            if (!saveUnlinked || !mounted) return false;
+            if (!saveUnlinked || !isOriginatingSessionCurrent()) return false;
           }
         }
       }
-      if (!mounted || !identical(_session, session)) return false;
+      if (!isOriginatingSessionCurrent() || !identical(_session, session)) {
+        return false;
+      }
       final snapshot = session.captureForSave();
       final plan = await client.importPlan(
         accountSession,
         title,
         snapshot.bytes,
       );
+      if (!isOriginatingSessionCurrent()) return false;
       var linkedProperty = false;
       String? propertyLinkError;
       var propertyIdToLink = _pendingPropertyId ?? _activePlanPropertyId;
@@ -7484,6 +7519,7 @@ class PlanPageState extends State<PlanPage>
               accountSession,
               propertyHint: _serverSwitched ? null : _propertyHint,
             );
+            if (!isOriginatingSessionCurrent()) return false;
             propertyIdToLink = overview.property.id;
           }
           await propertyClient.linkPlanProperty(
@@ -7493,13 +7529,14 @@ class PlanPageState extends State<PlanPage>
           );
           linkedProperty = true;
         } on Object catch (error) {
+          if (!isOriginatingSessionCurrent()) return false;
           retainPendingDiscovery = propertyIdToLink == null;
           propertyLinkError = error is AccountException
               ? error.message
               : '$error';
         }
       }
-      if (!mounted) return false;
+      if (!isOriginatingSessionCurrent()) return false;
       if (!identical(_session, session) || !session.isSameDocument(snapshot)) {
         setState(
           () => _setStatus(
@@ -7520,8 +7557,11 @@ class PlanPageState extends State<PlanPage>
       } on Object catch (error) {
         failure = error is AccountException ? error.message : error;
       }
+      if (!isOriginatingSessionCurrent()) {
+        await candidate.dispose();
+        return false;
+      }
       if (failure != null ||
-          !mounted ||
           !identical(_session, session) ||
           !session.isSameDocument(snapshot)) {
         await candidate.dispose();
@@ -7935,7 +7975,12 @@ class PlanPageState extends State<PlanPage>
   }
 
   void _handleLiveSyncPollError(Object error) {
-    if (!mounted || !_liveSync.isObserving) return;
+    if (!mounted) return;
+    if (_isAuthExpiredError(error)) {
+      _handleHostedSessionExpired();
+      return;
+    }
+    if (!_liveSync.isObserving) return;
     final detail = error is AccountException ? error.message : '$error';
     final prefix = _liveSync.reason == HostedObserveReason.aiLiveSync
         ? 'AI live sync could not reach the server'
@@ -8144,6 +8189,10 @@ class PlanPageState extends State<PlanPage>
           identical(_accountSession, originatingSession) &&
           _accountSessionChanges.value == originatingRevision &&
           _accountClientGeneration == originatingAccountGen) {
+        if (_isAuthExpiredError(error)) {
+          _handleHostedSessionExpired();
+          return false;
+        }
         final isLeaseHeld =
             error is AccountException && error.code == 'lease-held';
         if (isLeaseHeld &&
@@ -9173,10 +9222,13 @@ class PlanPageState extends State<PlanPage>
         account: accountClient == null
             ? null
             : AccountButton(
-                // A new server gets a fresh control, never the old session.
-                key: ValueKey(_accountClientGeneration),
+                // A new server or expired session gets a fresh control, never the old session.
+                key: ValueKey(
+                  '$_accountClientGeneration:$_accountResetGeneration',
+                ),
                 client: accountClient,
-                restoreOnInit: _restoreAccountOnInit,
+                restoreOnInit:
+                    _accountResetGeneration == 0 && _restoreAccountOnInit,
                 onSessionChanged: _accountSessionChanged,
                 beforeSignIn: accountClient.signInLeavesEditor
                     ? _beforeAccountSignIn

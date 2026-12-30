@@ -124,6 +124,13 @@ String? resolveHotReloadActiveLevelId(
   return levels.first.id;
 }
 
+bool _isAuthExpiredError(Object error) =>
+    error is AccountException &&
+    (error.statusCode == 401 ||
+        error.code == 'unauthenticated' ||
+        error.code == 'unauthorized' ||
+        error.code == 'session-expired');
+
 /// Coordinates observer mode (AI live sync) for a single open hosted plan.
 ///
 /// Owns phase transitions, strictly non-overlapping polling with an in-flight
@@ -394,6 +401,12 @@ class HostedLiveSyncController {
       return applied;
     } on Object catch (error) {
       if (!_disposed && generation == _generation && isObserving) {
+        if (_isAuthExpiredError(error)) {
+          final onPollError = _onPollError;
+          stop();
+          onPollError?.call(error);
+          return false;
+        }
         _lastError = error is AccountException ? error.message : '$error';
         if (_phase == HostedLiveSyncPhase.syncing) {
           _setPhase(HostedLiveSyncPhase.observing);
@@ -489,9 +502,13 @@ class HostedLiveSyncController {
         workflow: candidate,
         download: download,
       );
-    } on Object {
+    } on Object catch (error) {
       await candidate.dispose();
       if (current() && generation == _generation) {
+        if (_isAuthExpiredError(error)) {
+          stop();
+          rethrow;
+        }
         _setPhase(HostedLiveSyncPhase.observing);
         _startPollingTimer();
         rethrow;
