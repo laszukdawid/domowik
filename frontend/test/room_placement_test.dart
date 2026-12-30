@@ -1053,6 +1053,77 @@ void main() {
         expect(find.text('Late Sign-In Study'), findsOneWidget);
       },
     );
+
+    test('guided doorway hint helpers pick open exterior door and align opposite face', () {
+      const roomA = [
+        Offset(0, 0),
+        Offset(4000, 0),
+        Offset(4000, 3000),
+        Offset(0, 3000),
+      ];
+      const roomB = [
+        Offset(4000, 0),
+        Offset(8000, 0),
+        Offset(8000, 3000),
+        Offset(4000, 3000),
+      ];
+      const sharedDoor = DoorwayHintTarget(
+        id: 'door-shared',
+        hostWallStart: Offset(4000, 0),
+        hostWallEnd: Offset(4000, 3000),
+        hostWallThicknessMm: 150,
+        midpointMm: Offset(4000, 1500),
+        isNewlyCreated: true,
+      );
+      const exteriorDoor = DoorwayHintTarget(
+        id: 'door-exterior',
+        hostWallStart: Offset(0, 0),
+        hostWallEnd: Offset(4000, 0),
+        hostWallThicknessMm: 150,
+        midpointMm: Offset(1450, 0),
+        isNewlyCreated: true,
+      );
+      final picked = pickOpenDoorwayHint(
+        doors: const [sharedDoor, exteriorDoor],
+        existingRooms: const [roomA, roomB],
+        placedRoomRing: roomA,
+      );
+      expect(picked, 'door-exterior');
+
+      final frag = RoomFragmentSource.parseBytes(
+        'Hallway.domo-room.json',
+        Uint8List.fromList(
+          utf8.encode(
+            jsonEncode(
+              _rectFragment(
+                name: 'Hallway',
+                widthMm: 4000,
+                heightMm: 2000,
+                thicknessMm: 150,
+                openings: const [
+                  {
+                    'kind': 'door',
+                    'wallIndex': 0,
+                    'nearJambMm': 1000.0,
+                    'widthMm': 900.0,
+                    'heightMm': 2050.0,
+                    'sillMm': 0.0,
+                  },
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      final poses = computeDoorwayHintInitialPoses(
+        fragment: frag,
+        doorway: exteriorDoor,
+        existingRooms: const [roomA, roomB],
+      );
+      expect(poses, isNotEmpty);
+      expect(poses.first.rotationDeg, closeTo(180.0, 0.5));
+      expect(poses.first.cursorMm.dy, lessThan(0));
+    });
   });
 }
 

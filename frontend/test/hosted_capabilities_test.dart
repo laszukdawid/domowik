@@ -436,5 +436,64 @@ void main() {
         expect(RoomDraftPublishedEvent.tryParse(null), isNull);
       },
     );
+
+    test('guided capture context params sanitize cleanly in launch URLs and broadcast events', () {
+      const source = HostedRoomDraftSource(
+        enabled: true,
+        kind: 'photoCapture',
+        launchPath: '/survey/',
+      );
+      final launch = source.safeLaunchPathWithParams(
+        launchToken: 'tok_1',
+        propertyId: 'prop_7',
+        returnToPlanId: 'plan_11',
+        targetLevelId: 'lvl_2',
+        hintDoorwayId: 'door_9',
+      );
+      expect(launch, isNotNull);
+      final uri = Uri.parse('https://planner.example$launch');
+      expect(uri.path, '/survey/');
+      expect(uri.queryParameters, {
+        'launchToken': 'tok_1',
+        'property': 'prop_7',
+        'returnToPlanId': 'plan_11',
+        'targetLevelId': 'lvl_2',
+        'hintDoorwayId': 'door_9',
+      });
+
+      // Unsafe / non-opaque values are dropped while safe ones stay intact.
+      final sanitized = source.safeLaunchPathWithParams(
+        launchToken: 'tok_2',
+        returnToPlanId: '../evil',
+        targetLevelId: 'lvl_ok',
+        hintDoorwayId: 'bad value with space',
+      );
+      expect(sanitized, '/survey/?launchToken=tok_2&targetLevelId=lvl_ok');
+
+      final evt = RoomDraftPublishedEvent.tryParse({
+        'type': 'room-draft-published',
+        'draftId': 'draft-88',
+        'launchToken': 'tok_1',
+        'returnToPlanId': 'plan_11',
+        'targetLevelId': 'lvl_2',
+        'hintDoorwayId': 'door_9',
+      });
+      expect(evt, isNotNull);
+      expect(evt!.returnToPlanId, 'plan_11');
+      expect(evt.targetLevelId, 'lvl_2');
+      expect(evt.hintDoorwayId, 'door_9');
+
+      final badEvt = RoomDraftPublishedEvent.tryParse({
+        'type': 'room-draft-published',
+        'draftId': 'draft-89',
+        'returnToPlanId': 'https://evil.example',
+        'targetLevelId': 'lvl_ok',
+        'hintDoorwayId': 'door/bad',
+      });
+      expect(badEvt, isNotNull);
+      expect(badEvt!.returnToPlanId, isNull);
+      expect(badEvt.targetLevelId, 'lvl_ok');
+      expect(badEvt.hintDoorwayId, isNull);
+    });
   });
 }

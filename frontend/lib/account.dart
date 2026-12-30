@@ -326,13 +326,22 @@ class HostedRoomDraftSource {
   String? get safeSignInPath =>
       enabled ? validatedSameOriginRelativePath(signInPath) : null;
 
-  /// Returns [safeLaunchPath] with sanitized optional `launchToken` and
-  /// `property` query parameters appended, or null when unavailable or unsafe.
-  String? safeLaunchPathWithParams({String? launchToken, String? propertyId}) =>
-      _appendValidatedSameOriginParams(safeLaunchPath, {
-        'launchToken': launchToken,
-        'property': propertyId,
-      });
+  /// Returns [safeLaunchPath] with sanitized optional `launchToken`,
+  /// `property`, `returnToPlanId`, `targetLevelId`, and `hintDoorwayId` query
+  /// parameters appended, or null when unavailable or unsafe.
+  String? safeLaunchPathWithParams({
+    String? launchToken,
+    String? propertyId,
+    String? returnToPlanId,
+    String? targetLevelId,
+    String? hintDoorwayId,
+  }) => _appendValidatedSameOriginParams(safeLaunchPath, {
+    'launchToken': launchToken,
+    'property': propertyId,
+    'returnToPlanId': returnToPlanId,
+    'targetLevelId': targetLevelId,
+    'hintDoorwayId': hintDoorwayId,
+  });
 
   /// Returns [safeSignInPath] with a sanitized optional `property` query
   /// parameter appended, or null when unavailable or unsafe.
@@ -365,6 +374,9 @@ class RoomDraftPublishedEvent {
     this.name,
     this.launchToken,
     this.claimDeadlineMs,
+    this.returnToPlanId,
+    this.targetLevelId,
+    this.hintDoorwayId,
   });
 
   final String? draftId;
@@ -375,6 +387,12 @@ class RoomDraftPublishedEvent {
   /// fall back to direct navigation, so a long-throttled tab will not also
   /// enter placement.
   final int? claimDeadlineMs;
+
+  /// Optional guided multi-room / multi-floor handoff context echoed by the
+  /// companion capture page.
+  final String? returnToPlanId;
+  final String? targetLevelId;
+  final String? hintDoorwayId;
 
   /// Parses a message payload from the `domowik-room-drafts` broadcast channel.
   /// Returns null when [data] is not a room-draft publish message.
@@ -397,6 +415,15 @@ class RoomDraftPublishedEvent {
       name: _nonEmptyTrimmed(data['name']),
       launchToken: _nonEmptyTrimmed(data['launchToken']),
       claimDeadlineMs: claimDeadlineMs,
+      returnToPlanId: validatedOpaqueQueryParam(
+        _nonEmptyTrimmed(data['returnToPlanId']),
+      ),
+      targetLevelId: validatedOpaqueQueryParam(
+        _nonEmptyTrimmed(data['targetLevelId']),
+      ),
+      hintDoorwayId: validatedOpaqueQueryParam(
+        _nonEmptyTrimmed(data['hintDoorwayId']),
+      ),
     );
   }
 

@@ -1173,3 +1173,273 @@ double normalizeRoomRotationDeg(double deg) {
   final m = deg % 360.0;
   return m < 0 ? m + 360.0 : m;
 }
+
+/// Lightweight geometry summary of an existing door on the active level used
+/// for guided adjacent-room capture hints.
+@immutable
+class DoorwayHintTarget {
+  const DoorwayHintTarget({
+    required this.id,
+    required this.hostWallStart,
+    required this.hostWallEnd,
+    required this.hostWallThicknessMm,
+    required this.midpointMm,
+    this.isNewlyCreated = false,
+  });
+
+  final String id;
+  final Offset hostWallStart;
+  final Offset hostWallEnd;
+  final double hostWallThicknessMm;
+  final Offset midpointMm;
+  final bool isNewlyCreated;
+}
+
+/// Suggested initial cursor and rotation for biasing live room placement onto
+/// a hinted doorway on the active level.
+@immutable
+class DoorwayHintInitialPose {
+  const DoorwayHintInitialPose({
+    required this.cursorMm,
+    required this.rotationDeg,
+    required this.doorwayMidpointMm,
+  });
+
+  final Offset cursorMm;
+  final double rotationDeg;
+  final Offset doorwayMidpointMm;
+}
+
+bool _pointInSimplePolygon(Offset pt, List<Offset> ring) {
+  if (ring.length < 3) return false;
+  var inside = false;
+  for (var i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    final a = ring[i];
+    final b = ring[j];
+    final intersects =
+        ((a.dy > pt.dy) != (b.dy > pt.dy)) &&
+        (pt.dx < (b.dx - a.dx) * (pt.dy - a.dy) / (b.dy - a.dy) + a.dx);
+    if (intersects) inside = !inside;
+  }
+  return inside;
+}
+
+bool _pointInAnyRoom(Offset pt, List<List<Offset>> rooms) {
+  for (final ring in rooms) {
+    if (_pointInSimplePolygon(pt, ring)) return true;
+  }
+  return false;
+}
+
+double _distancePointToSegment(Offset p, Offset a, Offset b) {
+  final ab = b - a;
+  final len2 = ab.dx * ab.dx + ab.dy * ab.dy;
+  if (len2 <= 1e-9) return (p - a).distance;
+  final t = (((p.dx - a.dx) * ab.dx + (p.dy - a.dy) * ab.dy) / len2).clamp(
+    0.0,
+    1.0,
+  );
+  final proj = Offset(a.dx + ab.dx * t, a.dy + ab.dy * t);
+  return (p - proj).distance;
+}
+
+double _distanceToRing(Offset p, List<Offset> ring) {
+  if (ring.length < 2) return double.infinity;
+  var best = double.infinity;
+  for (var i = 0; i < ring.length; i++) {
+    final d = _distancePointToSegment(p, ring[i], ring[(i + 1) % ring.length]);
+    if (d < best) best = d;
+  }
+  return best;
+}
+
+/// Picks the best open doorway on a newly placed room to hint as the target
+/// for "Scan adjacent room".
+///
+/// Prefers doors whose host wall borders an unmapped exterior side (exactly
+/// one side occupied by an existing room) and that were created or lie along
+/// the newly placed room's boundary. Returns null when no door exists.
+String? pickOpenDoorwayHint({
+  required List<DoorwayHintTarget> doors,
+  required List<List<Offset>> existingRooms,
+  List<Offset>? placedRoomRing,
+}) {
+  if (doors.isEmpty) return null;
+  final scored = <({int rank, String id})>[];
+  for (final door in doors) {
+    final delta = door.hostWallEnd - door.hostWallStart;
+    final len = delta.distance;
+    if (!len.isFinite || len <= 1e-6) continue;
+    final ux = delta.dx / len;
+    final uy = delta.dy / len;
+    final probeOffset = math.max(door.hostWallThicknessMm * 0.5 + 250.0, 350.0);
+    final leftPt = Offset(
+      door.midpointMm.dx - uy * probeOffset,
+      door.midpointMm.dy + ux * probeOffset,
+    );
+    final rightPt = Offset(
+      door.midpointMm.dx + uy * probeOffset,
+      door.midpointMm.dy - ux * probeOffset,
+    );
+    final leftOccupied = _pointInAnyRoom(leftPt, existingRooms);
+    final rightOccupied = _pointInAnyRoom(rightPt, existingRooms);
+    final hasOpenSide = leftOccupied != rightOccupied;
+    final onPlacedRoom =
+        door.isNewlyCreated ||
+        (placedRoomRing != null &&
+            placedRoomRing.length >= 3 &&
+            _distanceToRing(door.midpointMm, placedRoomRing) <=
+                math.max(door.hostWallThicknessMm + 250.0, 400.0));
+    if (!onPlacedRoom) continue;
+    final rank = (hasOpenSide ? 0 : 2) + (door.isNewlyCreated ? 0 : 1);
+    scored.add((rank: rank, id: door.id));
+  }
+  if (scored.isEmpty) return null;
+  scored.sort((a, b) {
+    final cmp = a.rank.compareTo(b.rank);
+    return cmp != 0 ? cmp : a.id.compareTo(b.id);
+  });
+  return scored.first.id;
+}
+
+/// Computes candidate initial `(cursorMm, rotationDeg)` poses that align each
+/// door of [fragment] directly against [doorway] on the unoccupied side of
+/// [doorway]'s host wall so the core's live `AttachOpening` snap engages
+/// immediately on entry into room placement.
+///
+/// If [fragment] has no door openings, returns a single pose placing the
+/// fragment's bounding box center just outside [doorway] on the unoccupied
+/// side.
+List<DoorwayHintInitialPose> computeDoorwayHintInitialPoses({
+  required RoomFragmentSource fragment,
+  required DoorwayHintTarget doorway,
+  required List<List<Offset>> existingRooms,
+  int maxDoorCandidates = 6,
+}) {
+  final wallVec = doorway.hostWallEnd - doorway.hostWallStart;
+  final wallLen = wallVec.distance;
+  if (!wallLen.isFinite || wallLen <= 1e-6) return const [];
+  final ux = wallVec.dx / wallLen;
+  final uy = wallVec.dy / wallLen;
+  final leftN = Offset(-uy, ux);
+  final rightN = Offset(uy, -ux);
+
+  final probe = math.max(doorway.hostWallThicknessMm * 0.5 + 250.0, 350.0);
+  final leftOccupied = _pointInAnyRoom(
+    doorway.midpointMm + leftN * probe,
+    existingRooms,
+  );
+  final rightOccupied = _pointInAnyRoom(
+    doorway.midpointMm + rightN * probe,
+    existingRooms,
+  );
+  final freeN = leftOccupied && !rightOccupied ? rightN : leftN;
+  final hostFaceCenter =
+      doorway.midpointMm + freeN * (doorway.hostWallThicknessMm * 0.5);
+
+  final rawVerts = fragment.json['verticesMm'];
+  if (rawVerts is! List || rawVerts.length < 3) {
+    return [
+      DoorwayHintInitialPose(
+        cursorMm: hostFaceCenter + freeN * 1500.0,
+        rotationDeg: 0.0,
+        doorwayMidpointMm: doorway.midpointMm,
+      ),
+    ];
+  }
+  final verts = <Offset>[];
+  var minX = double.infinity;
+  var maxX = double.negativeInfinity;
+  var minY = double.infinity;
+  var maxY = double.negativeInfinity;
+  for (final v in rawVerts) {
+    if (v is! List || v.length < 2) return const [];
+    final x = (v[0] as num?)?.toDouble();
+    final y = (v[1] as num?)?.toDouble();
+    if (x == null || y == null || !x.isFinite || !y.isFinite) return const [];
+    verts.add(Offset(x, y));
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  }
+  final bboxCenter = Offset((minX + maxX) * 0.5, (minY + maxY) * 0.5);
+  final halfSpan = math.max(maxX - minX, maxY - minY) * 0.5;
+
+  final out = <DoorwayHintInitialPose>[];
+  final rawOpenings = fragment.json['openings'];
+  if (rawOpenings is List) {
+    for (final rawOp in rawOpenings) {
+      if (out.length >= maxDoorCandidates) break;
+      if (rawOp is! Map) continue;
+      if (rawOp['kind'] != 'door') continue;
+      final wallIdx = rawOp['wallIndex'];
+      final nearJamb = (rawOp['nearJambMm'] as num?)?.toDouble();
+      final width = (rawOp['widthMm'] as num?)?.toDouble();
+      if (wallIdx is! int ||
+          wallIdx < 0 ||
+          wallIdx >= verts.length ||
+          nearJamb == null ||
+          width == null ||
+          !nearJamb.isFinite ||
+          !width.isFinite) {
+        continue;
+      }
+      final p0 = verts[wallIdx];
+      final p1 = verts[(wallIdx + 1) % verts.length];
+      final edge = p1 - p0;
+      final edgeLen = edge.distance;
+      if (!edgeLen.isFinite || edgeLen <= 1e-6) continue;
+      final tx = edge.dx / edgeLen;
+      final ty = edge.dy / edgeLen;
+      final fragDoorCenter = Offset(
+        p0.dx + tx * (nearJamb + width * 0.5),
+        p0.dy + ty * (nearJamb + width * 0.5),
+      );
+      // Fragment polygon is CCW so interior lies along (-ty, tx). Align that
+      // interior direction with `freeN`, i.e., edge tangent -> (freeN.dy, -freeN.dx).
+      final targetTx = freeN.dy;
+      final targetTy = -freeN.dx;
+      final rad = math.atan2(targetTy, targetTx) - math.atan2(ty, tx);
+      final ca = math.cos(rad);
+      final sa = math.sin(rad);
+      final v = bboxCenter - fragDoorCenter;
+      final vRot = Offset(v.dx * ca - v.dy * sa, v.dx * sa + v.dy * ca);
+      out.add(
+        DoorwayHintInitialPose(
+          cursorMm: hostFaceCenter + vRot,
+          rotationDeg: normalizeRoomRotationDeg(rad * 180.0 / math.pi),
+          doorwayMidpointMm: doorway.midpointMm,
+        ),
+      );
+    }
+  }
+
+  if (out.isEmpty) {
+    out.add(
+      DoorwayHintInitialPose(
+        cursorMm: hostFaceCenter + freeN * math.max(halfSpan, 1000.0),
+        rotationDeg: 0.0,
+        doorwayMidpointMm: doorway.midpointMm,
+      ),
+    );
+  }
+  return out;
+}
+
+/// Convenience wrapper returning the primary candidate from
+/// [computeDoorwayHintInitialPoses], or null when [doorway] has degenerate
+/// host-wall geometry.
+DoorwayHintInitialPose? computeDoorwayHintInitialPose({
+  required RoomFragmentSource fragment,
+  required DoorwayHintTarget doorway,
+  required List<List<Offset>> existingRooms,
+}) {
+  final poses = computeDoorwayHintInitialPoses(
+    fragment: fragment,
+    doorway: doorway,
+    existingRooms: existingRooms,
+    maxDoorCandidates: 1,
+  );
+  return poses.isEmpty ? null : poses.first;
+}
