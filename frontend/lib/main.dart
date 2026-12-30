@@ -307,6 +307,7 @@ class PlanPageState extends State<PlanPage>
   bool _initialLocateRefHandled = false;
   bool _locateRefInFlight = false;
   bool _pendingLocateRefDeferred = false;
+  bool _deferredLocateRefIsRetry = false;
   bool _initialPropertyHintHandled = false;
   late String? _pendingPropertyId = _propertyHint;
   bool _pendingPropertyDiscovery = false;
@@ -369,8 +370,7 @@ class PlanPageState extends State<PlanPage>
       if (mounted) {
         setState(() {});
         if (!busy && _pendingLocateRefDeferred) {
-          _pendingLocateRefDeferred = false;
-          unawaited(_maybeConsumeLocateRef());
+          _resumeDeferredLocateRef();
         }
       }
     },
@@ -6825,6 +6825,21 @@ class PlanPageState extends State<PlanPage>
     return true;
   }
 
+  void _resumeDeferredLocateRef() {
+    if (!_pendingLocateRefDeferred) return;
+    final wasRetry = _deferredLocateRefIsRetry;
+    _pendingLocateRefDeferred = false;
+    _deferredLocateRefIsRetry = false;
+    if (wasRetry) {
+      final ref = validatedLocateRef(_rawLocateRef);
+      if (ref != null) {
+        unawaited(_consumeLocateRef(ref, isRetry: true));
+      }
+    } else {
+      unawaited(_maybeConsumeLocateRef());
+    }
+  }
+
   Future<void> _consumeLocateRef(String ref, {bool isRetry = false}) async {
     if (_locateRefInFlight || _serverSwitched) return;
     final accountSession = _accountSession;
@@ -6835,6 +6850,11 @@ class PlanPageState extends State<PlanPage>
         planClient == null ||
         _session == null ||
         _handle == 0) {
+      return;
+    }
+    if (_fileActionPending || ModalRoute.of(context)?.isCurrent != true) {
+      _pendingLocateRefDeferred = true;
+      _deferredLocateRefIsRetry = isRetry;
       return;
     }
     _locateRefInFlight = true;
@@ -6883,6 +6903,7 @@ class PlanPageState extends State<PlanPage>
         // without stripping `ref` or mistaking busy-skip for user cancel.
         if (_fileActionPending || ModalRoute.of(context)?.isCurrent != true) {
           _pendingLocateRefDeferred = true;
+          _deferredLocateRefIsRetry = isRetry;
           return;
         }
         final opened = await _requestOpenHostedPlan(
@@ -8897,9 +8918,8 @@ class PlanPageState extends State<PlanPage>
         !_fileActionPending &&
         !_locateRefInFlight &&
         ModalRoute.of(context)?.isCurrent == true) {
-      _pendingLocateRefDeferred = false;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) unawaited(_maybeConsumeLocateRef());
+        if (mounted) _resumeDeferredLocateRef();
       });
     }
     final accountClient = _accountClient;
