@@ -333,6 +333,10 @@ class WebCore implements DomowikCore {
       _request('domowik_plan_clearance', handle, request);
 
   @override
+  CoreReply alignLevelPreview(int handle, String request) =>
+      _request('domowik_plan_align_level_preview', handle, request);
+
+  @override
   CoreReply queryAssetClearance(
     int handle,
     String levelId,

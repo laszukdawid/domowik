@@ -70,8 +70,11 @@ typedef struct {
   uint64_t token;
 } domowik_buf;
 
-/* The ABI revision, currently 29. A caller reading a different number must
+/* The ABI revision, currently 30. A caller reading a different number must
  * not proceed.
+ *
+ * 30 adds domowik_plan_align_level_preview, the alignLevel edit kind, and
+ * loopClosureDiscrepancies diagnostics on room-placement previews.
  *
  * 10 is NOT backward-compatible, unlike every export- or field-only bump
  * before it: domowik_plan_edit's SUCCESS response changed shape, from the
@@ -172,6 +175,17 @@ int32_t domowik_plan_room_preview(uint64_t handle,const uint8_t *req,
  * transport. */
 int32_t domowik_plan_clearance(uint64_t handle, const uint8_t *req,
                                uint64_t req_len, domowik_buf *out);
+
+/* ABI 30: read-only rigid multi-floor level alignment preview. Request JSON
+ * (capped at 64 KiB):
+ * {movingLevelId, referenceLevelId, correspondence:{kind:"twoPoint"|"staircase",
+ * ...}, elevationDeltaMm?}. Returns DOMOWIK_OK with JSON {valid, dxMm, dyMm,
+ * rotationDeg, anchorAResidualMm, anchorBResidualMm, maxAnchorResidualMm,
+ * spanDiffMm, spanDiffPct, scaleMismatchWarning?, suggestedElevationDeltaMm,
+ * appliedElevationMm, stairClearanceWarnings, affectedCounts, error?}.
+ * Read-only: never mutates the document, revision, dirty flag, or history. */
+int32_t domowik_plan_align_level_preview(uint64_t handle, const uint8_t *req,
+                                         uint64_t req_len, domowik_buf *out);
 
 /* ABI 18 adds architectural editing through domowik_plan_edit:
  * addStaircase {request:{name,from,to,widthMm,risers,guardHeightMm,cutUpperFloor}},

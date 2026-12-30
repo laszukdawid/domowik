@@ -243,6 +243,117 @@ pub fn cmd_remove_level(path: &Path, name: &str) -> Result<String> {
     Ok(msg)
 }
 
+/// Strictly rigid multi-floor level alignment (WP-2.2): aligns `moving_level`
+/// to `reference_level` via two anchor correspondences (`dx, dy, dYaw`, zero
+/// stretching) plus an optional confirmed floor-to-floor elevation delta.
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_align_level(
+    path: &Path,
+    moving_level: &str,
+    reference_level: &str,
+    moving_a_mm: [f64; 2],
+    moving_b_mm: [f64; 2],
+    reference_a_mm: [f64; 2],
+    reference_b_mm: [f64; 2],
+    elevation_delta_mm: Option<f64>,
+    dry_run: bool,
+    json_out: bool,
+) -> Result<String> {
+    let mut plan = Plan::open(path)?;
+    let plan_label = label(path);
+    let resolve_lvl = |raw: &str| -> Result<Uuid> {
+        if let Ok(id) = Uuid::parse_str(raw) {
+            if plan.document().level(id).is_some() {
+                return Ok(id);
+            }
+            return Err(CliError::Failure(format!("no level {id} in {plan_label}")));
+        }
+        Ok(domowik_commands::levels::resolve_level(
+            plan.document(),
+            Some(raw),
+            &plan_label,
+        )?)
+    };
+    let moving_level_id = resolve_lvl(moving_level)?;
+    let reference_level_id = resolve_lvl(reference_level)?;
+    let req = domowik_edit::level_align::AlignLevelRequest {
+        moving_level_id,
+        reference_level_id,
+        correspondence: domowik_edit::level_align::AlignLevelCorrespondence::TwoPoint {
+            moving_a_mm,
+            moving_b_mm,
+            reference_a_mm,
+            reference_b_mm,
+        },
+        elevation_delta_mm,
+    };
+    if dry_run {
+        let preview = edit::align_level_preview(&mut plan, &req)?;
+        if json_out {
+            let encoded = serde_json::to_string_pretty(&preview)
+                .map_err(|e| CliError::Failure(e.to_string()))?;
+            return if preview.valid {
+                Ok(encoded)
+            } else {
+                Err(CliError::Report(encoded))
+            };
+        }
+        if !preview.valid {
+            let reason = preview
+                .error
+                .as_deref()
+                .unwrap_or("aligned level failed validation");
+            return Err(CliError::Failure(format!(
+                "Preview align {moving_level:?} -> {reference_level:?} rejected: {reason}"
+            )));
+        }
+        let mut msg = format!(
+            "Preview align {moving_level:?} -> {reference_level:?}: dx={:+.1} mm, dy={:+.1} mm, \
+             yaw={:+.2}°, anchor residual=±{:.1} mm (elevation {:.0} mm -> {:.0} mm).",
+            preview.dx_mm,
+            preview.dy_mm,
+            preview.rotation_deg,
+            preview.max_anchor_residual_mm,
+            preview.current_elevation_mm,
+            preview.applied_elevation_mm,
+        );
+        if let Some(w) = &preview.scale_mismatch_warning {
+            msg.push_str(&format!("\nWarning: {w}"));
+        }
+        for w in &preview.stair_clearance_warnings {
+            msg.push_str(&format!("\nWarning: {w}"));
+        }
+        if let Some(note) = &preview.join_preservation_note {
+            msg.push_str(&format!("\nNote: {note}"));
+        }
+        return Ok(msg);
+    }
+
+    let aligned = edit::align_level(&mut plan, &req)?;
+    plan.save()?;
+    if json_out {
+        return serde_json::to_string_pretty(&aligned)
+            .map_err(|e| CliError::Failure(e.to_string()));
+    }
+    let p = &aligned.preview;
+    let mut msg = format!(
+        "Aligned {moving_level:?} to {reference_level:?}: dx={:+.1} mm, dy={:+.1} mm, \
+         yaw={:+.2}°, anchor residual=±{:.1} mm (elevation {:.0} mm).",
+        p.dx_mm, p.dy_mm, p.rotation_deg, p.max_anchor_residual_mm, p.applied_elevation_mm,
+    );
+    if let Some(w) = &p.scale_mismatch_warning {
+        msg.push_str(&format!("\nWarning: {w}"));
+    }
+    for w in &p.stair_clearance_warnings {
+        msg.push_str(&format!("\nWarning: {w}"));
+    }
+    if let Some(note) = &p.join_preservation_note {
+        msg.push_str(&format!("\nNote: {note}"));
+    }
+    append_warnings(&mut msg, plan.document());
+    Ok(msg)
+}
+
 /// Adds a wall to the plan's first level (or `level` when named).
 /// An absent height resolves the target level's current default; an explicit
 /// height is validated and retained. Existing walls are never rewritten.

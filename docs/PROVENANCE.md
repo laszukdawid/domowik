@@ -28,6 +28,22 @@ Tests use original synthetic one-triangle GLBs and invented attribution
 strings; no external model, source, dependency, distributed content or notice
 obligation was introduced.
 
+## Rigid multi-floor alignment and non-warping loop-closure diagnostics
+
+The rigid 2D multi-floor alignment engine (`domowik-edit::level_align`), CLI
+`align-level` command, MCP `level.align` action, ABI 30 preview/edit transport,
+editor **Align floor** dialog, and structured non-warping loop-closure
+discrepancy detector (`domowik-edit::room_placement`) are original Domowik
+product behavior. Alignment solves a strictly rigid 2D Euclidean fit (heading
+difference via `atan2` and centroid translation, with zero scaling or shear)
+preflight-validated through the existing session commit guard, and loop-closure
+diagnostics use elementary 2D segment/aperture projection against existing
+walls and openings without modifying room dimensions. All Rust, CLI, MCP,
+C/Dart harness, browser WASM, and Flutter widget tests use original synthetic
+multi-floor plans, walls, staircases, openings, and room polygons; no external
+source, personal plan, photograph, new dependency, distributed content, or
+notice obligation was introduced.
+
 ## Browser graphics safety
 
 Safe 2D admission and its page-only overrides are original owner-approved product

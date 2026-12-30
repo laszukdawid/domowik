@@ -444,6 +444,7 @@ class RoomPreviewState {
     this.error,
     this.snapWarning,
     this.warnings = const [],
+    this.loopClosureDiscrepancies = const [],
   });
 
   final bool valid;
@@ -464,6 +465,10 @@ class RoomPreviewState {
   final String? error;
   final String? snapWarning;
   final List<String> warnings;
+  final List<LoopClosureDiscrepancyView> loopClosureDiscrepancies;
+
+  LoopClosureDiscrepancyView? get leadLoopClosureDiscrepancy =>
+      loopClosureDiscrepancies.isEmpty ? null : loopClosureDiscrepancies.first;
 
   List<Offset> get displayRingMm =>
       finalFaceOuterMm.isNotEmpty ? finalFaceOuterMm : clearRingMm;
@@ -1122,6 +1127,15 @@ class RoomPreviewState {
         if (w is String) warnings.add(w);
       }
     }
+    final discrepancies = <LoopClosureDiscrepancyView>[];
+    final rawDiscrepancies =
+        raw['loopClosureDiscrepancies'] ?? report?['loopClosureDiscrepancies'];
+    if (rawDiscrepancies is List) {
+      for (final item in rawDiscrepancies) {
+        final parsed = LoopClosureDiscrepancyView.tryFromJson(item);
+        if (parsed != null) discrepancies.add(parsed);
+      }
+    }
 
     return RoomPreviewState(
       valid: valid,
@@ -1142,6 +1156,7 @@ class RoomPreviewState {
       error: raw['error'] as String?,
       snapWarning: raw['snapWarning'] as String?,
       warnings: warnings,
+      loopClosureDiscrepancies: discrepancies,
     );
   }
 
@@ -1164,6 +1179,59 @@ class RoomPreviewState {
       if (pt != null) out.add(pt);
     }
     return out;
+  }
+}
+
+/// Structured near-miss loop-closure discrepancy emitted by the Rust core when
+/// placing a room leaves a small wall or doorway gap (`1..250 mm` or
+/// `0.25°..3.0°`) against an existing room on the same level (WP-2.3).
+@immutable
+class LoopClosureDiscrepancyView {
+  const LoopClosureDiscrepancyView({
+    required this.fragmentWallIndex,
+    required this.hostWallId,
+    required this.gapMm,
+    required this.angleDeltaDeg,
+    required this.fragmentCalibration,
+    required this.hostCalibration,
+    required this.summary,
+    this.hostOpeningId,
+    this.hostRoomName,
+    this.jambDeltaMm,
+  });
+
+  final int fragmentWallIndex;
+  final String hostWallId;
+  final String? hostOpeningId;
+  final String? hostRoomName;
+  final double gapMm;
+  final double? jambDeltaMm;
+  final double angleDeltaDeg;
+  final String fragmentCalibration;
+  final String hostCalibration;
+  final String summary;
+
+  static LoopClosureDiscrepancyView? tryFromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final wallIdx = raw['fragmentWallIndex'];
+    final hostWallId = raw['hostWallId'];
+    final summary = raw['summary'];
+    if (wallIdx is! num || hostWallId is! String || summary is! String) {
+      return null;
+    }
+    return LoopClosureDiscrepancyView(
+      fragmentWallIndex: wallIdx.toInt(),
+      hostWallId: hostWallId,
+      hostOpeningId: raw['hostOpeningId'] as String?,
+      hostRoomName: raw['hostRoomName'] as String?,
+      gapMm: ((raw['gapMm'] as num?) ?? 0).toDouble(),
+      jambDeltaMm: (raw['jambDeltaMm'] as num?)?.toDouble(),
+      angleDeltaDeg: ((raw['angleDeltaDeg'] as num?) ?? 0).toDouble(),
+      fragmentCalibration:
+          (raw['fragmentCalibration'] as String?) ?? 'estimated',
+      hostCalibration: (raw['hostCalibration'] as String?) ?? 'estimated',
+      summary: summary,
+    );
   }
 }
 

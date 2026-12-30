@@ -13,8 +13,8 @@ void main() {
     core = await WebCore.instantiate(await fetchBytes('domowik_bridge.wasm'));
   });
 
-  test('the browser core is the ABI 29 bridge and round-trips a plan', () {
-    expect(core.abiVersion(), 29);
+  test('the browser core is the ABI 30 bridge and round-trips a plan', () {
+    expect(core.abiVersion(), 30);
     final plan = core.createDefault();
     expect(plan.code, ok);
     final snapshot = jsonDecode(core.snapshot(plan.handle).text!) as Map;
@@ -328,4 +328,171 @@ void main() {
     expect(core.outstandingBuffers(), 0);
     expect(core.openPlans(), 0);
   });
+
+  test(
+    'ABI 30 alignLevelPreview is immutable and alignLevel commits and undoes with opening and wall-attached asset',
+    () {
+      final plan = core.createDefault();
+      expect(plan.code, ok);
+      try {
+        Map snapshot() => jsonDecode(core.snapshot(plan.handle).text!) as Map;
+        final groundId = (snapshot()['levels'] as List).single['id'] as String;
+        const upperId = '01949201-6b18-7d3a-a153-1ee2f33cc901';
+        const gWallId = '01949202-6b18-7d3a-a153-1ee2f33cc902';
+        const uWallId = '01949203-6b18-7d3a-a153-1ee2f33cc903';
+        const uDoorId = '01949204-6b18-7d3a-a153-1ee2f33cc904';
+        const uAssetId = '01949205-6b18-7d3a-a153-1ee2f33cc905';
+
+        final setup = core.execute(
+          plan.handle,
+          jsonEncode({
+            'operations': [
+              {
+                'operationId': '01949211-6b18-7d3a-a153-1ee2f33cc911',
+                'entityId': upperId,
+                'kind': 'createEntity',
+                'entity': {
+                  'type': 'level',
+                  'id': upperId,
+                  'name': 'Upper',
+                  'elevationMm': 2700.0,
+                  'floorThicknessMm': 200.0,
+                  'defaultWallHeightMm': 2500.0,
+                  'defaultCeilingHeightMm': 2500.0,
+                },
+              },
+              {
+                'operationId': '01949212-6b18-7d3a-a153-1ee2f33cc912',
+                'entityId': gWallId,
+                'kind': 'createEntity',
+                'entity': {
+                  'type': 'wall',
+                  'id': gWallId,
+                  'levelId': groundId,
+                  'startMm': [0.0, 0.0],
+                  'endMm': [5000.0, 0.0],
+                  'thicknessMm': 200.0,
+                  'heightMm': 2500.0,
+                },
+              },
+              {
+                'operationId': '01949213-6b18-7d3a-a153-1ee2f33cc913',
+                'entityId': uWallId,
+                'kind': 'createEntity',
+                'entity': {
+                  'type': 'wall',
+                  'id': uWallId,
+                  'levelId': upperId,
+                  'startMm': [1000.0, 2000.0],
+                  'endMm': [1000.0, 7000.0],
+                  'thicknessMm': 200.0,
+                  'heightMm': 2500.0,
+                },
+              },
+              {
+                'operationId': '01949214-6b18-7d3a-a153-1ee2f33cc914',
+                'entityId': uDoorId,
+                'kind': 'createEntity',
+                'entity': {
+                  'type': 'opening',
+                  'id': uDoorId,
+                  'hostWallId': uWallId,
+                  'kind': 'door',
+                  'u': 0.5,
+                  'widthMm': 900.0,
+                  'heightMm': 2100.0,
+                  'sillMm': 0.0,
+                  'depthMm': 200.0,
+                  'side': 'Left',
+                  'hinge': 'nearStart',
+                  'opensToward': 'Left',
+                  'swingDeg': 90.0,
+                },
+              },
+              {
+                'operationId': '01949215-6b18-7d3a-a153-1ee2f33cc915',
+                'entityId': uAssetId,
+                'kind': 'createEntity',
+                'entity': {
+                  'type': 'assetInstance',
+                  'id': uAssetId,
+                  'levelId': upperId,
+                  'digest':
+                      'sha256:0000000000000000000000000000000000000000000000000000000000000000',
+                  'transform': {
+                    'translationMm': [900.0, 4500.0],
+                    'scaleUniform': 1.0,
+                    'rotationDeg': 90.0,
+                  },
+                  'attachment': {
+                    'kind': 'wall',
+                    'hostWallId': uWallId,
+                    'side': 'Left',
+                    'u': 0.5,
+                    'elevationMm': 1200.0,
+                    'insetMm': 0.0,
+                  },
+                },
+              },
+            ],
+          }),
+        );
+        expect(setup.code, ok, reason: core.lastError(plan.handle));
+        final before = snapshot();
+        final stateBefore = jsonDecode(core.state(plan.handle).text!) as Map;
+
+        final alignReq = {
+          'movingLevelId': upperId,
+          'referenceLevelId': groundId,
+          'correspondence': {
+            'kind': 'twoPoint',
+            'movingAMm': [1000.0, 2000.0],
+            'movingBMm': [1000.0, 7000.0],
+            'referenceAMm': [0.0, 0.0],
+            'referenceBMm': [5000.0, 0.0],
+          },
+          'elevationDeltaMm': 2850.0,
+        };
+        final prev = core.alignLevelPreview(plan.handle, jsonEncode(alignReq));
+        expect(prev.code, ok, reason: core.lastError(plan.handle));
+        final prevBody = jsonDecode(prev.text!) as Map<String, Object?>;
+        expect(prevBody['valid'], isTrue);
+        expect((prevBody['rotationDeg'] as num), closeTo(-90.0, 1e-6));
+        expect((prevBody['affectedCounts'] as Map)['walls'], 1);
+        expect((prevBody['affectedCounts'] as Map)['assetInstances'], 1);
+        expect(snapshot(), before);
+        expect(jsonDecode(core.state(plan.handle).text!), stateBefore);
+
+        final applied = core.edit(
+          plan.handle,
+          jsonEncode({'kind': 'alignLevel', 'request': alignReq}),
+        );
+        expect(applied.code, ok, reason: core.lastError(plan.handle));
+        final after = snapshot();
+        final alignedWall = (after['walls'] as List).cast<Map>().singleWhere(
+          (w) => w['id'] == uWallId,
+        );
+        expect((alignedWall['startMm'] as List)[0], closeTo(0.0, 1e-4));
+        expect((alignedWall['endMm'] as List)[0], closeTo(5000.0, 1e-4));
+        expect(
+          (after['openings'] as List).any((o) => (o as Map)['id'] == uDoorId),
+          isTrue,
+        );
+        final alignedAsset = (after['assetInstances'] as List)
+            .cast<Map>()
+            .singleWhere((a) => a['id'] == uAssetId);
+        expect(
+          (alignedAsset['transform'] as Map)['rotationDeg'],
+          closeTo(0.0, 1e-4),
+        );
+
+        expect(core.undo(plan.handle).code, ok);
+        expect(snapshot(), before);
+      } finally {
+        expect(core.close(plan.handle), ok);
+      }
+      expect(core.outstandingBuffers(), 0);
+      expect(core.openPlans(), 0);
+    },
+  );
 }

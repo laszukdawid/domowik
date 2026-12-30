@@ -38,6 +38,7 @@ pub mod appearance;
 pub mod architecture;
 pub mod furniture;
 pub mod layout;
+pub mod level_align;
 pub mod room_placement;
 
 /// Why an edit could not be built.

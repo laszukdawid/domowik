@@ -17,6 +17,8 @@ import 'dart:io';
 
 import 'package:domowik_bridge_plugin/domowik_bridge_plugin.dart';
 
+import 'core/domowik_core.dart' show expectedAbi;
+
 /// Set this to `1` in the environment to run the self-test and exit.
 const String selftestVariable = 'DOMOWIK_SPIKE_SELFTEST';
 
@@ -256,7 +258,7 @@ int runSelftest() {
     '         image:  $image\n'
     '         bundle: $bundle',
   );
-  _checkEq(bridge.abiVersion(), 25, 'abi version');
+  _checkEq(bridge.abiVersion(), expectedAbi, 'abi version');
 
   final handleOut = alloc<Uint64>(sizeOf<Uint64>());
   int handle;

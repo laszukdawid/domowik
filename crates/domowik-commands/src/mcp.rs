@@ -10,6 +10,7 @@ use crate::edit::{self, NewOpening, NewRoom, OpeningChanges, Orientation, Placem
 use crate::{levels, refs, CommandError, Result};
 use domowik_container::Plan;
 use domowik_edit::architecture::{self as arch_edit, StairFields, StairRequest, UpperEdge};
+use domowik_edit::level_align::{AlignLevelCorrespondence, AlignLevelRequest};
 use domowik_edit::{FieldEdit, LevelFields};
 use domowik_format::appearance::{self as fmt_appearance, DoorStyle, RgbColor};
 use domowik_format::layout::AssetRole;
@@ -364,6 +365,7 @@ the plan untouched.\n\
 - `level.add`: `{ \"type\": \"level.add\", \"name\": \"Upper\", \"elevationMm\": 2800 }`\n\
 - `level.set`: `{ \"type\": \"level.set\", \"level\": \"Level 1\", \"name\"?, \"elevationMm\"?, \"floorThicknessMm\"?, \"wallHeightMm\"?, \"ceilingHeightMm\"? }`\n\
 - `level.order`: `{ \"type\": \"level.order\", \"levels\": [\"Upper\", \"Level 1\"] }`\n\
+- `level.align`: `{ \"type\": \"level.align\", \"movingLevel\": \"Level 2\", \"referenceLevel\": \"Level 1\", \"correspondence\": { \"kind\": \"twoPoint\", \"movingAMm\": [x,y], \"movingBMm\": [x,y], \"referenceAMm\": [x,y], \"referenceBMm\": [x,y] }, \"elevationDeltaMm\": 2700, \"dryRun\": false }`\n\
 - `level.remove`: `{ \"type\": \"level.remove\", \"level\": \"Upper\" }` (empty, unreferenced, non-last level only)\n\
 \n\
 ## Walls (prefer `wall_edit` for single high-precision moves)\n\
@@ -566,6 +568,15 @@ pub enum BatchCommand {
     LevelOrder { levels: Vec<String> },
     #[serde(rename = "level.remove")]
     LevelRemove { level: String },
+    #[serde(rename = "level.align")]
+    LevelAlign {
+        moving_level: String,
+        reference_level: String,
+        correspondence: AlignLevelCorrespondence,
+        elevation_delta_mm: Option<f64>,
+        #[serde(default)]
+        dry_run: bool,
+    },
     #[serde(rename = "wall.add")]
     WallAdd {
         start_mm: [f64; 2],
@@ -726,6 +737,14 @@ impl BatchCommand {
             }
             Self::LevelOrder { levels } => strings.extend(levels.iter().map(String::as_str)),
             Self::LevelRemove { level } => strings.push(level),
+            Self::LevelAlign {
+                moving_level,
+                reference_level,
+                ..
+            } => {
+                strings.push(moving_level);
+                strings.push(reference_level);
+            }
             Self::WallAdd { level, .. } => strings.extend(level.as_deref()),
             Self::WallSet { wall, .. } | Self::WallRemove { wall } | Self::WallReverse { wall } => {
                 strings.push(wall)
@@ -855,6 +874,7 @@ impl BatchCommand {
             Self::LevelSet { .. } => "level.set",
             Self::LevelOrder { .. } => "level.order",
             Self::LevelRemove { .. } => "level.remove",
+            Self::LevelAlign { .. } => "level.align",
             Self::WallAdd { .. } => "wall.add",
             Self::WallSet { .. } => "wall.set",
             Self::WallRemove { .. } => "wall.remove",
@@ -972,6 +992,38 @@ pub fn execute_batch_command(
         }
         BatchCommand::LevelRemove { level } => {
             serde_json::to_value(edit::remove_level(plan, &level, plan_label)?)
+        }
+        BatchCommand::LevelAlign {
+            moving_level,
+            reference_level,
+            correspondence,
+            elevation_delta_mm,
+            dry_run,
+        } => {
+            let resolve_level_ref = |raw: &str| -> Result<Uuid> {
+                if let Ok(id) = Uuid::parse_str(raw) {
+                    if plan.document().level(id).is_some() {
+                        return Ok(id);
+                    }
+                    return Err(CommandError::not_found(format!(
+                        "no level {id} in {plan_label}"
+                    )));
+                }
+                levels::resolve_level(plan.document(), Some(raw), plan_label)
+            };
+            let moving_level_id = resolve_level_ref(&moving_level)?;
+            let reference_level_id = resolve_level_ref(&reference_level)?;
+            let req = AlignLevelRequest {
+                moving_level_id,
+                reference_level_id,
+                correspondence,
+                elevation_delta_mm,
+            };
+            if dry_run {
+                serde_json::to_value(edit::align_level_preview(plan, &req)?)
+            } else {
+                serde_json::to_value(edit::align_level(plan, &req)?)
+            }
         }
         BatchCommand::WallAdd {
             start_mm,

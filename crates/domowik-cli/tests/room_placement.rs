@@ -41,11 +41,13 @@ fn rect_fragment(
                 height_mm: None,
                 exterior: Some(false),
                 interior_color: None,
+                calibrated: None,
             };
             4
         ],
         openings,
         floor_finish: None,
+        calibrated: None,
         items: Vec::new(),
     }
 }
@@ -502,11 +504,13 @@ fn l_shaped_concave_room_places_with_strict_interior_seed() {
                 height_mm: None,
                 exterior: Some(true),
                 interior_color: None,
+                calibrated: None,
             };
             6
         ],
         openings: vec![],
         floor_finish: None,
+        calibrated: None,
         items: Vec::new(),
     };
 
@@ -1042,11 +1046,13 @@ fn fragment_validation_refuses_malformed_inputs() {
                 height_mm: None,
                 exterior: None,
                 interior_color: None,
+                calibrated: None,
             };
             4
         ],
         openings: vec![],
         floor_finish: None,
+        calibrated: None,
         items: Vec::new(),
     };
     assert!(matches!(
@@ -1447,11 +1453,13 @@ fn redundant_collinear_vertex_over_existing_window_does_not_split_host() {
                 height_mm: None,
                 exterior: None,
                 interior_color: None,
+                calibrated: None,
             };
             5
         ],
         openings: vec![],
         floor_finish: None,
+        calibrated: None,
         items: Vec::new(),
     };
     // Attach edge 3 ((0, 3000) -> (0, 1500)) aligned to the top half of host_wall_id.
@@ -2042,11 +2050,13 @@ fn sharp_reflex_corner_places_cleanly_with_exact_bevel_bound() {
                 height_mm: None,
                 exterior: None,
                 interior_color: None,
+                calibrated: None,
             };
             7
         ],
         openings: vec![],
         floor_finish: None,
+        calibrated: None,
         items: Vec::new(),
     };
 
@@ -2101,10 +2111,12 @@ fn unequal_thickness_sharp_reflex_and_obtuse_corners_place_cleanly() {
                 height_mm: None,
                 exterior: None,
                 interior_color: None,
+                calibrated: None,
             })
             .collect(),
         openings: vec![],
         floor_finish: None,
+        calibrated: None,
         items: Vec::new(),
     };
     let placed1 = edit::place_room(
@@ -2143,10 +2155,12 @@ fn unequal_thickness_sharp_reflex_and_obtuse_corners_place_cleanly() {
                 height_mm: None,
                 exterior: None,
                 interior_color: None,
+                calibrated: None,
             })
             .collect(),
         openings: vec![],
         floor_finish: None,
+        calibrated: None,
         items: Vec::new(),
     };
     let placed2 = edit::place_room(
@@ -2204,11 +2218,13 @@ fn protruding_wall_stub_near_sharp_reflex_is_rejected() {
                 height_mm: None,
                 exterior: None,
                 interior_color: None,
+                calibrated: None,
             };
             7
         ],
         openings: vec![],
         floor_finish: None,
+        calibrated: None,
         items: Vec::new(),
     };
 
@@ -2253,6 +2269,7 @@ fn room_fragment_v2_places_finishes_sills_and_attached_items_atomically() {
                 height_mm: None,
                 exterior: Some(true),
                 interior_color: Some(RgbColor([235, 228, 214])),
+                calibrated: None,
             };
             4
         ],
@@ -2291,6 +2308,7 @@ fn room_fragment_v2_places_finishes_sills_and_attached_items_atomically() {
             },
         ],
         floor_finish: Some("wood-oak".into()),
+        calibrated: None,
         items: vec![
             FragmentItem {
                 name: "Three-seat sofa".into(),
@@ -2486,6 +2504,7 @@ fn room_fragment_v2_places_finishes_sills_and_attached_items_atomically() {
                 height_mm: None,
                 exterior: None,
                 interior_color: Some(RgbColor([220, 224, 228])),
+                calibrated: None,
             };
             4
         ],
@@ -2503,6 +2522,7 @@ fn room_fragment_v2_places_finishes_sills_and_attached_items_atomically() {
             window_sill: None,
         }],
         floor_finish: Some("tile-light".into()),
+        calibrated: None,
         items: vec![FragmentItem {
             name: "Duplex receptacle (NA 15A)".into(),
             role: Some(AssetRole::Receptacle),
@@ -2628,6 +2648,7 @@ fn room_fragment_v2_oblique_transform_and_matched_window_sill_reconciliation() {
                 height_mm: None,
                 exterior: None,
                 interior_color: None,
+                calibrated: None,
             };
             4
         ],
@@ -2645,6 +2666,7 @@ fn room_fragment_v2_oblique_transform_and_matched_window_sill_reconciliation() {
             window_sill: None,
         }],
         floor_finish: Some("carpet-beige".into()),
+        calibrated: None,
         items: vec![
             FragmentItem {
                 name: "Sofa".into(),
@@ -2726,6 +2748,7 @@ fn room_fragment_v2_oblique_transform_and_matched_window_sill_reconciliation() {
                 height_mm: None,
                 exterior: None,
                 interior_color: None,
+                calibrated: None,
             };
             4
         ],
@@ -2749,6 +2772,7 @@ fn room_fragment_v2_oblique_transform_and_matched_window_sill_reconciliation() {
             }),
         }],
         floor_finish: None,
+        calibrated: None,
         items: vec![],
     };
 
