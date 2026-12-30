@@ -7501,11 +7501,13 @@ class PlanPageState extends State<PlanPage>
         return false;
       }
       final snapshot = session.captureForSave();
-      final plan = await client.importPlan(
-        accountSession,
-        title,
-        snapshot.bytes,
-      );
+      final HostedPlan plan;
+      try {
+        plan = await client.importPlan(accountSession, title, snapshot.bytes);
+      } on Object {
+        if (!isOriginatingSessionCurrent()) return false;
+        rethrow;
+      }
       if (!isOriginatingSessionCurrent()) return false;
       var linkedProperty = false;
       String? propertyLinkError;
@@ -7565,7 +7567,7 @@ class PlanPageState extends State<PlanPage>
           !identical(_session, session) ||
           !session.isSameDocument(snapshot)) {
         await candidate.dispose();
-        if (mounted) {
+        if (isOriginatingSessionCurrent()) {
           final reason = failure ?? 'the open plan changed while saving';
           setState(
             () => _setStatus(

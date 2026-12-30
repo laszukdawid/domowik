@@ -2360,6 +2360,32 @@ void main() {
         reason: 'stale Save as online must not attach old account workflow',
       );
       expectOfflineTitle('Untitled plan • Unsaved');
+
+      // Part 6: Rejected importPlan after an account change is suppressed
+      // instead of surfacing the old account's failure to the new session.
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      final rejectSaveClient = _HostedClient(seedBytes);
+      await start(tester, accountClient: rejectSaveClient);
+      await drawWall(tester);
+      final rejectedImport = Completer<HostedPlan>();
+      rejectSaveClient.pendingImport = rejectedImport;
+      await saveMenu(tester, 'save-as-online');
+      await tester.enterText(
+        find.byKey(const ValueKey('online-plan-title')),
+        'Stale Failed Upload',
+      );
+      await tester.tap(find.byKey(const ValueKey('online-title-confirm')));
+      await tester.pump();
+      tester
+          .widget<AccountButton>(find.byType(AccountButton))
+          .onSessionChanged!(const AccountSession(token: 'account-c-token'));
+      await tester.pump();
+      rejectedImport.completeError(
+        const AccountException('stale upload error', statusCode: 401),
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('stale upload error'), findsNothing);
     },
   );
 }
