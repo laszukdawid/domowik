@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 import 'dart:typed_data';
+import 'dart:ui' show Offset;
 
 /// Local camera state in renderer metres. No document or mesh dependency.
 class Camera3D {
@@ -187,6 +188,119 @@ class Camera3D {
     ];
     final l = math.sqrt(_dot(d, d));
     return (e, [for (final v in d) v / l]);
+  }
+
+  /// Projects world-space point [worldM] (metres) through precomputed
+  /// projection-view matrix [vp] onto logical viewport pixels, or null when
+  /// behind the camera or non-finite.
+  static Offset? projectWithMatrix(
+    Float64List vp,
+    List<double> worldM,
+    double width,
+    double height,
+  ) {
+    if (vp.length != 16 ||
+        worldM.length != 3 ||
+        !(width > 0) ||
+        !(height > 0) ||
+        worldM.any((v) => !v.isFinite)) {
+      return null;
+    }
+    final x = worldM[0], y = worldM[1], z = worldM[2];
+    final cx = vp[0] * x + vp[4] * y + vp[8] * z + vp[12];
+    final cy = vp[1] * x + vp[5] * y + vp[9] * z + vp[13];
+    final cw = vp[3] * x + vp[7] * y + vp[11] * z + vp[15];
+    if (!cw.isFinite || cw <= 1e-6) return null;
+    final ndcX = cx / cw;
+    final ndcY = cy / cw;
+    if (!ndcX.isFinite || !ndcY.isFinite) return null;
+    return Offset((ndcX + 1) * 0.5 * width, (1 - ndcY) * 0.5 * height);
+  }
+
+  /// Projects world-space segment `[aM, bM]` (metres) through [vp], clipping
+  /// in homogeneous clip space against all six frustum planes (including near)
+  /// so endpoints near or behind the camera never produce huge off-screen
+  /// pixel coordinates. Returns `null` if the segment lies completely outside
+  /// the frustum or has non-finite inputs.
+  static (Offset, Offset)? projectSegmentWithMatrix(
+    Float64List vp,
+    List<double> aM,
+    List<double> bM,
+    double width,
+    double height,
+  ) {
+    if (vp.length != 16 ||
+        aM.length != 3 ||
+        bM.length != 3 ||
+        !(width > 0) ||
+        !(height > 0) ||
+        aM.any((v) => !v.isFinite) ||
+        bM.any((v) => !v.isFinite)) {
+      return null;
+    }
+    final ax = vp[0] * aM[0] + vp[4] * aM[1] + vp[8] * aM[2] + vp[12];
+    final ay = vp[1] * aM[0] + vp[5] * aM[1] + vp[9] * aM[2] + vp[13];
+    final az = vp[2] * aM[0] + vp[6] * aM[1] + vp[10] * aM[2] + vp[14];
+    final aw = vp[3] * aM[0] + vp[7] * aM[1] + vp[11] * aM[2] + vp[15];
+    final bx = vp[0] * bM[0] + vp[4] * bM[1] + vp[8] * bM[2] + vp[12];
+    final by = vp[1] * bM[0] + vp[5] * bM[1] + vp[9] * bM[2] + vp[13];
+    final bz = vp[2] * bM[0] + vp[6] * bM[1] + vp[10] * bM[2] + vp[14];
+    final bw = vp[3] * bM[0] + vp[7] * bM[1] + vp[11] * bM[2] + vp[15];
+    if (!ax.isFinite ||
+        !ay.isFinite ||
+        !az.isFinite ||
+        !aw.isFinite ||
+        !bx.isFinite ||
+        !by.isFinite ||
+        !bz.isFinite ||
+        !bw.isFinite) {
+      return null;
+    }
+    var t0 = 0.0, t1 = 1.0;
+    bool clip(double f0, double f1) {
+      if (f0 < 0 && f1 < 0) return false;
+      if (f0 >= 0 && f1 >= 0) return true;
+      final denom = f0 - f1;
+      if (denom == 0) return f0 >= 0;
+      final t = f0 / denom;
+      if (f0 < 0) {
+        if (t > t0) t0 = t;
+      } else {
+        if (t < t1) t1 = t;
+      }
+      return t0 <= t1;
+    }
+
+    // Clip against near, far, left, right, bottom, top in clip space [-w, w].
+    if (!clip(az + aw, bz + bw) ||
+        !clip(aw - az, bw - bz) ||
+        !clip(ax + aw, bx + bw) ||
+        !clip(aw - ax, bw - bx) ||
+        !clip(ay + aw, by + bw) ||
+        !clip(aw - ay, bw - by)) {
+      return null;
+    }
+    Offset? toScreen(double t) {
+      final w = aw + (bw - aw) * t;
+      if (!w.isFinite || w <= 1e-6) return null;
+      final ndcX = (ax + (bx - ax) * t) / w;
+      final ndcY = (ay + (by - ay) * t) / w;
+      if (!ndcX.isFinite || !ndcY.isFinite) return null;
+      return Offset((ndcX + 1) * 0.5 * width, (1 - ndcY) * 0.5 * height);
+    }
+
+    final p0 = toScreen(t0);
+    final p1 = toScreen(t1);
+    if (p0 == null || p1 == null) return null;
+    return (p0, p1);
+  }
+
+  /// Projects world-space point [worldM] (metres) to logical viewport
+  /// coordinates in a [width] × [height] viewport, or null when behind the
+  /// camera or for invalid inputs. Inverse of [ray].
+  Offset? project(List<double> worldM, double width, double height) {
+    if (!(width > 0) || !(height > 0)) return null;
+    return projectWithMatrix(matrix(width / height), worldM, width, height);
   }
 
   void pan(double dx, double dy) {

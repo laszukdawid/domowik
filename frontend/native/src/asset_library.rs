@@ -14,6 +14,28 @@ use std::path::Path;
 pub(crate) type SceneModels =
     std::collections::BTreeMap<String, std::sync::Arc<domowik_models::ModelMesh>>;
 
+/// View-only 3D ghost preview for an armed model hovering over the 3D view.
+/// Never persisted, never in history, never pickable.
+#[derive(Clone, PartialEq)]
+pub(crate) struct PlacementGhost {
+    pub revision: ContentRevision,
+    pub digest: Option<String>,
+    pub parametric_spec: Option<domowik_format::ParametricAsset>,
+    pub level_id: Uuid,
+    pub position_mm: [f64; 2],
+    pub elevation_mm: f64,
+    pub rotation_deg: f64,
+    pub dimensions_mm: [f64; 3],
+}
+
+impl PlacementGhost {
+    pub(crate) fn mesh_key(&self) -> Option<String> {
+        self.digest
+            .clone()
+            .or_else(|| self.parametric_spec.as_ref().map(|s| s.geometry_key()))
+    }
+}
+
 /// A renderer-view baseline, keyed by document/content revision and visibility.
 /// Stores nodes/framing and the scene's own small derived meshes (slabs, join
 /// patches, the unit cube) for picking, never another copy of decoded model
@@ -31,6 +53,10 @@ pub(super) struct CachedScene {
     nodes: Vec<domowik_scene::Node>,
     meshes: BTreeMap<String, Vec<f32>>,
     mesh_bounds: HashMap<String, domowik_scene::pick::Bounds>,
+    /// Mesh keys currently referenced by the last frame sent to the presenter,
+    /// matching `Renderer` / `scene_texture` mesh retention so warm pose updates
+    /// never reference a mesh that was retired.
+    resident_meshes: HashSet<String>,
 }
 
 fn update_pose_node(
@@ -84,32 +110,124 @@ fn update_shadow_node(
         domowik_scene::contact_shadow_matrices(&p, level.elevation_mm);
 }
 
+fn placement_ghost_node(
+    doc: &Document,
+    ghost: &PlacementGhost,
+    origin_mm: [f64; 2],
+    models: &SceneModels,
+) -> Option<(domowik_scene::Node, Option<String>)> {
+    let level = doc.level(ghost.level_id)?;
+    let [w, d, h] = ghost.dimensions_mm;
+    if ![w, d, h].iter().all(|v| v.is_finite() && *v > 0.0) {
+        return None;
+    }
+    let (mesh_key, height_ratio, required_mesh) = match ghost.mesh_key() {
+        Some(key) if models.contains_key(&key) => {
+            let ratio = models[&key].height_ratio;
+            (
+                key.clone(),
+                if ratio > 0.0 { ratio } else { 0.001 },
+                Some(key),
+            )
+        }
+        _ => ("builtin:cube".to_owned(), 1.0, None),
+    };
+    let pos_m = [
+        (ghost.position_mm[0] - origin_mm[0]) / 1000.0,
+        (level.elevation_mm + ghost.elevation_mm) / 1000.0,
+        -(ghost.position_mm[1] - origin_mm[1]) / 1000.0,
+    ];
+    let scale_m = [w / 1000.0, (h / height_ratio) / 1000.0, d / 1000.0];
+    let (matrix, normal_matrix) = domowik_scene::asset_pose::matrices(
+        pos_m,
+        scale_m,
+        [0.0, 0.0, ghost.rotation_deg],
+        height_ratio,
+    );
+    let node = domowik_scene::Node {
+        id: "ghost:placement".to_owned(),
+        mesh: mesh_key,
+        matrix,
+        normal_matrix,
+        // Subtle architectural emerald tint + 62% opacity: real geometry and
+        // textures stay legible while clearly reading as an uncommitted preview.
+        color: [0.84, 0.97, 0.92, 0.62],
+        transparent: true,
+    };
+    Some((node, required_mesh))
+}
+
 fn cached_pose_scene(
-    plan: &Plan,
+    plan: &mut Plan,
     levels: &[Uuid],
     ghosted: &[Uuid],
     token: Option<u64>,
 ) -> Option<domowik_scene::Scene> {
-    let cache = plan.view_scene.as_ref()?;
-    if token != Some(cache.token)
-        || cache.revision != plan.content_revision()
-        || cache.levels != levels
-        || cache.ghosted != ghosted
-    {
-        return None;
+    let rev = plan.content_revision();
+    let ghost = plan
+        .active_placement_ghost()
+        .filter(|g| levels.contains(&g.level_id))
+        .cloned();
+    if let Some(ref g) = ghost {
+        if let Some(key) = g.mesh_key() {
+            if !plan.scene_models.contains_key(&key)
+                && !plan.scene_model_errors.contains_key(&key)
+                && !plan.scene_preview_over_budget.contains(&key)
+            {
+                // Decode or synthesize + upload the ghost model once through the full scene path.
+                return None;
+            }
+        }
     }
-    let nodes = presented_nodes(plan, cache).into_owned();
+    let (nodes, origin, center, radius, diagnostics, cache_token) = {
+        let cache = plan.view_scene.as_ref()?;
+        if token != Some(cache.token)
+            || cache.revision != rev
+            || cache.levels != levels
+            || cache.ghosted != ghosted
+        {
+            return None;
+        }
+        let mut nodes = presented_nodes(plan, cache).into_owned();
+        if let Some(ref g) = ghost {
+            if let Some((g_node, _)) = placement_ghost_node(
+                plan.session().document(),
+                g,
+                cache.origin,
+                &plan.scene_models,
+            ) {
+                nodes.push(g_node);
+            }
+        }
+        if !nodes
+            .iter()
+            .all(|n| cache.resident_meshes.contains(&n.mesh))
+        {
+            return None;
+        }
+        (
+            nodes,
+            cache.origin,
+            cache.center,
+            cache.radius,
+            cache.diagnostics.clone(),
+            cache.token,
+        )
+    };
+    if let Some(cache) = plan.view_scene.as_mut() {
+        cache.resident_meshes = nodes.iter().map(|n| n.mesh.clone()).collect();
+    }
     // Names-only table: receivers must reuse resident mesh buffers. Keeping
     // names lets scene-wire retain its indexed-instance representation.
     let meshes = nodes.iter().map(|n| (n.mesh.clone(), Vec::new())).collect();
     Some(domowik_scene::Scene {
         instance_only: true,
-        scene_token: cache.token,
+        scene_token: cache_token,
         pose_version: plan.pose_version,
-        origin_mm: cache.origin,
-        center: cache.center,
-        radius: cache.radius,
-        diagnostics: cache.diagnostics.clone(),
+        origin_mm: origin,
+        center,
+        radius,
+        diagnostics,
         nodes,
         meshes,
         required_models: vec![],
@@ -200,17 +318,40 @@ fn scene_mesh<'a>(
     })
 }
 
-/// The first visible surface along a camera ray within `range` metres, in
-/// the presented scene. Ghosted levels are transparent to picking.
-/// `{"hit":null}` when the ray meets nothing.
-fn pick_3d(
+/// Internal ray pick result shared by `pick3d` and `placement3d`.
+struct RawPick3d {
+    hit: domowik_scene::pick::Hit,
+    kind: domowik_scene::pick::EntityKind,
+    surface: &'static str,
+    entity_id: Uuid,
+    level_id: Option<Uuid>,
+}
+
+fn pick_surface_name(node_id: &str, kind: domowik_scene::pick::EntityKind) -> &'static str {
+    match kind {
+        domowik_scene::pick::EntityKind::Wall => "wall",
+        domowik_scene::pick::EntityKind::Opening => "opening",
+        domowik_scene::pick::EntityKind::Asset => "asset",
+        domowik_scene::pick::EntityKind::Structure => {
+            if node_id.starts_with("floor:") {
+                "floor"
+            } else if node_id.starts_with("join:") {
+                "join"
+            } else {
+                "structure"
+            }
+        }
+    }
+}
+
+fn ray_pick_3d(
     plan: &Plan,
     cache: &CachedScene,
     ghosted: &[Uuid],
     range: [f64; 2],
     origin: [f64; 3],
     direction: [f64; 3],
-) -> Value {
+) -> Option<RawPick3d> {
     use domowik_scene::pick::{self, EntityKind};
     let doc = plan.session().document();
     let ghosted_levels: HashSet<Uuid> = ghosted.iter().copied().collect();
@@ -242,12 +383,11 @@ fn pick_3d(
         range,
         |key| scene_mesh(plan, cache, key),
         |node| pick::node_entity(&node.id).is_none_or(|(_, id)| hidden.contains(&id)),
-    );
-    let Some(hit) = hit else {
-        return json!({"hit": null});
-    };
-    let (kind, id) = pick::node_entity(&nodes[hit.node].id).expect("skip rejects unknown ids");
-    let level = match kind {
+    )?;
+    let node_id = &nodes[hit.node].id;
+    let (kind, id) = pick::node_entity(node_id).expect("skip rejects unknown ids");
+    let surface = pick_surface_name(node_id, kind);
+    let level_id = match kind {
         EntityKind::Structure => Some(id),
         EntityKind::Wall => doc.wall(id).map(|w| w.level_id),
         EntityKind::Opening => doc
@@ -258,13 +398,1223 @@ fn pick_3d(
             .map(|w| w.level_id),
         EntityKind::Asset => doc.asset_instance(id).map(|a| a.level_id),
     };
+    Some(RawPick3d {
+        hit,
+        kind,
+        surface,
+        entity_id: id,
+        level_id,
+    })
+}
+
+/// The first visible surface along a camera ray within `range` metres, in
+/// the presented scene. Ghosted levels are transparent to picking.
+/// `{"hit":null}` when the ray meets nothing.
+fn pick_3d(
+    plan: &Plan,
+    cache: &CachedScene,
+    ghosted: &[Uuid],
+    range: [f64; 2],
+    origin: [f64; 3],
+    direction: [f64; 3],
+) -> Value {
+    use domowik_scene::pick::EntityKind;
+    let Some(picked) = ray_pick_3d(plan, cache, ghosted, range, origin, direction) else {
+        return json!({"hit": null});
+    };
     json!({"hit": {
-        "kind": kind.as_str(),
-        "entityId": (kind != EntityKind::Structure).then_some(id),
-        "levelId": level,
-        "pointM": hit.point,
-        "distanceM": hit.distance,
+        "kind": picked.kind.as_str(),
+        "surface": picked.surface,
+        "entityId": (picked.kind != EntityKind::Structure).then_some(picked.entity_id),
+        "levelId": picked.level_id,
+        "pointM": picked.hit.point,
+        "normalM": picked.hit.normal,
+        "distanceM": picked.hit.distance,
     }})
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlacementMode3d {
+    WallOnly,
+    Ceiling,
+    FloorSurface,
+    FloorOrSurface,
+}
+
+impl PlacementMode3d {
+    fn from_query(q: &Placement3dQuery) -> Self {
+        match q.default_attachment.as_deref() {
+            Some("wall") => Self::WallOnly,
+            Some("ceiling") => Self::Ceiling,
+            Some("floorSurface") => Self::FloorSurface,
+            _ if q.wall_mount => Self::WallOnly,
+            _ => Self::FloorOrSurface,
+        }
+    }
+}
+
+struct WallFaceHit<'a> {
+    wall: &'a domowik_format::Wall,
+    level: &'a domowik_format::Level,
+    side: domowik_format::Side,
+    u: f64,
+    outward_n: [f64; 2],
+    yaw_deg: f64,
+    is_vertical: bool,
+    hit_elev_mm: f64,
+}
+
+enum WallHitSurface<'a> {
+    Face(WallFaceHit<'a>),
+    EndCap {
+        wall: &'a domowik_format::Wall,
+        level: &'a domowik_format::Level,
+        point_plan: [f64; 2],
+        outward_n: [f64; 2],
+        yaw_deg: f64,
+    },
+}
+
+struct ResolvedPlacement3d {
+    surface: &'static str,
+    level_id: Uuid,
+    position_mm: [f64; 2],
+    elevation_mm: f64,
+    rotation_deg: f64,
+    attachment: Option<domowik_format::AssetAttachment>,
+    point_m: [f64; 3],
+    normal_m: [f64; 3],
+    preview_footprint_mm: Option<[f64; 3]>,
+    preview_corners_m: Option<[[f64; 3]; 4]>,
+    preview_front_m: Option<[f64; 3]>,
+    preview_anchor_m: Option<[f64; 3]>,
+}
+
+fn world_point_from_plan(origin_mm: [f64; 2], plan_mm: [f64; 2], world_y_mm: f64) -> [f64; 3] {
+    [
+        (plan_mm[0] - origin_mm[0]) / 1000.0,
+        world_y_mm / 1000.0,
+        -(plan_mm[1] - origin_mm[1]) / 1000.0,
+    ]
+}
+
+fn plan_from_world(origin_mm: [f64; 2], point_m: [f64; 3]) -> [f64; 2] {
+    [
+        origin_mm[0] + point_m[0] * 1000.0,
+        origin_mm[1] - point_m[2] * 1000.0,
+    ]
+}
+
+fn ray_horizontal_plane(
+    origin_m: [f64; 3],
+    direction: [f64; 3],
+    range_m: [f64; 2],
+    plane_y_m: f64,
+    origin_mm: [f64; 2],
+) -> Option<([f64; 3], [f64; 2])> {
+    let len = direction.iter().map(|v| v * v).sum::<f64>().sqrt();
+    if !len.is_finite()
+        || len <= 1e-12
+        || origin_m.iter().any(|v| !v.is_finite())
+        || !plane_y_m.is_finite()
+    {
+        return None;
+    }
+    let d = direction.map(|v| v / len);
+    if d[1].abs() <= 1e-5 {
+        return None;
+    }
+    let t = (plane_y_m - origin_m[1]) / d[1];
+    let [near, far] = range_m;
+    if !t.is_finite() || t <= 0.0 || t < near || t > far {
+        return None;
+    }
+    let point_m = std::array::from_fn(|k| origin_m[k] + d[k] * t);
+    let plan_mm = plan_from_world(origin_mm, point_m);
+    if plan_mm
+        .iter()
+        .any(|v| !v.is_finite() || v.abs() > domowik_format::COORD_BOUND_MM)
+    {
+        return None;
+    }
+    Some((point_m, plan_mm))
+}
+
+fn wall_surface_from_hit<'a>(
+    doc: &'a Document,
+    wall_id: Uuid,
+    point_m: [f64; 3],
+    normal_m: [f64; 3],
+    origin_m: [f64; 3],
+    origin_mm: [f64; 2],
+) -> Option<WallHitSurface<'a>> {
+    let wall = doc.wall(wall_id)?;
+    let level = doc.level(wall.level_id)?;
+    let a = wall.start();
+    let b = wall.end();
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let len = dx.hypot(dy);
+    if !len.is_finite() || len <= 1e-6 {
+        return None;
+    }
+    let tx = dx / len;
+    let ty = dy / len;
+    let left_n = [-ty, tx];
+    let plan = plan_from_world(origin_mm, point_m);
+    let plan_n = [normal_m[0], -normal_m[2]];
+    let is_vertical = normal_m[1].abs() < 0.5;
+    let normal_dot = plan_n[0] * left_n[0] + plan_n[1] * left_n[1];
+    // Exposed wall end caps (and opening jambs) have vertical normals aligned
+    // along the wall tangent rather than ±left_n. Handle them explicitly so
+    // clicks on a cap pin against that cap instead of jumping sideways onto a
+    // longitudinal face.
+    if is_vertical && normal_dot.abs() <= 0.25 {
+        let pn_len = plan_n[0].hypot(plan_n[1]);
+        if pn_len > 1e-4 {
+            let outward_n = [plan_n[0] / pn_len, plan_n[1] / pn_len];
+            let yaw_deg = (-outward_n[0])
+                .atan2(outward_n[1])
+                .to_degrees()
+                .rem_euclid(360.0);
+            return Some(WallHitSurface::EndCap {
+                wall,
+                level,
+                point_plan: plan,
+                outward_n,
+                yaw_deg,
+            });
+        }
+    }
+    let side = if is_vertical && normal_dot.abs() > 0.25 {
+        if normal_dot >= 0.0 {
+            domowik_format::Side::Left
+        } else {
+            domowik_format::Side::Right
+        }
+    } else {
+        let eye_plan = plan_from_world(origin_mm, origin_m);
+        let eye_side = (eye_plan[0] - a.x) * left_n[0] + (eye_plan[1] - a.y) * left_n[1];
+        if eye_side >= 0.0 {
+            domowik_format::Side::Left
+        } else {
+            domowik_format::Side::Right
+        }
+    };
+    let along = (plan[0] - a.x) * tx + (plan[1] - a.y) * ty;
+    let u = (along / len).clamp(0.0, 1.0);
+    let (outward_n, yaw_deg) = match side {
+        domowik_format::Side::Left => (left_n, dy.atan2(dx).to_degrees().rem_euclid(360.0)),
+        domowik_format::Side::Right => (
+            [-left_n[0], -left_n[1]],
+            (dy.atan2(dx).to_degrees() + 180.0).rem_euclid(360.0),
+        ),
+    };
+    let hit_elev_mm = point_m[1] * 1000.0 - level.elevation_mm;
+    Some(WallHitSurface::Face(WallFaceHit {
+        wall,
+        level,
+        side,
+        u,
+        outward_n,
+        yaw_deg,
+        is_vertical,
+        hit_elev_mm,
+    }))
+}
+
+/// Resolves the storey beneath a downward-facing underside hit (e.g. looking up
+/// at an upper storey's floor slab from the room below).
+fn level_below_underside(
+    doc: &Document,
+    level_ids: &[Uuid],
+    ghosted_ids: &[Uuid],
+    hit_y_mm: f64,
+    fallback: Uuid,
+) -> Uuid {
+    let best_in = |only_visible_unghosted: bool| -> Option<Uuid> {
+        doc.levels
+            .iter()
+            .filter(|l| {
+                l.elevation_mm < hit_y_mm - 1.0
+                    && (!only_visible_unghosted
+                        || (level_ids.contains(&l.id) && !ghosted_ids.contains(&l.id)))
+            })
+            .max_by(|a, b| a.elevation_mm.total_cmp(&b.elevation_mm))
+            .map(|l| l.id)
+    };
+    best_in(true).or_else(|| best_in(false)).unwrap_or(fallback)
+}
+
+/// Support half-extent of a horizontal `[width, depth, _]` footprint rotated by
+/// `yaw_deg` along unit plan normal `normal_plan = [nx, ny]`.
+///
+/// Local `+X` (width) maps to `(cos, sin)` and local `+Z` (depth) maps to
+/// `(sin, -cos)`, matching `domowik_scene::matrix`.
+fn rotated_footprint_half_extent(
+    dims_mm: Option<[f64; 3]>,
+    yaw_deg: f64,
+    normal_plan: [f64; 2],
+) -> f64 {
+    let Some([w, d, _]) = dims_mm else {
+        return 0.0;
+    };
+    let (s, c) = yaw_deg.rem_euclid(360.0).to_radians().sin_cos();
+    let ux_dot = (c * normal_plan[0] + s * normal_plan[1]).abs();
+    let uz_dot = (s * normal_plan[0] - c * normal_plan[1]).abs();
+    (w / 2.0) * ux_dot + (d / 2.0) * uz_dot
+}
+
+fn horizontal_preview_geometry(
+    origin_mm: [f64; 2],
+    position_mm: [f64; 2],
+    world_y_mm: f64,
+    yaw_deg: f64,
+    dims_mm: [f64; 3],
+) -> ([[f64; 3]; 4], [f64; 3]) {
+    let [w, d, _] = dims_mm;
+    let (s, c) = yaw_deg.rem_euclid(360.0).to_radians().sin_cos();
+    let local_to_world = |lx: f64, lz: f64| -> [f64; 3] {
+        let px = position_mm[0] + c * lx + s * lz;
+        let py = position_mm[1] + s * lx - c * lz;
+        world_point_from_plan(origin_mm, [px, py], world_y_mm)
+    };
+    let corners = [
+        local_to_world(-w / 2.0, d / 2.0),
+        local_to_world(w / 2.0, d / 2.0),
+        local_to_world(w / 2.0, -d / 2.0),
+        local_to_world(-w / 2.0, -d / 2.0),
+    ];
+    let arrow_ext = (d * 0.25).clamp(80.0, 240.0);
+    let front = local_to_world(0.0, -d / 2.0 - arrow_ext);
+    (corners, front)
+}
+
+fn wall_preview_geometry(
+    origin_mm: [f64; 2],
+    wall: &domowik_format::Wall,
+    level_elev_mm: f64,
+    side: domowik_format::Side,
+    u: f64,
+    elev_mm: f64,
+    dims_mm: [f64; 3],
+) -> Option<([[f64; 3]; 4], [f64; 3])> {
+    let a = wall.start();
+    let b = wall.end();
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let len = dx.hypot(dy);
+    if !len.is_finite() || len <= 1e-6 {
+        return None;
+    }
+    let tx = dx / len;
+    let ty = dy / len;
+    let (nx, ny) = match side {
+        domowik_format::Side::Left => (-ty, tx),
+        domowik_format::Side::Right => (ty, -tx),
+    };
+    let [w, d, h] = dims_mm;
+    let face_offset = wall.thickness_mm / 2.0 + 4.0;
+    let fx = a.x + dx * u + nx * face_offset;
+    let fy = a.y + dy * u + ny * face_offset;
+    let y0 = level_elev_mm + elev_mm;
+    let y1 = y0 + h;
+    let corners = [
+        world_point_from_plan(origin_mm, [fx - tx * w / 2.0, fy - ty * w / 2.0], y0),
+        world_point_from_plan(origin_mm, [fx + tx * w / 2.0, fy + ty * w / 2.0], y0),
+        world_point_from_plan(origin_mm, [fx + tx * w / 2.0, fy + ty * w / 2.0], y1),
+        world_point_from_plan(origin_mm, [fx - tx * w / 2.0, fy - ty * w / 2.0], y1),
+    ];
+    let arrow_ext = d.clamp(80.0, 220.0);
+    let front = world_point_from_plan(
+        origin_mm,
+        [fx + nx * arrow_ext, fy + ny * arrow_ext],
+        (y0 + y1) / 2.0,
+    );
+    Some((corners, front))
+}
+
+fn resolve_wall_attachment_result(
+    doc: &Document,
+    origin_mm: [f64; 2],
+    att: domowik_format::AssetAttachment,
+    known_dims: Option<[f64; 3]>,
+    fallback_point_m: [f64; 3],
+    fallback_normal_m: [f64; 3],
+) -> Result<ResolvedPlacement3d, String> {
+    let domowik_format::AssetAttachment::Wall {
+        host_wall_id,
+        side,
+        u,
+        elevation_mm,
+        inset_mm,
+    } = att
+    else {
+        return Err("Expected wall attachment".into());
+    };
+    let wall = doc
+        .wall(host_wall_id)
+        .ok_or_else(|| "Wall host is no longer present".to_owned())?;
+    let level = doc
+        .level(wall.level_id)
+        .ok_or_else(|| "Wall level is no longer present".to_owned())?;
+    let depth_mm = known_dims.map_or(0.0, |d| d[1]);
+    let height_mm = known_dims.map_or(0.0, |d| d[2]);
+    let dummy = AssetInstance {
+        id: Uuid::nil(),
+        level_id: wall.level_id,
+        source: domowik_format::AssetSource::Placeholder,
+        transform: InstanceTransform::default(),
+        display_name: None,
+        attachment: Some(domowik_format::AssetAttachment::Wall {
+            host_wall_id,
+            side,
+            u,
+            elevation_mm,
+            inset_mm,
+        }),
+        role: None,
+        unknown: serde_json::Map::new(),
+    };
+    let pose = domowik_format::layout::resolve_asset_pose(doc, &dummy, depth_mm, height_mm);
+    let a = wall.start();
+    let b = wall.end();
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let len = dx.hypot(dy);
+    let (point_m, normal_m) = if len.is_finite() && len > 1e-6 {
+        let tx = dx / len;
+        let ty = dy / len;
+        let (nx, ny) = match side {
+            domowik_format::Side::Left => (-ty, tx),
+            domowik_format::Side::Right => (ty, -tx),
+        };
+        let fx = a.x + dx * u + nx * (wall.thickness_mm / 2.0);
+        let fy = a.y + dy * u + ny * (wall.thickness_mm / 2.0);
+        (
+            world_point_from_plan(
+                origin_mm,
+                [fx, fy],
+                level.elevation_mm + elevation_mm + height_mm / 2.0,
+            ),
+            [nx, 0.0, -ny],
+        )
+    } else {
+        (fallback_point_m, fallback_normal_m)
+    };
+    let (preview_corners_m, preview_front_m) = known_dims
+        .and_then(|dims| {
+            wall_preview_geometry(
+                origin_mm,
+                wall,
+                level.elevation_mm,
+                side,
+                u,
+                elevation_mm,
+                dims,
+            )
+        })
+        .unzip();
+    Ok(ResolvedPlacement3d {
+        surface: "wall",
+        level_id: wall.level_id,
+        position_mm: [
+            pose.translation_mm[0].round(),
+            pose.translation_mm[1].round(),
+        ],
+        elevation_mm: pose.elevation_mm,
+        rotation_deg: pose.rotation_deg,
+        attachment: Some(domowik_format::AssetAttachment::Wall {
+            host_wall_id,
+            side,
+            u,
+            elevation_mm,
+            inset_mm,
+        }),
+        point_m,
+        normal_m,
+        preview_footprint_mm: known_dims,
+        preview_corners_m,
+        preview_front_m,
+        preview_anchor_m: None,
+    })
+}
+
+fn apply_parametric_placement_defaults(
+    query: &mut Placement3dQuery,
+    spec: &domowik_format::ParametricAsset,
+) {
+    if query.default_attachment.is_none() {
+        if let Some(wall_elev) = spec.default_wall_elevation_mm() {
+            query.default_attachment = Some("wall".to_owned());
+            if query.default_elevation_mm.is_none() {
+                query.default_elevation_mm = Some(wall_elev);
+            }
+        } else if let domowik_format::AssetAttachment::FloorSurface { thickness_mm } =
+            spec.default_attachment()
+        {
+            query.default_attachment = Some("floorSurface".to_owned());
+            if query.floor_surface_thickness_mm.is_none() {
+                query.floor_surface_thickness_mm = Some(thickness_mm);
+            }
+        }
+    } else if query.default_attachment.as_deref() == Some("wall")
+        && query.default_elevation_mm.is_none()
+    {
+        query.default_elevation_mm = spec.default_wall_elevation_mm();
+    } else if query.default_attachment.as_deref() == Some("floorSurface")
+        && query.floor_surface_thickness_mm.is_none()
+    {
+        if let domowik_format::AssetAttachment::FloorSurface { thickness_mm } =
+            spec.default_attachment()
+        {
+            query.floor_surface_thickness_mm = Some(thickness_mm);
+        }
+    }
+}
+
+/// Resolves a 3D camera ray against the presented scene (and active level
+/// ground/ceiling plane fallback) into an authoritative placement pose.
+///
+/// Pure view/geometry computation: never mutates the document. Shared by both
+/// live hover previews (`placement3d`) and committing `place` requests.
+fn resolve_placement_3d(
+    plan: &Plan,
+    cache: &CachedScene,
+    query: &Placement3dQuery,
+    explicit_dims: Option<[f64; 3]>,
+) -> Result<ResolvedPlacement3d, String> {
+    use domowik_scene::pick::EntityKind;
+    let doc = plan.session().document();
+    let active_level = doc
+        .level(query.active_level_id)
+        .ok_or_else(|| "Unknown active level".to_owned())?;
+    let user_rotation_deg = if query.rotation_deg.is_finite() {
+        query.rotation_deg.rem_euclid(360.0)
+    } else {
+        return Err("Placement rotation must be finite".into());
+    };
+    let known_dims = explicit_dims.or(query.dimensions_mm).filter(|d| {
+        d.iter()
+            .all(|v| v.is_finite() && *v > 0.0 && *v <= MAX_DIMENSION_MM)
+    });
+    let depth_for_offset = known_dims.map_or(0.0, |d| d[1]);
+    let height_for_offset = known_dims.map_or(0.0, |d| d[2]);
+    let mode = PlacementMode3d::from_query(query);
+    let default_wall_elev = query
+        .default_elevation_mm
+        .filter(|v| v.is_finite() && *v >= 0.0 && *v <= domowik_format::COORD_BOUND_MM)
+        .unwrap_or(1100.0);
+    let range = query.range_m.unwrap_or([0.0, f64::INFINITY]);
+    let picked = ray_pick_3d(
+        plan,
+        cache,
+        &query.ghosted_ids,
+        range,
+        query.origin_m,
+        query.direction,
+    );
+
+    let horizontal_result = |surface: &'static str,
+                             level_id: Uuid,
+                             position_mm: [f64; 2],
+                             elevation_mm: f64,
+                             rotation_deg: f64,
+                             attachment: Option<domowik_format::AssetAttachment>,
+                             normal_m: [f64; 3],
+                             preview_anchor_m: Option<[f64; 3]>|
+     -> Result<ResolvedPlacement3d, String> {
+        let level = doc
+            .level(level_id)
+            .ok_or_else(|| "Unknown target level".to_owned())?;
+        let pos = [position_mm[0].round(), position_mm[1].round()];
+        if pos
+            .iter()
+            .any(|v| !v.is_finite() || v.abs() > domowik_format::COORD_BOUND_MM)
+        {
+            return Err("Target point is outside the supported coordinate range".into());
+        }
+        let effective_dims = known_dims.map(|[w, d, h]| {
+            let effective_h = match attachment {
+                Some(domowik_format::AssetAttachment::FloorSurface { thickness_mm })
+                    if thickness_mm.is_finite() && thickness_mm > 0.0 =>
+                {
+                    thickness_mm
+                }
+                _ => h,
+            };
+            [w, d, effective_h]
+        });
+        let effective_height = effective_dims.map_or(height_for_offset, |d| d[2]);
+        let resolved_elev = match attachment {
+            Some(
+                domowik_format::AssetAttachment::Ceiling { .. }
+                | domowik_format::AssetAttachment::FloorSurface { .. },
+            ) => {
+                let dummy = AssetInstance {
+                    id: Uuid::nil(),
+                    level_id,
+                    source: domowik_format::AssetSource::Placeholder,
+                    transform: InstanceTransform {
+                        translation_mm: pos,
+                        rotation_deg,
+                        ..Default::default()
+                    },
+                    display_name: None,
+                    attachment: attachment.clone(),
+                    role: None,
+                    unknown: serde_json::Map::new(),
+                };
+                domowik_format::layout::resolve_asset_pose(
+                    doc,
+                    &dummy,
+                    depth_for_offset,
+                    effective_height,
+                )
+                .elevation_mm
+            }
+            _ => elevation_mm.round(),
+        };
+        let lift_mm = match attachment {
+            Some(domowik_format::AssetAttachment::Ceiling { .. }) => 0.0,
+            _ => 4.0,
+        };
+        let point_m = world_point_from_plan(cache.origin, pos, level.elevation_mm + resolved_elev);
+        let (preview_corners_m, preview_front_m) = effective_dims
+            .map(|dims| {
+                horizontal_preview_geometry(
+                    cache.origin,
+                    pos,
+                    level.elevation_mm + resolved_elev + lift_mm,
+                    rotation_deg,
+                    dims,
+                )
+            })
+            .unzip();
+        Ok(ResolvedPlacement3d {
+            surface,
+            level_id,
+            position_mm: pos,
+            elevation_mm: match attachment {
+                Some(
+                    domowik_format::AssetAttachment::Ceiling { .. }
+                    | domowik_format::AssetAttachment::FloorSurface { .. },
+                ) => resolved_elev,
+                _ => elevation_mm.round(),
+            },
+            rotation_deg,
+            attachment,
+            point_m,
+            normal_m,
+            preview_footprint_mm: effective_dims,
+            preview_corners_m,
+            preview_front_m,
+            preview_anchor_m,
+        })
+    };
+
+    // Helper: resolve wall/opening hit into a longitudinal `Face` or `EndCap`.
+    let wall_hit_for_pick = |p: &RawPick3d| -> Option<WallHitSurface<'_>> {
+        let wall_id = match p.kind {
+            EntityKind::Wall => Some(p.entity_id),
+            EntityKind::Opening => doc
+                .openings
+                .iter()
+                .find(|o| o.id == p.entity_id)
+                .map(|o| o.host_wall_id),
+            _ => None,
+        }?;
+        wall_surface_from_hit(
+            doc,
+            wall_id,
+            p.hit.point,
+            p.hit.normal,
+            query.origin_m,
+            cache.origin,
+        )
+    };
+
+    match mode {
+        PlacementMode3d::WallOnly => {
+            if let Some(ref p) = picked {
+                if let Some(hit) = wall_hit_for_pick(p) {
+                    let WallHitSurface::Face(wf) = hit else {
+                        return Err(
+                            "Aim at a longitudinal wall face to place this wall-mounted item"
+                                .into(),
+                        );
+                    };
+                    let max_elev = (wf.wall.height_mm - height_for_offset).max(0.0);
+                    let elev = if wf.is_vertical {
+                        (wf.hit_elev_mm - height_for_offset / 2.0)
+                            .clamp(0.0, max_elev)
+                            .round()
+                    } else {
+                        default_wall_elev.clamp(0.0, max_elev).round()
+                    };
+                    let att = domowik_format::AssetAttachment::Wall {
+                        host_wall_id: wf.wall.id,
+                        side: wf.side,
+                        u: wf.u,
+                        elevation_mm: elev,
+                        inset_mm: 0.0,
+                    };
+                    return resolve_wall_attachment_result(
+                        doc,
+                        cache.origin,
+                        att,
+                        known_dims,
+                        p.hit.point,
+                        p.hit.normal,
+                    );
+                }
+                let level_id = p.level_id.unwrap_or(active_level.id);
+                let level_elev = doc.level(level_id).map_or(0.0, |l| l.elevation_mm);
+                let plan_pt = plan_from_world(cache.origin, p.hit.point);
+                let elev_hint = if p.surface == "join" && p.hit.normal[1].abs() < 0.5 {
+                    (p.hit.point[1] * 1000.0 - level_elev - height_for_offset / 2.0).max(0.0)
+                } else {
+                    default_wall_elev
+                };
+                if let Some(mut att) = domowik_edit::layout::snap_point_to_wall_attachment(
+                    doc,
+                    level_id,
+                    domowik_format::Point::from(plan_pt),
+                    500.0,
+                    elev_hint.round(),
+                    0.0,
+                ) {
+                    if let domowik_format::AssetAttachment::Wall {
+                        host_wall_id,
+                        ref mut elevation_mm,
+                        ..
+                    } = att
+                    {
+                        if let Some(w) = doc.wall(host_wall_id) {
+                            let max_elev = (w.height_mm - height_for_offset).max(0.0);
+                            *elevation_mm = elevation_mm.clamp(0.0, max_elev).round();
+                        }
+                    }
+                    return resolve_wall_attachment_result(
+                        doc,
+                        cache.origin,
+                        att,
+                        known_dims,
+                        p.hit.point,
+                        p.hit.normal,
+                    );
+                }
+                return Err("Aim at a wall to place this wall-mounted item".into());
+            }
+            if let Some((ground_pt, plan_mm)) = ray_horizontal_plane(
+                query.origin_m,
+                query.direction,
+                range,
+                active_level.elevation_mm / 1000.0,
+                cache.origin,
+            ) {
+                if let Some(mut att) = domowik_edit::layout::snap_point_to_wall_attachment(
+                    doc,
+                    active_level.id,
+                    domowik_format::Point::from(plan_mm),
+                    500.0,
+                    default_wall_elev.round(),
+                    0.0,
+                ) {
+                    if let domowik_format::AssetAttachment::Wall {
+                        host_wall_id,
+                        ref mut elevation_mm,
+                        ..
+                    } = att
+                    {
+                        if let Some(w) = doc.wall(host_wall_id) {
+                            let max_elev = (w.height_mm - height_for_offset).max(0.0);
+                            *elevation_mm = elevation_mm.clamp(0.0, max_elev).round();
+                        }
+                    }
+                    return resolve_wall_attachment_result(
+                        doc,
+                        cache.origin,
+                        att,
+                        known_dims,
+                        ground_pt,
+                        [0.0, 1.0, 0.0],
+                    );
+                }
+            }
+            Err("Aim at a wall to place this wall-mounted item".into())
+        }
+        PlacementMode3d::Ceiling => {
+            let att = Some(domowik_format::AssetAttachment::Ceiling {
+                drop_mm: 0.0,
+                ceiling_height_mm: None,
+            });
+            if let Some(ref p) = picked {
+                if let Some(hit) = wall_hit_for_pick(p) {
+                    let (level_id, level_elev, pos, yaw_deg) = match hit {
+                        WallHitSurface::Face(wf) => {
+                            let a = wf.wall.start();
+                            let b = wf.wall.end();
+                            let px = a.x + (b.x - a.x) * wf.u;
+                            let py = a.y + (b.y - a.y) * wf.u;
+                            let offset = wf.wall.thickness_mm / 2.0 + depth_for_offset / 2.0;
+                            (
+                                wf.wall.level_id,
+                                wf.level.elevation_mm,
+                                [px + wf.outward_n[0] * offset, py + wf.outward_n[1] * offset],
+                                wf.yaw_deg,
+                            )
+                        }
+                        WallHitSurface::EndCap {
+                            wall,
+                            level,
+                            point_plan,
+                            outward_n,
+                            yaw_deg,
+                        } => {
+                            let offset = depth_for_offset / 2.0;
+                            (
+                                wall.level_id,
+                                level.elevation_mm,
+                                [
+                                    point_plan[0] + outward_n[0] * offset,
+                                    point_plan[1] + outward_n[1] * offset,
+                                ],
+                                yaw_deg,
+                            )
+                        }
+                    };
+                    let anchor = world_point_from_plan(cache.origin, pos, level_elev);
+                    return horizontal_result(
+                        "ceiling",
+                        level_id,
+                        pos,
+                        0.0,
+                        yaw_deg,
+                        att,
+                        [0.0, -1.0, 0.0],
+                        Some(anchor),
+                    );
+                }
+                let fallback_level = p.level_id.unwrap_or(active_level.id);
+                // Looking up at the underside of an upper floor slab hits with a
+                // downward normal (`normal[1] < -0.5`): attach to the room below
+                // rather than the upstairs storey's ceiling.
+                let level_id = if p.hit.normal[1] < -0.5 {
+                    level_below_underside(
+                        doc,
+                        &query.level_ids,
+                        &query.ghosted_ids,
+                        p.hit.point[1] * 1000.0,
+                        fallback_level,
+                    )
+                } else {
+                    fallback_level
+                };
+                let level_elev = doc
+                    .level(level_id)
+                    .map_or(active_level.elevation_mm, |l| l.elevation_mm);
+                let pos = plan_from_world(cache.origin, p.hit.point);
+                let anchor = world_point_from_plan(cache.origin, pos, level_elev);
+                return horizontal_result(
+                    "ceiling",
+                    level_id,
+                    pos,
+                    0.0,
+                    user_rotation_deg,
+                    att,
+                    [0.0, -1.0, 0.0],
+                    Some(anchor),
+                );
+            }
+            if let Some((ground_pt, plan_mm)) = ray_horizontal_plane(
+                query.origin_m,
+                query.direction,
+                range,
+                active_level.elevation_mm / 1000.0,
+                cache.origin,
+            ) {
+                return horizontal_result(
+                    "ceiling",
+                    active_level.id,
+                    plan_mm,
+                    0.0,
+                    user_rotation_deg,
+                    att,
+                    [0.0, -1.0, 0.0],
+                    Some(ground_pt),
+                );
+            }
+            let ceiling_y_m =
+                (active_level.elevation_mm + active_level.default_ceiling_height_mm) / 1000.0;
+            if let Some((_, plan_mm)) = ray_horizontal_plane(
+                query.origin_m,
+                query.direction,
+                range,
+                ceiling_y_m,
+                cache.origin,
+            ) {
+                let anchor =
+                    world_point_from_plan(cache.origin, plan_mm, active_level.elevation_mm);
+                return horizontal_result(
+                    "ceiling",
+                    active_level.id,
+                    plan_mm,
+                    0.0,
+                    user_rotation_deg,
+                    att,
+                    [0.0, -1.0, 0.0],
+                    Some(anchor),
+                );
+            }
+            Err("Aim at the floor or ceiling to place this fixture".into())
+        }
+        PlacementMode3d::FloorSurface => {
+            let thickness_mm = query
+                .floor_surface_thickness_mm
+                .filter(|v| v.is_finite() && *v > 0.0 && *v <= MAX_DIMENSION_MM)
+                .unwrap_or(10.0);
+            let att = Some(domowik_format::AssetAttachment::FloorSurface { thickness_mm });
+            if let Some(ref p) = picked {
+                if let Some(hit) = wall_hit_for_pick(p) {
+                    let (level_id, pos, yaw_deg) = match hit {
+                        WallHitSurface::Face(wf) => {
+                            let a = wf.wall.start();
+                            let b = wf.wall.end();
+                            let px = a.x + (b.x - a.x) * wf.u;
+                            let py = a.y + (b.y - a.y) * wf.u;
+                            let offset = wf.wall.thickness_mm / 2.0 + depth_for_offset / 2.0;
+                            (
+                                wf.wall.level_id,
+                                [px + wf.outward_n[0] * offset, py + wf.outward_n[1] * offset],
+                                wf.yaw_deg,
+                            )
+                        }
+                        WallHitSurface::EndCap {
+                            wall,
+                            point_plan,
+                            outward_n,
+                            yaw_deg,
+                            ..
+                        } => {
+                            let offset = depth_for_offset / 2.0;
+                            (
+                                wall.level_id,
+                                [
+                                    point_plan[0] + outward_n[0] * offset,
+                                    point_plan[1] + outward_n[1] * offset,
+                                ],
+                                yaw_deg,
+                            )
+                        }
+                    };
+                    return horizontal_result(
+                        "againstWall",
+                        level_id,
+                        pos,
+                        0.0,
+                        yaw_deg,
+                        att,
+                        [0.0, 1.0, 0.0],
+                        None,
+                    );
+                }
+                if p.hit.normal[1] < -0.5 {
+                    return Err("Aim at the floor or a wall to place this item".into());
+                }
+                let level_id = p.level_id.unwrap_or(active_level.id);
+                let pos = plan_from_world(cache.origin, p.hit.point);
+                return horizontal_result(
+                    "floor",
+                    level_id,
+                    pos,
+                    0.0,
+                    user_rotation_deg,
+                    att,
+                    [0.0, 1.0, 0.0],
+                    None,
+                );
+            }
+            if let Some((_, plan_mm)) = ray_horizontal_plane(
+                query.origin_m,
+                query.direction,
+                range,
+                active_level.elevation_mm / 1000.0,
+                cache.origin,
+            ) {
+                return horizontal_result(
+                    "ground",
+                    active_level.id,
+                    plan_mm,
+                    0.0,
+                    user_rotation_deg,
+                    att,
+                    [0.0, 1.0, 0.0],
+                    None,
+                );
+            }
+            Err("Aim at the floor or a wall to place this item".into())
+        }
+        PlacementMode3d::FloorOrSurface => {
+            if let Some(ref p) = picked {
+                if let Some(hit) = wall_hit_for_pick(p) {
+                    let (level_id, pos, yaw_deg) = match hit {
+                        WallHitSurface::Face(wf) => {
+                            let a = wf.wall.start();
+                            let b = wf.wall.end();
+                            let px = a.x + (b.x - a.x) * wf.u;
+                            let py = a.y + (b.y - a.y) * wf.u;
+                            let offset = wf.wall.thickness_mm / 2.0 + depth_for_offset / 2.0;
+                            (
+                                wf.wall.level_id,
+                                [px + wf.outward_n[0] * offset, py + wf.outward_n[1] * offset],
+                                wf.yaw_deg,
+                            )
+                        }
+                        WallHitSurface::EndCap {
+                            wall,
+                            point_plan,
+                            outward_n,
+                            yaw_deg,
+                            ..
+                        } => {
+                            let offset = depth_for_offset / 2.0;
+                            (
+                                wall.level_id,
+                                [
+                                    point_plan[0] + outward_n[0] * offset,
+                                    point_plan[1] + outward_n[1] * offset,
+                                ],
+                                yaw_deg,
+                            )
+                        }
+                    };
+                    return horizontal_result(
+                        "againstWall",
+                        level_id,
+                        pos,
+                        0.0,
+                        yaw_deg,
+                        None,
+                        [0.0, 1.0, 0.0],
+                        None,
+                    );
+                }
+                match p.kind {
+                    EntityKind::Structure => {
+                        let level_id = p.level_id.unwrap_or(active_level.id);
+                        let plan_pt = plan_from_world(cache.origin, p.hit.point);
+                        if p.surface == "join" {
+                            if let Some(domowik_format::AssetAttachment::Wall {
+                                host_wall_id,
+                                side,
+                                u,
+                                ..
+                            }) = domowik_edit::layout::snap_point_to_wall_attachment(
+                                doc,
+                                level_id,
+                                domowik_format::Point::from(plan_pt),
+                                500.0,
+                                0.0,
+                                0.0,
+                            ) {
+                                if let Some(w) = doc.wall(host_wall_id) {
+                                    let a = w.start();
+                                    let b = w.end();
+                                    let dx = b.x - a.x;
+                                    let dy = b.y - a.y;
+                                    let len = dx.hypot(dy);
+                                    if len.is_finite() && len > 1e-6 {
+                                        let tx = dx / len;
+                                        let ty = dy / len;
+                                        let (nx, ny, yaw_deg) = match side {
+                                            domowik_format::Side::Left => (
+                                                -ty,
+                                                tx,
+                                                dy.atan2(dx).to_degrees().rem_euclid(360.0),
+                                            ),
+                                            domowik_format::Side::Right => (
+                                                ty,
+                                                -tx,
+                                                (dy.atan2(dx).to_degrees() + 180.0)
+                                                    .rem_euclid(360.0),
+                                            ),
+                                        };
+                                        let offset = w.thickness_mm / 2.0 + depth_for_offset / 2.0;
+                                        let pos = [
+                                            a.x + dx * u + nx * offset,
+                                            a.y + dy * u + ny * offset,
+                                        ];
+                                        return horizontal_result(
+                                            "againstWall",
+                                            level_id,
+                                            pos,
+                                            0.0,
+                                            yaw_deg,
+                                            None,
+                                            [0.0, 1.0, 0.0],
+                                            None,
+                                        );
+                                    }
+                                }
+                            }
+                            let hn_len = p.hit.normal[0].hypot(-p.hit.normal[2]);
+                            let pos = if hn_len > 1e-4 {
+                                let nx = p.hit.normal[0] / hn_len;
+                                let ny = -p.hit.normal[2] / hn_len;
+                                let extent = rotated_footprint_half_extent(
+                                    known_dims,
+                                    user_rotation_deg,
+                                    [nx, ny],
+                                );
+                                [plan_pt[0] + nx * extent, plan_pt[1] + ny * extent]
+                            } else {
+                                plan_pt
+                            };
+                            return horizontal_result(
+                                "againstWall",
+                                level_id,
+                                pos,
+                                0.0,
+                                user_rotation_deg,
+                                None,
+                                [0.0, 1.0, 0.0],
+                                None,
+                            );
+                        }
+                        if p.hit.normal[1] < -0.5 {
+                            return Err(
+                                "Aim at the floor, a wall, or a surface to place this item".into(),
+                            );
+                        }
+                        return horizontal_result(
+                            "floor",
+                            level_id,
+                            plan_pt,
+                            0.0,
+                            user_rotation_deg,
+                            None,
+                            [0.0, 1.0, 0.0],
+                            None,
+                        );
+                    }
+                    EntityKind::Asset => {
+                        let level_id = p.level_id.unwrap_or(active_level.id);
+                        let level_elev = doc
+                            .level(level_id)
+                            .map_or(active_level.elevation_mm, |l| l.elevation_mm);
+                        let plan_pt = plan_from_world(cache.origin, p.hit.point);
+                        let hit_is_rug = doc
+                            .asset_instance(p.entity_id)
+                            .is_some_and(is_floor_surface);
+                        if hit_is_rug {
+                            return horizontal_result(
+                                "floor",
+                                level_id,
+                                plan_pt,
+                                0.0,
+                                user_rotation_deg,
+                                None,
+                                [0.0, 1.0, 0.0],
+                                None,
+                            );
+                        }
+                        if p.hit.normal[1] > 0.995 {
+                            let elev = (p.hit.point[1] * 1000.0 - level_elev).max(0.0).round();
+                            if elev <= 25.0 {
+                                return horizontal_result(
+                                    "floor",
+                                    level_id,
+                                    plan_pt,
+                                    0.0,
+                                    user_rotation_deg,
+                                    None,
+                                    [0.0, 1.0, 0.0],
+                                    None,
+                                );
+                            }
+                            return horizontal_result(
+                                "assetTop",
+                                level_id,
+                                plan_pt,
+                                elev,
+                                user_rotation_deg,
+                                None,
+                                p.hit.normal,
+                                None,
+                            );
+                        }
+                        if p.hit.normal[1].abs() >= 0.3 {
+                            return Err(
+                                "Aim at a flat horizontal surface, wall, or floor to place this item"
+                                    .into(),
+                            );
+                        }
+                        let hn_len = p.hit.normal[0].hypot(-p.hit.normal[2]);
+                        let pos = if hn_len > 1e-4 {
+                            let nx = p.hit.normal[0] / hn_len;
+                            let ny = -p.hit.normal[2] / hn_len;
+                            let extent = rotated_footprint_half_extent(
+                                known_dims,
+                                user_rotation_deg,
+                                [nx, ny],
+                            );
+                            [plan_pt[0] + nx * extent, plan_pt[1] + ny * extent]
+                        } else {
+                            plan_pt
+                        };
+                        return horizontal_result(
+                            "assetSide",
+                            level_id,
+                            pos,
+                            0.0,
+                            user_rotation_deg,
+                            None,
+                            [0.0, 1.0, 0.0],
+                            None,
+                        );
+                    }
+                    EntityKind::Wall | EntityKind::Opening => unreachable!("handled above"),
+                }
+            }
+            if let Some((_, plan_mm)) = ray_horizontal_plane(
+                query.origin_m,
+                query.direction,
+                range,
+                active_level.elevation_mm / 1000.0,
+                cache.origin,
+            ) {
+                return horizontal_result(
+                    "ground",
+                    active_level.id,
+                    plan_mm,
+                    0.0,
+                    user_rotation_deg,
+                    None,
+                    [0.0, 1.0, 0.0],
+                    None,
+                );
+            }
+            Err("Aim at the floor or a wall to place this item".into())
+        }
+    }
+}
+
+fn placement_3d_json(resolved: &ResolvedPlacement3d) -> Value {
+    json!({
+        "surface": resolved.surface,
+        "levelId": resolved.level_id,
+        "positionMm": resolved.position_mm,
+        "elevationMm": resolved.elevation_mm,
+        "rotationDeg": resolved.rotation_deg,
+        "attachment": resolved.attachment,
+        "pointM": resolved.point_m,
+        "normalM": resolved.normal_m,
+        "previewFootprintMm": resolved.preview_footprint_mm,
+        "previewCornersM": resolved.preview_corners_m,
+        "previewFrontM": resolved.preview_front_m,
+        "previewAnchorM": resolved.preview_anchor_m,
+    })
 }
 
 const DIRECTORIES: &str = "editorAssetDirectories";
@@ -379,6 +1729,39 @@ pub(super) fn ensure_footprint_index(plan: &mut Plan, level_id: Uuid) {
     }
 }
 
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Placement3dQuery {
+    level_ids: Vec<Uuid>,
+    #[serde(default)]
+    ghosted_ids: Vec<Uuid>,
+    active_level_id: Uuid,
+    scene_token: u64,
+    pose_version: u64,
+    #[serde(default)]
+    range_m: Option<[f64; 2]>,
+    origin_m: [f64; 3],
+    direction: [f64; 3],
+    #[serde(default)]
+    default_attachment: Option<String>,
+    #[serde(default)]
+    default_elevation_mm: Option<f64>,
+    #[serde(default)]
+    floor_surface_thickness_mm: Option<f64>,
+    #[serde(default)]
+    wall_mount: bool,
+    #[serde(default)]
+    rotation_deg: f64,
+    #[serde(default)]
+    dimensions_mm: Option<[f64; 3]>,
+    #[serde(default)]
+    digest: Option<String>,
+    #[serde(default)]
+    parametric_spec: Option<domowik_format::ParametricAsset>,
+    #[serde(default)]
+    preview: bool,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 enum Request {
@@ -441,6 +1824,10 @@ enum Request {
         #[serde(default)]
         digest: Option<String>,
         #[serde(default)]
+        file: Option<String>,
+        #[serde(default)]
+        source_directory: Option<String>,
+        #[serde(default)]
         instance_id: Option<Uuid>,
         #[serde(default)]
         spec: Option<domowik_format::ParametricAsset>,
@@ -455,6 +1842,7 @@ enum Request {
         #[serde(default)]
         spec: Option<domowik_format::ParametricAsset>,
         level_id: Uuid,
+        #[serde(default)]
         position_mm: [f64; 2],
         #[serde(default)]
         rotation_deg: Option<f64>,
@@ -468,6 +1856,8 @@ enum Request {
         snap_to_wall_elevation_mm: Option<f64>,
         #[serde(default)]
         material_colors: Option<domowik_format::appearance::MaterialColors>,
+        #[serde(default)]
+        placement3d: Option<Box<Placement3dQuery>>,
     },
     #[serde(rename_all = "camelCase")]
     UpdateParametric {
@@ -535,8 +1925,13 @@ enum Request {
         source_directory: Option<String>,
         digest: Option<String>,
         level_id: Uuid,
+        #[serde(default)]
         position_mm: [f64; 2],
         dimensions_mm: Option<[f64; 2]>,
+        #[serde(default)]
+        rotation_deg: Option<f64>,
+        #[serde(default)]
+        elevation_mm: Option<f64>,
         #[serde(default)]
         attachment: Option<domowik_format::AssetAttachment>,
         #[serde(default)]
@@ -545,6 +1940,10 @@ enum Request {
         /// nearest wall face within 500 mm at this elevation above the floor.
         #[serde(default)]
         snap_to_wall_elevation_mm: Option<f64>,
+        /// Optional 3D raycast surface placement query resolved using the
+        /// model's exact measured dimensions.
+        #[serde(default)]
+        placement3d: Option<Box<Placement3dQuery>>,
     },
     #[serde(rename_all = "camelCase")]
     SetLayout {
@@ -582,6 +1981,13 @@ enum Request {
     },
     ClearPosePreview,
     #[serde(rename_all = "camelCase")]
+    ClearPlacementPreview {
+        #[serde(default)]
+        if_seq: Option<u64>,
+        #[serde(default)]
+        keep_warm: bool,
+    },
+    #[serde(rename_all = "camelCase")]
     Pick3d {
         level_ids: Vec<Uuid>,
         #[serde(default)]
@@ -593,6 +1999,7 @@ enum Request {
         origin_m: [f64; 3],
         direction: [f64; 3],
     },
+    Placement3d(Box<Placement3dQuery>),
     #[serde(rename_all = "camelCase")]
     Bounds3d {
         level_ids: Vec<Uuid>,
@@ -1060,6 +2467,24 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
         Request::ClearPosePreview => {
             plan.set_pose_preview(None);
         }
+        Request::ClearPlacementPreview { if_seq, keep_warm } => {
+            let changed = match if_seq {
+                Some(seq) if plan.placement_ghost_seq != seq => false,
+                _ => {
+                    let cleared = plan.placement_ghost.take();
+                    if keep_warm {
+                        plan.retained_preview_mesh = cleared
+                            .as_ref()
+                            .and_then(PlacementGhost::mesh_key)
+                            .map(|key| (plan.content_revision(), key));
+                    } else {
+                        plan.retained_preview_mesh = None;
+                    }
+                    cleared.is_some()
+                }
+            };
+            return Ok(json!({"changed": changed}));
+        }
         Request::Pick3d {
             level_ids,
             ghosted_ids,
@@ -1082,6 +2507,79 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
                 origin_m,
                 direction,
             ));
+        }
+        Request::Placement3d(mut query) => {
+            let valid_parametric_spec = match &query.parametric_spec {
+                Some(spec) => {
+                    spec.validate()?;
+                    Some(spec.clone())
+                }
+                None => None,
+            };
+            if let Some(ref spec) = valid_parametric_spec {
+                apply_parametric_placement_defaults(&mut query, spec);
+            }
+            let explicit_dims = valid_parametric_spec
+                .as_ref()
+                .map(domowik_format::ParametricAsset::dimensions_mm);
+            let resolved = {
+                let Some(cache) = current_view_scene(
+                    plan,
+                    &query.level_ids,
+                    &query.ghosted_ids,
+                    query.scene_token,
+                    query.pose_version,
+                ) else {
+                    return Ok(json!({"stale": true}));
+                };
+                resolve_placement_3d(plan, cache, &query, explicit_dims)
+            };
+            let (ghost_changed, ghost_seq) = if query.preview {
+                let next_ghost = match &resolved {
+                    Ok(res) => res.preview_footprint_mm.map(|dims| PlacementGhost {
+                        revision: plan.content_revision(),
+                        digest: query.digest.clone(),
+                        parametric_spec: valid_parametric_spec.clone(),
+                        level_id: res.level_id,
+                        position_mm: res.position_mm,
+                        elevation_mm: res.elevation_mm,
+                        rotation_deg: res.rotation_deg,
+                        dimensions_mm: dims,
+                    }),
+                    Err(_) => None,
+                };
+                let changed = plan.placement_ghost != next_ghost;
+                let seq = if next_ghost.is_some() {
+                    plan.placement_ghost_seq = plan.placement_ghost_seq.wrapping_add(1);
+                    Some(plan.placement_ghost_seq)
+                } else {
+                    None
+                };
+                plan.retained_preview_mesh = None;
+                plan.placement_ghost = next_ghost;
+                (Some(changed), seq)
+            } else {
+                (None, None)
+            };
+            return Ok(match resolved {
+                Ok(res) => {
+                    let mut out = json!({"target": placement_3d_json(&res)});
+                    if let Some(changed) = ghost_changed {
+                        out["ghostChanged"] = json!(changed);
+                    }
+                    if let Some(seq) = ghost_seq {
+                        out["ghostSeq"] = json!(seq);
+                    }
+                    out
+                }
+                Err(reason) => {
+                    let mut out = json!({"target": null, "reason": reason});
+                    if let Some(changed) = ghost_changed {
+                        out["ghostChanged"] = json!(changed);
+                    }
+                    out
+                }
+            });
         }
         Request::Bounds3d {
             level_ids,
@@ -1343,12 +2841,20 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
             level_id,
             position_mm,
             dimensions_mm,
+            rotation_deg,
+            elevation_mm,
             attachment,
             role,
             snap_to_wall_elevation_mm,
+            placement3d,
         } => {
             if let Some(size) = dimensions_mm {
-                validate(position_mm, size, 0.0)?;
+                validate(position_mm, size, rotation_deg.unwrap_or(0.0))?;
+            }
+            if let Some(elev) = elevation_mm {
+                if !elev.is_finite() || elev.abs() > domowik_format::COORD_BOUND_MM {
+                    return Err("Elevation is outside the supported coordinate range".into());
+                }
             }
             plan.session_mut().map_err(|e| e.to_string())?;
             if plan.session().document().level(level_id).is_none() {
@@ -1453,45 +2959,99 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
             } else {
                 size[2]
             };
-            validate(position_mm, footprint, 0.0)?;
             if !height.is_finite() || height <= 0. || height > MAX_DIMENSION_MM {
                 return Err("Model height exceeds the supported dimension range".into());
             }
-            let id = Uuid::now_v7();
-            let resolved_attachment = if let Some(att) = attachment {
-                Some(att)
-            } else if let Some(elev) = snap_to_wall_elevation_mm {
-                Some(
-                    domowik_edit::layout::snap_point_to_wall_attachment(
-                        plan.session().document(),
-                        level_id,
-                        domowik_format::Point::from(position_mm),
-                        500.0,
-                        elev,
-                        0.0,
-                    )
-                    .ok_or_else(|| {
-                        "Place wall-mounted items within 500 mm of a wall face".to_owned()
-                    })?,
+            let (
+                final_level_id,
+                final_position_mm,
+                final_rotation_deg,
+                final_elevation_mm,
+                resolved_attachment,
+                placed_surface,
+            ) = if let Some(ref query) = placement3d {
+                let cache = current_view_scene(
+                    plan,
+                    &query.level_ids,
+                    &query.ghosted_ids,
+                    query.scene_token,
+                    query.pose_version,
+                )
+                .ok_or_else(|| "3D scene updated; click again to place".to_owned())?;
+                let resolved = resolve_placement_3d(
+                    plan,
+                    cache,
+                    query,
+                    Some([footprint[0], footprint[1], height]),
+                )?;
+                let elev = match resolved.attachment {
+                    Some(
+                        domowik_format::AssetAttachment::Wall { .. }
+                        | domowik_format::AssetAttachment::Ceiling { .. }
+                        | domowik_format::AssetAttachment::FloorSurface { .. },
+                    ) => None,
+                    _ if resolved.elevation_mm != 0.0 => Some(resolved.elevation_mm),
+                    _ => None,
+                };
+                (
+                    resolved.level_id,
+                    resolved.position_mm,
+                    resolved.rotation_deg,
+                    elev,
+                    resolved.attachment,
+                    Some(resolved.surface),
                 )
             } else {
-                None
+                let resolved_att = if let Some(att) = attachment {
+                    Some(att)
+                } else if let Some(elev) = snap_to_wall_elevation_mm {
+                    Some(
+                        domowik_edit::layout::snap_point_to_wall_attachment(
+                            plan.session().document(),
+                            level_id,
+                            domowik_format::Point::from(position_mm),
+                            500.0,
+                            elev,
+                            0.0,
+                        )
+                        .ok_or_else(|| {
+                            "Place wall-mounted items within 500 mm of a wall face".to_owned()
+                        })?,
+                    )
+                } else {
+                    None
+                };
+                (
+                    level_id,
+                    position_mm,
+                    rotation_deg.unwrap_or(0.0).rem_euclid(360.0),
+                    elevation_mm.filter(|v| *v != 0.0),
+                    resolved_att,
+                    None,
+                )
             };
+            validate(final_position_mm, footprint, final_rotation_deg)?;
+            let id = Uuid::now_v7();
+            let mut unknown = serde_json::Map::from_iter([
+                (FOOTPRINT.into(), json!(footprint)),
+                ("editorHeightMm".into(), json!(height)),
+            ]);
+            if let Some(elev) = final_elevation_mm {
+                unknown.insert("editorElevationMm".into(), json!(elev));
+            }
             let mut instance = AssetInstance {
                 id,
-                level_id,
+                level_id: final_level_id,
                 source: domowik_format::AssetSource::from_legacy_digest(digest.clone()),
                 transform: InstanceTransform {
-                    translation_mm: position_mm,
+                    translation_mm: final_position_mm,
+                    rotation_deg: final_rotation_deg,
                     ..Default::default()
                 },
                 display_name: Some(name),
                 attachment: resolved_attachment,
                 role,
-                unknown: serde_json::Map::from_iter([
-                    (FOOTPRINT.into(), json!(footprint)),
-                    ("editorHeightMm".into(), json!(height)),
-                ]),
+                unknown,
             };
             if matches!(
                 instance.attachment,
@@ -1507,6 +3067,8 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
                 instance.transform.rotation_deg = pose.rotation_deg;
             }
             // Commit first: failure leaves package metadata and content untouched.
+            plan.placement_ghost = None;
+            plan.retained_preview_mesh = None;
             plan.session_mut()
                 .map_err(|e| e.to_string())?
                 .commit(vec![Operation::create(Entity::AssetInstance(instance))])
@@ -1534,9 +3096,13 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
                         .expect("digest was computed from content");
                 }
             }
-            return Ok(
-                json!({"instanceId": id, "sizingSource":sizing_source, "sizingDiagnostic":diagnostic}),
-            );
+            return Ok(json!({
+                "instanceId": id,
+                "levelId": final_level_id,
+                "surface": placed_surface,
+                "sizingSource": sizing_source,
+                "sizingDiagnostic": diagnostic,
+            }));
         }
         Request::PlaceParametric {
             archetype,
@@ -1550,6 +3116,7 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
             role,
             snap_to_wall_elevation_mm,
             material_colors,
+            placement3d,
         } => {
             plan.session_mut().map_err(|e| e.to_string())?;
             if let Some(ref colors) = material_colors {
@@ -1564,10 +3131,65 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
             } else {
                 return Err("Specify either `spec` or `archetype`".into());
             };
-            let resolved_attachment = if let Some(att) = attachment {
-                Some(att)
-            } else if let Some(elev) = snap_to_wall_elevation_mm {
-                Some(
+            let (
+                final_level_id,
+                final_position_mm,
+                final_rotation_deg,
+                resolved_attachment,
+                final_elevation_mm,
+                placed_surface,
+            ) = if let Some(query) = placement3d {
+                let dims = resolved_spec.dimensions_mm();
+                let mut effective_query = *query;
+                apply_parametric_placement_defaults(&mut effective_query, &resolved_spec);
+                let res = {
+                    let Some(cache) = current_view_scene(
+                        plan,
+                        &effective_query.level_ids,
+                        &effective_query.ghosted_ids,
+                        effective_query.scene_token,
+                        effective_query.pose_version,
+                    ) else {
+                        return Err(
+                            "3D view updated before placement completed; please try again".into(),
+                        );
+                    };
+                    resolve_placement_3d(plan, cache, &effective_query, Some(dims))?
+                };
+                let att = res.attachment;
+                let elev = if res.elevation_mm > 0.0 && att.is_none() {
+                    Some(res.elevation_mm)
+                } else {
+                    None
+                };
+                (
+                    res.level_id,
+                    res.position_mm,
+                    res.rotation_deg,
+                    att,
+                    elev,
+                    Some(res.surface),
+                )
+            } else {
+                let att = if let Some(att) = attachment {
+                    Some(att)
+                } else if let Some(elev) = snap_to_wall_elevation_mm {
+                    Some(
+                        domowik_edit::layout::snap_point_to_wall_attachment(
+                            plan.session().document(),
+                            level_id,
+                            domowik_format::Point::from(position_mm),
+                            500.0,
+                            elev,
+                            0.0,
+                        )
+                        .ok_or_else(|| {
+                            "Place wall-mounted items within 500 mm of a wall face".to_owned()
+                        })?,
+                    )
+                } else if let Some(elev) = resolved_spec.default_wall_elevation_mm() {
+                    // Opportunistically snap curtains / wall decor to a nearby wall face,
+                    // falling back gracefully to floor-relative placement when dropped in open space.
                     domowik_edit::layout::snap_point_to_wall_attachment(
                         plan.session().document(),
                         level_id,
@@ -1576,54 +3198,57 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
                         elev,
                         0.0,
                     )
-                    .ok_or_else(|| {
-                        "Place wall-mounted items within 500 mm of a wall face".to_owned()
-                    })?,
-                )
-            } else if let Some(elev) = resolved_spec.default_wall_elevation_mm() {
-                // Opportunistically snap curtains / wall decor to a nearby wall face,
-                // falling back gracefully to floor-relative placement when dropped in open space.
-                domowik_edit::layout::snap_point_to_wall_attachment(
-                    plan.session().document(),
+                } else {
+                    None
+                };
+                (
                     level_id,
-                    domowik_format::Point::from(position_mm),
-                    500.0,
-                    elev,
-                    0.0,
+                    position_mm,
+                    rotation_deg.unwrap_or(0.0),
+                    att,
+                    None,
+                    None,
                 )
-            } else {
-                None
             };
             let (id, mut ops) = domowik_edit::furniture::place_parametric(
                 plan.session().document(),
-                level_id,
+                final_level_id,
                 resolved_spec,
-                position_mm,
-                rotation_deg.unwrap_or(0.0),
+                final_position_mm,
+                final_rotation_deg,
                 display_name,
                 resolved_attachment,
                 role,
             )?;
-            if let Some(colors) = material_colors {
-                if !colors.is_empty() {
-                    for op in &mut ops {
-                        if let domowik_document::operation::OperationKind::CreateEntity {
-                            entity: domowik_format::Entity::AssetInstance(inst),
-                        } = &mut op.kind
-                        {
-                            if inst.id == id {
+            for op in &mut ops {
+                if let domowik_document::operation::OperationKind::CreateEntity {
+                    entity: domowik_format::Entity::AssetInstance(inst),
+                } = &mut op.kind
+                {
+                    if inst.id == id {
+                        if let Some(elev) = final_elevation_mm {
+                            inst.unknown.insert("editorElevationMm".into(), json!(elev));
+                        }
+                        if let Some(ref colors) = material_colors {
+                            if !colors.is_empty() {
                                 inst.unknown.insert("materialColors".into(), json!(colors));
                             }
                         }
                     }
                 }
             }
+            plan.placement_ghost = None;
+            plan.retained_preview_mesh = None;
             plan.session_mut()
                 .map_err(|e| e.to_string())?
                 .commit(ops)
                 .map_err(|e| e.to_string())?;
             let mut value = list(plan)?;
             value["instanceId"] = json!(id);
+            value["levelId"] = json!(final_level_id);
+            if let Some(surface) = placed_surface {
+                value["surface"] = json!(surface);
+            }
             return Ok(value);
         }
         Request::UpdateParametric {
@@ -2267,6 +3892,65 @@ fn paste_operations(
 /// request and the macOS renderer's direct load (issue 0101), so both see the
 /// same document, floors and model cache. The caller holds the plan's lease;
 /// the plan lock is taken only for short copies, never across decoding.
+/// Evicts preview-only ghost meshes (GLB or procedural parametric) that are no
+/// longer needed by the active placement ghost or any committed asset instance,
+/// and promotes any preview mesh key that has since been committed to the document.
+fn evict_unused_preview_models(
+    plan: &mut Plan,
+    keep_ghost: Option<&str>,
+    allow_retained: bool,
+) -> Vec<String> {
+    let mut committed_models: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    let mut committed_parametric: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    for a in &plan.session().document().asset_instances {
+        if let Some(digest) = a.model_digest() {
+            committed_models.insert(digest.to_owned());
+        } else if let Some(spec) = a.parametric() {
+            committed_parametric.insert(spec.geometry_key());
+        }
+    }
+    let promoted: Vec<String> = plan
+        .scene_preview_models
+        .iter()
+        .filter(|k| committed_models.contains(*k) || committed_parametric.contains(*k))
+        .cloned()
+        .collect();
+    for key in promoted {
+        plan.scene_preview_models.remove(&key);
+        if committed_parametric.contains(&key) {
+            plan.scene_parametric_keys.insert(key);
+        }
+    }
+    let current_rev = plan.content_revision();
+    let retained_key = if allow_retained {
+        plan.retained_preview_mesh
+            .as_ref()
+            .filter(|(rev, _)| *rev == current_rev)
+            .map(|(_, k)| k.as_str())
+    } else {
+        plan.retained_preview_mesh = None;
+        None
+    };
+    let stale: Vec<String> = plan
+        .scene_preview_models
+        .iter()
+        .filter(|k| keep_ghost != Some(k.as_str()) && retained_key != Some(k.as_str()))
+        .cloned()
+        .collect();
+    if !stale.is_empty() {
+        for key in &stale {
+            plan.scene_preview_models.remove(key);
+            plan.scene_models.remove(key);
+            plan.scene_model_bounds.remove(key);
+        }
+        plan.scene_preview_over_budget.clear();
+        plan.scene_model_over_budget.clear();
+    }
+    stale
+}
+
 pub(crate) fn derive_scene(
     plan: &Arc<Mutex<Plan>>,
     level_ids: &[Uuid],
@@ -2281,7 +3965,14 @@ pub(crate) fn derive_scene(
     let selected = entity_set(selected_ids);
     if pose_only {
         let mut locked = plan.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(mut scene) = cached_pose_scene(&locked, level_ids, &ghosted_ids, scene_token) {
+        let active_ghost_key = locked
+            .active_placement_ghost()
+            .filter(|g| level_ids.contains(&g.level_id))
+            .and_then(PlacementGhost::mesh_key);
+        evict_unused_preview_models(&mut locked, active_ghost_key.as_deref(), true);
+        if let Some(mut scene) =
+            cached_pose_scene(&mut locked, level_ids, &ghosted_ids, scene_token)
+        {
             locked.pose_scene_updates += 1;
             domowik_scene::pick::highlight(&mut scene.nodes, &selected);
             return Ok((scene, SceneModels::new()));
@@ -2308,9 +3999,11 @@ pub(crate) fn derive_scene(
         floors,
         mut models,
         missing_models,
+        preview_missing_model,
         missing_parametric,
+        preview_missing_parametric,
         revision,
-        (preview_ids, pose_version),
+        (preview_ids, pose_version, ghost),
         resize_mesh_override,
     ) = {
         let mut guard = plan.lock().unwrap_or_else(|e| e.into_inner());
@@ -2318,8 +4011,8 @@ pub(crate) fn derive_scene(
         let resize_mesh_override = locked
             .parametric_resize_override()
             .map(|(id, key)| (id, key.to_owned()));
-        // Evict stale color variants and unused parametric meshes so interactive
-        // customization never exhausts the 128 MiB cache budget.
+        // Evict stale color variants, unused parametric meshes, and unused
+        // preview ghosts so interactive browsing never exhausts the 128 MiB budget.
         let used_variants: std::collections::BTreeSet<String> = locked
             .session()
             .document()
@@ -2333,10 +4026,14 @@ pub(crate) fn derive_scene(
             .difference(&used_variants)
             .cloned()
             .collect();
-        for key in stale_variants {
-            locked.scene_color_variants.remove(&key);
-            locked.scene_models.remove(&key);
-            locked.scene_model_bounds.remove(&key);
+        if !stale_variants.is_empty() {
+            for key in stale_variants {
+                locked.scene_color_variants.remove(&key);
+                locked.scene_models.remove(&key);
+                locked.scene_model_bounds.remove(&key);
+            }
+            locked.scene_preview_over_budget.clear();
+            locked.scene_model_over_budget.clear();
         }
         let used_parametric: std::collections::BTreeSet<String> = locked
             .session()
@@ -2353,10 +4050,48 @@ pub(crate) fn derive_scene(
             .difference(&used_parametric)
             .cloned()
             .collect();
-        for key in stale_parametric {
-            locked.scene_parametric_keys.remove(&key);
-            locked.scene_models.remove(&key);
-            locked.scene_model_bounds.remove(&key);
+        if !stale_parametric.is_empty() {
+            for key in stale_parametric {
+                locked.scene_parametric_keys.remove(&key);
+                locked.scene_models.remove(&key);
+                locked.scene_model_bounds.remove(&key);
+            }
+            locked.scene_preview_over_budget.clear();
+            locked.scene_model_over_budget.clear();
+        }
+        let ghost = locked
+            .active_placement_ghost()
+            .filter(|g| level_ids.contains(&g.level_id))
+            .cloned();
+        let active_ghost_key = ghost.as_ref().and_then(PlacementGhost::mesh_key);
+        evict_unused_preview_models(locked, active_ghost_key.as_deref(), true);
+        // Evict decoded GLB/USD models that no committed instance or active/retained
+        // preview references so deleting heavy models frees the 128 MiB cache cleanly.
+        let used_models: std::collections::BTreeSet<String> = locked
+            .session()
+            .document()
+            .asset_instances
+            .iter()
+            .filter_map(|a| a.model_digest().map(str::to_owned))
+            .collect();
+        let stale_models: Vec<String> = locked
+            .scene_models
+            .keys()
+            .filter(|k| {
+                !used_models.contains(*k)
+                    && !locked.scene_color_variants.contains(*k)
+                    && !locked.scene_parametric_keys.contains(*k)
+                    && !locked.scene_preview_models.contains(*k)
+            })
+            .cloned()
+            .collect();
+        if !stale_models.is_empty() {
+            for key in stale_models {
+                locked.scene_models.remove(&key);
+                locked.scene_model_bounds.remove(&key);
+            }
+            locked.scene_preview_over_budget.clear();
+            locked.scene_model_over_budget.clear();
         }
         let mut doc = locked.session().document().clone();
         let mut preview_ids = Vec::new();
@@ -2389,6 +4124,7 @@ pub(crate) fn derive_scene(
                     if override_id == a.id {
                         if !locked.scene_models.contains_key(committed_key)
                             && !locked.scene_model_errors.contains_key(committed_key)
+                            && !locked.scene_model_over_budget.contains(committed_key)
                         {
                             if let Some(committed_spec) = locked
                                 .session()
@@ -2407,6 +4143,7 @@ pub(crate) fn derive_scene(
                 let key = spec.geometry_key();
                 if !locked.scene_models.contains_key(&key)
                     && !locked.scene_model_errors.contains_key(&key)
+                    && !locked.scene_model_over_budget.contains(&key)
                 {
                     missing_parametric
                         .entry(key)
@@ -2415,23 +4152,57 @@ pub(crate) fn derive_scene(
             } else if let Some(digest) = a.model_digest() {
                 if !locked.scene_models.contains_key(digest)
                     && !locked.scene_model_errors.contains_key(digest)
+                    && !locked.scene_model_over_budget.contains(digest)
                 {
                     missing_models.insert(digest.to_owned());
                 }
             }
         }
+        let preview_missing_model = ghost
+            .as_ref()
+            .and_then(|g| g.digest.as_ref())
+            .filter(|digest| {
+                !missing_models.contains(*digest)
+                    && !locked.scene_models.contains_key(*digest)
+                    && !locked.scene_model_errors.contains_key(*digest)
+                    && !locked.scene_preview_over_budget.contains(*digest)
+            })
+            .cloned();
+        let preview_missing_parametric = ghost
+            .as_ref()
+            .filter(|g| g.digest.is_none())
+            .and_then(|g| g.parametric_spec.as_ref())
+            .and_then(|spec| {
+                let key = spec.geometry_key();
+                if !missing_parametric.contains_key(&key)
+                    && !locked.scene_models.contains_key(&key)
+                    && !locked.scene_model_errors.contains_key(&key)
+                    && !locked.scene_preview_over_budget.contains(&key)
+                {
+                    Some((key, spec.clone()))
+                } else {
+                    None
+                }
+            });
         (
             doc,
             floors,
             locked.scene_models.clone(),
             missing_models,
+            preview_missing_model,
             missing_parametric,
+            preview_missing_parametric,
             locked.content_revision(),
-            (preview_ids, pose_version),
+            (preview_ids, pose_version, ghost),
             resize_mesh_override,
         )
     };
-    for digest in missing_models {
+    const MODEL_CACHE_LIMIT_BYTES: usize = 128 * 1024 * 1024;
+    let decode_queue = missing_models
+        .into_iter()
+        .map(|d| (d, false))
+        .chain(preview_missing_model.into_iter().map(|d| (d, true)));
+    for (digest, requested_for_preview) in decode_queue {
         let bytes = {
             let locked = plan.lock().unwrap_or_else(|e| e.into_inner());
             locked
@@ -2447,22 +4218,63 @@ pub(crate) fn derive_scene(
                     let bounds = domowik_scene::pick::mesh_bounds(&mesh.vertices);
                     let mesh = std::sync::Arc::new(mesh);
                     let mut locked = plan.lock().unwrap_or_else(|e| e.into_inner());
-                    let total = locked
+                    let is_committed = !requested_for_preview
+                        || locked
+                            .session()
+                            .document()
+                            .asset_instances
+                            .iter()
+                            .any(|a| a.model_digest() == Some(digest.as_str()));
+                    if !is_committed {
+                        let still_active_ghost = locked
+                            .active_placement_ghost()
+                            .and_then(PlacementGhost::mesh_key)
+                            .as_deref()
+                            == Some(digest.as_str());
+                        if !still_active_ghost {
+                            // Ghost changed or cleared while decoding: do not retain in cache.
+                            continue;
+                        }
+                        for evicted in
+                            evict_unused_preview_models(&mut locked, Some(&digest), false)
+                        {
+                            models.remove(&evicted);
+                        }
+                    }
+                    let mut total = locked
                         .scene_models
                         .values()
                         .map(|m| m.cache_bytes())
                         .sum::<usize>();
-                    if total + mesh.cache_bytes() <= 128 * 1024 * 1024 {
+                    if is_committed && total + mesh.cache_bytes() > MODEL_CACHE_LIMIT_BYTES {
+                        // Committed document assets always reclaim space from transient previews.
+                        for evicted in evict_unused_preview_models(&mut locked, None, false) {
+                            models.remove(&evicted);
+                        }
+                        total = locked
+                            .scene_models
+                            .values()
+                            .map(|m| m.cache_bytes())
+                            .sum::<usize>();
+                    }
+                    if total + mesh.cache_bytes() <= MODEL_CACHE_LIMIT_BYTES {
                         locked.scene_model_decodes += 1;
                         locked.scene_models.insert(digest.clone(), mesh.clone());
                         if let Some(bounds) = bounds {
                             locked.scene_model_bounds.insert(digest.clone(), bounds);
                         }
+                        if is_committed {
+                            locked.scene_preview_models.remove(&digest);
+                            locked.scene_preview_over_budget.remove(&digest);
+                            locked.scene_model_over_budget.remove(&digest);
+                        } else {
+                            locked.scene_preview_models.insert(digest.clone());
+                        }
                         models.insert(digest, mesh);
+                    } else if is_committed {
+                        locked.scene_model_over_budget.insert(digest);
                     } else {
-                        locked
-                            .scene_model_errors
-                            .insert(digest, "Decoded 3D model cache exceeds 128 MiB".into());
+                        locked.scene_preview_over_budget.insert(digest);
                     }
                 }
                 Err(error) => {
@@ -2475,7 +4287,15 @@ pub(crate) fn derive_scene(
         }
     }
     let mut frame_extra_bounds: HashMap<String, domowik_scene::pick::Bounds> = HashMap::new();
-    for (key, spec) in missing_parametric {
+    let parametric_queue = missing_parametric
+        .into_iter()
+        .map(|(k, s)| (k, s, false))
+        .chain(
+            preview_missing_parametric
+                .into_iter()
+                .map(|(k, s)| (k, s, true)),
+        );
+    for (key, spec, requested_for_preview) in parametric_queue {
         match domowik_models::parametric::mesh(&spec) {
             Ok(mesh) => {
                 let bounds = domowik_scene::pick::mesh_bounds(&mesh.vertices);
@@ -2483,7 +4303,7 @@ pub(crate) fn derive_scene(
                 let mut locked = plan.lock().unwrap_or_else(|e| e.into_inner());
                 if locked.content_revision() != revision {
                     let current_frame_bytes: usize = models.values().map(|m| m.cache_bytes()).sum();
-                    if current_frame_bytes + mesh.cache_bytes() <= 128 * 1024 * 1024 {
+                    if current_frame_bytes + mesh.cache_bytes() <= MODEL_CACHE_LIMIT_BYTES {
                         if let Some(b) = bounds {
                             frame_extra_bounds.insert(key.clone(), b);
                         }
@@ -2495,22 +4315,59 @@ pub(crate) fn derive_scene(
                     models.insert(key, cached.clone());
                     continue;
                 }
-                let total = locked
+                let is_committed = !requested_for_preview
+                    || locked
+                        .session()
+                        .document()
+                        .asset_instances
+                        .iter()
+                        .any(|a| a.parametric().is_some_and(|p| p.geometry_key() == key));
+                if !is_committed {
+                    let still_active_ghost = locked
+                        .active_placement_ghost()
+                        .and_then(PlacementGhost::mesh_key)
+                        .as_deref()
+                        == Some(key.as_str());
+                    if !still_active_ghost {
+                        continue;
+                    }
+                    for evicted in evict_unused_preview_models(&mut locked, Some(&key), false) {
+                        models.remove(&evicted);
+                    }
+                }
+                let mut total = locked
                     .scene_models
                     .values()
                     .map(|m| m.cache_bytes())
                     .sum::<usize>();
-                if total + mesh.cache_bytes() <= 128 * 1024 * 1024 {
-                    locked.scene_parametric_keys.insert(key.clone());
+                if is_committed && total + mesh.cache_bytes() > MODEL_CACHE_LIMIT_BYTES {
+                    for evicted in evict_unused_preview_models(&mut locked, None, false) {
+                        models.remove(&evicted);
+                    }
+                    total = locked
+                        .scene_models
+                        .values()
+                        .map(|m| m.cache_bytes())
+                        .sum::<usize>();
+                }
+                if total + mesh.cache_bytes() <= MODEL_CACHE_LIMIT_BYTES {
+                    if is_committed {
+                        locked.scene_preview_models.remove(&key);
+                        locked.scene_preview_over_budget.remove(&key);
+                        locked.scene_model_over_budget.remove(&key);
+                        locked.scene_parametric_keys.insert(key.clone());
+                    } else {
+                        locked.scene_preview_models.insert(key.clone());
+                    }
                     locked.scene_models.insert(key.clone(), mesh.clone());
                     if let Some(bounds) = bounds {
                         locked.scene_model_bounds.insert(key.clone(), bounds);
                     }
                     models.insert(key, mesh);
+                } else if is_committed {
+                    locked.scene_model_over_budget.insert(key);
                 } else {
-                    locked
-                        .scene_model_errors
-                        .insert(key, "Decoded 3D model cache exceeds 128 MiB".into());
+                    locked.scene_preview_over_budget.insert(key);
                 }
             }
             Err(error) => {
@@ -2551,25 +4408,36 @@ pub(crate) fn derive_scene(
         let Some(base) = models.get(&base_key).cloned() else {
             continue;
         };
-        if let std::collections::btree_map::Entry::Vacant(entry) = models.entry(key.clone()) {
+        if !models.contains_key(&key) {
             let mesh = Arc::new(base.recolored(&colors));
             let mut locked = plan.lock().unwrap_or_else(|e| e.into_inner());
             // A stale derivation keeps its variant to itself: caching it would
             // spend the budget on a palette the document may no longer use.
             if locked.content_revision() != revision {
-                entry.insert(mesh);
+                models.insert(key.clone(), mesh);
                 mesh_overrides.insert(asset.id, key);
                 continue;
             }
             // A concurrent derivation of this revision may have cached it.
             if let Some(cached) = locked.scene_models.get(&key) {
-                entry.insert(cached.clone());
+                models.insert(key.clone(), cached.clone());
                 mesh_overrides.insert(asset.id, key);
                 continue;
             }
-            let total: usize = locked.scene_models.values().map(|m| m.cache_bytes()).sum();
+            let mut total: usize = locked.scene_models.values().map(|m| m.cache_bytes()).sum();
             let size = mesh.cache_bytes();
-            if total + size > 128 * 1024 * 1024 {
+            if total + size > MODEL_CACHE_LIMIT_BYTES && !locked.scene_preview_models.is_empty() {
+                for evicted in evict_unused_preview_models(&mut locked, None, false) {
+                    models.remove(&evicted);
+                }
+                total = locked.scene_models.values().map(|m| m.cache_bytes()).sum();
+            }
+            // Known limit, kept for simplicity: each variant copies its model's
+            // texture, so many distinct palettes in use at once on large
+            // textured models can still exceed the budget. Sharing texture
+            // pixels between variants would lift it; plans are not that heavy.
+            // The Linux presenter has the same limit for its GPU textures.
+            if total + size > MODEL_CACHE_LIMIT_BYTES {
                 return Err("Decoded 3D colour cache exceeds 128 MiB".into());
             }
             if let Some(bounds) = locked.scene_model_bounds.get(&base_key).copied() {
@@ -2577,7 +4445,7 @@ pub(crate) fn derive_scene(
             }
             locked.scene_color_variants.insert(key.clone());
             locked.scene_models.insert(key.clone(), mesh.clone());
-            entry.insert(mesh);
+            models.insert(key.clone(), mesh);
         }
         mesh_overrides.insert(asset.id, key);
     }
@@ -2602,11 +4470,28 @@ pub(crate) fn derive_scene(
         .filter_map(|(k, v)| Some((k.clone(), domowik_scene::pick::mesh_bounds(v)?)))
         .collect();
     mesh_bounds.extend(frame_extra_bounds);
+    let ghost_overlay = ghost
+        .as_ref()
+        .and_then(|g| placement_ghost_node(&doc, g, scene.origin_mm, &models));
     {
         let mut locked = plan.lock().unwrap_or_else(|e| e.into_inner());
         if locked.content_revision() == revision {
-            locked.scene_builds += 1;
-            scene.scene_token = locked.scene_builds;
+            let preserve_token = pose_only
+                && ghost_overlay.is_some()
+                && locked.view_scene.as_ref().is_some_and(|prev| {
+                    scene_token == Some(prev.token)
+                        && prev.revision == revision
+                        && prev.levels == level_ids
+                        && prev.ghosted == ghosted_ids
+                        && prev.origin == scene.origin_mm
+                });
+            let token = if preserve_token {
+                locked.view_scene.as_ref().unwrap().token
+            } else {
+                locked.scene_builds += 1;
+                locked.scene_builds
+            };
+            scene.scene_token = token;
             scene.pose_version = pose_version;
             let mut nodes = scene.nodes.clone();
             // The cache keeps committed poses; pose-only reads re-apply the overlay.
@@ -2622,6 +4507,11 @@ pub(crate) fn derive_scene(
                     }
                 }
             }
+            let mut resident_meshes: HashSet<String> =
+                scene.nodes.iter().map(|n| n.mesh.clone()).collect();
+            if let Some((ref g_node, _)) = ghost_overlay {
+                resident_meshes.insert(g_node.mesh.clone());
+            }
             locked.view_scene = Some(CachedScene {
                 token: scene.scene_token,
                 revision,
@@ -2634,8 +4524,17 @@ pub(crate) fn derive_scene(
                 nodes,
                 meshes: scene.meshes.clone(),
                 mesh_bounds,
+                resident_meshes,
             });
         }
+    }
+    if let Some((g_node, required_digest)) = ghost_overlay {
+        if let Some(digest) = required_digest {
+            if !scene.required_models.contains(&digest) {
+                scene.required_models.push(digest);
+            }
+        }
+        scene.nodes.push(g_node);
     }
     domowik_scene::pick::highlight(&mut scene.nodes, &selected);
     Ok((scene, models))
@@ -2655,17 +4554,21 @@ pub(crate) fn derive_scene(
 /// `clearPosePreview` discards that plan-local overlay. Preview is invalidated
 /// by an accepted document revision and dies with the plan handle.
 ///
-/// `pick3d` and `bounds3d` query the last presented 3D scene identified by
-/// `levelIds`, `ghostedIds` and `sceneToken`, in that scene's origin-rebased
-/// metres. `pick3d` casts `originM` along `direction` and answers
-/// `{"hit":{kind,entityId,levelId,pointM,distanceM}}` (`entityId` is null for
-/// floors and join patches) or `{"hit":null}`; ghosted levels are skipped,
-/// and optional `rangeM` [near, far] limits hits to the camera's visible
-/// distances along the ray. `bounds3d` answers `{"bounds":{lowM,highM}}` for
-/// `entityIds`, or null. Both name the `poseVersion` of the last presented
-/// frame and answer `{"stale":true}` when that scene, or the pose overlay it
-/// drew, is no longer current.
-/// Both are view queries, linear in scene nodes, and never change the plan.
+/// `pick3d`, `placement3d` and `bounds3d` query the last presented 3D scene
+/// identified by `levelIds`, `ghostedIds` and `sceneToken`, in that scene's
+/// origin-rebased metres. `pick3d` casts `originM` along `direction` and
+/// answers `{"hit":{kind,surface,entityId,levelId,pointM,normalM,distanceM}}`
+/// (`entityId` is null for floors and join patches) or `{"hit":null}`; ghosted
+/// levels are skipped, and optional `rangeM` [near, far] limits hits to the
+/// camera's visible distances along the ray. `placement3d` resolves the same
+/// ray (falling back to the active level's ground or ceiling plane) into a
+/// surface-pinned placement target (floor, ground, wall, againstWall, assetTop,
+/// assetSide, or ceiling) with preview quad vertices in world metres, or
+/// `{"target":null,"reason":...}`. `bounds3d` answers
+/// `{"bounds":{lowM,highM}}` for `entityIds`, or null. All three name the
+/// `poseVersion` of the last presented frame and answer `{"stale":true}` when
+/// that scene, or the pose overlay it drew, is no longer current.
+/// All three are view queries, linear in scene nodes, and never change the plan.
 ///
 /// `copy`/`cut` capture asset instances into the plan-local clipboard (issue
 /// 0113); `cut` also deletes them in one batch, refused atomically. `paste`
@@ -2699,28 +4602,12 @@ pub unsafe extern "C" fn domowik_plan_assets(
             Ok(r) => r,
             Err(e) => return fail(&plan, status::MALFORMED_REQUEST, e.to_string()),
         };
-        if let Request::Thumbnail {
-            digest,
-            file,
-            source_directory,
-            spec,
-            material_colors,
-        } = request
-        {
-            if let Some(spec) = spec {
-                let result = domowik_models::parametric::thumbnail(&spec, &material_colors)
-                    .and_then(|preview| serde_json::to_vec(&preview).map_err(|e| e.to_string()));
-                return match result {
-                    Ok(bytes) => release(bytes, out),
-                    Err(e) => fail(&plan, status::REJECTED, e),
-                };
-            }
-            // Read-only: no ensure_file/import/commit or metadata updates. The
-            // lease lasts through bounded I/O and decoding, but neither holds
-            // the session lock. A configured root is borrowed for this request,
-            // not attached to the plan just because someone browsed it.
+        let read_readonly_model_bytes = |digest: Option<String>,
+                                         file: Option<String>,
+                                         source_directory: Option<String>|
+         -> Result<Vec<u8>, String> {
             let limit = domowik_container::Limits::MAX_ENTRY_BYTES.min(64 * 1024 * 1024);
-            let bytes = match (digest, file) {
+            match (digest, file) {
                 (Some(digest), None) if source_directory.is_none() => {
                     let locked = plan.lock().unwrap_or_else(|e| e.into_inner());
                     locked
@@ -2742,33 +4629,76 @@ pub unsafe extern "C" fn domowik_plan_assets(
                     if let Some(root) = source_directory {
                         roots.push(root);
                     }
-                    (|| {
-                        let path = std::fs::canonicalize(file).map_err(|e| e.to_string())?;
-                        model_media_type(&path)?;
-                        if !roots
-                            .iter()
-                            .filter_map(|p| std::fs::canonicalize(p).ok())
-                            .any(|root| root.is_dir() && path.starts_with(root))
-                        {
-                            return Err(
-                                "Model must belong to a selected library directory".to_owned()
-                            );
-                        }
-                        read_model(&path, limit)
-                    })()
+                    let path = std::fs::canonicalize(file).map_err(|e| e.to_string())?;
+                    model_media_type(&path)?;
+                    if !roots
+                        .iter()
+                        .filter_map(|p| std::fs::canonicalize(p).ok())
+                        .any(|root| root.is_dir() && path.starts_with(root))
+                    {
+                        return Err("Model must belong to a selected library directory".to_owned());
+                    }
+                    read_model(&path, limit)
                 }
                 _ => Err(
                     "Choose exactly one embedded model, library file, or parametric spec"
                         .to_owned(),
                 ),
-            };
-            let result = bytes
+            }
+        };
+        if let Request::Thumbnail {
+            digest,
+            file,
+            source_directory,
+            spec,
+            material_colors,
+        } = request
+        {
+            if let Some(spec) = spec {
+                let result = domowik_models::parametric::thumbnail(&spec, &material_colors)
+                    .and_then(|preview| serde_json::to_vec(&preview).map_err(|e| e.to_string()));
+                return match result {
+                    Ok(bytes) => release(bytes, out),
+                    Err(e) => fail(&plan, status::REJECTED, e),
+                };
+            }
+            // Read-only: no ensure_file/import/commit or metadata updates. The
+            // lease lasts through bounded I/O and decoding, but neither holds
+            // the session lock. A configured root is borrowed for this request,
+            // not attached to the plan just because someone browsed it.
+            let result = read_readonly_model_bytes(digest, file, source_directory)
                 .and_then(|bytes| domowik_models::thumbnail(&bytes))
                 .and_then(|preview| serde_json::to_vec(&preview).map_err(|e| e.to_string()));
             return match result {
                 Ok(bytes) => release(bytes, out),
                 Err(e) => fail(&plan, status::REJECTED, e),
             };
+        }
+        if let Request::Size {
+            ref digest,
+            ref file,
+            ref source_directory,
+            instance_id,
+            ref spec,
+        } = request
+        {
+            if file.is_some() || source_directory.is_some() {
+                if digest.is_some() || instance_id.is_some() || spec.is_some() {
+                    return fail(
+                        &plan,
+                        status::REJECTED,
+                        "Choose exactly one embedded model, library file, instance, or parametric spec",
+                    );
+                }
+                let result =
+                    read_readonly_model_bytes(None, file.clone(), source_directory.clone())
+                        .and_then(|bytes| domowik_models::dimensions(&bytes))
+                        .and_then(|dims| serde_json::to_vec(&dims).map_err(|e| e.to_string()));
+                return match result {
+                    Ok(bytes) => release(bytes, out),
+                    Err(e) => fail(&plan, status::REJECTED, e),
+                };
+            }
         }
         if let Request::Mesh { ref digest } = request {
             let mesh = {
@@ -2822,6 +4752,8 @@ pub unsafe extern "C" fn domowik_plan_assets(
         }
         | Request::Size {
             ref digest,
+            file: None,
+            source_directory: None,
             instance_id,
             ref spec,
         }
@@ -2984,6 +4916,7 @@ pub unsafe extern "C" fn domowik_plan_assets(
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
     use std::ffi::CString;
@@ -4973,6 +6906,2033 @@ def Mesh "Lamp" {
 
         assert_eq!(domowik_plan_close(h), status::OK);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn placement3d_and_place_pin_items_to_floor_ground_walls_tabletops_and_ceiling() {
+        let (h, level) = create();
+        // Build a closed 4 m × 4 m room so floor slab and four walls exist.
+        for (start, end) in [
+            ([0.0, 0.0], [4000.0, 0.0]),
+            ([4000.0, 0.0], [4000.0, 4000.0]),
+            ([4000.0, 4000.0], [0.0, 4000.0]),
+            ([0.0, 4000.0], [0.0, 0.0]),
+        ] {
+            let edit = json!({
+                "kind": "addWall",
+                "levelId": level,
+                "start": start,
+                "end": end,
+                "thicknessMm": 200.0,
+                "heightMm": 2500.0
+            });
+            let text = serde_json::to_vec(&edit).unwrap();
+            let mut buf = DomowikBuf {
+                data: std::ptr::null_mut(),
+                len: 0,
+                token: 0,
+            };
+            assert_eq!(
+                unsafe { domowik_plan_edit(h, text.as_ptr(), text.len() as u64, &mut buf) },
+                status::OK
+            );
+            assert_eq!(domowik_buffer_free(buf.token), status::OK);
+        }
+
+        // Build a closed box GLB with real flat top and vertical side faces.
+        let box_glb = |w: f32, d: f32, height: f32| -> Vec<u8> {
+            let hw = w / 2.0;
+            let hd = d / 2.0;
+            let p = [
+                [-hw, 0.0, -hd],
+                [hw, 0.0, -hd],
+                [hw, height, -hd],
+                [-hw, height, -hd],
+                [-hw, 0.0, hd],
+                [hw, 0.0, hd],
+                [hw, height, hd],
+                [-hw, height, hd],
+            ];
+            let faces = [
+                [0, 3, 2, 1],
+                [4, 5, 6, 7],
+                [0, 4, 7, 3],
+                [1, 2, 6, 5],
+                [3, 7, 6, 2],
+                [0, 1, 5, 4],
+            ];
+            let mut verts = Vec::new();
+            for f in faces {
+                for i in [0, 1, 2, 0, 2, 3] {
+                    verts.extend_from_slice(&p[f[i]]);
+                }
+            }
+            let bin: Vec<u8> = verts.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let root = json!({
+                "asset": {"version": "2.0"},
+                "buffers": [{"byteLength": bin.len()}],
+                "bufferViews": [{"buffer": 0, "byteLength": bin.len()}],
+                "accessors": [{"bufferView": 0, "componentType": 5126, "count": 36, "type": "VEC3"}],
+                "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+                "nodes": [{"mesh": 0}],
+                "scenes": [{"nodes": [0]}],
+                "scene": 0
+            });
+            let mut text = serde_json::to_vec(&root).unwrap();
+            while !text.len().is_multiple_of(4) {
+                text.push(b' ');
+            }
+            let mut bytes = b"glTF".to_vec();
+            for value in [
+                2u32,
+                (28 + text.len() + bin.len()) as u32,
+                text.len() as u32,
+                0x4e4f534a,
+            ] {
+                bytes.extend(value.to_le_bytes());
+            }
+            bytes.extend(text);
+            bytes.extend((bin.len() as u32).to_le_bytes());
+            bytes.extend(0x004e4942u32.to_le_bytes());
+            bytes.extend(bin);
+            bytes
+        };
+
+        // Import a 1.0 m × 0.5 m × 0.5 m box (sofa/table) and a 0.4 m × 0.2 m × 0.2 m box (art/lamp).
+        let sofa_digest = import(h, "sofa.glb", &box_glb(1.0, 0.5, 0.5)).unwrap()["digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let art_digest = import(h, "art.glb", &box_glb(0.4, 0.2, 0.2)).unwrap()["digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let rug_digest = import(h, "rug.glb", &box_glb(1.6, 1.2, 0.01)).unwrap()["digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let refresh_scene = |h: u64| -> (u64, u64, [f64; 2]) {
+            let s = request(h, json!({"kind": "scene", "levelIds": [level]})).unwrap();
+            let origin = [
+                s["originMm"][0].as_f64().unwrap(),
+                s["originMm"][1].as_f64().unwrap(),
+            ];
+            (
+                s["sceneToken"].as_u64().unwrap(),
+                s["poseVersion"].as_u64().unwrap(),
+                origin,
+            )
+        };
+
+        let (token, pose_version, origin) = refresh_scene(h);
+        // Room spans [0, 4000] × [0, 4000], so originMm is [2000, 2000].
+        assert_eq!(origin, [2000.0, 2000.0]);
+
+        // 1. pick3d reports world normal and surface kind on floor and wall.
+        let floor_pick = request(
+            h,
+            json!({
+                "kind": "pick3d",
+                "levelIds": [level],
+                "sceneToken": token,
+                "poseVersion": pose_version,
+                "originM": [0.0, 5.0, 0.0],
+                "direction": [0.0, -1.0, 0.0],
+            }),
+        )
+        .unwrap();
+        assert_eq!(floor_pick["hit"]["surface"], "floor");
+        assert!((floor_pick["hit"]["normalM"][1].as_f64().unwrap() - 1.0).abs() < 1e-6);
+
+        // 2. Floor hit places floor item cleanly on the room floor.
+        let floor_preview = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [level],
+                "activeLevelId": level,
+                "sceneToken": token,
+                "poseVersion": pose_version,
+                "originM": [0.0, 5.0, 0.0],
+                "direction": [0.0, -1.0, 0.0],
+                "dimensionsMm": [1000.0, 500.0, 500.0],
+                "rotationDeg": 90.0,
+            }),
+        )
+        .unwrap();
+        assert_eq!(floor_preview["target"]["surface"], "floor");
+        assert_eq!(
+            floor_preview["target"]["positionMm"],
+            json!([2000.0, 2000.0])
+        );
+        assert_eq!(floor_preview["target"]["elevationMm"], 0.0);
+        assert_eq!(floor_preview["target"]["rotationDeg"], 90.0);
+        assert_eq!(
+            floor_preview["target"]["previewCornersM"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
+
+        // 3. Empty space outside the room falls back to the active level ground plane.
+        let ground_preview = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [level],
+                "activeLevelId": level,
+                "sceneToken": token,
+                "poseVersion": pose_version,
+                "originM": [5.0, 3.0, 0.0],
+                "direction": [0.0, -1.0, 0.0],
+                "dimensionsMm": [1000.0, 500.0, 500.0],
+            }),
+        )
+        .unwrap();
+        assert_eq!(ground_preview["target"]["surface"], "ground");
+        assert_eq!(
+            ground_preview["target"]["positionMm"],
+            json!([7000.0, 2000.0])
+        );
+
+        // 4. Aiming up into empty sky returns target: null with a helpful reason.
+        let sky = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [level],
+                "activeLevelId": level,
+                "sceneToken": token,
+                "poseVersion": pose_version,
+                "originM": [0.0, 2.0, 0.0],
+                "direction": [0.0, 1.0, 0.0],
+            }),
+        )
+        .unwrap();
+        assert!(sky["target"].is_null());
+        assert!(sky["reason"].as_str().unwrap().contains("floor"));
+
+        // 5. Clicking a vertical wall face with a floor item pins it flush against
+        //    the wall on the floor, facing outward into the room.
+        //    South wall runs (0,0)->(4000,0) (world z = +2.0 m); Left face is at y=+100 mm (world z=+1.9 m).
+        let against_wall = request(
+            h,
+            json!({
+                "kind": "place",
+                "digest": sofa_digest,
+                "levelId": level,
+                "placement3d": {
+                    "levelIds": [level],
+                    "activeLevelId": level,
+                    "sceneToken": token,
+                    "poseVersion": pose_version,
+                    "originM": [0.0, 1.2, 0.0],
+                    "direction": [0.0, 0.0, 1.0],
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(against_wall["surface"], "againstWall");
+        let sofa_id = against_wall["instanceId"].as_str().unwrap().to_owned();
+        let list_after_sofa = request(h, json!({"kind": "list"})).unwrap();
+        let sofa = list_after_sofa["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == sofa_id)
+            .unwrap();
+        // Wall thickness 200 (half=100) + sofa depth 500 (half=250) => y = 350 mm, facing +Y (yaw 0).
+        assert_eq!(sofa["positionMm"], json!([2000.0, 350.0]));
+        assert_eq!(sofa["rotationDeg"], 0.0);
+        assert_eq!(sofa["pose3d"][0], 0.0);
+        assert!(sofa["attachment"].is_null());
+
+        // 6. Clicking a vertical wall face with a wall-mounted item pins it to the
+        //    wall at the clicked vertical height (centered on hit Y).
+        let (token, pose_version, _) = refresh_scene(h);
+        // Aim at North wall (4000,4000)->(0,4000) (world z=-2.0m, inside face at y=3900mm => world z=-1.9m) at y=1.5m.
+        let placed_art = request(
+            h,
+            json!({
+                "kind": "place",
+                "digest": art_digest,
+                "levelId": level,
+                "placement3d": {
+                    "levelIds": [level],
+                    "activeLevelId": level,
+                    "sceneToken": token,
+                    "poseVersion": pose_version,
+                    "originM": [0.0, 1.5, 0.0],
+                    "direction": [0.0, 0.0, -1.0],
+                    "defaultAttachment": "wall",
+                    "defaultElevationMm": 1100.0,
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(placed_art["surface"], "wall");
+        let art_id = placed_art["instanceId"].as_str().unwrap().to_owned();
+        let list_after_art = request(h, json!({"kind": "list"})).unwrap();
+        let art = list_after_art["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == art_id)
+            .unwrap();
+        assert_eq!(art["attachment"]["kind"], "wall");
+        // art height is 200 mm; click at 1500 mm centers bottom at 1400 mm.
+        assert_eq!(art["attachment"]["elevationMm"], 1400.0);
+        assert_eq!(art["pose3d"][0], 1400.0);
+
+        // 7. Clicking with explicit wallMount:true on a non-wall item mounts it on the wall.
+        let (token, pose_version, _) = refresh_scene(h);
+        let wall_mounted_custom = request(
+            h,
+            json!({
+                "kind": "place",
+                "digest": art_digest,
+                "levelId": level,
+                "placement3d": {
+                    "levelIds": [level],
+                    "activeLevelId": level,
+                    "sceneToken": token,
+                    "poseVersion": pose_version,
+                    "originM": [0.0, 2.48, 0.0],
+                    "direction": [0.0, 0.0, -1.0],
+                    "wallMount": true,
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(wall_mounted_custom["surface"], "wall");
+        let custom_id = wall_mounted_custom["instanceId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let list_after_custom = request(h, json!({"kind": "list"})).unwrap();
+        let custom = list_after_custom["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == custom_id)
+            .unwrap();
+        // Click near top of 2500mm wall with 200mm tall item clamps bottom to 2300mm.
+        assert_eq!(custom["attachment"]["kind"], "wall");
+        assert_eq!(custom["attachment"]["elevationMm"], 2300.0);
+
+        // 8. Clicking the top surface of an existing non-rug asset pins on top of it (`assetTop`).
+        let (token, pose_version, _) = refresh_scene(h);
+        // Sofa is at plan [2000, 350] => world [0.0, 0..0.5, +1.65]; shoot straight down at it.
+        let on_top = request(
+            h,
+            json!({
+                "kind": "place",
+                "digest": art_digest,
+                "levelId": level,
+                "placement3d": {
+                    "levelIds": [level],
+                    "activeLevelId": level,
+                    "sceneToken": token,
+                    "poseVersion": pose_version,
+                    "originM": [0.0, 2.0, 1.65],
+                    "direction": [0.0, -1.0, 0.0],
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(on_top["surface"], "assetTop");
+        let lamp_id = on_top["instanceId"].as_str().unwrap().to_owned();
+        let list_after_lamp = request(h, json!({"kind": "list"})).unwrap();
+        let lamp = list_after_lamp["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == lamp_id)
+            .unwrap();
+        assert!(
+            (lamp["pose3d"][0].as_f64().unwrap() - 500.0).abs() <= 1.0,
+            "expected tabletop elevation ~500 mm, got {}",
+            lamp["pose3d"][0]
+        );
+
+        // 8b. Placing a rug (`floorSurface`) and then placing furniture onto the rug keeps
+        //     the furniture grounded on the floor (`surface == "floor"`, elevation 0).
+        let (token, pose_version, _) = refresh_scene(h);
+        let placed_rug = request(
+            h,
+            json!({
+                "kind": "place",
+                "digest": rug_digest,
+                "levelId": level,
+                "placement3d": {
+                    "levelIds": [level],
+                    "activeLevelId": level,
+                    "sceneToken": token,
+                    "poseVersion": pose_version,
+                    "originM": [0.0, 5.0, 0.0],
+                    "direction": [0.0, -1.0, 0.0],
+                    "defaultAttachment": "floorSurface",
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(placed_rug["surface"], "floor");
+        let (token, pose_version, _) = refresh_scene(h);
+        let on_rug = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [level],
+                "activeLevelId": level,
+                "sceneToken": token,
+                "poseVersion": pose_version,
+                "originM": [0.0, 5.0, 0.0],
+                "direction": [0.0, -1.0, 0.0],
+                "dimensionsMm": [400.0, 200.0, 200.0],
+            }),
+        )
+        .unwrap();
+        assert_eq!(on_rug["target"]["surface"], "floor");
+        assert_eq!(on_rug["target"]["elevationMm"], 0.0);
+
+        // 9. Ceiling fixture resolves Ceiling attachment with floor anchor.
+        let (token, pose_version, _) = refresh_scene(h);
+        let ceiling_preview = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [level],
+                "activeLevelId": level,
+                "sceneToken": token,
+                "poseVersion": pose_version,
+                "originM": [0.0, 5.0, 0.0],
+                "direction": [0.0, -1.0, 0.0],
+                "defaultAttachment": "ceiling",
+                "dimensionsMm": [360.0, 360.0, 620.0],
+            }),
+        )
+        .unwrap();
+        assert_eq!(ceiling_preview["target"]["surface"], "ceiling");
+        assert_eq!(ceiling_preview["target"]["attachment"]["kind"], "ceiling");
+        assert!(ceiling_preview["target"]["previewAnchorM"].is_array());
+
+        // 10. Stale sceneToken returns stale:true for placement3d and refuses place.
+        let stale = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [level],
+                "activeLevelId": level,
+                "sceneToken": token + 99,
+                "poseVersion": pose_version,
+                "originM": [0.0, 5.0, 0.0],
+                "direction": [0.0, -1.0, 0.0],
+            }),
+        )
+        .unwrap();
+        assert_eq!(stale, json!({"stale": true}));
+
+        // 11. Wall-only item aiming at floor far from walls refuses cleanly.
+        let wall_miss = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [level],
+                "activeLevelId": level,
+                "sceneToken": token,
+                "poseVersion": pose_version,
+                "originM": [0.0, 5.0, 0.0],
+                "direction": [0.0, -1.0, 0.0],
+                "defaultAttachment": "wall",
+            }),
+        )
+        .unwrap();
+        assert!(wall_miss["target"].is_null());
+        assert!(wall_miss["reason"].as_str().unwrap().contains("wall"));
+
+        assert_eq!(domowik_plan_close(h), status::OK);
+    }
+
+    #[test]
+    fn placement3d_preview_renders_true_size_ghost_mesh_and_reuses_warm_updates() {
+        let (h, level) = create();
+        // Closed 4 m × 4 m room so floor slab and walls exist.
+        for (start, end) in [
+            ([0.0, 0.0], [4000.0, 0.0]),
+            ([4000.0, 0.0], [4000.0, 4000.0]),
+            ([4000.0, 4000.0], [0.0, 4000.0]),
+            ([0.0, 4000.0], [0.0, 0.0]),
+        ] {
+            let edit = json!({
+                "kind": "addWall",
+                "levelId": level,
+                "start": start,
+                "end": end,
+                "thicknessMm": 200.0,
+                "heightMm": 2500.0
+            });
+            let text = serde_json::to_vec(&edit).unwrap();
+            let mut buf = DomowikBuf {
+                data: std::ptr::null_mut(),
+                len: 0,
+                token: 0,
+            };
+            assert_eq!(
+                unsafe { domowik_plan_edit(h, text.as_ptr(), text.len() as u64, &mut buf) },
+                status::OK
+            );
+            assert_eq!(domowik_buffer_free(buf.token), status::OK);
+        }
+
+        // Embed a 1.6 m × 0.8 m × 0.8 m physical GLB without placing it yet.
+        let digest = import(h, "sofa.glb", &physical_glb(0.8)).unwrap()["digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let base = request(h, json!({"kind": "scene", "levelIds": [level]})).unwrap();
+        let base_token = base["sceneToken"].as_u64().unwrap();
+        let base_pose_version = base["poseVersion"].as_u64().unwrap();
+        let base_origin = base["originMm"].clone();
+
+        // 1. Hovering with preview:true installs the view-only 3D ghost mesh.
+        let hover1 = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [level],
+                "activeLevelId": level,
+                "sceneToken": base_token,
+                "poseVersion": base_pose_version,
+                "originM": [0.0, 5.0, 0.0],
+                "direction": [0.0, -1.0, 0.0],
+                "dimensionsMm": [1600.0, 800.0, 800.0],
+                "digest": digest,
+                "preview": true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(hover1["ghostChanged"], true);
+
+        // First poseOnly refresh sees the ghost mesh isn't resident yet and upgrades
+        // cleanly to a full scene carrying the real model mesh + translucent ghost node.
+        let first_ghost_scene = request(
+            h,
+            json!({
+                "kind": "scene",
+                "levelIds": [level],
+                "poseOnly": true,
+                "sceneToken": base_token,
+            }),
+        )
+        .unwrap();
+        assert_eq!(first_ghost_scene["instanceOnly"], false);
+        assert_eq!(first_ghost_scene["originMm"], base_origin);
+        assert!(first_ghost_scene["requiredModels"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(digest)));
+        let ghost_node = first_ghost_scene["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == "ghost:placement")
+            .expect("ghost node present");
+        assert_eq!(ghost_node["mesh"], digest);
+        assert_eq!(ghost_node["transparent"], true);
+        let ghost_token = first_ghost_scene["sceneToken"].as_u64().unwrap();
+        assert_eq!(
+            ghost_token, base_token,
+            "uploading a ghost mesh on the current baseline preserves sceneToken so clicks never go stale"
+        );
+        let ghost_pose_version = first_ghost_scene["poseVersion"].as_u64().unwrap();
+        assert_eq!(ghost_pose_version, base_pose_version);
+        let decodes_after_first = first_ghost_scene["modelDecodes"].as_u64().unwrap();
+        assert_eq!(decodes_after_first, 1);
+
+        // 2. Picking straight through the ghost still hits the floor underneath (ghost is unpickable).
+        let pick_through = request(
+            h,
+            json!({
+                "kind": "pick3d",
+                "levelIds": [level],
+                "sceneToken": ghost_token,
+                "poseVersion": ghost_pose_version,
+                "originM": [0.0, 5.0, 0.0],
+                "direction": [0.0, -1.0, 0.0],
+            }),
+        )
+        .unwrap();
+        assert_eq!(pick_through["hit"]["surface"], "floor");
+
+        // 3. Moving hover to another spot updates the ghost on the warm instanceOnly path.
+        let hover2 = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [level],
+                "activeLevelId": level,
+                "sceneToken": ghost_token,
+                "poseVersion": ghost_pose_version,
+                "originM": [0.5, 5.0, -0.5],
+                "direction": [0.0, -1.0, 0.0],
+                "dimensionsMm": [1600.0, 800.0, 800.0],
+                "digest": digest,
+                "preview": true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(hover2["ghostChanged"], true);
+        let warm_ghost_scene = request(
+            h,
+            json!({
+                "kind": "scene",
+                "levelIds": [level],
+                "poseOnly": true,
+                "sceneToken": ghost_token,
+            }),
+        )
+        .unwrap();
+        assert_eq!(warm_ghost_scene["instanceOnly"], true);
+        assert_eq!(warm_ghost_scene["modelDecodes"], decodes_after_first);
+        let moved_ghost = warm_ghost_scene["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == "ghost:placement")
+            .expect("ghost node moved");
+        assert_ne!(moved_ghost["matrix"], ghost_node["matrix"]);
+
+        // 4. Clearing the placement preview removes the ghost via warm update, and
+        //    re-hovering afterwards safely re-uploads the mesh rather than dangling.
+        let cleared = request(h, json!({"kind": "clearPlacementPreview"})).unwrap();
+        assert_eq!(cleared["changed"], true);
+        let after_clear = request(
+            h,
+            json!({
+                "kind": "scene",
+                "levelIds": [level],
+                "poseOnly": true,
+                "sceneToken": ghost_token,
+            }),
+        )
+        .unwrap();
+        assert_eq!(after_clear["instanceOnly"], true);
+        assert!(after_clear["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|n| n["id"] != "ghost:placement"));
+
+        let hover3 = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [level],
+                "activeLevelId": level,
+                "sceneToken": ghost_token,
+                "poseVersion": ghost_pose_version,
+                "originM": [0.0, 5.0, 0.0],
+                "direction": [0.0, -1.0, 0.0],
+                "dimensionsMm": [1600.0, 800.0, 800.0],
+                "digest": digest,
+                "preview": true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(hover3["ghostChanged"], true);
+        let reuploaded = request(
+            h,
+            json!({
+                "kind": "scene",
+                "levelIds": [level],
+                "poseOnly": true,
+                "sceneToken": ghost_token,
+            }),
+        )
+        .unwrap();
+        // Ghost mesh was retired on clear, so re-hovering re-uploads via full scene.
+        assert_eq!(reuploaded["instanceOnly"], false);
+        assert!(reuploaded["requiredModels"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(digest)));
+        // Preview-only model was evicted from the shared cache on clear so
+        // cancelled previews cannot exhaust the 128 MiB budget; re-hovering
+        // cleanly re-decodes and re-uploads via full scene.
+        assert_eq!(reuploaded["modelDecodes"], decodes_after_first + 1);
+
+        // 5. Scene wire frame (used by WebGPU/browser) also packs the ghost mesh cleanly.
+        let frame = scene_frame_of(
+            h,
+            json!({
+                "levelIds": [level],
+                "poseOnly": true,
+                "sceneToken": reuploaded["sceneToken"],
+            }),
+        )
+        .unwrap();
+        assert_eq!(frame.header.extra["instanceOnly"], json!(true));
+        assert!(frame.meshes.iter().any(|(k, _)| k == &digest));
+
+        // 6. Document still has 0 committed asset instances.
+        assert!(request(h, json!({"kind": "list"})).unwrap()["instances"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        assert_eq!(domowik_plan_close(h), status::OK);
+    }
+
+    fn test_box_glb(w: f32, d: f32, height: f32) -> Vec<u8> {
+        let hw = w / 2.0;
+        let hd = d / 2.0;
+        let p = [
+            [-hw, 0.0, -hd],
+            [hw, 0.0, -hd],
+            [hw, height, -hd],
+            [-hw, height, -hd],
+            [-hw, 0.0, hd],
+            [hw, 0.0, hd],
+            [hw, height, hd],
+            [-hw, height, hd],
+        ];
+        let faces = [
+            [0, 3, 2, 1],
+            [4, 5, 6, 7],
+            [0, 4, 7, 3],
+            [1, 2, 6, 5],
+            [3, 7, 6, 2],
+            [0, 1, 5, 4],
+        ];
+        let mut verts = Vec::new();
+        for f in faces {
+            for i in [0, 1, 2, 0, 2, 3] {
+                verts.extend_from_slice(&p[f[i]]);
+            }
+        }
+        let bin: Vec<u8> = verts.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let root = json!({
+            "asset": {"version": "2.0"},
+            "buffers": [{"byteLength": bin.len()}],
+            "bufferViews": [{"buffer": 0, "byteLength": bin.len()}],
+            "accessors": [{"bufferView": 0, "componentType": 5126, "count": 36, "type": "VEC3"}],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+            "nodes": [{"mesh": 0}],
+            "scenes": [{"nodes": [0]}],
+            "scene": 0
+        });
+        let mut text = serde_json::to_vec(&root).unwrap();
+        while !text.len().is_multiple_of(4) {
+            text.push(b' ');
+        }
+        let mut bytes = b"glTF".to_vec();
+        for value in [
+            2u32,
+            (28 + text.len() + bin.len()) as u32,
+            text.len() as u32,
+            0x4e4f534a,
+        ] {
+            bytes.extend(value.to_le_bytes());
+        }
+        bytes.extend(text);
+        bytes.extend((bin.len() as u32).to_le_bytes());
+        bytes.extend(0x004e4942u32.to_le_bytes());
+        bytes.extend(bin);
+        bytes
+    }
+
+    #[test]
+    fn placement3d_side_offset_uses_rotated_footprint_and_ceiling_matches_commit_and_file_size_is_readonly(
+    ) {
+        let (h, level) = create();
+        let make_box_glb = test_box_glb;
+
+        // 1. Place a 1000 × 500 × 600 host box centered at [0, 0] (right face at x = +500 mm).
+        let host_digest = import(h, "host.glb", &make_box_glb(1.0, 0.5, 0.6)).unwrap()["digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let host_id = request(
+            h,
+            json!({"kind": "place", "digest": host_digest, "levelId": level, "positionMm": [0.0, 0.0]}),
+        )
+        .unwrap()["instanceId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let scene = request(h, json!({"kind": "scene", "levelIds": [level]})).unwrap();
+        let token = scene["sceneToken"].as_u64().unwrap();
+        let pose_version = scene["poseVersion"].as_u64().unwrap();
+
+        // Hit the host's +X face (x = +0.5 m) with a 1000 × 500 × 600 box:
+        // Unrotated (yaw 0): half-extent along +X is width/2 = 500 mm => center x = 1000 mm (zero overlap).
+        let side_0 = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [level],
+                "activeLevelId": level,
+                "sceneToken": token,
+                "poseVersion": pose_version,
+                "originM": [3.0, 0.3, 0.0],
+                "direction": [-1.0, 0.0, 0.0],
+                "rotationDeg": 0.0,
+                "dimensionsMm": [1000.0, 500.0, 600.0],
+            }),
+        )
+        .unwrap();
+        assert_eq!(side_0["target"]["surface"], "assetSide");
+        assert_eq!(side_0["target"]["positionMm"], json!([1000.0, 0.0]));
+
+        // Rotated 90°: half-extent along +X is depth/2 = 250 mm => center x = 750 mm (zero overlap).
+        let side_90 = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [level],
+                "activeLevelId": level,
+                "sceneToken": token,
+                "poseVersion": pose_version,
+                "originM": [3.0, 0.3, 0.0],
+                "direction": [-1.0, 0.0, 0.0],
+                "rotationDeg": 90.0,
+                "dimensionsMm": [1000.0, 500.0, 600.0],
+            }),
+        )
+        .unwrap();
+        assert_eq!(side_90["target"]["surface"], "assetSide");
+        assert_eq!(side_90["target"]["positionMm"], json!([750.0, 0.0]));
+
+        // 2. Ceiling fixture taller than default ceiling height (3000 mm under 2500 mm ceiling):
+        //    preview elevation MUST match committed resolve_asset_pose (-500 mm).
+        let tall_digest = import(h, "tall.glb", &make_box_glb(0.4, 0.4, 3.0)).unwrap()["digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let scene = request(h, json!({"kind": "scene", "levelIds": [level]})).unwrap();
+        let token = scene["sceneToken"].as_u64().unwrap();
+        let pose_version = scene["poseVersion"].as_u64().unwrap();
+        let ceiling_preview = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [level],
+                "activeLevelId": level,
+                "sceneToken": token,
+                "poseVersion": pose_version,
+                "originM": [2.0, 4.0, 0.0],
+                "direction": [0.0, -1.0, 0.0],
+                "defaultAttachment": "ceiling",
+                "dimensionsMm": [400.0, 400.0, 3000.0],
+            }),
+        )
+        .unwrap();
+        assert_eq!(ceiling_preview["target"]["elevationMm"], -500.0);
+        let placed_tall = request(
+            h,
+            json!({
+                "kind": "place",
+                "digest": tall_digest,
+                "levelId": level,
+                "placement3d": {
+                    "levelIds": [level],
+                    "activeLevelId": level,
+                    "sceneToken": token,
+                    "poseVersion": pose_version,
+                    "originM": [2.0, 4.0, 0.0],
+                    "direction": [0.0, -1.0, 0.0],
+                    "defaultAttachment": "ceiling",
+                }
+            }),
+        )
+        .unwrap();
+        let tall_id = placed_tall["instanceId"].as_str().unwrap();
+        let listed = request(h, json!({"kind": "list"})).unwrap();
+        let tall_inst = listed["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == tall_id)
+            .unwrap();
+        assert_eq!(
+            tall_inst["pose3d"][0],
+            ceiling_preview["target"]["elevationMm"]
+        );
+
+        // 3. Read-only size request supports directory-backed files without mutating the plan,
+        //    and refuses files outside any selected/attached library root.
+        let root = std::env::temp_dir().join(format!("domowik-size-ro-{}", Uuid::now_v7()));
+        let outside = std::env::temp_dir().join(format!("domowik-size-out-{}", Uuid::now_v7()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let inside_file = root.join("lamp.glb");
+        let outside_file = outside.join("secret.glb");
+        std::fs::write(&inside_file, make_box_glb(0.4, 0.3, 0.5)).unwrap();
+        std::fs::write(&outside_file, make_box_glb(0.4, 0.3, 0.5)).unwrap();
+
+        let measured = request(
+            h,
+            json!({
+                "kind": "size",
+                "file": inside_file,
+                "sourceDirectory": root,
+            }),
+        )
+        .unwrap();
+        let dims = measured["dimensionsMm"].as_array().unwrap();
+        assert_eq!(dims.len(), 3);
+        assert!((dims[0].as_f64().unwrap() - 400.0).abs() < 1e-3);
+        assert!((dims[1].as_f64().unwrap() - 300.0).abs() < 1e-3);
+        assert!((dims[2].as_f64().unwrap() - 500.0).abs() < 1e-3);
+        assert_eq!(
+            request(
+                h,
+                json!({
+                    "kind": "size",
+                    "file": outside_file,
+                    "sourceDirectory": root,
+                })
+            )
+            .unwrap_err(),
+            status::REJECTED
+        );
+        // Must not attach the borrowed directory to the plan.
+        assert!(request(h, json!({"kind": "list"})).unwrap()["directories"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(outside).unwrap();
+
+        // 4. Tilted / sloped support top (30° pitch) must be refused instead of
+        //    placing a horizontal item embedded into the slope.
+        request(
+            h,
+            json!({
+                "kind": "pose",
+                "instanceId": host_id,
+                "positionMm": [0.0, 0.0, 200.0],
+                "rotationDeg": [30.0, 0.0, 0.0],
+            }),
+        )
+        .unwrap();
+        let tilted_scene = request(h, json!({"kind": "scene", "levelIds": [level]})).unwrap();
+        let t_origin = [
+            tilted_scene["originMm"][0].as_f64().unwrap(),
+            tilted_scene["originMm"][1].as_f64().unwrap(),
+        ];
+        let sloped = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [level],
+                "activeLevelId": level,
+                "sceneToken": tilted_scene["sceneToken"],
+                "poseVersion": tilted_scene["poseVersion"],
+                "originM": [(0.0 - t_origin[0]) / 1000.0, 3.0, -(0.0 - t_origin[1]) / 1000.0],
+                "direction": [0.0, -1.0, 0.0],
+                "dimensionsMm": [400.0, 400.0, 300.0],
+            }),
+        )
+        .unwrap();
+        assert!(
+            sloped["target"].is_null(),
+            "sloped support must be refused, got {:?}",
+            sloped
+        );
+
+        assert_eq!(domowik_plan_close(h), status::OK);
+    }
+
+    #[test]
+    fn placement3d_floor_surface_ghost_matches_committed_thickness_and_if_seq_guards_clear() {
+        let (h, level) = create();
+        // 1200x800x200 mm model placed as floorSurface (10 mm thickness override).
+        let rug_glb = test_box_glb(1.2, 0.8, 0.2);
+        let imported = import(h, "rug.glb", &rug_glb).unwrap();
+        let digest = imported["digest"].as_str().unwrap().to_owned();
+
+        let scene0 = request(
+            h,
+            json!({"kind": "scene", "levelIds": [level], "ghostedIds": []}),
+        )
+        .unwrap();
+        let token = scene0["sceneToken"].as_u64().unwrap();
+        let pose_version = scene0["poseVersion"].as_u64().unwrap();
+
+        let preview = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [level],
+                "activeLevelId": level,
+                "sceneToken": token,
+                "poseVersion": pose_version,
+                "originM": [1.0, 3.0, 0.0],
+                "direction": [0.0, -1.0, 0.0],
+                "defaultAttachment": "floorSurface",
+                "dimensionsMm": [1200.0, 800.0, 200.0],
+                "digest": digest,
+                "preview": true,
+            }),
+        )
+        .unwrap();
+        let fp = preview["target"]["previewFootprintMm"].as_array().unwrap();
+        assert!((fp[2].as_f64().unwrap() - 10.0).abs() < 1e-6);
+        let seq = preview["ghostSeq"].as_u64().unwrap();
+        assert!(seq > 0);
+
+        let ghost_scene = request(
+            h,
+            json!({
+                "kind": "scene",
+                "levelIds": [level],
+                "ghostedIds": [],
+                "poseOnly": true,
+                "sceneToken": token,
+            }),
+        )
+        .unwrap();
+        let ghost_matrix: Vec<f64> = ghost_scene["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == "ghost:placement")
+            .expect("ghost node present")["matrix"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect();
+
+        // Stale ifSeq does not clear the newer ghost; matching ifSeq does.
+        let stale_clear = request(
+            h,
+            json!({"kind": "clearPlacementPreview", "ifSeq": seq.saturating_sub(1)}),
+        )
+        .unwrap();
+        assert_eq!(stale_clear["changed"], json!(false));
+        let good_clear =
+            request(h, json!({"kind": "clearPlacementPreview", "ifSeq": seq})).unwrap();
+        assert_eq!(good_clear["changed"], json!(true));
+
+        // Commit the same floorSurface placement and verify ghost matrix matches
+        // the committed renderer node (10 mm effective thickness, not 200 mm).
+        let placed = request(
+            h,
+            json!({
+                "kind": "place",
+                "digest": digest,
+                "levelId": level,
+                "placement3d": {
+                    "levelIds": [level],
+                    "activeLevelId": level,
+                    "sceneToken": token,
+                    "poseVersion": pose_version,
+                    "originM": [1.0, 3.0, 0.0],
+                    "direction": [0.0, -1.0, 0.0],
+                    "defaultAttachment": "floorSurface",
+                }
+            }),
+        )
+        .unwrap();
+        let placed_id = placed["instanceId"].as_str().unwrap();
+        let final_scene = request(
+            h,
+            json!({"kind": "scene", "levelIds": [level], "ghostedIds": []}),
+        )
+        .unwrap();
+        let ghost_origin = [
+            ghost_scene["originMm"][0].as_f64().unwrap(),
+            ghost_scene["originMm"][1].as_f64().unwrap(),
+        ];
+        let final_origin = [
+            final_scene["originMm"][0].as_f64().unwrap(),
+            final_scene["originMm"][1].as_f64().unwrap(),
+        ];
+        let committed_matrix: Vec<f64> = final_scene["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == placed_id)
+            .expect("committed asset node present")["matrix"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect();
+        assert_eq!(ghost_matrix.len(), 16);
+        assert_eq!(committed_matrix.len(), 16);
+        // Basis/scale columns (including vertical 10 mm FloorSurface thickness) match bit-for-bit.
+        for i in 0..12 {
+            assert!(
+                (ghost_matrix[i] - committed_matrix[i]).abs() < 1e-4,
+                "matrix[{i}] mismatch: ghost={} committed={}",
+                ghost_matrix[i],
+                committed_matrix[i],
+            );
+        }
+        // World position (plan mm + world Y) matches after accounting for scene origin rebasing.
+        let ghost_plan_x = ghost_origin[0] + ghost_matrix[12] * 1000.0;
+        let ghost_plan_y = ghost_origin[1] - ghost_matrix[14] * 1000.0;
+        let final_plan_x = final_origin[0] + committed_matrix[12] * 1000.0;
+        let final_plan_y = final_origin[1] - committed_matrix[14] * 1000.0;
+        assert!((ghost_plan_x - final_plan_x).abs() < 1e-2);
+        assert!((ghost_plan_y - final_plan_y).abs() < 1e-2);
+        assert!((ghost_matrix[13] - committed_matrix[13]).abs() < 1e-4);
+        assert_eq!(domowik_plan_close(h), status::OK);
+    }
+
+    #[test]
+    fn placement3d_slab_underside_end_cap_and_preview_cache_eviction() {
+        let (h, l0) = create();
+        let add_wall = |level_id: Uuid, start: [f64; 2], end: [f64; 2]| {
+            let edit = json!({
+                "kind": "addWall",
+                "levelId": level_id,
+                "start": start,
+                "end": end,
+                "thicknessMm": 200.0,
+                "heightMm": 2500.0,
+            });
+            let text = serde_json::to_vec(&edit).unwrap();
+            let mut buf = DomowikBuf {
+                data: std::ptr::null_mut(),
+                len: 0,
+                token: 0,
+            };
+            assert_eq!(
+                unsafe { domowik_plan_edit(h, text.as_ptr(), text.len() as u64, &mut buf) },
+                status::OK
+            );
+            assert_eq!(domowik_buffer_free(buf.token), status::OK);
+        };
+
+        // 1. Multi-storey ceiling placement: add upper storey L1 at 3000 mm with
+        //    200 mm floor slab (underside at y = 2.8 m) above L0 (0 mm, ceiling 2500 mm).
+        let l1 = Uuid::now_v7();
+        let exec = json!({
+            "operations": [{
+                "operationId": Uuid::now_v7(),
+                "entityId": l1,
+                "kind": "createEntity",
+                "entity": {
+                    "type": "level",
+                    "id": l1,
+                    "name": "Upper",
+                    "elevationMm": 3000.0,
+                    "floorThicknessMm": 200.0,
+                    "defaultWallHeightMm": 2500.0,
+                    "defaultCeilingHeightMm": 2500.0,
+                }
+            }]
+        });
+        let exec_bytes = serde_json::to_vec(&exec).unwrap();
+        let mut buf = DomowikBuf {
+            data: std::ptr::null_mut(),
+            len: 0,
+            token: 0,
+        };
+        assert_eq!(
+            unsafe {
+                domowik_plan_execute(h, exec_bytes.as_ptr(), exec_bytes.len() as u64, &mut buf)
+            },
+            status::OK
+        );
+        assert_eq!(domowik_buffer_free(buf.token), status::OK);
+
+        // Closed 4 m × 4 m room on L1 creates an upper floor slab at y = 2.8..3.0 m.
+        for (a, b) in [
+            ([0.0, 0.0], [4000.0, 0.0]),
+            ([4000.0, 0.0], [4000.0, 4000.0]),
+            ([4000.0, 4000.0], [0.0, 4000.0]),
+            ([0.0, 4000.0], [0.0, 0.0]),
+        ] {
+            add_wall(l1, a, b);
+        }
+
+        // Single open wall on L0 ([0,0]->[4000,0]) to also test exposed +X end cap.
+        add_wall(l0, [0.0, 0.0], [4000.0, 0.0]);
+
+        let scene = request(
+            h,
+            json!({"kind": "scene", "levelIds": [l0, l1], "ghostedIds": []}),
+        )
+        .unwrap();
+        let token = scene["sceneToken"].as_u64().unwrap();
+        let pose_version = scene["poseVersion"].as_u64().unwrap();
+        let origin = [
+            scene["originMm"][0].as_f64().unwrap(),
+            scene["originMm"][1].as_f64().unwrap(),
+        ];
+        // Center of L1 slab is plan [2000, 2000].
+        let center_world_x = (2000.0 - origin[0]) / 1000.0;
+        let center_world_z = -(2000.0 - origin[1]) / 1000.0;
+
+        // Looking UP from L0 hits L1's slab underside at y = 2.8 m: must attach
+        // to L0's ceiling (2.3 m for a 200 mm fixture), NOT L1's ceiling (5.3 m).
+        let underside_ceil = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [l0, l1],
+                "activeLevelId": l0,
+                "sceneToken": token,
+                "poseVersion": pose_version,
+                "originM": [center_world_x, 1.5, center_world_z],
+                "direction": [0.0, 1.0, 0.0],
+                "defaultAttachment": "ceiling",
+                "dimensionsMm": [400.0, 400.0, 200.0],
+            }),
+        )
+        .unwrap();
+        assert_eq!(underside_ceil["target"]["levelId"], json!(l0));
+        assert!((underside_ceil["target"]["elevationMm"].as_f64().unwrap() - 2300.0).abs() < 1e-3);
+        assert!((underside_ceil["target"]["pointM"][1].as_f64().unwrap() - 2.3).abs() < 1e-3);
+
+        // Looking DOWN onto L1's floor top at y = 3.0 m still targets L1's ceiling (5.3 m).
+        let top_ceil = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [l0, l1],
+                "activeLevelId": l0,
+                "sceneToken": token,
+                "poseVersion": pose_version,
+                "originM": [center_world_x, 4.5, center_world_z],
+                "direction": [0.0, -1.0, 0.0],
+                "defaultAttachment": "ceiling",
+                "dimensionsMm": [400.0, 400.0, 200.0],
+            }),
+        )
+        .unwrap();
+        assert_eq!(top_ceil["target"]["levelId"], json!(l1));
+        assert!((top_ceil["target"]["pointM"][1].as_f64().unwrap() - 5.3).abs() < 1e-3);
+
+        // Looking UP at L1's slab underside in FloorOrSurface mode refuses rather
+        // than teleporting furniture onto the upstairs floor.
+        let underside_floor = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [l0, l1],
+                "activeLevelId": l0,
+                "sceneToken": token,
+                "poseVersion": pose_version,
+                "originM": [center_world_x, 1.5, center_world_z],
+                "direction": [0.0, 1.0, 0.0],
+                "dimensionsMm": [1000.0, 500.0, 600.0],
+            }),
+        )
+        .unwrap();
+        assert!(underside_floor["target"].is_null());
+
+        // 2. Exposed wall end cap on L0 ([0,0]->[4000,0], +X cap at plan [4000, 0]):
+        //    ray from slightly +Y side aimed directly into the +X end cap.
+        let cap_ray_x = (6000.0 - origin[0]) / 1000.0;
+        let cap_ray_z = -(20.0 - origin[1]) / 1000.0;
+        let cap_furniture = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [l0, l1],
+                "activeLevelId": l0,
+                "sceneToken": token,
+                "poseVersion": pose_version,
+                "originM": [cap_ray_x, 1.0, cap_ray_z],
+                "direction": [-1.0, 0.0, 0.0],
+                "dimensionsMm": [1000.0, 500.0, 600.0],
+            }),
+        )
+        .unwrap();
+        assert_eq!(cap_furniture["target"]["surface"], "againstWall");
+        let cap_pos = cap_furniture["target"]["positionMm"].as_array().unwrap();
+        assert!(
+            (cap_pos[0].as_f64().unwrap() - 4250.0).abs() <= 2.0,
+            "expected +X cap offset at x=4250, got {:?}",
+            cap_pos
+        );
+        assert!(
+            (cap_pos[1].as_f64().unwrap() - 20.0).abs() <= 2.0,
+            "must stay aligned with clicked cap instead of jumping sideways, got {:?}",
+            cap_pos
+        );
+        assert!(
+            (cap_furniture["target"]["rotationDeg"].as_f64().unwrap() - 270.0).abs() < 1e-3,
+            "front must face +X away from the cap"
+        );
+
+        // Wall-mounted items refuse exposed end caps rather than silently
+        // jumping onto a longitudinal side.
+        let cap_wall_mount = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [l0, l1],
+                "activeLevelId": l0,
+                "sceneToken": token,
+                "poseVersion": pose_version,
+                "originM": [cap_ray_x, 1.0, cap_ray_z],
+                "direction": [-1.0, 0.0, 0.0],
+                "wallMount": true,
+                "dimensionsMm": [600.0, 100.0, 400.0],
+            }),
+        )
+        .unwrap();
+        assert!(cap_wall_mount["target"].is_null());
+
+        // 3. Preview-only decode cache eviction: hovering 9 distinct 2048x2048
+        //    textured models (~16 MiB decoded each = >144 MiB total > 128 MiB
+        //    budget) evicts previous preview meshes and never poisons
+        //    scene_model_errors.
+        let mut png_bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            2048,
+            2048,
+            image::Rgba([64, 128, 192, 255]),
+        ))
+        .write_to(&mut png_bytes, image::ImageFormat::Png)
+        .unwrap();
+        let png = png_bytes.into_inner();
+        let make_textured_glb = |idx: usize| -> Vec<u8> {
+            let w = 1.0 + idx as f32 * 0.02;
+            let positions: [[f32; 3]; 4] = [
+                [-w / 2.0, 0.0, -0.5],
+                [w / 2.0, 0.0, -0.5],
+                [w / 2.0, 0.5, 0.5],
+                [-w / 2.0, 0.5, 0.5],
+            ];
+            let uvs: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+            let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
+            let pos_bytes: Vec<u8> = positions
+                .iter()
+                .flatten()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            let uv_bytes: Vec<u8> = uvs.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+            let idx_bytes: Vec<u8> = indices.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut bin = Vec::new();
+            let mut views = Vec::new();
+            let mut push = |data: &[u8]| {
+                bin.resize(bin.len().next_multiple_of(4), 0);
+                let id = views.len();
+                views.push(json!({"buffer": 0, "byteOffset": bin.len(), "byteLength": data.len()}));
+                bin.extend_from_slice(data);
+                id
+            };
+            let v_pos = push(&pos_bytes);
+            let v_uv = push(&uv_bytes);
+            let v_idx = push(&idx_bytes);
+            let v_img = push(&png);
+            let j = json!({
+                "asset": {"version": "2.0"},
+                "buffers": [{"byteLength": bin.len()}],
+                "bufferViews": views,
+                "accessors": [
+                    {"bufferView": v_pos, "componentType": 5126, "count": 4, "type": "VEC3"},
+                    {"bufferView": v_uv, "componentType": 5126, "count": 4, "type": "VEC2"},
+                    {"bufferView": v_idx, "componentType": 5123, "count": 6, "type": "SCALAR"},
+                ],
+                "images": [{"bufferView": v_img, "mimeType": "image/png"}],
+                "textures": [{"source": 0}],
+                "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
+                "meshes": [{"primitives": [{
+                    "attributes": {"POSITION": 0, "TEXCOORD_0": 1},
+                    "indices": 2,
+                    "material": 0
+                }]}],
+                "nodes": [{"mesh": 0}],
+                "scenes": [{"nodes": [0]}],
+                "scene": 0,
+            });
+            crate::texture_fixture::pack(&j, &bin)
+        };
+
+        let mut digests = Vec::new();
+        for i in 0..9 {
+            let d = import(h, &format!("tex_{i}.glb"), &make_textured_glb(i)).unwrap()["digest"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            digests.push(d);
+        }
+        let s0 = request(
+            h,
+            json!({"kind": "scene", "levelIds": [l0], "ghostedIds": []}),
+        )
+        .unwrap();
+        let mut tok = s0["sceneToken"].as_u64().unwrap();
+        let pv = s0["poseVersion"].as_u64().unwrap();
+        for digest in &digests {
+            let _ = request(
+                h,
+                json!({
+                    "kind": "placement3d",
+                    "levelIds": [l0],
+                    "activeLevelId": l0,
+                    "sceneToken": tok,
+                    "poseVersion": pv,
+                    "originM": [0.0, 3.0, 2.0],
+                    "direction": [0.0, -1.0, 0.0],
+                    "dimensionsMm": [1000.0, 1000.0, 500.0],
+                    "digest": digest,
+                    "preview": true,
+                }),
+            )
+            .unwrap();
+            let gs = request(
+                h,
+                json!({
+                    "kind": "scene",
+                    "levelIds": [l0],
+                    "ghostedIds": [],
+                    "poseOnly": true,
+                    "sceneToken": tok,
+                }),
+            )
+            .unwrap();
+            tok = gs["sceneToken"].as_u64().unwrap();
+            let ghost_node = gs["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|n| n["id"] == "ghost:placement")
+                .expect("ghost node rendered");
+            assert_eq!(
+                ghost_node["mesh"],
+                json!(digest),
+                "every sequential preview must render its real textured mesh"
+            );
+            let (plan_arc, _lease) = resolve(h).unwrap();
+            let locked = plan_arc.lock().unwrap();
+            assert_eq!(locked.scene_models.len(), 1);
+            assert_eq!(locked.scene_preview_models.len(), 1);
+            assert!(locked.scene_model_errors.is_empty());
+        }
+
+        // Clearing preview + poseOnly scene evicts the last preview-only mesh.
+        assert_eq!(
+            request(h, json!({"kind": "clearPlacementPreview"})).unwrap()["changed"],
+            json!(true)
+        );
+        let _ = request(
+            h,
+            json!({
+                "kind": "scene",
+                "levelIds": [l0],
+                "ghostedIds": [],
+                "poseOnly": true,
+                "sceneToken": tok,
+            }),
+        )
+        .unwrap();
+        {
+            let (plan_arc, _lease) = resolve(h).unwrap();
+            let locked = plan_arc.lock().unwrap();
+            assert!(locked.scene_models.is_empty());
+            assert!(locked.scene_preview_models.is_empty());
+            assert!(locked.scene_model_errors.is_empty());
+        }
+
+        // Placing the 9th textured model afterwards renders its real mesh.
+        let last_digest = digests.last().unwrap();
+        let placed = request(
+            h,
+            json!({
+                "kind": "place",
+                "digest": last_digest,
+                "levelId": l0,
+                "positionMm": [1000.0, 2000.0],
+            }),
+        )
+        .unwrap();
+        let placed_id = placed["instanceId"].as_str().unwrap();
+        let committed_scene = request(
+            h,
+            json!({"kind": "scene", "levelIds": [l0], "ghostedIds": []}),
+        )
+        .unwrap();
+        let placed_node = committed_scene["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == placed_id)
+            .expect("committed node present");
+        assert_eq!(placed_node["mesh"], json!(last_digest));
+        {
+            let (plan_arc, _lease) = resolve(h).unwrap();
+            let locked = plan_arc.lock().unwrap();
+            assert_eq!(locked.scene_models.len(), 1);
+            assert!(locked.scene_preview_models.is_empty());
+            assert!(locked.scene_model_errors.is_empty());
+        }
+
+        assert_eq!(domowik_plan_close(h), status::OK);
+    }
+
+    #[test]
+    fn placement3d_places_microwave_and_monitor_on_parametric_cabinet_and_desk_with_parametric_ghost(
+    ) {
+        let (h, level) = create();
+        // Closed 4 m × 4 m room so floor slab and walls exist.
+        for (start, end) in [
+            ([0.0, 0.0], [4000.0, 0.0]),
+            ([4000.0, 0.0], [4000.0, 4000.0]),
+            ([4000.0, 4000.0], [0.0, 4000.0]),
+            ([0.0, 4000.0], [0.0, 0.0]),
+        ] {
+            let edit = json!({
+                "kind": "addWall",
+                "levelId": level,
+                "start": start,
+                "end": end,
+                "thicknessMm": 200.0,
+                "heightMm": 2500.0,
+            });
+            let text = serde_json::to_vec(&edit).unwrap();
+            let mut buf = DomowikBuf {
+                data: std::ptr::null_mut(),
+                len: 0,
+                token: 0,
+            };
+            assert_eq!(
+                unsafe { domowik_plan_edit(h, text.as_ptr(), text.len() as u64, &mut buf) },
+                status::OK
+            );
+            assert_eq!(domowik_buffer_free(buf.token), status::OK);
+        }
+
+        let base_scene = request(h, json!({"kind": "scene", "levelIds": [level]})).unwrap();
+        let token = base_scene["sceneToken"].as_u64().unwrap();
+        let pose_version = base_scene["poseVersion"].as_u64().unwrap();
+
+        // 1. Hover a parametric counter/sideboard cabinet in 3D view: must render its true parametric mesh ghost!
+        let mut cab_spec =
+            domowik_format::ParametricAsset::from_archetype("sideboard", Some("compact-sideboard"))
+                .unwrap();
+        cab_spec.set_dimensions_mm(900.0, 600.0, 900.0);
+        let cab_key = cab_spec.geometry_key();
+        let cab_height = cab_spec.dimensions_mm()[2];
+        let cab_spec_json = serde_json::to_value(&cab_spec).unwrap();
+        let hover = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [level],
+                "activeLevelId": level,
+                "sceneToken": token,
+                "poseVersion": pose_version,
+                "originM": [0.0, 5.0, 0.0],
+                "direction": [0.0, -1.0, 0.0],
+                "parametricSpec": cab_spec_json,
+                "preview": true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(hover["ghostChanged"], true);
+        let ghost_scene = request(
+            h,
+            json!({
+                "kind": "scene",
+                "levelIds": [level],
+                "poseOnly": true,
+                "sceneToken": token,
+            }),
+        )
+        .unwrap();
+        let ghost_node = ghost_scene["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == "ghost:placement")
+            .expect("parametric ghost node present");
+        assert_eq!(ghost_node["mesh"], json!(cab_key));
+        {
+            let (plan_arc, _lease) = resolve(h).unwrap();
+            let locked = plan_arc.lock().unwrap();
+            assert!(locked.scene_preview_models.contains(&cab_key));
+            assert!(!locked.scene_parametric_keys.contains(&cab_key));
+        }
+
+        // 2. Commit placing the parametric cabinet via placement3d on the room center.
+        let placed_cab = request(
+            h,
+            json!({
+                "kind": "placeParametric",
+                "spec": cab_spec_json,
+                "levelId": level,
+                "displayName": "Counter Cabinet",
+                "placement3d": {
+                    "levelIds": [level],
+                    "activeLevelId": level,
+                    "sceneToken": ghost_scene["sceneToken"],
+                    "poseVersion": ghost_scene["poseVersion"],
+                    "originM": [0.0, 5.0, 0.0],
+                    "direction": [0.0, -1.0, 0.0],
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(placed_cab["surface"], "floor");
+        let cab_id = placed_cab["instanceId"].as_str().unwrap().to_owned();
+
+        // 3. Place a parametric desk at plan [3000, 2000] (world x=+1.0, z=0.0).
+        let desk_spec =
+            domowik_format::ParametricAsset::from_archetype("desk", Some("standard-desk")).unwrap();
+        let desk_height = desk_spec.dimensions_mm()[2];
+        let desk_placed = request(
+            h,
+            json!({
+                "kind": "placeParametric",
+                "spec": serde_json::to_value(&desk_spec).unwrap(),
+                "levelId": level,
+                "positionMm": [3000.0, 2000.0],
+                "displayName": "Office Desk",
+            }),
+        )
+        .unwrap();
+        assert!(desk_placed["instanceId"].as_str().is_some());
+
+        // 4. Import microwave & monitor GLBs, then refresh scene (promotes cab_key to
+        //    scene_parametric_keys) and place them directly onto the parametric tops!
+        let micro_digest = import(h, "microwave.glb", &test_box_glb(0.52, 0.40, 0.30)).unwrap()
+            ["digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let monitor_digest = import(h, "monitor.glb", &test_box_glb(0.61, 0.22, 0.45)).unwrap()
+            ["digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let scene = request(h, json!({"kind": "scene", "levelIds": [level]})).unwrap();
+        {
+            let (plan_arc, _lease) = resolve(h).unwrap();
+            let locked = plan_arc.lock().unwrap();
+            assert!(locked.scene_parametric_keys.contains(&cab_key));
+            assert!(locked.scene_preview_models.is_empty());
+        }
+        let s_tok = scene["sceneToken"].as_u64().unwrap();
+        let s_pv = scene["poseVersion"].as_u64().unwrap();
+        let origin = [
+            scene["originMm"][0].as_f64().unwrap(),
+            scene["originMm"][1].as_f64().unwrap(),
+        ];
+
+        let cab_wx = (2000.0 - origin[0]) / 1000.0;
+        let cab_wz = -(2000.0 - origin[1]) / 1000.0;
+        let placed_micro = request(
+            h,
+            json!({
+                "kind": "place",
+                "digest": micro_digest,
+                "levelId": level,
+                "placement3d": {
+                    "levelIds": [level],
+                    "activeLevelId": level,
+                    "sceneToken": s_tok,
+                    "poseVersion": s_pv,
+                    "originM": [cab_wx, 3.0, cab_wz],
+                    "direction": [0.0, -1.0, 0.0],
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(placed_micro["surface"], "assetTop");
+        let micro_id = placed_micro["instanceId"].as_str().unwrap().to_owned();
+
+        let scene2 = request(h, json!({"kind": "scene", "levelIds": [level]})).unwrap();
+        let s2_tok = scene2["sceneToken"].as_u64().unwrap();
+        let s2_pv = scene2["poseVersion"].as_u64().unwrap();
+        let o2 = [
+            scene2["originMm"][0].as_f64().unwrap(),
+            scene2["originMm"][1].as_f64().unwrap(),
+        ];
+        let desk_wx = (3000.0 - o2[0]) / 1000.0;
+        let desk_wz = -(2000.0 - o2[1]) / 1000.0;
+        let placed_monitor = request(
+            h,
+            json!({
+                "kind": "place",
+                "digest": monitor_digest,
+                "levelId": level,
+                "placement3d": {
+                    "levelIds": [level],
+                    "activeLevelId": level,
+                    "sceneToken": s2_tok,
+                    "poseVersion": s2_pv,
+                    "originM": [desk_wx, 3.0, desk_wz],
+                    "direction": [0.0, -1.0, 0.0],
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(placed_monitor["surface"], "assetTop");
+        let monitor_id = placed_monitor["instanceId"].as_str().unwrap().to_owned();
+
+        let listed = request(h, json!({"kind": "list"})).unwrap();
+        let find_elev = |id: &str| {
+            listed["instances"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["id"] == id)
+                .unwrap()["pose3d"][0]
+                .as_f64()
+                .unwrap()
+        };
+        assert!(
+            (find_elev(&micro_id) - cab_height).abs() <= 2.0,
+            "expected microwave on parametric cabinet top ({cab_height} mm), got {}",
+            find_elev(&micro_id)
+        );
+        assert!(
+            (find_elev(&monitor_id) - desk_height).abs() <= 2.0,
+            "expected monitor on parametric desk top ({desk_height} mm), got {}",
+            find_elev(&monitor_id)
+        );
+
+        // Save, reopen, and confirm exact elevations + undo cleanly remove the monitor.
+        let path = std::env::temp_dir().join(format!("domowik-wp11-{}.domo", Uuid::now_v7()));
+        let path_cstr = std::ffi::CString::new(path.to_string_lossy().as_ref()).unwrap();
+        assert_eq!(
+            unsafe { domowik_plan_save(h, path_cstr.as_ptr()) },
+            status::OK
+        );
+        let mut reopened = 0u64;
+        assert_eq!(
+            unsafe { domowik_plan_open(path_cstr.as_ptr(), &mut reopened) },
+            status::OK
+        );
+        let reopened_list = request(reopened, json!({"kind": "list"})).unwrap();
+        let reopened_micro_elev = reopened_list["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == micro_id)
+            .unwrap()["pose3d"][0]
+            .as_f64()
+            .unwrap();
+        assert!((reopened_micro_elev - cab_height).abs() <= 2.0);
+        assert!(reopened_list["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["id"] == cab_id));
+        assert_eq!(domowik_plan_close(reopened), status::OK);
+        let _ = std::fs::remove_file(&path);
+
+        let mut undo_out = DomowikBuf {
+            data: std::ptr::null_mut(),
+            len: 0,
+            token: 0,
+        };
+        assert_eq!(unsafe { domowik_plan_undo(h, &mut undo_out) }, status::OK);
+        assert_eq!(domowik_buffer_free(undo_out.token), status::OK);
+        let after_undo = request(h, json!({"kind": "list"})).unwrap();
+        assert!(after_undo["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["id"] != monitor_id));
+
+        assert_eq!(domowik_plan_close(h), status::OK);
+    }
+
+    #[test]
+    fn placement3d_parametric_defaults_rug_thickness_keep_warm_and_cache_recovery() {
+        let (h, level) = create();
+        // Closed 4 m × 4 m room.
+        for (start, end) in [
+            ([0.0, 0.0], [4000.0, 0.0]),
+            ([4000.0, 0.0], [4000.0, 4000.0]),
+            ([4000.0, 4000.0], [0.0, 4000.0]),
+            ([0.0, 4000.0], [0.0, 0.0]),
+        ] {
+            let edit = json!({
+                "kind": "addWall",
+                "levelId": level,
+                "start": start,
+                "end": end,
+                "thicknessMm": 200.0,
+                "heightMm": 2500.0,
+            });
+            let text = serde_json::to_vec(&edit).unwrap();
+            let mut buf = DomowikBuf {
+                data: std::ptr::null_mut(),
+                len: 0,
+                token: 0,
+            };
+            assert_eq!(
+                unsafe { domowik_plan_edit(h, text.as_ptr(), text.len() as u64, &mut buf) },
+                status::OK
+            );
+            assert_eq!(domowik_buffer_free(buf.token), status::OK);
+        }
+
+        let s0 = request(h, json!({"kind": "scene", "levelIds": [level]})).unwrap();
+        let tok0 = s0["sceneToken"].as_u64().unwrap();
+        let pv0 = s0["poseVersion"].as_u64().unwrap();
+
+        // 1. Curtain preview without explicit defaultAttachment MUST reject open ground
+        //    just like commit (single Rust parametric default resolver).
+        let curtain = domowik_format::ParametricAsset::from_archetype("curtain", None).unwrap();
+        let curtain_json = serde_json::to_value(&curtain).unwrap();
+        let curtain_ground = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [level],
+                "activeLevelId": level,
+                "sceneToken": tok0,
+                "poseVersion": pv0,
+                "originM": [0.0, 5.0, 0.0],
+                "direction": [0.0, -1.0, 0.0],
+                "parametricSpec": curtain_json,
+            }),
+        )
+        .unwrap();
+        assert!(
+            curtain_ground["target"].is_null(),
+            "curtain preview on open ground must reject identically to commit"
+        );
+
+        // 2. Parametric 40 mm rug previews and commits with exact 40 mm thickness.
+        let mut rug = domowik_format::ParametricAsset::from_archetype("rug", None).unwrap();
+        rug.set_dimensions_mm(2000.0, 1400.0, 40.0);
+        let rug_json = serde_json::to_value(&rug).unwrap();
+        let rug_prev = request(
+            h,
+            json!({
+                "kind": "placement3d",
+                "levelIds": [level],
+                "activeLevelId": level,
+                "sceneToken": tok0,
+                "poseVersion": pv0,
+                "originM": [0.0, 5.0, 0.0],
+                "direction": [0.0, -1.0, 0.0],
+                "parametricSpec": rug_json,
+                "preview": true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(rug_prev["target"]["attachment"]["thicknessMm"], json!(40.0));
+        assert_eq!(rug_prev["target"]["previewFootprintMm"][2], json!(40.0));
+
+        // 3. Flutter click sequence: clearPlacementPreview { keepWarm: true } hides the
+        //    visible ghost immediately while keeping the warm parametric mesh resident
+        //    across an intermediate poseOnly redraw until placeParametric promotes it.
+        let ghost_scene = request(
+            h,
+            json!({"kind": "scene", "levelIds": [level], "poseOnly": true, "sceneToken": tok0}),
+        )
+        .unwrap();
+        let rug_key = rug.geometry_key();
+        let seq = rug_prev["ghostSeq"].as_u64().unwrap();
+        assert_eq!(
+            request(
+                h,
+                json!({"kind": "clearPlacementPreview", "ifSeq": seq, "keepWarm": true})
+            )
+            .unwrap()["changed"],
+            json!(true)
+        );
+        let mid_scene = request(
+            h,
+            json!({"kind": "scene", "levelIds": [level], "poseOnly": true, "sceneToken": ghost_scene["sceneToken"]}),
+        )
+        .unwrap();
+        assert!(mid_scene["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|n| n["id"] != "ghost:placement"));
+        {
+            let (plan_arc, _lease) = resolve(h).unwrap();
+            let locked = plan_arc.lock().unwrap();
+            assert!(
+                locked.scene_models.contains_key(&rug_key),
+                "keepWarm clear must keep mesh warm across pre-commit redraw"
+            );
+        }
+        let placed_rug = request(
+            h,
+            json!({
+                "kind": "placeParametric",
+                "spec": rug_json,
+                "levelId": level,
+                "placement3d": {
+                    "levelIds": [level],
+                    "activeLevelId": level,
+                    "sceneToken": ghost_scene["sceneToken"],
+                    "poseVersion": ghost_scene["poseVersion"],
+                    "originM": [0.0, 5.0, 0.0],
+                    "direction": [0.0, -1.0, 0.0],
+                }
+            }),
+        )
+        .unwrap();
+        let rug_id = placed_rug["instanceId"].as_str().unwrap().to_owned();
+        let rug_inst = placed_rug["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == rug_id)
+            .unwrap();
+        assert_eq!(rug_inst["attachment"]["thicknessMm"], json!(40.0));
+        let _ = request(h, json!({"kind": "scene", "levelIds": [level]})).unwrap();
+        {
+            let (plan_arc, _lease) = resolve(h).unwrap();
+            let locked = plan_arc.lock().unwrap();
+            assert!(locked.scene_parametric_keys.contains(&rug_key));
+            assert!(locked.scene_preview_models.is_empty());
+        }
+
+        // 4. 128 MiB cache recovery: fill cache to within ~4 KiB of 128 MiB using
+        //    textured GLBs, place a sideboard (budget miss -> placeholder cube),
+        //    delete the heavy GLBs, and verify the next scene evicts the deleted
+        //    GLBs and renders the real sideboard mesh.
+        request(h, json!({"kind": "delete", "instanceId": rug_id})).unwrap();
+        let make_png = |w: u32, h: u32| -> Vec<u8> {
+            let mut png_bytes = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+                w,
+                h,
+                image::Rgba([80, 120, 160, 255]),
+            ))
+            .write_to(&mut png_bytes, image::ImageFormat::Png)
+            .unwrap();
+            png_bytes.into_inner()
+        };
+        let png_full = make_png(2048, 2048);
+        let png_tail = make_png(2048, 2047);
+        let make_heavy_glb = |idx: usize, png: &[u8]| -> Vec<u8> {
+            let w = 0.6 + idx as f32 * 0.02;
+            let positions: [[f32; 3]; 4] = [
+                [-w / 2.0, 0.0, -0.3],
+                [w / 2.0, 0.0, -0.3],
+                [w / 2.0, 0.4, 0.3],
+                [-w / 2.0, 0.4, 0.3],
+            ];
+            let uvs: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+            let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
+            let pos_b: Vec<u8> = positions
+                .iter()
+                .flatten()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            let uv_b: Vec<u8> = uvs.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+            let idx_b: Vec<u8> = indices.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut bin = Vec::new();
+            let mut views = Vec::new();
+            let mut push = |data: &[u8]| {
+                bin.resize(bin.len().next_multiple_of(4), 0);
+                let id = views.len();
+                views.push(json!({"buffer": 0, "byteOffset": bin.len(), "byteLength": data.len()}));
+                bin.extend_from_slice(data);
+                id
+            };
+            let v_pos = push(&pos_b);
+            let v_uv = push(&uv_b);
+            let v_idx = push(&idx_b);
+            let v_img = push(png);
+            let j = json!({
+                "asset": {"version": "2.0"},
+                "buffers": [{"byteLength": bin.len()}],
+                "bufferViews": views,
+                "accessors": [
+                    {"bufferView": v_pos, "componentType": 5126, "count": 4, "type": "VEC3"},
+                    {"bufferView": v_uv, "componentType": 5126, "count": 4, "type": "VEC2"},
+                    {"bufferView": v_idx, "componentType": 5123, "count": 6, "type": "SCALAR"},
+                ],
+                "images": [{"bufferView": v_img, "mimeType": "image/png"}],
+                "textures": [{"source": 0}],
+                "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
+                "meshes": [{"primitives": [{
+                    "attributes": {"POSITION": 0, "TEXCOORD_0": 1},
+                    "indices": 2,
+                    "material": 0
+                }]}],
+                "nodes": [{"mesh": 0}],
+                "scenes": [{"nodes": [0]}],
+                "scene": 0,
+            });
+            crate::texture_fixture::pack(&j, &bin)
+        };
+        let mut heavy_ids = Vec::new();
+        for i in 0..8 {
+            let png_ref = if i < 7 { &png_full } else { &png_tail };
+            let d = import(h, &format!("heavy_{i}.glb"), &make_heavy_glb(i, png_ref)).unwrap()
+                ["digest"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let placed = request(
+                h,
+                json!({
+                    "kind": "place",
+                    "digest": d,
+                    "levelId": level,
+                    "positionMm": [500.0 + (i as f64) * 300.0, 500.0],
+                }),
+            )
+            .unwrap();
+            heavy_ids.push(placed["instanceId"].as_str().unwrap().to_owned());
+        }
+        let _ = request(h, json!({"kind": "scene", "levelIds": [level]})).unwrap();
+
+        let sideboard =
+            domowik_format::ParametricAsset::from_archetype("sideboard", Some("compact-sideboard"))
+                .unwrap();
+        let sb_key = sideboard.geometry_key();
+        let sb_placed = request(
+            h,
+            json!({
+                "kind": "placeParametric",
+                "spec": serde_json::to_value(&sideboard).unwrap(),
+                "levelId": level,
+                "positionMm": [2000.0, 3000.0],
+            }),
+        )
+        .unwrap();
+        let sb_id = sb_placed["instanceId"].as_str().unwrap().to_owned();
+        let full_scene = request(h, json!({"kind": "scene", "levelIds": [level]})).unwrap();
+        let full_sb_mesh = full_scene["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == sb_id)
+            .unwrap()["mesh"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(full_sb_mesh, "builtin:cube");
+
+        // Delete all 8 heavy GLBs -> unused GLB meshes are evicted and sideboard recovers its real mesh!
+        for hid in heavy_ids {
+            request(h, json!({"kind": "delete", "instanceId": hid})).unwrap();
+        }
+        let recovered_scene = request(h, json!({"kind": "scene", "levelIds": [level]})).unwrap();
+        let recovered_sb_mesh = recovered_scene["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == sb_id)
+            .unwrap()["mesh"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            recovered_sb_mesh, sb_key,
+            "sideboard must recover real parametric mesh once heavy GLBs are deleted"
+        );
+
+        assert_eq!(domowik_plan_close(h), status::OK);
     }
 
     #[test]

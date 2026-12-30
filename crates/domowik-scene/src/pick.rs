@@ -78,6 +78,9 @@ pub struct Hit {
     /// Distance along the normalized ray, metres.
     pub distance: f64,
     pub point: [f64; 3],
+    /// Unit world-space surface normal of the hit triangle, oriented to face
+    /// against the incoming ray direction (`dot(normal, direction) <= 0`).
+    pub normal: [f64; 3],
 }
 
 /// Mesh-local axis-aligned box: `(low, high)` in mesh units.
@@ -254,19 +257,47 @@ pub fn pick<'a>(
             continue;
         }
         let mut nearest = f64::INFINITY;
+        let mut nearest_tri: Option<[[f64; 3]; 3]> = None;
         for tri in vertices.as_chunks::<{ crate::VERTEX_FLOATS * 3 }>().0 {
             let v = std::array::from_fn(|i| {
                 std::array::from_fn(|k| f64::from(tri[i * crate::VERTEX_FLOATS + k]))
             });
             if let Some(t) = ray_triangle(lo, ld, v).filter(|t| *t >= near) {
-                nearest = nearest.min(t);
+                if t < nearest {
+                    nearest = t;
+                    nearest_tri = Some(v);
+                }
             }
         }
         if nearest < limit {
+            let normal = nearest_tri
+                .and_then(|v| {
+                    let w0 = transform(&node.matrix, v[0], 1.);
+                    let w1 = transform(&node.matrix, v[1], 1.);
+                    let w2 = transform(&node.matrix, v[2], 1.);
+                    let e1 = [w1[0] - w0[0], w1[1] - w0[1], w1[2] - w0[2]];
+                    let e2 = [w2[0] - w0[0], w2[1] - w0[1], w2[2] - w0[2]];
+                    let c = [
+                        e1[1] * e2[2] - e1[2] * e2[1],
+                        e1[2] * e2[0] - e1[0] * e2[2],
+                        e1[0] * e2[1] - e1[1] * e2[0],
+                    ];
+                    let len = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+                    if !len.is_finite() || len <= 1e-12 {
+                        return None;
+                    }
+                    let mut unit = c.map(|x| x / len);
+                    if unit[0] * d[0] + unit[1] * d[1] + unit[2] * d[2] > 0. {
+                        unit = unit.map(|x| -x);
+                    }
+                    Some(unit)
+                })
+                .unwrap_or([0., 1., 0.]);
             best = Some(Hit {
                 node: index,
                 distance: nearest,
                 point: std::array::from_fn(|k| origin[k] + d[k] * nearest),
+                normal,
             });
         }
     }
@@ -471,5 +502,33 @@ mod tests {
             |_| false
         )
         .is_none());
+    }
+
+    #[test]
+    fn hit_normals_reflect_world_orientation_and_face_the_ray() {
+        let cube = crate::cube();
+        let view = cube_view(&cube);
+        let mesh = |_: &str| Some(view);
+
+        // Top face of a horizontal box: normal points +Y.
+        let floor = [cube_node("floor", [0., -0.2, 0.], [4., 0.2, 4.])];
+        let top = pick(&floor, [0., 3., 0.], [0., -1., 0.], ALL, mesh, |_| false).unwrap();
+        assert!((top.normal[0]).abs() < 1e-6);
+        assert!((top.normal[1] - 1.).abs() < 1e-6);
+        assert!((top.normal[2]).abs() < 1e-6);
+
+        // Front and back vertical faces of a wall rotated 90° about Y: normals +/-X.
+        let mut wall = cube_node("wall", [0., 0., 0.], [1., 1., 1.]);
+        wall.matrix[..12].copy_from_slice(&[0., 0., -4., 0., 0., 2.5, 0., 0., 0.2, 0., 0., 0.]);
+        let nodes = [wall];
+        let from_pos_x = pick(&nodes, [2., 1., 0.], [-1., 0., 0.], ALL, mesh, |_| false).unwrap();
+        assert!((from_pos_x.normal[0] - 1.).abs() < 1e-6);
+        assert!(from_pos_x.normal[1].abs() < 1e-6);
+        assert!(from_pos_x.normal[2].abs() < 1e-6);
+
+        let from_neg_x = pick(&nodes, [-2., 1., 0.], [1., 0., 0.], ALL, mesh, |_| false).unwrap();
+        assert!((from_neg_x.normal[0] + 1.).abs() < 1e-6);
+        assert!(from_neg_x.normal[1].abs() < 1e-6);
+        assert!(from_neg_x.normal[2].abs() < 1e-6);
     }
 }

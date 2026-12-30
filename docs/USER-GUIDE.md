@@ -509,6 +509,18 @@ selection. Double-click to also centre the 2D plan on that point. While you
 drag furniture in the 2D plan, the 3D view follows the move live; walls and
 openings update in 3D when you release them.
 
+You can also place furniture, appliances and fixtures directly in **3D view** or
+the 3D pane of **2D + 3D split view**. Choose an item from the catalog drawer or
+library, hover to preview where it pins to a surface, and click to place it:
+floor items land on room floors or the active level's ground plane, rest on top
+of horizontal furniture surfaces such as tables, or pin flush against a clicked
+wall facing into the room; wall-mounted items attach directly to the clicked
+wall face at that height; ceiling fixtures anchor to the ceiling above the
+clicked point. Use **Wall mount** in the 3D placement banner to pin a general or
+custom model onto a wall face, press **R** (or **Shift+R**) to rotate floor
+items in 90° steps before placing, drag to keep orbiting while aiming, and press
+**Esc** or **Cancel** to exit placement.
+
 ## Preferences and local configuration
 
 **Default view** chooses **2D plan**, **3D view**, or **2D + 3D split view** for

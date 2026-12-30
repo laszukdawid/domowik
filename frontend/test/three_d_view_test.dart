@@ -1335,6 +1335,294 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets(
+    '3D placement mode previews surfaces, places on wall or floor, orbits without placing, and handles Esc/R/Wall mount',
+    (tester) async {
+      final suffix = Platform.isMacOS ? 'dylib' : 'so';
+      final bridge = Bridge(
+        File('target/release/libdomowik_bridge.$suffix').absolute.path,
+      );
+      final real = FfiCore(bridge);
+      final opened = real.createDefault();
+      final handle = opened.handle;
+      addTearDown(() => real.close(handle));
+      final doc = jsonDecode(real.snapshot(handle).text!) as Map;
+      final level = (doc['levels'] as List).single['id'] as String;
+      // Add a single wall centered at (2000, 0) along X, height 2500 mm.
+      expect(
+        real
+            .edit(
+              handle,
+              jsonEncode({
+                'kind': 'addWall',
+                'levelId': level,
+                'start': [0, 0],
+                'end': [4000, 0],
+                'thicknessMm': 200,
+                'heightMm': 2500,
+              }),
+            )
+            .succeeded,
+        isTrue,
+      );
+
+      // Embed a minimal 3D model so hover previews render the actual 3D mesh ghost.
+      final imported = real.importModel(
+        handle,
+        'sofa.obj',
+        Uint8List.fromList(
+          utf8.encode(
+            'v -0.8 0 -0.4\n'
+            'v 0.8 0 -0.4\n'
+            'v 0.8 0.85 -0.4\n'
+            'v -0.8 0.85 -0.4\n'
+            'v -0.8 0 0.4\n'
+            'v 0.8 0 0.4\n'
+            'v 0.8 0.85 0.4\n'
+            'v -0.8 0.85 0.4\n'
+            'f 1 2 3 4\n'
+            'f 5 6 7 8\n',
+          ),
+        ),
+      );
+      expect(imported.succeeded, isTrue);
+      final digest = (jsonDecode(imported.text!) as Map)['digest'] as String;
+
+      final calls = <MethodCall>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        ThreeDViewState.channel,
+        (call) async {
+          calls.add(call);
+          return call.method == 'create'
+              ? {'textureId': 88, 'session': 8}
+              : null;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          ThreeDViewState.channel,
+          null,
+        ),
+      );
+
+      final key = GlobalKey<ThreeDViewState>();
+      final picks = <ScenePick>[];
+      final places = <ThreeDPlacementRequest>[];
+      final ghostClearedBeforeOnPlace = <bool>[];
+      var cancels = 0;
+      var wallMountToggles = 0;
+      final rotations = <double>[];
+      var wallMount = false;
+
+      Future<void> pumpView({required bool placing}) async {
+        await tester.runAsync(() async {
+          await tester.pumpWidget(
+            MaterialApp(
+              home: Scaffold(
+                body: ThreeDView(
+                  key: key,
+                  core: real,
+                  handle: handle,
+                  revision: 1,
+                  levelIds: [level],
+                  ghostedIds: const [],
+                  floorElevationMm: 0,
+                  active: true,
+                  placement: placing
+                      ? ThreeDPlacementSpec(
+                          name: 'Sofa',
+                          activeLevelId: level,
+                          digest: digest,
+                          wallMount: wallMount,
+                          dimensionsMm: const [1600, 800, 850],
+                          canToggleWallMount: true,
+                        )
+                      : null,
+                  onPick: picks.add,
+                  onPlace: (req) {
+                    // Ghost must already be cleared before onPlace launches a
+                    // background worker so disabling placement never blocks UI.
+                    final probe = jsonDecode(
+                      real
+                          .assets(
+                            handle,
+                            jsonEncode(const {
+                              'kind': 'clearPlacementPreview',
+                            }),
+                          )
+                          .text!,
+                    ) as Map<String, Object?>;
+                    ghostClearedBeforeOnPlace.add(probe['changed'] == false);
+                    places.add(req);
+                  },
+                  onCancelPlacement: () => cancels++,
+                  onToggleWallMount: () {
+                    wallMount = !wallMount;
+                    wallMountToggles++;
+                  },
+                  onRotatePlacement: rotations.add,
+                ),
+              ),
+            ),
+          );
+          await Future<void>.delayed(const Duration(milliseconds: 200));
+        });
+        await tester.pumpAndSettle();
+      }
+
+      await pumpView(placing: true);
+      expect(find.byKey(const ValueKey('3d-placement-banner')), findsOneWidget);
+      expect(find.text('Place Sofa'), findsOneWidget);
+
+      // Hover over the center (wall) shows the live placement overlay AND
+      // uploads + renders the real 3D model mesh as a translucent ghost node.
+      final centre = tester.getCenter(find.byType(Texture));
+      final hover = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await hover.addPointer(location: Offset.zero);
+      await tester.runAsync(() async {
+        await hover.moveTo(centre);
+        await tester.pump();
+        await tester.pump();
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+      });
+      await tester.pump();
+      expect(
+        find.byKey(const ValueKey('3d-placement-overlay')),
+        findsOneWidget,
+      );
+      expect(
+        calls.any(
+          (c) => c.method == 'mesh' && (c.arguments as Map)['id'] == digest,
+        ),
+        isTrue,
+        reason: 'hovering uploads the real 3D model mesh for the ghost preview',
+      );
+      final latestScene =
+          calls.lastWhere((c) => c.method == 'scene').arguments as Map;
+      final latestNodes = (latestScene['nodes'] as List).cast<Map>();
+      expect(
+        latestNodes.any(
+          (n) => n['mesh'] == digest && n['transparent'] == true,
+        ),
+        isTrue,
+        reason: 'scene includes the translucent 3D mesh ghost node',
+      );
+
+      // Zooming without changing hover position or target must still repaint
+      // the placement overlay with an updated immutable camera snapshot.
+      final painterBeforeZoom = tester
+          .widget<CustomPaint>(find.byKey(const ValueKey('3d-placement-overlay')))
+          .painter!;
+      tester.binding.handlePointerEvent(
+        PointerScrollEvent(
+          position: centre,
+          scrollDelta: const Offset(0, -120),
+        ),
+      );
+      await tester.pump();
+      final painterAfterZoom = tester
+          .widget<CustomPaint>(find.byKey(const ValueKey('3d-placement-overlay')))
+          .painter!;
+      expect(
+        painterAfterZoom.shouldRepaint(painterBeforeZoom),
+        isTrue,
+        reason: 'camera zoom must invalidate the placement overlay painter',
+      );
+
+      // Click directly while the hover ghost is active: ghost is cleared
+      // synchronously BEFORE onPlace starts any background worker.
+      final directClick = await tester.createGesture(
+        pointer: 29,
+        kind: PointerDeviceKind.mouse,
+      );
+      await directClick.down(
+        centre,
+        timeStamp: const Duration(milliseconds: 50),
+      );
+      await directClick.up(timeStamp: const Duration(milliseconds: 80));
+      await tester.pump();
+      expect(places, hasLength(1));
+      expect(ghostClearedBeforeOnPlace, [true]);
+      places.clear();
+      ghostClearedBeforeOnPlace.clear();
+
+      // Dragging orbits the camera without triggering a placement click, clears
+      // the ghost mid-drag, and immediately reprobes at the release cursor so
+      // live aiming resumes without requiring another mouse move.
+      final yawBefore = key.currentState!.camera.yaw;
+      final drag = await tester.createGesture(
+        pointer: 30,
+        kind: PointerDeviceKind.mouse,
+      );
+      await drag.down(centre);
+      await drag.moveBy(const Offset(60, 0));
+      await tester.pump();
+      expect(find.byKey(const ValueKey('3d-placement-overlay')), findsNothing);
+      await drag.up();
+      await tester.pump();
+      await tester.pump();
+      expect(key.currentState!.camera.yaw, isNot(yawBefore));
+      expect(places, isEmpty);
+      expect(picks, isEmpty);
+      expect(
+        find.byKey(const ValueKey('3d-placement-overlay')),
+        findsOneWidget,
+        reason: 'ending an orbit drag must restore the live placement preview',
+      );
+
+      // Reset camera cleanly onto the wall center and click to place.
+      key.currentState!.camera.fit([0, 1.25, 0], 2.5, aspect: 800 / 600);
+      final click = await tester.createGesture(
+        pointer: 31,
+        kind: PointerDeviceKind.mouse,
+      );
+      await click.down(centre, timeStamp: const Duration(milliseconds: 100));
+      await click.up(timeStamp: const Duration(milliseconds: 140));
+      await tester.pump();
+      expect(picks, isEmpty, reason: 'placement click never selects');
+      expect(places, hasLength(1));
+      expect(places.single.previewTarget?['surface'], 'againstWall');
+
+      // Banner Wall mount toggle + R rotate + Esc cancel work cleanly.
+      await tester.tap(find.byKey(const ValueKey('3d-wall-mount-toggle')));
+      await tester.pump();
+      expect(wallMountToggles, 1);
+      await pumpView(placing: true);
+
+      // Clicking the wall with wallMount=true resolves to wall attachment.
+      key.currentState!.camera.fit([0, 1.25, 0], 2.5, aspect: 800 / 600);
+      final wallClick = await tester.createGesture(
+        pointer: 32,
+        kind: PointerDeviceKind.mouse,
+      );
+      await wallClick.down(
+        centre,
+        timeStamp: const Duration(milliseconds: 300),
+      );
+      await wallClick.up(timeStamp: const Duration(milliseconds: 340));
+      await tester.pump();
+      expect(places, hasLength(2));
+      expect(places.last.previewTarget?['surface'], 'wall');
+      expect(places.last.previewTarget?['attachment'], isA<Map>());
+
+      // Turn wallMount back off, test R rotate and Esc cancel.
+      wallMount = false;
+      await pumpView(placing: true);
+      key.currentState!.requestFocus();
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyR);
+      await tester.pump();
+      expect(rotations, [90.0]);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pump();
+      expect(cancels, 1);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    },
+  );
 }
 
 /// Records whether each scene request asked for a warm, transform-only update.

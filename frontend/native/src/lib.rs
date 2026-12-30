@@ -212,7 +212,13 @@ pub mod status {
 /// pose, candidate rectangle, or whole level without mutating the plan or
 /// history. Existing ownership, panic transport, threading and platform
 /// support are unchanged.
-const ABI_VERSION: i32 = 28;
+/// **29** adds 3D surface-pinned placement (`placement3d` and
+/// `clearPlacementPreview` requests, `placement3d`/`rotationDeg`/`elevationMm`
+/// fields on `place`, read-only file-backed `size` queries, and view-only
+/// placement ghost overlays in `scene`/`scene_frame`) plus viewer-facing
+/// surface normals (`normalM`/`surface`) on `pick3d`. Existing symbols,
+/// ownership, panic transport, threading and platform support are unchanged.
+const ABI_VERSION: i32 = 29;
 
 /// An owned byte buffer handed to the caller.
 ///
@@ -262,6 +268,18 @@ struct Plan {
     /// Keys in `scene_models` that are instance colour variants rather than
     /// decoded source models. Variants the document no longer uses are evicted.
     scene_color_variants: std::collections::BTreeSet<String>,
+    /// Keys in `scene_models` decoded only for an uncommitted 3D placement
+    /// ghost. Evicted whenever no longer active (or promoted on commit) so
+    /// browsing catalog previews can never exhaust the 128 MiB cache budget.
+    scene_preview_models: std::collections::BTreeSet<String>,
+    /// Preview-only digests/keys that individually exceeded the remaining 128 MiB
+    /// budget; kept separate from `scene_model_errors` so transient hover
+    /// previews never permanently poison committed placements.
+    scene_preview_over_budget: std::collections::BTreeSet<String>,
+    /// Committed model/parametric keys that exceeded the 128 MiB budget under
+    /// temporary cache pressure; cleared whenever cache entries are evicted so
+    /// deleting heavy models allows recovery without reopening the plan.
+    scene_model_over_budget: std::collections::BTreeSet<String>,
     /// Keys in `scene_models` synthesized procedurally from parametric specs.
     /// Unused keys are evicted so parametric edits never exhaust the model cache.
     scene_parametric_keys: std::collections::BTreeSet<String>,
@@ -286,6 +304,16 @@ struct Plan {
     /// revision. Never serialized, saved, or applied to the authoritative
     /// session.
     asset_pose_preview: Option<(usize, HashMap<Uuid, domowik_format::AssetInstance>)>,
+    /// View-only 3D placement ghost (never persisted, never in history, never
+    /// pickable). Valid only for the captured content revision.
+    placement_ghost: Option<asset_library::PlacementGhost>,
+    /// Monotonic counter bumped whenever `placement_ghost` is set to `Some`, so
+    /// asynchronous clears with `ifSeq` never wipe a newer hover ghost.
+    placement_ghost_seq: u64,
+    /// Preview mesh key temporarily retained across a single pre-commit redraw
+    /// when `clearPlacementPreview` is called with `keepWarm: true` on click,
+    /// preventing warm ghost meshes from being evicted right before commit.
+    retained_preview_mesh: Option<(ContentRevision, String)>,
     /// Optional transform-only 3D mesh key override for an active parametric
     /// edge-resize drag (`(revision, instance_id, committed_base_mesh_key)`),
     /// ensuring zero procedural mesh churn during interactive dragging.
@@ -371,6 +399,11 @@ impl Plan {
             .as_ref()
             .filter(|(revision, _)| *revision == document_revision(self.session()))
             .map(|(_, previews)| previews)
+    }
+    /// Active view-only 3D placement ghost when it still matches this revision.
+    pub(crate) fn active_placement_ghost(&self) -> Option<&asset_library::PlacementGhost> {
+        let rev = self.content_revision();
+        self.placement_ghost.as_ref().filter(|g| g.revision == rev)
     }
     /// The key for caches that depend on asset resolution as well as on the
     /// document: hit placeholders, footprints and resolutions.
@@ -1428,11 +1461,17 @@ unsafe fn register_plan(
             scene_models: Default::default(),
             scene_model_bounds: Default::default(),
             scene_color_variants: Default::default(),
+            scene_preview_models: Default::default(),
+            scene_preview_over_budget: Default::default(),
+            scene_model_over_budget: Default::default(),
             scene_parametric_keys: Default::default(),
             scene_model_decodes: 0,
             scene_model_errors: Default::default(),
             asset_hits: None,
             asset_pose_preview: None,
+            placement_ghost: None,
+            placement_ghost_seq: 0,
+            retained_preview_mesh: None,
             parametric_resize_mesh_override: None,
             pose_version: 0,
             asset_clipboard: None,

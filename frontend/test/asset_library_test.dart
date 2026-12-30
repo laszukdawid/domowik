@@ -1267,6 +1267,187 @@ void main() {
           '(_setAsset) resolves it to whole millimetres',
     );
   });
+
+  testWidgets('adding an item in 3D mode pins onto surfaces and supports Undo', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1400, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    final suffix = Platform.isMacOS ? 'dylib' : 'so';
+    final bridge = Bridge(
+      File('target/release/libdomowik_bridge.$suffix').absolute.path,
+    );
+    final core = _CountingCore(bridge);
+    final root = Directory.systemTemp.createTempSync('domowik-3d-place-');
+    addTearDown(() {
+      if (root.existsSync()) root.deleteSync(recursive: true);
+    });
+    // Valid minimal OBJ box (1m × 0.5m × 0.6m) for deterministic placement.
+    final modelFile = File('${root.path}/cabinet.obj');
+    modelFile.writeAsStringSync(
+      'v -0.5 0 -0.25\n'
+      'v 0.5 0 -0.25\n'
+      'v 0.5 0.6 -0.25\n'
+      'v -0.5 0.6 -0.25\n'
+      'v -0.5 0 0.25\n'
+      'v 0.5 0 0.25\n'
+      'v 0.5 0.6 0.25\n'
+      'v -0.5 0.6 0.25\n'
+      'f 1 2 3 4\n'
+      'f 5 6 7 8\n',
+    );
+    final configStore = UserConfigStore.inMemory();
+    await tester.runAsync(() => configStore.saveDirectories([root.path]));
+
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      ThreeDViewState.channel,
+      (call) async =>
+          call.method == 'create' ? {'textureId': 91, 'session': 9} : null,
+    );
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        ThreeDViewState.channel,
+        null,
+      ),
+    );
+
+    await tester.runAsync(() async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: PlanPage(
+            bridgeLoader: () => core,
+            configStore: configStore,
+            modelUploads: false,
+          ),
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+    });
+    await tester.pumpAndSettle();
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    Future<void> waitForIdle() async {
+      for (var i = 0; i < 40; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        );
+        await tester.pump();
+        if (find.byType(CircularProgressIndicator).evaluate().isEmpty) {
+          break;
+        }
+      }
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> tap(Finder f) async {
+      await tester.pump();
+      await tester.runAsync(() async {
+        await tester.tap(f);
+        await tester.pump();
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      });
+      await tester.pump();
+      await waitForIdle();
+    }
+
+    // Switch to 3D view directly on the empty default plan.
+    await tap(find.byKey(const ValueKey('view-mode-menu')));
+    await tap(find.text('3D view'));
+
+    // Open the full Asset Library dialog while in 3D view and pick cabinet.obj.
+    await tap(find.byKey(const ValueKey('asset-library')));
+    await tap(
+      find
+          .descendant(
+            of: find.byType(Dialog),
+            matching: find.text('cabinet'),
+          )
+          .first,
+    );
+    await tap(find.byKey(const ValueKey('choose-asset')));
+
+    // 3D placement banner is shown in 3D mode, and directory-backed model
+    // dimensions are resolved read-only for accurate preview bounds & offsets.
+    expect(find.byKey(const ValueKey('3d-placement-banner')), findsOneWidget);
+    expect(find.text('Place cabinet'), findsOneWidget);
+    final armedThreeD = tester.widget<ThreeDView>(find.byType(ThreeDView));
+    expect(armedThreeD.placement?.dimensionsMm, isNotNull);
+    expect(armedThreeD.placement!.dimensionsMm![0], closeTo(1000.0, 1.0));
+    expect(armedThreeD.placement!.dimensionsMm![1], closeTo(500.0, 1.0));
+    expect(armedThreeD.placement!.dimensionsMm![2], closeTo(600.0, 1.0));
+
+    // Pressing R once while ThreeDView is focused inside PlanPage rotates
+    // by exactly 90° (never double-handled to 180°), and Shift+R returns to 0°.
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyR);
+    await tester.pump();
+    expect(
+      tester.widget<ThreeDView>(find.byType(ThreeDView)).placement?.rotationDeg,
+      90.0,
+    );
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyR);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.pump();
+    expect(
+      tester.widget<ThreeDView>(find.byType(ThreeDView)).placement?.rotationDeg,
+      0.0,
+    );
+
+    // Click in the center of the 3D viewport -> pins onto the ground plane!
+    final texture = find.byType(Texture);
+    expect(texture, findsOneWidget);
+    final centre = tester.getCenter(texture);
+    await tester.runAsync(() async {
+      final click = await tester.createGesture(
+        pointer: 41,
+        kind: PointerDeviceKind.mouse,
+      );
+      await click.down(centre, timeStamp: const Duration(milliseconds: 100));
+      await click.up(timeStamp: const Duration(milliseconds: 140));
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+    });
+    await waitForIdle();
+
+    // Placement succeeded: banner dismissed and item is placed + selected.
+    expect(find.byKey(const ValueKey('3d-placement-banner')), findsNothing);
+    final threeD = tester.widget<ThreeDView>(find.byType(ThreeDView));
+    expect(threeD.selectedIds, hasLength(1));
+
+    // In split view with that existing asset still selected, arming another
+    // item and pressing R rotates the 3D placement preview instead of
+    // cancelling placement into the selected asset's pose editor.
+    await tap(find.byKey(const ValueKey('view-mode-menu')));
+    await tap(find.text('2D + 3D split view'));
+    await tap(find.byKey(const ValueKey('asset-library')));
+    await tap(
+      find
+          .descendant(
+            of: find.byType(Dialog),
+            matching: find.text('cabinet'),
+          )
+          .first,
+    );
+    await tap(find.byKey(const ValueKey('choose-asset')));
+    expect(find.byKey(const ValueKey('3d-placement-banner')), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyR);
+    await tester.pump();
+    expect(find.byKey(const ValueKey('3d-placement-banner')), findsOneWidget);
+    expect(
+      tester.widget<ThreeDView>(find.byType(ThreeDView)).placement?.rotationDeg,
+      90.0,
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    expect(find.byKey(const ValueKey('3d-placement-banner')), findsNothing);
+
+    // Undo removes the newly placed 3D item cleanly.
+    await tap(find.byTooltip('Undo'));
+    final threeDAfterUndo = tester.widget<ThreeDView>(find.byType(ThreeDView));
+    expect(threeDAfterUndo.selectedIds, isEmpty);
+  });
 }
 
 /// Counts calls while retaining the real native document and mutation APIs.
