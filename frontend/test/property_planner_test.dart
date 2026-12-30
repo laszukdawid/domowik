@@ -88,6 +88,46 @@ class _PropertyClient extends Fake implements PropertyPlannerClient {
   }
 
   @override
+  Future<PlannerCurrentHomeStatus> setCurrentHomePlan(
+    AccountSession session,
+    String planId,
+  ) async {
+    calls.add('set-current-home:$planId');
+    for (var i = 0; i < linked.length; i++) {
+      final p = linked[i];
+      linked[i] = PlannerPlanSummary(
+        id: p.id,
+        title: p.title,
+        isCurrentHome: p.id == planId,
+      );
+    }
+    return PlannerCurrentHomeStatus(
+      planId: planId,
+      propertyId: 'property-1',
+      isCurrentHome: true,
+      confirmedRevision: '1',
+    );
+  }
+
+  @override
+  Future<void> clearCurrentHomePlan(
+    AccountSession session,
+    String planId,
+  ) async {
+    calls.add('clear-current-home:$planId');
+    for (var i = 0; i < linked.length; i++) {
+      final p = linked[i];
+      if (p.id == planId) {
+        linked[i] = PlannerPlanSummary(
+          id: p.id,
+          title: p.title,
+          isCurrentHome: false,
+        );
+      }
+    }
+  }
+
+  @override
   Future<PlannerPlanContext> planPropertyContext(
     AccountSession session,
     String planId,
@@ -488,4 +528,120 @@ void main() {
       findsNothing,
     );
   });
+
+  test('validatedLocateRef and Stage 3 model parsers validate strict bounds', () {
+    const validRef = 'locref_0123456789abcdef0123456789abcdef';
+    expect(validatedLocateRef(validRef), validRef);
+    expect(validatedLocateRef('locref_short'), isNull);
+    expect(validatedLocateRef('not_locref_1234567890'), isNull);
+    expect(validatedLocateRef('locref_../traversal0000'), isNull);
+    expect(validatedLocateRef(null), isNull);
+
+    final target = PlannerLocateTarget.fromJson({
+      'planId': 'plan-1',
+      'propertyId': 'prop-1',
+      'levelId': 'level-2',
+      'entityKind': 'asset',
+      'entityId': 'asset-9',
+    });
+    expect(target.planId, 'plan-1');
+    expect(target.levelId, 'level-2');
+    expect(target.entityKind, 'asset');
+    expect(target.entityId, 'asset-9');
+
+    expect(
+      () => PlannerLocateTarget.fromJson({
+        'planId': 'plan-1',
+        'propertyId': 'prop-1',
+        'levelId': 'level-2',
+        'entityKind': 'wall',
+        'entityId': 'w-1',
+      }),
+      throwsA(isA<AccountException>()),
+    );
+
+    final ctx = PlannerPlanContext.fromJson({
+      'plan': {'id': 'plan-1', 'title': 'Our Home', 'isCurrentHome': true},
+      'property': {'id': 'prop-1', 'name': 'Home'},
+      'locations': const [],
+      'roomLinks': const [],
+      'assetLocationLinks': [
+        {'assetInstanceId': 'desk-1', 'locationId': 'loc-desk'},
+      ],
+    });
+    expect(ctx.plan.isCurrentHome, isTrue);
+    expect(ctx.assetLocationLinks, hasLength(1));
+    expect(ctx.assetLocationLinks.single.locationId, 'loc-desk');
+  });
+
+  testWidgets(
+    'Property plans dialog shows Current Home vs Draft / Alternative badges and toggles authority',
+    (tester) async {
+      final plans = _Plans();
+      final client = _PropertyClient();
+      client.linked
+        ..clear()
+        ..addAll(const [
+          PlannerPlanSummary(
+            id: 'plan-1',
+            title: 'Current',
+            isCurrentHome: true,
+          ),
+          PlannerPlanSummary(
+            id: 'plan-2',
+            title: 'Cabin',
+            isCurrentHome: false,
+          ),
+        ]);
+      final sessionChanges = ValueNotifier<int>(0);
+      addTearDown(sessionChanges.dispose);
+
+      await tester.pumpWidget(
+        _app(
+          PropertyPlannerManagerButton(
+            client: client,
+            planClient: plans,
+            session: _session,
+            propertyHint: 'property-1',
+            isSessionCurrent: (s) => identical(s, _session),
+            sessionChanges: sessionChanges,
+            onOpen: (_) async => true,
+          ),
+        ),
+      );
+      await tester.tap(find.byKey(const ValueKey('property-plans-button')));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Current Home'), findsOneWidget);
+      expect(find.text('Draft / Alternative'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('property-plan-set-current-plan-2')),
+        findsOneWidget,
+      );
+
+      // Switch Current Home to plan-2.
+      await tester.tap(
+        find.byKey(const ValueKey('property-plan-set-current-plan-2')),
+      );
+      await tester.pumpAndSettle();
+      expect(client.calls, contains('set-current-home:plan-2'));
+      expect(
+        find.byKey(const ValueKey('property-plan-clear-current-plan-2')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('property-plan-set-current-plan-1')),
+        findsOneWidget,
+      );
+
+      // Clear Current Home -> neither plan is promoted silently.
+      await tester.tap(
+        find.byKey(const ValueKey('property-plan-clear-current-plan-2')),
+      );
+      await tester.pumpAndSettle();
+      expect(client.calls, contains('clear-current-home:plan-2'));
+      expect(find.text('Current Home'), findsNothing);
+      expect(find.text('Draft / Alternative'), findsNWidgets(2));
+    },
+  );
 }

@@ -178,6 +178,26 @@ class HostedWorkflowCoordinator {
   Uint8List? get recoveryBytes =>
       _recoveryBytes == null ? null : Uint8List.fromList(_recoveryBytes!);
 
+  /// Advances the local expected revision after a server-executed mutation
+  /// committed under this workflow's active writer lease and the caller
+  /// reloaded the updated package bytes into the open document.
+  void adoptServerRevision(String revision) {
+    _checkLive();
+    if (_lease == null || _state != HostedWorkflowState.ready) {
+      throw StateError('No ready hosted writer lease is active');
+    }
+    _expectedRevision = revision;
+    if (_plan case final current?) {
+      _plan = HostedPlan(
+        id: current.id,
+        title: current.title,
+        revision: revision,
+        updatedAt: DateTime.now(),
+      );
+    }
+    _recoveryBytes = null;
+  }
+
   String? _expectedRevision;
 
   void _setState(HostedWorkflowState state) {

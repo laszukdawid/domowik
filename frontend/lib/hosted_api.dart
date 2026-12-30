@@ -65,6 +65,7 @@ abstract class HostedPlanProtocol
         HostedPlanClient,
         HostedRoomDraftClient,
         HostedRoomDraftAssetClient,
+        HostedRoomDraftPlacementClient,
         HostedCapabilitiesClient,
         RoomSourceLaunchCapability {
   ServerEndpoint get server;
@@ -393,6 +394,57 @@ abstract class HostedPlanProtocol
   }
 
   @override
+  Future<HostedRoomDraftPlacementResult> placeRoomDraft(
+    AccountSession session,
+    String planId,
+    String draftId, {
+    required String leaseId,
+    required String expectedRevision,
+    required String levelId,
+    required Map<String, Object?> placement,
+    bool preferParametric = true,
+  }) async {
+    final decoded = await requestJson(
+      session,
+      'POST',
+      '${planPath(planId)}/room-drafts/${Uri.encodeComponent(draftId)}/place',
+      json: {
+        'leaseId': leaseId,
+        'expectedRevision': expectedRevision,
+        'levelId': levelId,
+        'placement': placement,
+        'preferParametric': preferParametric,
+      },
+    );
+    if (decoded is! Map ||
+        decoded['revision'] is! String ||
+        decoded['placementId'] is! String) {
+      throw const AccountException(
+        'The server sent an unexpected room draft placement response',
+      );
+    }
+    final rawRoomId = decoded['roomRecordId'];
+    final rawItems = decoded['placedItemIds'];
+    final rawAssets = decoded['roomAssets'];
+    final fallbackCount = rawAssets is Map && rawAssets['fallback'] is int
+        ? rawAssets['fallback'] as int
+        : 0;
+    return HostedRoomDraftPlacementResult(
+      revision: decoded['revision'] as String,
+      placementId: decoded['placementId'] as String,
+      roomRecordId: rawRoomId is String && rawRoomId.isNotEmpty
+          ? rawRoomId
+          : null,
+      placedItemIds: [
+        if (rawItems is List)
+          for (final item in rawItems)
+            if (item is String && item.isNotEmpty) item,
+      ],
+      fallbackAssetCount: fallbackCount,
+    );
+  }
+
+  @override
   Future<void> deleteRoomDraft(AccountSession session, String draftId) =>
       requestNoContent(
         session,
@@ -427,6 +479,10 @@ abstract class HostedPlanProtocol
       expiresAt: value['expiresAt'] is String
           ? value['expiresAt'] as String
           : '',
+      contentSha256: value['contentSha256'] is String &&
+              (value['contentSha256'] as String).isNotEmpty
+          ? value['contentSha256'] as String
+          : null,
     );
   }
 

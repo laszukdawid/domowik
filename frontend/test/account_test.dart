@@ -462,6 +462,44 @@ void main() {
         );
       },
     );
+
+    test(
+      'places a room draft on the server with lease, revision, and encoded ids',
+      () async {
+        status = 200;
+        answer = jsonEncode({
+          'placementId': 'placement-1',
+          'revision': '8',
+          'roomRecordId': 'room-rec-1',
+          'placedItemIds': ['asset-1'],
+          'roomAssets': {'fallback': 1},
+        });
+        final result = await client.placeRoomDraft(
+          session,
+          'plan/42',
+          'draft/9',
+          leaseId: 'lease-1',
+          expectedRevision: '7',
+          levelId: 'level-1',
+          placement: {'kind': 'origin'},
+        );
+        final sent = server.received.single;
+        expect(sent.method, 'POST');
+        expect(sent.path, '/api/v1/plans/plan%2F42/room-drafts/draft%2F9/place');
+        expect(sent.headers.value('authorization'), 'Bearer dmk_secret');
+        final body = jsonDecode(utf8.decode(sent.body)) as Map;
+        expect(body['leaseId'], 'lease-1');
+        expect(body['expectedRevision'], '7');
+        expect(body['levelId'], 'level-1');
+        expect(body['preferParametric'], isTrue);
+        expect(body['placement'], {'kind': 'origin'});
+        expect(result.placementId, 'placement-1');
+        expect(result.revision, '8');
+        expect(result.roomRecordId, 'room-rec-1');
+        expect(result.placedItemIds, ['asset-1']);
+        expect(result.fallbackAssetCount, 1);
+      },
+    );
   });
 
   group('desktop token persistence and revocation', () {

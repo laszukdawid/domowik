@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:ffi' hide Size;
 import 'dart:io';
 
@@ -377,6 +378,98 @@ class _PropertyHostedClient extends _HostedClient
     String? locationId,
   }) async => const [];
 
+  String? currentHomePlanId;
+  final locateTargets = <String, PlannerLocateTarget>{};
+  final locateRefRequests = <String>[];
+
+  @override
+  Future<PlannerCurrentHomeStatus> setCurrentHomePlan(
+    AccountSession session,
+    String planId,
+  ) async {
+    calls.add('setCurrentHome:$planId');
+    currentHomePlanId = planId;
+    for (var i = 0; i < linked.length; i++) {
+      final s = linked[i];
+      linked[i] = PlannerPlanSummary(
+        id: s.id,
+        title: s.title,
+        isCurrentHome: s.id == planId,
+      );
+    }
+    return PlannerCurrentHomeStatus(
+      planId: planId,
+      propertyId: propertyId,
+      isCurrentHome: true,
+      confirmedRevision: plans[planId]?.revision ?? '1',
+    );
+  }
+
+  @override
+  Future<void> clearCurrentHomePlan(
+    AccountSession session,
+    String planId,
+  ) async {
+    calls.add('clearCurrentHome:$planId');
+    if (currentHomePlanId == planId) currentHomePlanId = null;
+    for (var i = 0; i < linked.length; i++) {
+      final s = linked[i];
+      if (s.id == planId) {
+        linked[i] = PlannerPlanSummary(
+          id: s.id,
+          title: s.title,
+          isCurrentHome: false,
+        );
+      }
+    }
+  }
+
+  @override
+  Future<PlannerLocateTarget> resolveLocateRef(
+    AccountSession session,
+    String locateRef,
+  ) async {
+    locateRefRequests.add(locateRef);
+    final target = locateTargets[locateRef];
+    if (target == null) {
+      throw const AccountException(
+        'deep-link target reference was not found or has expired',
+        statusCode: 404,
+        code: 'locate-ref-not-found',
+      );
+    }
+    return target;
+  }
+
+  @override
+  Future<PlannerAssetLocationBinding> fetchAssetLocation(
+    AccountSession session,
+    String planId,
+    String assetInstanceId,
+  ) async => PlannerAssetLocationBinding(
+    linked: false,
+    assetInstanceId: assetInstanceId,
+  );
+
+  @override
+  Future<PlannerAssetLocationBinding> linkAssetLocation(
+    AccountSession session,
+    String planId,
+    String assetInstanceId,
+    String locationId,
+  ) async => PlannerAssetLocationBinding(
+    linked: true,
+    assetInstanceId: assetInstanceId,
+    locationId: locationId,
+  );
+
+  @override
+  Future<void> unlinkAssetLocation(
+    AccountSession session,
+    String planId,
+    String assetInstanceId,
+  ) async {}
+
   @override
   Future<bool> openItemUri(Uri uri) async => true;
 }
@@ -431,6 +524,7 @@ void main() {
     AccountClient? Function(String? savedServerUrl)? accountClients,
     UserConfigStore? configStore,
     String? propertyHint,
+    String? locateRef,
     Uri? startupUri,
   }) async {
     await tester.binding.setSurfaceSize(const Size(1200, 850));
@@ -446,6 +540,7 @@ void main() {
           configStore: configStore,
           fileDialogs: dialogs,
           propertyHint: propertyHint,
+          locateRef: locateRef,
           startupUri: startupUri,
         ),
       ),
@@ -1571,6 +1666,196 @@ void main() {
         isEmpty,
       );
       expectOnlineTitle('Unlinked Copy');
+    },
+  );
+
+  testWidgets(
+    'startup ?ref= deep link opens exact target plan, switches floor, selects target, and never falls back on 404',
+    (tester) async {
+      // Build a two-level plan with an enclosed room on the second level.
+      final core = FfiCore(bridge);
+      final opened = core.createDefault();
+      final handle = opened.handle;
+      const level2Id = '01950000-0000-7000-8000-000000000202';
+      final addLevel = core.execute(
+        handle,
+        jsonEncode({
+          'batchId': '01950000-0000-7000-8000-000000000200',
+          'label': 'add level',
+          'operations': [
+            {
+              'operationId': '01950000-0000-7000-8000-000000000201',
+              'entityId': level2Id,
+              'kind': 'createEntity',
+              'entity': {
+                'type': 'level',
+                'id': level2Id,
+                'name': 'Second floor',
+                'elevationMm': 3000.0,
+                'floorThicknessMm': 200.0,
+                'defaultWallHeightMm': 2500.0,
+                'defaultCeilingHeightMm': 2500.0,
+              },
+            },
+          ],
+        }),
+      );
+      expect(addLevel.succeeded, isTrue, reason: core.lastError(handle));
+      for (final seg in const [
+        [
+          [0.0, 0.0],
+          [4000.0, 0.0],
+        ],
+        [
+          [4000.0, 0.0],
+          [4000.0, 3000.0],
+        ],
+        [
+          [4000.0, 3000.0],
+          [0.0, 3000.0],
+        ],
+        [
+          [0.0, 3000.0],
+          [0.0, 0.0],
+        ],
+      ]) {
+        final w = core.edit(
+          handle,
+          jsonEncode({
+            'kind': 'addWall',
+            'levelId': level2Id,
+            'start': seg[0],
+            'end': seg[1],
+            'thicknessMm': 150.0,
+          }),
+        );
+        expect(w.succeeded, isTrue, reason: core.lastError(handle));
+      }
+      final r = core.edit(
+        handle,
+        jsonEncode({
+          'kind': 'addRoom',
+          'levelId': level2Id,
+          'seed': [2000.0, 1500.0],
+          'name': 'Office',
+        }),
+      );
+      expect(r.succeeded, isTrue, reason: core.lastError(handle));
+      final afterRoom = (jsonDecode(core.derived(handle, level2Id).text!) as Map);
+      final roomRecords = afterRoom['roomRecords'] as List;
+      final officeRoomId = (roomRecords.first as Map)['id'] as String;
+      final targetBytes = core.encode(handle).bytes!;
+      core.close(handle);
+
+      const validRef = 'locref_0123456789abcdef0123456789abcdef';
+      const missingRef = 'locref_fedcba9876543210fedcba9876543210';
+
+      final propertyClient = _PropertyHostedClient(seedBytes);
+      // Put a DIFFERENT plan first in linkedPlans to prove ?ref= opens the
+      // exact target plan and never falls back to linkedPlans.first.
+      final draftFirst = propertyClient._newPlan('Remodel Draft', seedBytes);
+      final currentHome = propertyClient._newPlan('Our Home', targetBytes);
+      propertyClient.linked.addAll([
+        PlannerPlanSummary(
+          id: draftFirst.id,
+          title: draftFirst.title,
+          isCurrentHome: false,
+        ),
+        PlannerPlanSummary(
+          id: currentHome.id,
+          title: currentHome.title,
+          isCurrentHome: true,
+        ),
+      ]);
+      propertyClient.locateTargets[validRef] = PlannerLocateTarget(
+        planId: currentHome.id,
+        propertyId: propertyClient.propertyId,
+        levelId: level2Id,
+        entityKind: 'room',
+        entityId: officeRoomId,
+      );
+
+      // 1. Valid ref opens Our Home (NOT Remodel Draft), switches to Second floor,
+      //    and selects the target room.
+      await start(
+        tester,
+        accountClient: propertyClient,
+        propertyHint: propertyClient.propertyId,
+        locateRef: validRef,
+      );
+      await tester.pumpAndSettle();
+      expect(propertyClient.locateRefRequests, [validRef]);
+      expectOnlineTitle('Our Home');
+      final painter =
+          tester
+                  .widgetList<CustomPaint>(find.byType(CustomPaint))
+                  .firstWhere((cp) => cp.painter is PlanPainter)
+                  .painter!
+              as PlanPainter;
+      expect(painter.walls, hasLength(4));
+      expect(painter.derived.rooms.map((r) => r.label), contains('Office'));
+      expect(painter.selected, officeRoomId);
+
+      // 2. Missing/expired ref shows clean error and NEVER falls back to Remodel Draft.
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      final freshClient = _PropertyHostedClient(seedBytes);
+      final draftOnly = freshClient._newPlan('Remodel Draft', seedBytes);
+      freshClient.linked.add(
+        PlannerPlanSummary(
+          id: draftOnly.id,
+          title: draftOnly.title,
+          isCurrentHome: false,
+        ),
+      );
+      await start(
+        tester,
+        accountClient: freshClient,
+        propertyHint: freshClient.propertyId,
+        locateRef: missingRef,
+      );
+      await tester.pumpAndSettle();
+      expect(freshClient.locateRefRequests, [missingRef]);
+      expect(freshClient.calls.where((c) => c.startsWith('download:')), isEmpty);
+      expect(find.textContaining('Could not open linked target'), findsOneWidget);
+
+      // 3. Unsaved edits before sign-in trigger the unsaved-changes guard when
+      //    ?ref= resolves after desktop sign-in (cancel preserves edits).
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      final dirtyClient = _PropertyHostedClient(seedBytes)
+        ..restored = null
+        ..leavesEditor = false;
+      final targetAfterDirty = dirtyClient._newPlan('Our Home', targetBytes);
+      dirtyClient.linked.add(
+        PlannerPlanSummary(
+          id: targetAfterDirty.id,
+          title: targetAfterDirty.title,
+          isCurrentHome: true,
+        ),
+      );
+      dirtyClient.locateTargets[validRef] = PlannerLocateTarget(
+        planId: targetAfterDirty.id,
+        propertyId: dirtyClient.propertyId,
+        levelId: level2Id,
+        entityKind: 'room',
+        entityId: officeRoomId,
+      );
+      await start(
+        tester,
+        accountClient: dirtyClient,
+        propertyHint: dirtyClient.propertyId,
+        locateRef: validRef,
+      );
+      await drawWall(tester);
+      await tap(tester, find.byKey(const ValueKey('account')));
+      await tester.pumpAndSettle();
+      expect(dirtyClient.locateRefRequests, [validRef]);
+      expect(find.text('Save your changes?'), findsOneWidget);
+      await tap(tester, find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(dirtyClient.calls.where((c) => c.startsWith('download:')), isEmpty);
+      expectOfflineTitle('Untitled plan • Unsaved');
     },
   );
 }

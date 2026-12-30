@@ -248,14 +248,18 @@ class BrowserAccountClient extends HostedPlanProtocol
 
   @override
   Future<AccountSession?> signIn() async {
-    final propertyHint = validatedPropertyHint(
-      _currentUri().queryParameters['property'],
-    );
+    final uri = _currentUri();
+    final propertyHint = validatedPropertyHint(uri.queryParameters['property']);
+    final locateRef = validatedLocateRef(uri.queryParameters['ref']);
+    final query = <String, String>{
+      if (propertyHint != null) 'property': propertyHint,
+      if (locateRef != null) 'ref': locateRef,
+    };
     final response = await _anonymous(
       'POST',
       'auth/sign-in',
       csrf: '1',
-      query: propertyHint == null ? null : {'property': propertyHint},
+      query: query.isEmpty ? null : query,
     );
     // The page leaves (unless an unsaved-changes prompt keeps it); the
     // session is restored when the editor loads again.
@@ -409,6 +413,86 @@ class BrowserAccountClient extends HostedPlanProtocol
           : {'locationId': locationId},
     ),
   );
+
+  @override
+  Future<PlannerCurrentHomeStatus> setCurrentHomePlan(
+    AccountSession session,
+    String planId,
+  ) async => PlannerCurrentHomeStatus.fromJson(
+    await requestJson(
+      session,
+      'PUT',
+      '${HostedPlanProtocol.planPath(planId)}/current-home',
+    ),
+  );
+
+  @override
+  Future<void> clearCurrentHomePlan(AccountSession session, String planId) =>
+      requestNoContent(
+        session,
+        'DELETE',
+        '${HostedPlanProtocol.planPath(planId)}/current-home',
+      );
+
+  @override
+  Future<PlannerLocateTarget> resolveLocateRef(
+    AccountSession session,
+    String locateRef,
+  ) async {
+    final valid = validatedLocateRef(locateRef);
+    if (valid == null) {
+      throw const AccountException('Invalid deep-link target reference');
+    }
+    return PlannerLocateTarget.fromJson(
+      await requestJson(
+        session,
+        'GET',
+        'locate-ref/${Uri.encodeComponent(valid)}',
+      ),
+    );
+  }
+
+  @override
+  Future<PlannerAssetLocationBinding> fetchAssetLocation(
+    AccountSession session,
+    String planId,
+    String assetInstanceId,
+  ) async => PlannerAssetLocationBinding.fromJson(
+    await requestJson(
+      session,
+      'GET',
+      '${_assetPath(planId, assetInstanceId)}/location',
+    ),
+  );
+
+  @override
+  Future<PlannerAssetLocationBinding> linkAssetLocation(
+    AccountSession session,
+    String planId,
+    String assetInstanceId,
+    String locationId,
+  ) async => PlannerAssetLocationBinding.fromJson(
+    await requestJson(
+      session,
+      'PUT',
+      '${_assetPath(planId, assetInstanceId)}/location',
+      json: {'locationId': locationId},
+    ),
+  );
+
+  @override
+  Future<void> unlinkAssetLocation(
+    AccountSession session,
+    String planId,
+    String assetInstanceId,
+  ) async {
+    final response = await request(
+      session,
+      'DELETE',
+      '${_assetPath(planId, assetInstanceId)}/location',
+    );
+    if (!response.ok) throw response.refused();
+  }
 
   @override
   Future<bool> openItemUri(Uri uri) async {

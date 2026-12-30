@@ -522,6 +522,62 @@ class _WebPropertyAccountClient
   }) async => const [];
 
   @override
+  Future<PlannerCurrentHomeStatus> setCurrentHomePlan(
+    AccountSession session,
+    String planId,
+  ) async => PlannerCurrentHomeStatus(
+    planId: planId,
+    propertyId: 'prop-1',
+    isCurrentHome: true,
+    confirmedRevision: plans[planId]?.revision ?? '1',
+  );
+
+  @override
+  Future<void> clearCurrentHomePlan(
+    AccountSession session,
+    String planId,
+  ) async {}
+
+  @override
+  Future<PlannerLocateTarget> resolveLocateRef(
+    AccountSession session,
+    String locateRef,
+  ) => throw const AccountException(
+    'deep-link target reference was not found or has expired',
+    statusCode: 404,
+    code: 'locate-ref-not-found',
+  );
+
+  @override
+  Future<PlannerAssetLocationBinding> fetchAssetLocation(
+    AccountSession session,
+    String planId,
+    String assetInstanceId,
+  ) async => PlannerAssetLocationBinding(
+    linked: false,
+    assetInstanceId: assetInstanceId,
+  );
+
+  @override
+  Future<PlannerAssetLocationBinding> linkAssetLocation(
+    AccountSession session,
+    String planId,
+    String assetInstanceId,
+    String locationId,
+  ) async => PlannerAssetLocationBinding(
+    linked: true,
+    assetInstanceId: assetInstanceId,
+    locationId: locationId,
+  );
+
+  @override
+  Future<void> unlinkAssetLocation(
+    AccountSession session,
+    String planId,
+    String assetInstanceId,
+  ) async {}
+
+  @override
   Future<bool> openItemUri(Uri uri) async => true;
 }
 
