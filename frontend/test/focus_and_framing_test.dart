@@ -420,10 +420,56 @@ void main() {
 
         final snap = jsonDecode(core.snapshot(handle).text!) as Map;
         final level1 = (snap['levels'] as List).single['id'] as String;
+        final otherSnap = jsonDecode(core.snapshot(otherHandle).text!) as Map;
+        final otherLevel = (otherSnap['levels'] as List).single['id'] as String;
         const level2 = '01950300-0000-7000-8000-000000000300';
         const l1Wall = '01950301-0000-7000-8000-000000000301';
         const l1Fridge = '01950302-0000-7000-8000-000000000302';
         const l2Wall = '01950303-0000-7000-8000-000000000303';
+        // Give otherHandle the same l1Fridge ID near (500, 500) plus a faraway wall
+        // at x=12000 so default fit stays far from l1Fridge. If a stale queued frame
+        // leaked across the handle switch, it would jump to l1Fridge!
+        final otherSetup = core.execute(
+          otherHandle,
+          jsonEncode({
+            'operations': [
+              {
+                'operationId': '01950320-0000-7000-8000-000000000320',
+                'entityId': '01950321-0000-7000-8000-000000000321',
+                'kind': 'createEntity',
+                'entity': {
+                  'type': 'wall',
+                  'id': '01950321-0000-7000-8000-000000000321',
+                  'levelId': otherLevel,
+                  'startMm': [12000.0, 0.0],
+                  'endMm': [16000.0, 0.0],
+                  'thicknessMm': 200.0,
+                  'heightMm': 2500.0,
+                },
+              },
+              {
+                'operationId': '01950322-0000-7000-8000-000000000322',
+                'entityId': l1Fridge,
+                'kind': 'createEntity',
+                'entity': {
+                  'type': 'assetInstance',
+                  'id': l1Fridge,
+                  'levelId': otherLevel,
+                  'digest':
+                      'sha256:0000000000000000000000000000000000000000000000000000000000000000',
+                  'transform': {
+                    'translationMm': [500.0, 500.0],
+                    'scaleUniform': 1.0,
+                    'rotationDeg': 0.0,
+                  },
+                  'editorFootprintMm': [800.0, 700.0],
+                  'editorHeightMm': 1800.0,
+                },
+              },
+            ],
+          }),
+        );
+        expect(otherSetup.succeeded, isTrue, reason: core.lastError(otherHandle));
         final setup = core.execute(
           handle,
           jsonEncode({
@@ -580,15 +626,29 @@ void main() {
           reason: 'Changing selection while queued must drop the stale queued focus target',
         );
 
-        // Switching plan handles WHILE a focus request is still queued cancels it cleanly.
-        await tester.pumpWidget(buildView(handle, const [level2], selected: const [l1Fridge]));
+        // Switching plan handles WHILE a focus request is queued — with selectedIds
+        // held identical — must cancel the old plan's queued framing so the new plan
+        // stays at its default fit instead of framing l1Fridge.
+        await tester.pumpWidget(
+          buildView(handle, const [level2], selected: const [l1Fridge]),
+        );
         expect(viewKey.currentState!.frameEntities(const [l1Fridge]), isTrue);
-        await tester.pumpWidget(buildView(otherHandle, const [], selected: const []));
+        await tester.pumpWidget(
+          buildView(otherHandle, [otherLevel], selected: const [l1Fridge]),
+        );
         await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 200)),
+          () => Future<void>.delayed(const Duration(milliseconds: 250)),
         );
         await tester.pumpAndSettle();
-        expect(viewKey.currentState!.camera.target.every((v) => v.isFinite), isTrue);
+        final afterHandleSwitchHit =
+            viewKey.currentState!.pickAt(const Offset(400, 300))?['hit']
+                as Map?;
+        expect(
+          afterHandleSwitchHit?['entityId'],
+          isNot(l1Fridge),
+          reason:
+              'Switching plan handle with unchanged selection must drop queued focus from the previous plan',
+        );
       },
     );
 
