@@ -147,6 +147,7 @@ class _AlignFloorDialogState extends State<AlignFloorDialog> {
   bool _updateElevation = false;
   late final TextEditingController _elevDeltaCtrl = TextEditingController();
   AlignLevelPreviewModel? _preview;
+  Map<String, Object?>? _lastPreviewRequest;
   String? _previewError;
 
   AlignFloorLevelOption get _refLevel => widget.referenceLevels.firstWhere(
@@ -166,7 +167,13 @@ class _AlignFloorDialogState extends State<AlignFloorDialog> {
     super.dispose();
   }
 
-  Map<String, Object?>? _buildRequest() {
+  double? _parsedFiniteElevationDelta() {
+    final parsed = double.tryParse(_elevDeltaCtrl.text.trim());
+    if (parsed == null || !parsed.isFinite) return null;
+    return parsed;
+  }
+
+  Map<String, Object?>? _buildRequest({required bool includeElevation}) {
     final mWalls = widget.movingLevel.walls;
     final rWalls = _refLevel.walls;
     if (mWalls.isEmpty || rWalls.isEmpty) return null;
@@ -175,8 +182,9 @@ class _AlignFloorDialogState extends State<AlignFloorDialog> {
     final rA = _flipDirection ? rw.end : rw.start;
     final rB = _flipDirection ? rw.start : rw.end;
     double? elevDelta;
-    if (_updateElevation) {
-      elevDelta = double.tryParse(_elevDeltaCtrl.text.trim());
+    if (includeElevation && _updateElevation) {
+      elevDelta = _parsedFiniteElevationDelta();
+      if (elevDelta == null) return null;
     }
     return {
       'movingLevelId': widget.movingLevel.id,
@@ -188,16 +196,65 @@ class _AlignFloorDialogState extends State<AlignFloorDialog> {
         'referenceAMm': [rA.dx, rA.dy],
         'referenceBMm': [rB.dx, rB.dy],
       },
-      if (elevDelta != null && elevDelta.isFinite)
-        'elevationDeltaMm': elevDelta,
+      if (elevDelta != null) 'elevationDeltaMm': elevDelta,
     };
   }
 
   void _recomputePreview({bool seedElevationField = false}) {
-    final req = _buildRequest();
+    final mWalls = widget.movingLevel.walls;
+    final rWalls = _refLevel.walls;
+    if (mWalls.isEmpty || rWalls.isEmpty) {
+      setState(() {
+        _preview = null;
+        _lastPreviewRequest = null;
+        _previewError =
+            'Both floors need at least one wall to align horizontally.';
+      });
+      return;
+    }
+    if (seedElevationField) {
+      final seedReq = _buildRequest(includeElevation: false);
+      if (seedReq == null) {
+        setState(() {
+          _preview = null;
+          _lastPreviewRequest = null;
+          _previewError =
+              'Both floors need at least one wall to align horizontally.';
+        });
+        return;
+      }
+      final seedRes = widget.previewBuilder(seedReq);
+      if (seedRes != null) {
+        _elevDeltaCtrl.text = seedRes.suggestedElevationDeltaMm
+            .round()
+            .toString();
+      }
+      if (!_updateElevation) {
+        setState(() {
+          _preview = seedRes;
+          _lastPreviewRequest = (seedRes != null && seedRes.valid)
+              ? seedReq
+              : null;
+          _previewError = seedRes == null
+              ? 'Could not compute alignment preview.'
+              : (seedRes.valid ? null : (seedRes.error ?? 'Alignment rejected.'));
+        });
+        return;
+      }
+    }
+    if (_updateElevation && _parsedFiniteElevationDelta() == null) {
+      setState(() {
+        _preview = null;
+        _lastPreviewRequest = null;
+        _previewError = 'Enter a finite vertical rise in millimetres.';
+      });
+      return;
+    }
+    final req = _buildRequest(includeElevation: true);
     if (req == null) {
       setState(() {
         _preview = null;
+        _lastPreviewRequest = null;
         _previewError =
             'Both floors need at least one wall to align horizontally.';
       });
@@ -206,12 +263,10 @@ class _AlignFloorDialogState extends State<AlignFloorDialog> {
     final res = widget.previewBuilder(req);
     setState(() {
       _preview = res;
+      _lastPreviewRequest = (res != null && res.valid) ? req : null;
       _previewError = res == null
           ? 'Could not compute alignment preview.'
           : (res.valid ? null : (res.error ?? 'Alignment rejected.'));
-      if (seedElevationField && res != null) {
-        _elevDeltaCtrl.text = res.suggestedElevationDeltaMm.round().toString();
-      }
     });
   }
 
@@ -229,8 +284,8 @@ class _AlignFloorDialogState extends State<AlignFloorDialog> {
     final canApply =
         preview != null &&
         preview.valid &&
-        (!_updateElevation ||
-            double.tryParse(_elevDeltaCtrl.text.trim()) != null);
+        _lastPreviewRequest != null &&
+        (!_updateElevation || _parsedFiniteElevationDelta() != null);
 
     return AlertDialog(
       key: const ValueKey('align-floor-dialog'),
@@ -294,7 +349,7 @@ class _AlignFloorDialogState extends State<AlignFloorDialog> {
               const SizedBox(height: 10),
               if (rWalls.isNotEmpty)
                 DropdownButtonFormField<int>(
-                  key: const ValueKey('align-floor-ref-wall'),
+                  key: ValueKey('align-floor-ref-wall-${_refLevel.id}'),
                   initialValue: _refWallIndex.clamp(0, rWalls.length - 1),
                   decoration: InputDecoration(
                     labelText: 'Matching wall on ${_refLevel.name}',
@@ -424,7 +479,7 @@ class _AlignFloorDialogState extends State<AlignFloorDialog> {
         FilledButton(
           key: const ValueKey('align-floor-apply'),
           onPressed: canApply
-              ? () => Navigator.of(context).pop(_buildRequest())
+              ? () => Navigator.of(context).pop(_lastPreviewRequest)
               : null,
           child: const Text('Apply'),
         ),

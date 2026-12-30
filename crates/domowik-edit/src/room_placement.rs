@@ -128,6 +128,8 @@ pub struct LoopClosureDiscrepancy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_room_name: Option<String>,
     pub gap_mm: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jamb_delta_mm: Option<f64>,
     pub angle_delta_deg: f64,
     pub fragment_calibration: CalibrationState,
     pub host_calibration: CalibrationState,
@@ -1758,6 +1760,15 @@ fn place_room_operations_precomputed(
         if let Some(color) = fragment.walls[pw.fragment_wall_index].interior_color {
             wall.unknown
                 .insert("colorLeft".into(), serde_json::json!(color.hex()));
+        }
+        // Persist effective per-edge calibration provenance so subsequent room placements
+        // adjacent to this wall accurately report host_calibration.
+        if let Some(calibrated) = fragment.walls[pw.fragment_wall_index]
+            .calibrated
+            .or(fragment.calibrated)
+        {
+            wall.unknown
+                .insert("calibrated".into(), serde_json::json!(calibrated));
         }
         new_wall_id_set.insert(wall.id);
         ancestry.insert(wall.id, WallAncestry::Incoming(pw.fragment_wall_index));
@@ -4204,9 +4215,10 @@ pub fn detect_loop_closure_discrepancies(
         };
 
         for &w in &existing_walls {
-            if reused.contains(&w.id) || seen.contains(&(i, w.id)) {
+            if seen.contains(&(i, w.id)) {
                 continue;
             }
+            let wall_is_reused = reused.contains(&w.id);
             let Some((ux, uy, w_len)) = unit_vec(w.start(), w.end()) else {
                 continue;
             };
@@ -4261,27 +4273,100 @@ pub fn detect_loop_closure_discrepancies(
             let outer_gap = ((d_lo - frag_th) - half_w)
                 .abs()
                 .max(((d_hi - frag_th) - half_w).abs());
-            let gap_mm = flush_gap.min(outer_gap);
-
-            let is_gap_near_miss = gap_mm > FACE_MATCH_TOL_MM && gap_mm <= LOOP_CLOSURE_MAX_GAP_MM;
-            let is_angle_near_miss =
-                gap_mm <= LOOP_CLOSURE_MAX_GAP_MM && angle_delta_deg > ANGLE_MATCH_TOL_DEG;
-            if !is_gap_near_miss && !is_angle_near_miss {
+            let face_gap_mm = flush_gap.min(outer_gap);
+            if face_gap_mm > LOOP_CLOSURE_MAX_GAP_MM {
                 continue;
             }
 
-            let host_opening_id = doc
+            let is_gap_near_miss = !wall_is_reused
+                && face_gap_mm > FACE_MATCH_TOL_MM
+                && face_gap_mm <= LOOP_CLOSURE_MAX_GAP_MM;
+            let is_angle_near_miss = !wall_is_reused
+                && face_gap_mm <= LOOP_CLOSURE_MAX_GAP_MM
+                && angle_delta_deg > ANGLE_MATCH_TOL_DEG;
+
+            // Compare compatible incoming and host apertures (same kind + positive vertical
+            // overlap) so doorways only pair with doorways, windows only pair with windows,
+            // and along-wall jamb shifts on flush shared walls are also reported.
+            let mut matched_opening: Option<(&Opening, f64, f64)> = None;
+            let host_openings: Vec<&Opening> = doc
                 .openings
                 .iter()
                 .filter(|o| o.host_wall_id == w.id)
-                .filter(|o| {
-                    let oc = o.u * w_len;
-                    let half_op = o.width_mm * 0.5;
-                    (oc + half_op) >= (ov_lo - LOOP_CLOSURE_MAX_GAP_MM)
-                        && (oc - half_op) <= (ov_hi + LOOP_CLOSURE_MAX_GAP_MM)
-                })
-                .min_by_key(|o| o.id)
-                .map(|o| o.id);
+                .collect();
+            for fop in fragment.openings.iter().filter(|o| o.wall_index == i) {
+                let fj0 = Point::new(p0.x + tx * fop.near_jamb_mm, p0.y + ty * fop.near_jamb_mm);
+                let fj1 = Point::new(
+                    p0.x + tx * (fop.near_jamb_mm + fop.width_mm),
+                    p0.y + ty * (fop.near_jamb_mm + fop.width_mm),
+                );
+                let sf0 = (fj0.x - w.start().x) * ux + (fj0.y - w.start().y) * uy;
+                let sf1 = (fj1.x - w.start().x) * ux + (fj1.y - w.start().y) * uy;
+                let f_lo = sf0.min(sf1);
+                let f_hi = sf0.max(sf1);
+                let f_top = fop.sill_mm + fop.height_mm;
+
+                let best_host = host_openings
+                    .iter()
+                    .copied()
+                    .filter(|hop| {
+                        if hop.kind != fop.kind {
+                            return false;
+                        }
+                        let h_top = hop.sill_mm + hop.height_mm;
+                        if f_top.min(h_top) <= fop.sill_mm.max(hop.sill_mm) {
+                            return false;
+                        }
+                        let hc = hop.u * w_len;
+                        let h_lo = hc - hop.width_mm * 0.5;
+                        let h_hi = hc + hop.width_mm * 0.5;
+                        let along_jamb = (f_lo - h_lo).abs().max((f_hi - h_hi).abs());
+                        along_jamb <= LOOP_CLOSURE_MAX_GAP_MM
+                    })
+                    .min_by(|a, b| {
+                        let jamb = |hop: &Opening| {
+                            let hc = hop.u * w_len;
+                            let h_lo = hc - hop.width_mm * 0.5;
+                            let h_hi = hc + hop.width_mm * 0.5;
+                            (f_lo - h_lo).abs().max((f_hi - h_hi).abs())
+                        };
+                        jamb(a).total_cmp(&jamb(b)).then_with(|| a.id.cmp(&b.id))
+                    });
+
+                if let Some(hop) = best_host {
+                    let hc = hop.u * w_len;
+                    let h_lo = hc - hop.width_mm * 0.5;
+                    let h_hi = hc + hop.width_mm * 0.5;
+                    let along_jamb_mm = (f_lo - h_lo).abs().max((f_hi - h_hi).abs());
+                    let is_aperture_near_miss = is_gap_near_miss
+                        || is_angle_near_miss
+                        || (along_jamb_mm > FACE_MATCH_TOL_MM
+                            && along_jamb_mm <= LOOP_CLOSURE_MAX_GAP_MM);
+                    if !is_aperture_near_miss {
+                        continue;
+                    }
+                    let combined_mm = if wall_is_reused || face_gap_mm <= FACE_MATCH_TOL_MM {
+                        along_jamb_mm
+                    } else {
+                        face_gap_mm.hypot(along_jamb_mm)
+                    };
+                    let replace = match matched_opening {
+                        None => true,
+                        Some((prev_hop, _, prev_comb)) => {
+                            combined_mm > prev_comb
+                                || ((combined_mm - prev_comb).abs() <= 1e-9 && hop.id < prev_hop.id)
+                        }
+                    };
+                    if replace {
+                        matched_opening = Some((hop, along_jamb_mm, combined_mm));
+                    }
+                }
+            }
+
+            if matched_opening.is_none() && !is_gap_near_miss && !is_angle_near_miss {
+                continue;
+            }
+
             let host_room_name = adjacent_room_name_for_wall(doc, before_rooms, w, side);
             let host_calibrated = w
                 .unknown
@@ -4306,16 +4391,47 @@ pub fn detect_loop_closure_discrepancies(
             } else {
                 String::new()
             };
-            let subject = if host_opening_id.is_some() {
-                "This doorway".to_owned()
+
+            let (host_opening_id, gap_mm, jamb_delta_mm, summary) = if let Some((
+                hop,
+                along_jamb_mm,
+                combined_mm,
+            )) = matched_opening
+            {
+                let subject = match hop.kind {
+                    OpeningKind::Door => "This doorway",
+                    OpeningKind::Window => "This window",
+                };
+                let jamb_opt = (along_jamb_mm > FACE_MATCH_TOL_MM).then_some(along_jamb_mm);
+                let detail = if wall_is_reused || face_gap_mm <= FACE_MATCH_TOL_MM {
+                    format!(
+                            "{subject} is shifted {:.0} mm along the shared wall with {target_label}{angle_note}. \
+                             Review {frag_name} width or place with a small gap to adjust manually.",
+                            along_jamb_mm
+                        )
+                } else if along_jamb_mm > FACE_MATCH_TOL_MM {
+                    format!(
+                            "{subject} misses {target_label} by {:.0} mm ({:.0} mm wall gap, {:.0} mm jamb shift){angle_note}. \
+                             Review {frag_name} width or place with a small gap to adjust manually.",
+                            combined_mm, face_gap_mm, along_jamb_mm
+                        )
+                } else {
+                    format!(
+                            "{subject} misses {target_label} by {:.0} mm{angle_note}. \
+                             Review {frag_name} width or place with a small gap to adjust manually.",
+                            combined_mm
+                        )
+                };
+                (Some(hop.id), combined_mm, jamb_opt, detail)
             } else {
-                format!("Wall {}", i + 1)
+                let subject = format!("Wall {}", i + 1);
+                let detail = format!(
+                    "{subject} misses {target_label} by {:.0} mm{angle_note}. \
+                         Review {frag_name} width or place with a small gap to adjust manually.",
+                    face_gap_mm
+                );
+                (None, face_gap_mm, None, detail)
             };
-            let summary = format!(
-                "{subject} misses {target_label} by {:.0} mm{angle_note}. \
-                 Review {frag_name} width or place with a small gap to adjust manually.",
-                gap_mm
-            );
 
             seen.insert((i, w.id));
             out.push(LoopClosureDiscrepancy {
@@ -4324,6 +4440,7 @@ pub fn detect_loop_closure_discrepancies(
                 host_opening_id,
                 host_room_name,
                 gap_mm,
+                jamb_delta_mm,
                 angle_delta_deg,
                 fragment_calibration: frag_cal,
                 host_calibration: host_cal,
@@ -4596,17 +4713,14 @@ mod loop_closure_tests {
         }
         assert!(kitchen_edit.report.loop_closure_discrepancies.is_empty());
 
-        // Mark Kitchen's south wall as calibrated in metadata so host_calibration reports Calibrated.
+        // Kitchen was placed with calibrated=Some(true); calibration must persist automatically
+        // onto its newly created walls without any manual metadata patching.
         let south_wall_id = doc
             .openings
             .iter()
             .find(|o| o.kind == OpeningKind::Door)
             .map(|o| o.host_wall_id)
             .expect("kitchen door host wall");
-        if let Some(w) = doc.walls.iter_mut().find(|w| w.id == south_wall_id) {
-            w.unknown
-                .insert("calibrated".into(), serde_json::json!(true));
-        }
         let door_id = doc
             .openings
             .iter()
@@ -4616,7 +4730,11 @@ mod loop_closure_tests {
 
         // Place Hallway rotated 180° directly south of Kitchen, deliberately leaving a 65 mm gap
         // between Kitchen's south exterior face (y = -150) and Hallway's north interior face (y = -215).
-        let hallway = rect_frag("Hallway", 4000.0, 2000.0, 150.0, Some(false), true);
+        // With Hallway rotated 180° at (4000, -215), edge 0 runs (4000, -215) -> (0, -215), so
+        // near_jamb_mm = 2100 puts Hallway's 900 mm door at x in [1000, 1900], directly opposite
+        // Kitchen's south door at x in [1000, 1900]!
+        let mut hallway = rect_frag("Hallway", 4000.0, 2000.0, 150.0, Some(false), true);
+        hallway.openings[0].near_jamb_mm = 2100.0;
         let req = InteractiveRoomPreviewRequest {
             level_id,
             fragment: hallway,
@@ -4642,12 +4760,145 @@ mod loop_closure_tests {
         assert_eq!(disc.host_opening_id, Some(door_id));
         assert_eq!(disc.host_room_name.as_deref(), Some("Kitchen"));
         assert!((disc.gap_mm - 65.0).abs() < 1.0, "gap_mm={}", disc.gap_mm);
+        assert!(disc.jamb_delta_mm.is_none());
         assert!(disc.angle_delta_deg < 0.01);
         assert_eq!(disc.fragment_calibration, CalibrationState::Estimated);
         assert_eq!(disc.host_calibration, CalibrationState::Calibrated);
         assert!(disc
             .summary
             .contains("This doorway misses Kitchen by 65 mm"));
+
+        // Flush shared wall with a 45 mm along-wall doorway jamb shift must also be detected!
+        let mut hallway_shifted = rect_frag("Hallway", 4000.0, 2000.0, 150.0, Some(false), true);
+        hallway_shifted.openings[0].near_jamb_mm = 2055.0; // x in [1045, 1945], shifted +45 mm along wall
+        let flush_req = InteractiveRoomPreviewRequest {
+            level_id,
+            fragment: hallway_shifted,
+            placement: Some(RoomPlacementMode::Free {
+                position_mm: [4000.0, -150.0],
+                rotation_deg: 180.0,
+                anchor: PlacementAnchor::Origin,
+            }),
+            cursor_mm: None,
+            rotation_deg: 0.0,
+            anchor: PlacementAnchor::Origin,
+            snap: false,
+            snap_radius_mm: 500.0,
+        };
+        let flush_preview = preview_room_placement_interactive(&doc, &flush_req, |_| Ok(()))
+            .expect("flush preview");
+        assert!(flush_preview.valid);
+        let flush_disc = flush_preview
+            .loop_closure_discrepancies
+            .first()
+            .expect("expected 45 mm along-wall doorway discrepancy on flush shared wall");
+        assert_eq!(flush_disc.host_opening_id, Some(door_id));
+        assert!((flush_disc.gap_mm - 45.0).abs() < 1.0);
+        assert!((flush_disc.jamb_delta_mm.unwrap() - 45.0).abs() < 1.0);
+        assert!(flush_disc.summary.contains("This doorway is shifted 45 mm"));
+
+        // Incoming solid wall (no opening) near a host wall with a window must NOT label the window
+        // as "This doorway"; it must emit a wall-only diagnostic with host_opening_id == None.
+        let mut study_doc = Document::with_ground_floor();
+        let study_lvl = study_doc.levels[0].id;
+        let mut study = rect_frag("Study", 4000.0, 3000.0, 150.0, Some(true), false);
+        study.openings.push(FragmentOpening {
+            kind: OpeningKind::Window,
+            wall_index: 0,
+            near_jamb_mm: 1000.0,
+            width_mm: 1200.0,
+            height_mm: 1200.0,
+            sill_mm: 900.0,
+            hinge: None,
+            opens_toward: None,
+            swing_deg: None,
+            mechanism: None,
+            window_sill: None,
+        });
+        let study_edit = place_room_operations(
+            &study_doc,
+            &RoomPlacementRequest {
+                level_id: study_lvl,
+                fragment: study,
+                placement: RoomPlacementMode::Free {
+                    position_mm: [0.0, 0.0],
+                    rotation_deg: 0.0,
+                    anchor: PlacementAnchor::Origin,
+                },
+            },
+        )
+        .expect("place study");
+        for op in &study_edit.operations {
+            crate::apply_preview(&mut study_doc, op);
+        }
+        let plain_room = rect_frag("Porch", 4000.0, 2000.0, 150.0, Some(false), false);
+        let plain_preview = preview_room_placement_interactive(
+            &study_doc,
+            &InteractiveRoomPreviewRequest {
+                level_id: study_lvl,
+                fragment: plain_room,
+                placement: Some(RoomPlacementMode::Free {
+                    position_mm: [4000.0, -215.0],
+                    rotation_deg: 180.0,
+                    anchor: PlacementAnchor::Origin,
+                }),
+                cursor_mm: None,
+                rotation_deg: 0.0,
+                anchor: PlacementAnchor::Origin,
+                snap: false,
+                snap_radius_mm: 500.0,
+            },
+            |_| Ok(()),
+        )
+        .expect("plain preview");
+        let plain_disc = plain_preview
+            .loop_closure_discrepancies
+            .first()
+            .expect("expected wall-only discrepancy");
+        assert_eq!(plain_disc.host_opening_id, None);
+        assert!(plain_disc.summary.starts_with("Wall 1 misses Study"));
+        assert!(!plain_disc.summary.contains("doorway"));
+
+        // Matching incoming window against host window reports "This window".
+        let mut patio = rect_frag("Patio", 4000.0, 2000.0, 150.0, Some(false), false);
+        patio.openings.push(FragmentOpening {
+            kind: OpeningKind::Window,
+            wall_index: 0,
+            near_jamb_mm: 1800.0,
+            width_mm: 1200.0,
+            height_mm: 1200.0,
+            sill_mm: 900.0,
+            hinge: None,
+            opens_toward: None,
+            swing_deg: None,
+            mechanism: None,
+            window_sill: None,
+        });
+        let win_preview = preview_room_placement_interactive(
+            &study_doc,
+            &InteractiveRoomPreviewRequest {
+                level_id: study_lvl,
+                fragment: patio,
+                placement: Some(RoomPlacementMode::Free {
+                    position_mm: [4000.0, -215.0],
+                    rotation_deg: 180.0,
+                    anchor: PlacementAnchor::Origin,
+                }),
+                cursor_mm: None,
+                rotation_deg: 0.0,
+                anchor: PlacementAnchor::Origin,
+                snap: false,
+                snap_radius_mm: 500.0,
+            },
+            |_| Ok(()),
+        )
+        .expect("window preview");
+        let win_disc = win_preview
+            .loop_closure_discrepancies
+            .first()
+            .expect("expected window discrepancy");
+        assert!(win_disc.host_opening_id.is_some());
+        assert!(win_disc.summary.starts_with("This window misses Study"));
     }
 
     #[test]

@@ -25,6 +25,7 @@ import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
 import 'core/domowik_core.dart';
+export 'core/domowik_core.dart' show expectedAbi;
 import 'core/platform_core.dart';
 import 'platform/entry.dart';
 import 'platform/file_dialogs.dart';
@@ -104,13 +105,6 @@ const String webProbeVariable = 'DOMOWIK_WEB_PROBE';
 
 bool get _firstFrameProbeRequested =>
     hostEnvironment(firstFrameVariable) == '1' || firstFrameProbeArgument;
-
-/// The ABI revision this build was written against.
-///
-/// A mismatch is fatal on purpose. The header says a caller reading a
-/// different number must not proceed, and an app that proceeded anyway would
-/// be interpreting one struct layout as another.
-const int expectedAbi = 30;
 
 void main(List<String> arguments) {
   // Native builds may be launched as a headless probe; see platform/entry.dart.
@@ -3569,7 +3563,7 @@ class _PlanPageState extends State<PlanPage>
         preview!.apertureResidualsSummary!,
       if (valid && preview?.primaryWarning != null) preview!.primaryWarning!,
     ];
-    final leadDiscrepancy = valid ? preview?.leadLoopClosureDiscrepancy : null;
+    final leadDiscrepancy = preview?.leadLoopClosureDiscrepancy;
     return Positioned(
       top: 12,
       left: 16,
@@ -12621,12 +12615,27 @@ class _PlanPageState extends State<PlanPage>
         ),
     ];
 
+    // Snapshot handle, document identity, and revision so preview, Apply, and
+    // visibility restoration never act on a stale or replaced plan.
+    final openedHandle = _handle;
+    final openedDocumentId = _documentId;
+    final openedRevision = _documentRevision;
+    bool isSamePlan() =>
+        mounted &&
+        _bridge == bridge &&
+        _handle == openedHandle &&
+        _documentId == openedDocumentId;
+    bool isSameDocumentRevision() =>
+        isSamePlan() &&
+        _documentRevision == openedRevision &&
+        _levelId == activeId;
+
     // Ghost the selected reference floor while the alignment dialog is open,
     // restoring prior visibility cleanly if cancelled or switched.
     final priorVis = <String, LevelVisibility>{};
     String? ghostedRefId;
     void ghostReference(String refId) {
-      if (ghostedRefId == refId) return;
+      if (!isSamePlan() || ghostedRefId == refId) return;
       if (ghostedRefId != null && priorVis.containsKey(ghostedRefId)) {
         _setLevelVisibility(ghostedRefId!, priorVis[ghostedRefId!]!);
       }
@@ -12647,12 +12656,14 @@ class _PlanPageState extends State<PlanPage>
           movingLevel: movingOpt,
           referenceLevels: refOpts,
           initialReferenceId: refOpts.first.id,
-          previewBuilder: (r) => queryAlignLevelPreview(bridge, _handle, r),
+          previewBuilder: (r) => isSameDocumentRevision()
+              ? queryAlignLevelPreview(bridge, openedHandle, r)
+              : null,
           onReferenceChanged: ghostReference,
         ),
       );
     } finally {
-      if (mounted) {
+      if (isSamePlan()) {
         for (final entry in priorVis.entries) {
           if (_levelView.visibility.containsKey(entry.key) &&
               entry.key != _levelId) {
@@ -12662,6 +12673,13 @@ class _PlanPageState extends State<PlanPage>
       }
     }
     if (req == null || !mounted) return;
+    if (!isSameDocumentRevision()) {
+      _setStatus(
+        'Align floor cancelled: plan changed while dialog was open',
+        isError: true,
+      );
+      return;
+    }
     _gesture({'kind': 'alignLevel', 'request': req}, 'Align floor');
   }
 

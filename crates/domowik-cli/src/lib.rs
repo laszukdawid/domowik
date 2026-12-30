@@ -288,10 +288,24 @@ pub fn cmd_align_level(
         elevation_delta_mm,
     };
     if dry_run {
-        let preview = edit::align_level_preview(&plan, &req)?;
+        let preview = edit::align_level_preview(&mut plan, &req)?;
         if json_out {
-            return serde_json::to_string_pretty(&preview)
-                .map_err(|e| CliError::Failure(e.to_string()));
+            let encoded = serde_json::to_string_pretty(&preview)
+                .map_err(|e| CliError::Failure(e.to_string()))?;
+            return if preview.valid {
+                Ok(encoded)
+            } else {
+                Err(CliError::Report(encoded))
+            };
+        }
+        if !preview.valid {
+            let reason = preview
+                .error
+                .as_deref()
+                .unwrap_or("aligned level failed validation");
+            return Err(CliError::Failure(format!(
+                "Preview align {moving_level:?} -> {reference_level:?} rejected: {reason}"
+            )));
         }
         let mut msg = format!(
             "Preview align {moving_level:?} -> {reference_level:?}: dx={:+.1} mm, dy={:+.1} mm, \

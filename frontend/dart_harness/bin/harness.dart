@@ -435,6 +435,187 @@ void main(List<String> args) {
     release(rhOut);
   }
 
+  // ---- ABI 30 rigid multi-floor alignLevelPreview, alignLevel, and undo ----
+  {
+    final ahOut = alloc<Uint64>(sizeOf<Uint64>());
+    checkEq(b.planCreateDefault(ahOut), ok, 'align default plan');
+    final ah = ahOut.value;
+    checkEq(b.planSnapshot(ah, out), ok, 'align initial snapshot');
+    final initDoc = jsonDecode(b.takeString(out)) as Map<String, Object?>;
+    final groundId = ((initDoc['levels'] as List<Object?>).first
+        as Map<String, Object?>)['id'] as String;
+
+    const upperId = '01949101-6b18-7d3a-a153-1ee2f33cc901';
+    const gWallId = '01949102-6b18-7d3a-a153-1ee2f33cc902';
+    const uWallId = '01949103-6b18-7d3a-a153-1ee2f33cc903';
+    const uDoorId = '01949104-6b18-7d3a-a153-1ee2f33cc904';
+    const uAssetId = '01949105-6b18-7d3a-a153-1ee2f33cc905';
+    final setupJson = jsonEncode({
+      'operations': [
+        {
+          'operationId': '01949111-6b18-7d3a-a153-1ee2f33cc911',
+          'entityId': upperId,
+          'kind': 'createEntity',
+          'entity': {
+            'type': 'level',
+            'id': upperId,
+            'name': 'Upper',
+            'elevationMm': 2700.0,
+            'floorThicknessMm': 200.0,
+            'defaultWallHeightMm': 2500.0,
+            'defaultCeilingHeightMm': 2500.0,
+          },
+        },
+        {
+          'operationId': '01949112-6b18-7d3a-a153-1ee2f33cc912',
+          'entityId': gWallId,
+          'kind': 'createEntity',
+          'entity': {
+            'type': 'wall',
+            'id': gWallId,
+            'levelId': groundId,
+            'startMm': [0.0, 0.0],
+            'endMm': [5000.0, 0.0],
+            'thicknessMm': 200.0,
+            'heightMm': 2500.0,
+          },
+        },
+        {
+          'operationId': '01949113-6b18-7d3a-a153-1ee2f33cc913',
+          'entityId': uWallId,
+          'kind': 'createEntity',
+          'entity': {
+            'type': 'wall',
+            'id': uWallId,
+            'levelId': upperId,
+            'startMm': [1000.0, 2000.0],
+            'endMm': [1000.0, 7000.0],
+            'thicknessMm': 200.0,
+            'heightMm': 2500.0,
+          },
+        },
+        {
+          'operationId': '01949114-6b18-7d3a-a153-1ee2f33cc914',
+          'entityId': uDoorId,
+          'kind': 'createEntity',
+          'entity': {
+            'type': 'opening',
+            'id': uDoorId,
+            'hostWallId': uWallId,
+            'kind': 'door',
+            'u': 0.5,
+            'widthMm': 900.0,
+            'heightMm': 2100.0,
+            'sillMm': 0.0,
+            'depthMm': 200.0,
+            'side': 'Left',
+            'hinge': 'nearStart',
+            'opensToward': 'Left',
+            'swingDeg': 90.0,
+          },
+        },
+        {
+          'operationId': '01949115-6b18-7d3a-a153-1ee2f33cc915',
+          'entityId': uAssetId,
+          'kind': 'createEntity',
+          'entity': {
+            'type': 'assetInstance',
+            'id': uAssetId,
+            'levelId': upperId,
+            'digest':
+                'sha256:0000000000000000000000000000000000000000000000000000000000000000',
+            'transform': {
+              'translationMm': [900.0, 4500.0],
+              'scaleUniform': 1.0,
+              'rotationDeg': 90.0,
+            },
+            'attachment': {
+              'kind': 'wall',
+              'hostWallId': uWallId,
+              'side': 'Left',
+              'u': 0.5,
+              'elevationMm': 1200.0,
+              'insetMm': 0.0,
+            },
+          },
+        },
+      ],
+    });
+    final setupPtr = toNative(setupJson);
+    checkEq(b.planExecute(ah, setupPtr, utf8.encode(setupJson).length, out), ok,
+        'align fixture setup');
+    b.takeString(out);
+    release(setupPtr);
+
+    checkEq(b.planSnapshot(ah, out), ok, 'align before snapshot');
+    final beforeSnap = b.takeString(out);
+
+    final alignReq = <String, Object?>{
+      'movingLevelId': upperId,
+      'referenceLevelId': groundId,
+      'correspondence': {
+        'kind': 'twoPoint',
+        'movingAMm': [1000.0, 2000.0],
+        'movingBMm': [1000.0, 7000.0],
+        'referenceAMm': [0.0, 0.0],
+        'referenceBMm': [5000.0, 0.0],
+      },
+      'elevationDeltaMm': 2850.0,
+    };
+    final prevJson = jsonEncode(alignReq);
+    final prevPtr = toNative(prevJson);
+    checkEq(
+        b.planAlignLevelPreview(ah, prevPtr, utf8.encode(prevJson).length, out),
+        ok,
+        'alignLevelPreview');
+    release(prevPtr);
+    final prevBody = jsonDecode(b.takeString(out)) as Map<String, Object?>;
+    checkEq(prevBody['valid'], true, 'alignLevelPreview valid');
+    check(((prevBody['rotationDeg'] as num) + 90.0).abs() < 1e-6,
+        'alignLevelPreview rotation -90 deg');
+    checkEq((prevBody['affectedCounts'] as Map)['walls'], 1,
+        'alignLevelPreview wall count');
+    checkEq((prevBody['affectedCounts'] as Map)['assetInstances'], 1,
+        'alignLevelPreview wall-attached asset count');
+
+    checkEq(b.planSnapshot(ah, out), ok, 'snapshot after align preview');
+    checkEq(b.takeString(out), beforeSnap,
+        'alignLevelPreview leaves document unchanged');
+
+    final editJson = jsonEncode({'kind': 'alignLevel', 'request': alignReq});
+    final editPtr = toNative(editJson);
+    checkEq(b.planEdit(ah, editPtr, utf8.encode(editJson).length, out), ok,
+        'alignLevel edit');
+    release(editPtr);
+    final editBody = jsonDecode(b.takeString(out)) as Map<String, Object?>;
+    checkEq(editBody['undo_depth'], 2, 'alignLevel commits one undoable step');
+
+    checkEq(b.planSnapshot(ah, out), ok, 'snapshot after alignLevel');
+    final afterDoc = jsonDecode(b.takeString(out)) as Map<String, Object?>;
+    final alignedWall = (afterDoc['walls'] as List)
+        .cast<Map>()
+        .singleWhere((w) => w['id'] == uWallId);
+    check(((alignedWall['startMm'] as List)[0] as num).abs() < 1e-4,
+        'aligned wall start x == 0');
+    check((((alignedWall['endMm'] as List)[0] as num) - 5000.0).abs() < 1e-4,
+        'aligned wall end x == 5000');
+    check((afterDoc['openings'] as List).any((o) => (o as Map)['id'] == uDoorId),
+        'opening preserved across alignLevel');
+    check(
+        (afterDoc['assetInstances'] as List)
+            .any((a) => (a as Map)['id'] == uAssetId),
+        'wall-attached asset preserved across alignLevel');
+
+    checkEq(b.planUndo(ah, out), ok, 'undo alignLevel');
+    b.takeString(out);
+    checkEq(b.planSnapshot(ah, out), ok, 'snapshot after alignLevel undo');
+    checkEq(b.takeString(out), beforeSnap,
+        'one-step undo restores pre-alignment snapshot');
+
+    checkEq(b.planClose(ah), ok, 'close align plan');
+    release(ahOut);
+  }
+
   // ---- measurements ----
   _measure(b);
 

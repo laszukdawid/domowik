@@ -260,7 +260,85 @@ fn loop_closure_discrepancy_reports_45mm_gap_without_warping_wall_lengths() {
         d.gap_mm
     );
     assert_eq!(d.fragment_calibration, CalibrationState::Estimated);
+    assert_eq!(d.host_calibration, CalibrationState::Calibrated);
     assert!(d.summary.contains("mm"));
     // Verify Hallway wall lengths were NOT silently stretched or warped!
     assert!((report.enclosed_area_m2 - 6.0).abs() < 0.01);
+}
+
+#[test]
+fn cli_align_level_dry_run_surfaces_validation_refusal_in_text_and_json() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("legacy_overlap.domo");
+    cmd_new(&path, true).expect("create plan");
+
+    let mut plan = Plan::open(&path).expect("open plan");
+    let ground_name = plan.document().levels[0].name.clone();
+    let mut upper = Level::new("Upper");
+    upper.elevation_mm = 2700.0;
+    let upper_id = upper.id;
+
+    // Create a legacy plan whose Upper level has two collinear overlapping walls
+    // (loaded cleanly, but refused by Session::commit's changed-wall contact guard).
+    plan.commit_and_save(vec![Operation::create(Entity::Level(upper))])
+        .unwrap();
+    let raw_doc = {
+        let mut d = plan.document().clone();
+        d.walls.push(Wall::new(
+            upper_id,
+            Point::new(0.0, 0.0),
+            Point::new(4000.0, 0.0),
+            150.0,
+            2500.0,
+        ));
+        d.walls.push(Wall::new(
+            upper_id,
+            Point::new(1000.0, 0.0),
+            Point::new(5000.0, 0.0),
+            150.0,
+            2500.0,
+        ));
+        d
+    };
+    let pkg = domowik_container::Package::new(raw_doc);
+    domowik_container::write_package(&path, &pkg).unwrap();
+
+    // Text dry-run must return Err(Failure) mentioning the refusal rather than printing a valid preview.
+    let text_err = cmd_align_level(
+        &path,
+        "Upper",
+        &ground_name,
+        [0.0, 0.0],
+        [4000.0, 0.0],
+        [500.0, 200.0],
+        [4500.0, 200.0],
+        None,
+        true,
+        false,
+    )
+    .expect_err("text dry-run must fail on invalid alignment");
+    assert_eq!(text_err.code(), domowik_cli::exit::FAILURE);
+
+    // JSON dry-run must return Err(Report) with valid: false.
+    let json_err = cmd_align_level(
+        &path,
+        "Upper",
+        &ground_name,
+        [0.0, 0.0],
+        [4000.0, 0.0],
+        [500.0, 200.0],
+        [4500.0, 200.0],
+        None,
+        true,
+        true,
+    )
+    .expect_err("json dry-run must fail with report on invalid alignment");
+    assert_eq!(json_err.code(), domowik_cli::exit::FAILURE);
+    if let domowik_cli::CliError::Report(body) = json_err {
+        let parsed: Value = serde_json::from_str(&body).expect("valid json report");
+        assert_eq!(parsed["valid"], false);
+        assert!(parsed["error"].as_str().is_some());
+    } else {
+        panic!("expected CliError::Report, got {json_err:?}");
+    }
 }

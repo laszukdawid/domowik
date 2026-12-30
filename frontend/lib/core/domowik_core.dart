@@ -12,6 +12,12 @@
 
 import 'dart:typed_data';
 
+/// The ABI revision this build was written against.
+///
+/// Shared between editor startup (`main.dart`) and the packaged native bundle
+/// self-test (`selftest.dart`) so both verify the exact same bridge contract.
+const int expectedAbi = 30;
+
 // Bridge status codes, mirroring `status` in frontend/native/src/lib.rs.
 const int ok = 0;
 const int invalidArgument = 1;

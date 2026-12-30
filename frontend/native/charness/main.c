@@ -724,6 +724,142 @@ int main(int argc, char **argv) {
     check_eq(plan_close(rh), DOMOWIK_OK, "close room plan");
   }
 
+  /* ---- ABI 30 rigid multi-floor alignLevelPreview, alignLevel, and undo ---- */
+  {
+    uint64_t ah = 0;
+    check_eq(plan_create_default(&ah), DOMOWIK_OK, "align default plan");
+    domowik_buf snap = {NULL, 0, 0};
+    check_eq(plan_snapshot(ah, &snap), DOMOWIK_OK, "align initial snapshot");
+    char *snap_txt = as_cstring(&snap);
+    check_eq(buffer_free(snap.token), DOMOWIK_OK, "free initial align snapshot");
+    const char *id_key = strstr(snap_txt, "\"id\":\"");
+    check(id_key != NULL, "align plan has ground level id");
+    char ground_id[40] = {0};
+    if (id_key != NULL) {
+      memcpy(ground_id, id_key + 6, 36);
+      ground_id[36] = '\0';
+    }
+    free(snap_txt);
+
+    const char *upper_id = "01949001-6b18-7d3a-a153-1ee2f33cc901";
+    const char *g_wall_id = "01949002-6b18-7d3a-a153-1ee2f33cc902";
+    const char *u_wall_id = "01949003-6b18-7d3a-a153-1ee2f33cc903";
+    const char *u_door_id = "01949004-6b18-7d3a-a153-1ee2f33cc904";
+    const char *u_asset_id = "01949005-6b18-7d3a-a153-1ee2f33cc905";
+    char setup_req[2048];
+    snprintf(
+        setup_req, sizeof setup_req,
+        "{\"operations\":["
+        "{\"operationId\":\"01949011-6b18-7d3a-a153-1ee2f33cc911\",\"entityId\":\"%s\","
+        "\"kind\":\"createEntity\",\"entity\":{\"type\":\"level\",\"id\":\"%s\","
+        "\"name\":\"Upper\",\"elevationMm\":2700.0,\"floorThicknessMm\":200.0,"
+        "\"defaultWallHeightMm\":2500.0,\"defaultCeilingHeightMm\":2500.0}},"
+        "{\"operationId\":\"01949012-6b18-7d3a-a153-1ee2f33cc912\",\"entityId\":\"%s\","
+        "\"kind\":\"createEntity\",\"entity\":{\"type\":\"wall\",\"id\":\"%s\","
+        "\"levelId\":\"%s\",\"startMm\":[0.0,0.0],\"endMm\":[5000.0,0.0],"
+        "\"thicknessMm\":200.0,\"heightMm\":2500.0}},"
+        "{\"operationId\":\"01949013-6b18-7d3a-a153-1ee2f33cc913\",\"entityId\":\"%s\","
+        "\"kind\":\"createEntity\",\"entity\":{\"type\":\"wall\",\"id\":\"%s\","
+        "\"levelId\":\"%s\",\"startMm\":[1000.0,2000.0],\"endMm\":[1000.0,7000.0],"
+        "\"thicknessMm\":200.0,\"heightMm\":2500.0}},"
+        "{\"operationId\":\"01949014-6b18-7d3a-a153-1ee2f33cc914\",\"entityId\":\"%s\","
+        "\"kind\":\"createEntity\",\"entity\":{\"type\":\"opening\",\"id\":\"%s\","
+        "\"hostWallId\":\"%s\",\"kind\":\"door\",\"u\":0.5,"
+        "\"widthMm\":900.0,\"heightMm\":2100.0,\"sillMm\":0.0,\"depthMm\":200.0,"
+        "\"side\":\"Left\",\"hinge\":\"nearStart\",\"opensToward\":\"Left\",\"swingDeg\":90.0}},"
+        "{\"operationId\":\"01949015-6b18-7d3a-a153-1ee2f33cc915\",\"entityId\":\"%s\","
+        "\"kind\":\"createEntity\",\"entity\":{\"type\":\"assetInstance\",\"id\":\"%s\","
+        "\"levelId\":\"%s\",\"digest\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\","
+        "\"transform\":{\"translationMm\":[900.0,4500.0],\"scaleUniform\":1.0,\"rotationDeg\":90.0},"
+        "\"attachment\":{\"kind\":\"wall\",\"hostWallId\":\"%s\",\"side\":\"Left\",\"u\":0.5,\"elevationMm\":1200.0,\"insetMm\":0.0}}}"
+        "]}",
+        upper_id, upper_id,
+        g_wall_id, g_wall_id, ground_id,
+        u_wall_id, u_wall_id, upper_id,
+        u_door_id, u_door_id, u_wall_id,
+        u_asset_id, u_asset_id, upper_id, u_wall_id);
+    domowik_buf setup_out = {NULL, 0, 0};
+    check_eq(plan_execute(ah, (const uint8_t *)setup_req, strlen(setup_req),
+                          &setup_out),
+             DOMOWIK_OK, "align fixture setup");
+    check_eq(buffer_free(setup_out.token), DOMOWIK_OK, "free align setup");
+
+    domowik_buf before_snap = {NULL, 0, 0};
+    check_eq(plan_snapshot(ah, &before_snap), DOMOWIK_OK, "align before snapshot");
+    char *before_txt = as_cstring(&before_snap);
+    check_eq(buffer_free(before_snap.token), DOMOWIK_OK, "free before snapshot");
+
+    char align_req[1024];
+    snprintf(
+        align_req, sizeof align_req,
+        "{\"movingLevelId\":\"%s\",\"referenceLevelId\":\"%s\","
+        "\"correspondence\":{\"kind\":\"twoPoint\","
+        "\"movingAMm\":[1000.0,2000.0],\"movingBMm\":[1000.0,7000.0],"
+        "\"referenceAMm\":[0.0,0.0],\"referenceBMm\":[5000.0,0.0]},"
+        "\"elevationDeltaMm\":2850.0}",
+        upper_id, ground_id);
+    domowik_buf prev_out = {NULL, 0, 0};
+    check_eq(plan_align_level_preview(ah, (const uint8_t *)align_req,
+                                      strlen(align_req), &prev_out),
+             DOMOWIK_OK, "align_level_preview succeeds");
+    check_contains(&prev_out, "\"valid\":true", "align preview is valid");
+    check_contains(&prev_out, "\"rotationDeg\":-90.0",
+                   "align preview reports -90 deg rotation");
+    check_contains(&prev_out, "\"walls\":1", "align preview counts moved wall");
+    check_contains(&prev_out, "\"assetInstances\":1",
+                   "align preview counts wall-attached asset");
+    check_eq(buffer_free(prev_out.token), DOMOWIK_OK, "free align preview");
+
+    domowik_buf after_prev_snap = {NULL, 0, 0};
+    check_eq(plan_snapshot(ah, &after_prev_snap), DOMOWIK_OK,
+             "snapshot after align preview");
+    char *after_prev_txt = as_cstring(&after_prev_snap);
+    check_eq(buffer_free(after_prev_snap.token), DOMOWIK_OK,
+             "free snapshot after preview");
+    check(strcmp(before_txt, after_prev_txt) == 0,
+          "align_level_preview does not mutate plan");
+    free(after_prev_txt);
+
+    char edit_req[1280];
+    snprintf(edit_req, sizeof edit_req,
+             "{\"kind\":\"alignLevel\",\"request\":%s}", align_req);
+    domowik_buf edit_out = {NULL, 0, 0};
+    check_eq(plan_edit(ah, (const uint8_t *)edit_req, strlen(edit_req),
+                       &edit_out),
+             DOMOWIK_OK, "alignLevel edit succeeds");
+    check_contains(&edit_out, "\"undo_depth\":2",
+                   "alignLevel commits one atomic undo step");
+    check_eq(buffer_free(edit_out.token), DOMOWIK_OK, "free alignLevel edit");
+
+    domowik_buf after_align_snap = {NULL, 0, 0};
+    check_eq(plan_snapshot(ah, &after_align_snap), DOMOWIK_OK,
+             "snapshot after alignLevel");
+    check_contains(&after_align_snap, "\"elevationMm\":2850.0",
+                   "alignLevel applied elevation delta");
+    check_contains(&after_align_snap, u_door_id,
+                   "alignLevel preserves wall opening");
+    check_contains(&after_align_snap, u_asset_id,
+                   "alignLevel preserves wall-attached asset");
+    check_eq(buffer_free(after_align_snap.token), DOMOWIK_OK,
+             "free snapshot after align");
+
+    domowik_buf undo_out = {NULL, 0, 0};
+    check_eq(plan_undo(ah, &undo_out), DOMOWIK_OK, "undo alignLevel");
+    check_eq(buffer_free(undo_out.token), DOMOWIK_OK, "free undo alignLevel");
+
+    domowik_buf undone_snap = {NULL, 0, 0};
+    check_eq(plan_snapshot(ah, &undone_snap), DOMOWIK_OK,
+             "snapshot after alignLevel undo");
+    char *undone_txt = as_cstring(&undone_snap);
+    check_eq(buffer_free(undone_snap.token), DOMOWIK_OK, "free undone snapshot");
+    check(strcmp(before_txt, undone_txt) == 0,
+          "one-step undo restores pre-alignment snapshot exactly");
+    free(undone_txt);
+    free(before_txt);
+
+    check_eq(plan_close(ah), DOMOWIK_OK, "close align plan");
+  }
+
   /* ---- nothing leaked ---- */
   check(outstanding_buffers() == 0, "no buffer was left outstanding");
   check(open_plans() == 0, "no plan was left open");

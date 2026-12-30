@@ -3509,8 +3509,32 @@ pub unsafe extern "C" fn domowik_plan_align_level_preview(
                 Err(e) => return fail(&plan, status::MALFORMED_REQUEST, e.to_string()),
             };
         let result = {
-            let locked = plan.lock().unwrap_or_else(|e| e.into_inner());
-            domowik_edit::level_align::preview_align_level(locked.session().document(), &request)
+            let mut locked = plan.lock().unwrap_or_else(|e| e.into_inner());
+            match locked.session_mut() {
+                Ok(session) => {
+                    let doc_snapshot = session.document().clone();
+                    domowik_edit::level_align::preview_align_level_with_validator(
+                        &doc_snapshot,
+                        &request,
+                        |ops| {
+                            if ops.is_empty() {
+                                Ok(())
+                            } else {
+                                session.validate_commit(ops).map_err(|e| e.to_string())
+                            }
+                        },
+                    )
+                }
+                Err(read_only) => {
+                    let msg = read_only.to_string();
+                    let doc = locked.session().document().clone();
+                    domowik_edit::level_align::preview_align_level_with_validator(
+                        &doc,
+                        &request,
+                        |_| Err(msg.clone()),
+                    )
+                }
+            }
         };
         match result {
             Ok(preview) => {

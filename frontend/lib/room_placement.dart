@@ -1197,6 +1197,7 @@ class LoopClosureDiscrepancyView {
     required this.summary,
     this.hostOpeningId,
     this.hostRoomName,
+    this.jambDeltaMm,
   });
 
   final int fragmentWallIndex;
@@ -1204,6 +1205,7 @@ class LoopClosureDiscrepancyView {
   final String? hostOpeningId;
   final String? hostRoomName;
   final double gapMm;
+  final double? jambDeltaMm;
   final double angleDeltaDeg;
   final String fragmentCalibration;
   final String hostCalibration;
@@ -1223,6 +1225,7 @@ class LoopClosureDiscrepancyView {
       hostOpeningId: raw['hostOpeningId'] as String?,
       hostRoomName: raw['hostRoomName'] as String?,
       gapMm: ((raw['gapMm'] as num?) ?? 0).toDouble(),
+      jambDeltaMm: (raw['jambDeltaMm'] as num?)?.toDouble(),
       angleDeltaDeg: ((raw['angleDeltaDeg'] as num?) ?? 0).toDouble(),
       fragmentCalibration:
           (raw['fragmentCalibration'] as String?) ?? 'estimated',
