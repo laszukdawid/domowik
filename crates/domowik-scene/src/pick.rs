@@ -354,7 +354,7 @@ pub struct FramePose {
 }
 
 /// Contextual hints guiding candidate camera viewpoint generation for [`frame_entity`].
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct FrameHints {
     /// Viewport aspect ratio (`width / height`). Non-finite or `<= 0` defaults to `1.0`.
     pub aspect: f64,
@@ -366,6 +366,10 @@ pub struct FrameHints {
     /// Optional explicit world-space bounding box override (e.g., for framing a
     /// room polygon that has no single mesh node).
     pub target_bounds: Option<Bounds>,
+    /// Optional explicit world-space visibility probe points used when
+    /// `target_bounds` is supplied (for example, points guaranteed strictly
+    /// inside a non-convex room polygon and outside its holes).
+    pub target_probes: Vec<[f64; 3]>,
 }
 
 /// Orbit distance that fits a bounding sphere of `extent_m` metres inside a
@@ -437,14 +441,28 @@ fn unit_xz(v: [f64; 2]) -> Option<[f64; 2]> {
 ///    azimuths across low under-stair/under-slab (`12°`), interior (`22°`, `32°`),
 ///    and high dollhouse (`45°`) elevations.
 ///
-/// Each candidate is scored by raycasting from `target_m` outward (pulling the
-/// camera inside compact rooms clear of walls when safe) and from the camera eye
-/// back to 5 target visibility probes (center + 4 inset corners), skipping target
-/// nodes, transparent glass/ghost surfaces, and `shadow:`/`ghost:` overlays.
+/// Each candidate is scored by:
+/// - computing the exact per-candidate minimum non-cropping distance for the
+///   viewport aspect ratio (matching `Camera3D`'s 60° vertical FOV) so pulling
+///   inside compact rooms never crops the target's bounds in portrait/narrow
+///   viewports;
+/// - raycasting outward from the target interior to pull clear of enclosing
+///   walls/slabs only while keeping all 8 target bounds corners inside the
+///   camera frustum;
+/// - raycasting inward from the camera eye to up to 5 visibility probes:
+///   - for mesh targets, probes are sampled deterministically on actual target
+///     mesh triangles across constituent target nodes, and a probe counts as
+///     visible only when the **first** non-transparent surface hit belongs to
+///     `target_ids` (so empty gaps never count as visible and walls behind a
+///     visible target face never falsely block it);
+///   - for explicit `target_bounds` targets (e.g., rooms), probes use
+///     `hints.target_probes` (strictly inside the room polygon and outside its
+///     holes) when supplied and verify clear line-of-sight to each probe.
 ///
 /// When no unobstructed viewpoint exists (for example, an object sealed inside a
-/// tight enclosed closet), returns the best fallback pose with `occluded: true`
-/// so callers can fall back cleanly to 2D framing on the entity's level.
+/// tight enclosed closet or a target that cannot fit uncropped inside a narrow
+/// room), returns the best fallback pose with `occluded: true` so callers can
+/// fall back cleanly to 2D framing on the entity's level.
 pub fn frame_entity<'a>(
     nodes: &[Node],
     target_ids: &HashSet<Uuid>,
@@ -452,6 +470,13 @@ pub fn frame_entity<'a>(
     mesh: impl Fn(&str) -> Option<MeshView<'a>>,
     skip_occluder: impl Fn(&Node) -> bool,
 ) -> Option<FramePose> {
+    let is_target_node = |node: &Node| -> bool {
+        !node.id.starts_with("shadow:")
+            && !node.id.starts_with("ghost:")
+            && target_entity_id(&node.id).is_some_and(|id| target_ids.contains(&id))
+    };
+
+    let mut mesh_target_nodes: Vec<(&Node, Uuid)> = Vec::new();
     let (low, high) = match hints.target_bounds {
         Some((lo, hi))
             if lo.iter().all(|v| v.is_finite())
@@ -465,12 +490,18 @@ pub fn frame_entity<'a>(
             if target_ids.is_empty() {
                 return None;
             }
-            let target_nodes = nodes.iter().filter(|n| {
-                !n.id.starts_with("shadow:")
-                    && !n.id.starts_with("ghost:")
-                    && target_entity_id(&n.id).is_some_and(|id| target_ids.contains(&id))
-            });
-            world_bounds(target_nodes, |k| mesh(k).map(|m| m.bounds))?
+            for node in nodes {
+                if !node.id.starts_with("shadow:") && !node.id.starts_with("ghost:") {
+                    if let Some(id) = target_entity_id(&node.id) {
+                        if target_ids.contains(&id) {
+                            mesh_target_nodes.push((node, id));
+                        }
+                    }
+                }
+            }
+            world_bounds(mesh_target_nodes.iter().map(|(n, _)| *n), |k| {
+                mesh(k).map(|m| m.bounds)
+            })?
         }
     };
 
@@ -486,37 +517,150 @@ pub fn frame_entity<'a>(
     } else {
         1.0
     };
+    let tan_half_v = std::f64::consts::FRAC_PI_6.tan();
+    let tan_half_h = tan_half_v * aspect;
     let base_dist = framing_distance(extent_m, aspect);
-    let min_safe_dist = (extent_m * 1.35).max(0.75).min(base_dist);
+    let bounds_corners: [[f64; 3]; 8] = std::array::from_fn(|c| {
+        [
+            if c & 1 == 0 { low[0] } else { high[0] },
+            if c & 2 == 0 { low[1] } else { high[1] },
+            if c & 4 == 0 { low[2] } else { high[2] },
+        ]
+    });
 
-    // 5 visibility probes strictly inside the target AABB (center + 4 inset corners)
-    // so probes never graze an adjacent wall or floor slab.
-    let inset: [f64; 3] = std::array::from_fn(|k| half[k] * 0.6);
-    let probes: [[f64; 3]; 5] = [
-        target_m,
-        [
-            target_m[0] - inset[0],
-            target_m[1] + inset[1],
-            target_m[2] - inset[2],
-        ],
-        [
-            target_m[0] + inset[0],
-            target_m[1] + inset[1],
-            target_m[2] + inset[2],
-        ],
-        [
-            target_m[0] - inset[0],
-            target_m[1] - inset[1],
-            target_m[2] + inset[2],
-        ],
-        [
-            target_m[0] + inset[0],
-            target_m[1] - inset[1],
-            target_m[2] - inset[2],
-        ],
-    ];
+    // Build deterministic visibility probes (up to 5).
+    // - Mesh targets: sample centroids of actual target mesh triangles distributed
+    //   round-robin across constituent target entities/nodes so rays never score
+    //   empty air as visible target geometry.
+    // - Explicit bounds targets (rooms): use caller-supplied interior polygon
+    //   probes (outside holes) when present, falling back to inset box probes.
+    let is_bounds_target = hints.target_bounds.is_some();
+    let mut probes: Vec<(Option<Uuid>, [f64; 3])> = Vec::with_capacity(5);
+    if is_bounds_target {
+        for p in hints.target_probes.iter().take(5) {
+            if p.iter().all(|v| v.is_finite()) {
+                probes.push((None, *p));
+            }
+        }
+        if probes.is_empty() {
+            let inset: [f64; 3] = std::array::from_fn(|k| half[k] * 0.6);
+            for p in [
+                target_m,
+                [
+                    target_m[0] - inset[0],
+                    target_m[1] + inset[1],
+                    target_m[2] - inset[2],
+                ],
+                [
+                    target_m[0] + inset[0],
+                    target_m[1] + inset[1],
+                    target_m[2] + inset[2],
+                ],
+                [
+                    target_m[0] - inset[0],
+                    target_m[1] - inset[1],
+                    target_m[2] + inset[2],
+                ],
+                [
+                    target_m[0] + inset[0],
+                    target_m[1] - inset[1],
+                    target_m[2] - inset[2],
+                ],
+            ] {
+                probes.push((None, p));
+            }
+        }
+    } else {
+        // Group resolvable target nodes by entity id in deterministic encounter order.
+        type EntityMeshNodes<'n, 'm> = Vec<(Uuid, Vec<(&'n Node, &'m [f32])>)>;
+        let mut entity_nodes: EntityMeshNodes<'_, '_> = Vec::new();
+        for &(node, eid) in &mesh_target_nodes {
+            let Some(view) = mesh(&node.mesh) else {
+                continue;
+            };
+            if view.vertices.len() < crate::VERTEX_FLOATS * 3 {
+                continue;
+            }
+            if let Some((_, list)) = entity_nodes.iter_mut().find(|(id, _)| *id == eid) {
+                list.push((node, view.vertices));
+            } else {
+                entity_nodes.push((eid, vec![(node, view.vertices)]));
+            }
+        }
+        let tri_centroid = |node: &Node, verts: &[f32], tri_idx: usize| -> Option<[f64; 3]> {
+            let tris = verts.as_chunks::<{ crate::VERTEX_FLOATS * 3 }>().0;
+            let tri = tris.get(tri_idx)?;
+            let mut c = [0.0_f64; 3];
+            for i in 0..3 {
+                for k in 0..3 {
+                    c[k] += f64::from(tri[i * crate::VERTEX_FLOATS + k]);
+                }
+            }
+            let local = [c[0] / 3.0, c[1] / 3.0, c[2] / 3.0];
+            let world = transform(&node.matrix, local, 1.0);
+            world.iter().all(|v| v.is_finite()).then_some(world)
+        };
+        if !entity_nodes.is_empty() {
+            const MAX_PROBES: usize = 5;
+            let n_entities = entity_nodes.len();
+            // Distribute 5 probes round-robin across entities (and across their
+            // triangles) so multi-entity selections probe every represented entity.
+            let mut per_entity_counts = vec![0usize; n_entities];
+            for slot in 0..MAX_PROBES {
+                per_entity_counts[slot % n_entities] += 1;
+            }
+            for ((eid, list), count) in entity_nodes.iter().zip(per_entity_counts) {
+                if count == 0 {
+                    continue;
+                }
+                let total_tris: usize = list
+                    .iter()
+                    .map(|(_, v)| v.len() / (crate::VERTEX_FLOATS * 3))
+                    .sum();
+                if total_tris == 0 {
+                    continue;
+                }
+                for sample_i in 0..count {
+                    let target_tri = ((sample_i * 2 + 1) * total_tris) / (count * 2);
+                    let mut rem = target_tri.min(total_tris - 1);
+                    for &(node, verts) in list {
+                        let nt = verts.len() / (crate::VERTEX_FLOATS * 3);
+                        if rem < nt {
+                            if let Some(pt) = tri_centroid(node, verts, rem) {
+                                probes.push((Some(*eid), pt));
+                            }
+                            break;
+                        }
+                        rem -= nt;
+                    }
+                }
+            }
+        }
+        if probes.is_empty() {
+            return None;
+        }
+    }
 
-    let mut candidates: Vec<(f64, f64, f64)> = Vec::with_capacity(28);
+    let total_probes = probes.len() as u8;
+    let required_probes: u8 = ((total_probes as usize * 3).div_ceil(5)).max(1) as u8;
+    let sampled_entities: Vec<Uuid> = {
+        let mut seen = Vec::new();
+        for &(eid, _) in &probes {
+            if let Some(id) = eid {
+                if !seen.contains(&id) {
+                    seen.push(id);
+                }
+            }
+        }
+        seen
+    };
+    let outward_origin = if is_bounds_target && !hints.target_probes.is_empty() {
+        probes[0].1
+    } else {
+        target_m
+    };
+
+    let mut candidates: Vec<(f64, f64, f64)> = Vec::with_capacity(32);
     let mut push_cand = |yaw: f64, pitch: f64, bonus: f64| {
         let yaw = normalize_rad(yaw);
         let pitch = pitch.clamp(MIN_FRAME_PITCH_RAD, MAX_FRAME_PITCH_RAD);
@@ -573,7 +717,7 @@ pub fn frame_entity<'a>(
     // 5. High dollhouse 45° viewpoints (and steeper 58° overhead views when framing
     //    an open room polygon so surrounding walls never block the room interior).
     push_cand(DEFAULT_FRAME_YAW_RAD, 45.0_f64.to_radians(), 0.04);
-    if hints.target_bounds.is_some() {
+    if is_bounds_target {
         push_cand(DEFAULT_FRAME_YAW_RAD, 58.0_f64.to_radians(), 0.07);
         for step in 0..4 {
             let az = (step as f64) * std::f64::consts::FRAC_PI_2 + std::f64::consts::FRAC_PI_4;
@@ -591,7 +735,8 @@ pub fn frame_entity<'a>(
         push_cand(az, 45.0_f64.to_radians(), 0.02);
     }
 
-    let is_skipped_for_occlusion = |node: &Node| -> bool {
+    // Outward wall-clearance check skips the target's own shell and overlays.
+    let is_skipped_outward = |node: &Node| -> bool {
         if skip_occluder(node)
             || node.transparent
             || node.id.starts_with("shadow:")
@@ -599,82 +744,166 @@ pub fn frame_entity<'a>(
         {
             return true;
         }
-        target_entity_id(&node.id).is_some_and(|id| target_ids.contains(&id))
+        is_target_node(node)
+    };
+    // Inward visibility check for mesh targets NEVER skips target nodes (even
+    // transparent glass windows), so the first hit must land on actual target geometry.
+    let is_skipped_mesh_vis = |node: &Node| -> bool {
+        if is_target_node(node) {
+            return false;
+        }
+        skip_occluder(node)
+            || node.transparent
+            || node.id.starts_with("shadow:")
+            || node.id.starts_with("ghost:")
     };
 
     let mut best: Option<(bool, f64, FramePose)> = None;
     for (yaw, pitch, bonus) in candidates {
-        let dir_to_eye = [
-            pitch.cos() * yaw.sin(),
-            pitch.sin(),
-            pitch.cos() * yaw.cos(),
-        ];
+        let (sy, cy) = yaw.sin_cos();
+        let (sp, cp) = pitch.sin_cos();
+        let dir_to_eye = [cp * sy, sp, cp * cy];
+        let forward = [-dir_to_eye[0], -dir_to_eye[1], -dir_to_eye[2]];
+        let right = [cy, 0.0, -sy];
+        let up = [-sp * sy, cp, -sp * cy];
 
-        // Outward clearance check from target center toward desired eye position.
-        // If an enclosing wall/slab sits closer than `base_dist`, pull inside the
-        // room by 0.25 m clear of that surface whenever >= `min_safe_dist`.
-        let outward_hit = pick(
-            nodes,
-            target_m,
-            dir_to_eye,
-            [0.02, base_dist + 0.15],
-            &mesh,
-            is_skipped_for_occlusion,
-        );
+        // Exact analytical minimum non-cropping distance for all 8 target bounds
+        // corners in this viewport aspect ratio (matching Camera3D's 60° vFOV).
+        let mut min_fit_dist = 0.75_f64;
+        for c in &bounds_corners {
+            let rel = [c[0] - target_m[0], c[1] - target_m[1], c[2] - target_m[2]];
+            let rx = rel[0] * right[0] + rel[1] * right[1] + rel[2] * right[2];
+            let ry = rel[0] * up[0] + rel[1] * up[1] + rel[2] * up[2];
+            let rz = rel[0] * forward[0] + rel[1] * forward[1] + rel[2] * forward[2];
+            let req_x = rx.abs() / (0.95 * tan_half_h) - rz;
+            let req_y = ry.abs() / (0.95 * tan_half_v) - rz;
+            let req_z = 0.15 - rz;
+            min_fit_dist = min_fit_dist.max(req_x).max(req_y).max(req_z);
+        }
+        let min_safe_dist = min_fit_dist;
+
+        // Outward clearance check from target interior toward desired eye position.
+        // Pull inside compact rooms clear of walls only when the pulled distance
+        // still keeps the full target uncropped (`>= min_safe_dist`).
+        let outward_vec = [
+            target_m[0] + base_dist * dir_to_eye[0] - outward_origin[0],
+            target_m[1] + base_dist * dir_to_eye[1] - outward_origin[1],
+            target_m[2] + base_dist * dir_to_eye[2] - outward_origin[2],
+        ];
+        let outward_len = (outward_vec[0] * outward_vec[0]
+            + outward_vec[1] * outward_vec[1]
+            + outward_vec[2] * outward_vec[2])
+            .sqrt();
+        let outward_hit = if outward_len > 0.05 {
+            pick(
+                nodes,
+                outward_origin,
+                outward_vec,
+                [0.02, outward_len + 0.15],
+                &mesh,
+                is_skipped_outward,
+            )
+        } else {
+            None
+        };
         let (dist, eye_blocked) = match outward_hit {
             None => (base_dist, false),
-            Some(hit) if hit.distance >= base_dist + 0.05 => (base_dist, false),
+            Some(hit) if hit.distance >= outward_len + 0.05 => (base_dist, false),
             Some(hit) => {
                 // Keep at least 0.25 m perpendicular clearance from the hit wall/slab
                 // so oblique corner angles never tuck the camera frustum into a corner.
-                let cos_inc = (hit.normal[0] * dir_to_eye[0]
-                    + hit.normal[1] * dir_to_eye[1]
-                    + hit.normal[2] * dir_to_eye[2])
-                    .abs()
-                    .clamp(0.35, 1.0);
+                let od = outward_vec.map(|v| v / outward_len);
+                let cos_inc =
+                    (hit.normal[0] * od[0] + hit.normal[1] * od[1] + hit.normal[2] * od[2])
+                        .abs()
+                        .clamp(0.35, 1.0);
                 let clearance_along_ray = 0.25 / cos_inc;
-                let pulled = hit.distance - clearance_along_ray;
-                if pulled >= min_safe_dist {
-                    (pulled.min(base_dist), false)
-                } else {
+                let pulled_along = hit.distance - clearance_along_ray;
+                if pulled_along <= 0.05 {
                     (base_dist, true)
+                } else {
+                    // Convert cleared point along outward ray back to distance from target_m.
+                    let cand_eye: [f64; 3] =
+                        std::array::from_fn(|k| outward_origin[k] + od[k] * pulled_along);
+                    let pulled = (cand_eye[0] - target_m[0]) * dir_to_eye[0]
+                        + (cand_eye[1] - target_m[1]) * dir_to_eye[1]
+                        + (cand_eye[2] - target_m[2]) * dir_to_eye[2];
+                    if pulled >= min_safe_dist {
+                        (pulled.min(base_dist), false)
+                    } else {
+                        (base_dist, true)
+                    }
                 }
             }
         };
 
         let eye: [f64; 3] = std::array::from_fn(|k| target_m[k] + dist * dir_to_eye[k]);
+        // Verify all 8 target bounds corners project cleanly inside the frustum.
+        let in_frustum = bounds_corners.iter().all(|c| {
+            let rel = [c[0] - eye[0], c[1] - eye[1], c[2] - eye[2]];
+            let cam_z = rel[0] * forward[0] + rel[1] * forward[1] + rel[2] * forward[2];
+            if !cam_z.is_finite() || cam_z <= 0.10 {
+                return false;
+            }
+            let cam_x = rel[0] * right[0] + rel[1] * right[1] + rel[2] * right[2];
+            let cam_y = rel[0] * up[0] + rel[1] * up[1] + rel[2] * up[2];
+            (cam_x / (cam_z * tan_half_h)).abs() <= 0.98
+                && (cam_y / (cam_z * tan_half_v)).abs() <= 0.98
+        });
+
         let mut visible_probes: u8 = 0;
-        let mut center_visible = false;
-        for (idx, probe) in probes.iter().enumerate() {
+        let mut hit_entities: HashSet<Uuid> = HashSet::new();
+        for &(expected_eid, probe) in &probes {
             let v: [f64; 3] = std::array::from_fn(|k| probe[k] - eye[k]);
             let d_probe = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
             if !d_probe.is_finite() || d_probe <= 0.05 {
                 continue;
             }
-            let max_t = (d_probe - 0.03).max(0.01);
-            let blocked = pick(
-                nodes,
-                eye,
-                v,
-                [0.01, max_t],
-                &mesh,
-                is_skipped_for_occlusion,
-            )
-            .is_some();
-            if !blocked {
-                visible_probes += 1;
-                if idx == 0 {
-                    center_visible = true;
+            let visible = if is_bounds_target {
+                let max_t = (d_probe - 0.03).max(0.01);
+                pick(nodes, eye, v, [0.01, max_t], &mesh, is_skipped_outward).is_none()
+            } else {
+                let hit = pick(
+                    nodes,
+                    eye,
+                    v,
+                    [0.01, d_probe + 0.05],
+                    &mesh,
+                    is_skipped_mesh_vis,
+                );
+                if let Some(h) = hit {
+                    if let Some(hit_id) = target_entity_id(&nodes[h.node].id) {
+                        if target_ids.contains(&hit_id) {
+                            hit_entities.insert(hit_id);
+                            expected_eid.is_none_or(|exp| exp == hit_id)
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
                 }
+            };
+            if visible {
+                visible_probes += 1;
             }
         }
 
-        let unobstructed = !eye_blocked && center_visible && visible_probes >= 3;
+        let all_entities_seen =
+            is_bounds_target || sampled_entities.iter().all(|id| hit_entities.contains(id));
+        let unobstructed =
+            !eye_blocked && in_frustum && all_entities_seen && visible_probes >= required_probes;
         let pull_penalty = 0.35 * (1.0 - (dist / base_dist).clamp(0.0, 1.0));
+        let vis_frac = f64::from(visible_probes) / f64::from(total_probes.max(1));
         let score = if unobstructed {
-            (f64::from(visible_probes) / 5.0) + bonus - pull_penalty
+            vis_frac + bonus - pull_penalty
         } else {
-            (if !eye_blocked { 0.5 } else { 0.0 }) + (f64::from(visible_probes) / 5.0) + bonus
+            (if !eye_blocked { 0.5 } else { 0.0 })
+                + (if in_frustum { 0.25 } else { 0.0 })
+                + vis_frac
+                + bonus
         };
 
         let pose = FramePose {
@@ -685,7 +914,7 @@ pub fn frame_entity<'a>(
             distance_m: dist,
             occluded: !unobstructed,
             visible_probes,
-            total_probes: 5,
+            total_probes,
         };
         let is_better = match best {
             None => true,
@@ -943,7 +1172,7 @@ mod tests {
                 aspect: 16.0 / 9.0,
                 preferred_front_xz: Some([0.0, 1.0]), // facing +Z into room
                 room_centroid_xz: Some([2.5, 2.0]),
-                target_bounds: None,
+                ..Default::default()
             },
             mesh,
             |_| false,
@@ -1013,7 +1242,7 @@ mod tests {
                 aspect: 4.0 / 3.0,
                 preferred_front_xz: Some([0.0, 1.0]),
                 room_centroid_xz: Some([0.0, 2.5]),
-                target_bounds: None,
+                ..Default::default()
             },
             mesh,
             |_| false,
@@ -1085,6 +1314,161 @@ mod tests {
         assert!(
             pose.occluded,
             "sealed tight closet with no unobstructed 3D viewpoint must set occluded=true"
+        );
+    }
+
+    #[test]
+    fn frame_entity_narrow_portrait_enclosure_never_crops_target() {
+        let cube = crate::cube();
+        let view = cube_view(&cube);
+        let mesh = |_: &str| Some(view);
+
+        let target_id = Uuid::from_u128(401);
+        let w1 = Uuid::from_u128(402);
+        let w2 = Uuid::from_u128(403);
+        let w3 = Uuid::from_u128(404);
+        let w4 = Uuid::from_u128(405);
+        let ceil = Uuid::from_u128(406);
+
+        // 2 m cube inside a 6 m x 6 m x 3.2 m sealed enclosure viewed in a 1:4 portrait
+        // viewport: pulling inside the walls would crop the cube horizontally, so
+        // frame_entity must reject cropped pull-ins and report occluded=true.
+        let nodes = [
+            cube_node(&format!("wall:{w1}:0:0"), [0., 0., -3.05], [6.2, 3.2, 0.1]),
+            cube_node(&format!("wall:{w2}:0:0"), [0., 0., 3.05], [6.2, 3.2, 0.1]),
+            cube_node(&format!("wall:{w3}:0:0"), [-3.05, 0., 0.], [0.1, 3.2, 6.2]),
+            cube_node(&format!("wall:{w4}:0:0"), [3.05, 0., 0.], [0.1, 3.2, 6.2]),
+            cube_node(&format!("ceiling:{ceil}:0"), [0., 3.2, 0.], [6.2, 0.1, 6.2]),
+            cube_node(&target_id.to_string(), [0., 0., 0.], [2.0, 2.0, 2.0]),
+        ];
+
+        let target = HashSet::from([target_id]);
+        let pose = frame_entity(
+            &nodes,
+            &target,
+            FrameHints {
+                aspect: 0.25,
+                ..Default::default()
+            },
+            mesh,
+            |_| false,
+        )
+        .expect("pose returned");
+        assert!(
+            pose.occluded,
+            "narrow 1:4 portrait enclosure that cannot fit uncropped must report occluded=true, got {pose:?}"
+        );
+    }
+
+    #[test]
+    fn frame_entity_disconnected_selection_does_not_count_empty_gap_as_visible() {
+        let cube = crate::cube();
+        let view = cube_view(&cube);
+        let mesh = |_: &str| Some(view);
+
+        let a_id = Uuid::from_u128(501);
+        let b_id = Uuid::from_u128(502);
+        let shield_a = Uuid::from_u128(503);
+        let shield_b = Uuid::from_u128(504);
+
+        // Two separated cubes at x = -2.5 and x = +2.5, each completely encased in
+        // its own sealed box, leaving empty space at the combined AABB center (0, 0.4, 0).
+        // Empty space between them must NEVER be scored as visible target geometry.
+        let mut nodes = vec![
+            cube_node(&a_id.to_string(), [-2.5, 0., 0.], [0.6, 0.8, 0.6]),
+            cube_node(&b_id.to_string(), [2.5, 0., 0.], [0.6, 0.8, 0.6]),
+        ];
+        for (idx, (cx, sid)) in [(-2.5f32, shield_a), (2.5f32, shield_b)]
+            .into_iter()
+            .enumerate()
+        {
+            nodes.push(cube_node(
+                &format!("wall:{sid}:{idx}:0"),
+                [cx, 0., -0.55],
+                [1.2, 1.4, 0.1],
+            ));
+            nodes.push(cube_node(
+                &format!("wall:{sid}:{idx}:1"),
+                [cx, 0., 0.55],
+                [1.2, 1.4, 0.1],
+            ));
+            nodes.push(cube_node(
+                &format!("wall:{sid}:{idx}:2"),
+                [cx - 0.55, 0., 0.],
+                [0.1, 1.4, 1.2],
+            ));
+            nodes.push(cube_node(
+                &format!("wall:{sid}:{idx}:3"),
+                [cx + 0.55, 0., 0.],
+                [0.1, 1.4, 1.2],
+            ));
+            nodes.push(cube_node(
+                &format!("ceiling:{sid}:{idx}"),
+                [cx, 1.35, 0.],
+                [1.2, 0.1, 1.2],
+            ));
+        }
+
+        let target = HashSet::from([a_id, b_id]);
+        let pose = frame_entity(
+            &nodes,
+            &target,
+            FrameHints {
+                aspect: 16.0 / 9.0,
+                ..Default::default()
+            },
+            mesh,
+            |_| false,
+        )
+        .expect("pose returned");
+        assert!(
+            pose.occluded,
+            "two fully encased disconnected targets must report occluded=true, got {pose:?}"
+        );
+        assert_eq!(pose.visible_probes, 0);
+    }
+
+    #[test]
+    fn frame_entity_backing_wall_behind_thin_target_does_not_occlude_front_view() {
+        let cube = crate::cube();
+        let view = cube_view(&cube);
+        let mesh = |_: &str| Some(view);
+
+        let tv_id = Uuid::from_u128(601);
+        let wall_id = Uuid::from_u128(602);
+
+        // Thin wall-mounted TV (0.06 m deep) mounted directly in front of a wall at z = -0.10.
+        let nodes = [
+            cube_node(
+                &format!("wall:{wall_id}:0:0"),
+                [0., 0., -0.10],
+                [4.0, 2.5, 0.20],
+            ),
+            cube_node(&tv_id.to_string(), [0., 1.1, 0.04], [1.4, 0.8, 0.06]),
+        ];
+
+        let target = HashSet::from([tv_id]);
+        let pose = frame_entity(
+            &nodes,
+            &target,
+            FrameHints {
+                aspect: 16.0 / 9.0,
+                preferred_front_xz: Some([0.0, 1.0]),
+                ..Default::default()
+            },
+            mesh,
+            |_| false,
+        )
+        .expect("pose returned");
+        assert!(
+            !pose.occluded,
+            "front view of wall-mounted TV must be unobstructed: {pose:?}"
+        );
+        assert_eq!(pose.visible_probes, pose.total_probes);
+        assert!(
+            pose.yaw_rad.cos() > 0.5,
+            "camera must stay on +Z front side of wall: yaw={}",
+            pose.yaw_rad
         );
     }
 }

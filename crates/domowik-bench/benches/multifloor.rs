@@ -291,7 +291,7 @@ fn bench_multifloor(c: &mut Criterion) {
                     aspect: 16.0 / 9.0,
                     preferred_front_xz: Some([0.0, -1.0]),
                     room_centroid_xz: Some([1.5, -1.5]),
-                    target_bounds: None,
+                    ..Default::default()
                 },
                 |k| {
                     scene.meshes.get(k).and_then(|v| {

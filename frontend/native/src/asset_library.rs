@@ -2716,36 +2716,96 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
                         }
                     }
                 } else if let Some(rec) = doc.room_record(single_id) {
-                    if let Some(level) = doc.level(rec.level_id) {
-                        let level_rooms = domowik_geometry::rooms::project_level(doc, rec.level_id);
-                        if let Some((_, poly)) = level_rooms
-                            .faces
-                            .iter()
-                            .enumerate()
-                            .find(|(idx, _)| level_rooms.effective_record(*idx) == Some(rec.id))
-                        {
-                            let mut min_x = f64::INFINITY;
-                            let mut max_x = f64::NEG_INFINITY;
-                            let mut min_y = f64::INFINITY;
-                            let mut max_y = f64::NEG_INFINITY;
-                            for p in &poly.outer {
-                                min_x = min_x.min(p.x);
-                                max_x = max_x.max(p.x);
-                                min_y = min_y.min(p.y);
-                                max_y = max_y.max(p.y);
-                            }
-                            if min_x.is_finite() {
-                                let lo_m = [
-                                    (min_x - cache.origin[0]) / 1000.0,
-                                    level.elevation_mm / 1000.0,
-                                    -(max_y - cache.origin[1]) / 1000.0,
-                                ];
-                                let hi_m = [
-                                    (max_x - cache.origin[0]) / 1000.0,
-                                    (level.elevation_mm + level.default_wall_height_mm) / 1000.0,
-                                    -(min_y - cache.origin[1]) / 1000.0,
-                                ];
-                                hints.target_bounds = Some((lo_m, hi_m));
+                    // Only resolve room records whose level is included in the presented 3D scene.
+                    if level_ids.contains(&rec.level_id) {
+                        if let Some(level) = doc.level(rec.level_id) {
+                            let level_rooms =
+                                domowik_geometry::rooms::project_level(doc, rec.level_id);
+                            if let Some((_, poly)) =
+                                level_rooms.faces.iter().enumerate().find(|(idx, _)| {
+                                    level_rooms.effective_record(*idx) == Some(rec.id)
+                                })
+                            {
+                                let mut min_x = f64::INFINITY;
+                                let mut max_x = f64::NEG_INFINITY;
+                                let mut min_y = f64::INFINITY;
+                                let mut max_y = f64::NEG_INFINITY;
+                                for p in &poly.outer {
+                                    min_x = min_x.min(p.x);
+                                    max_x = max_x.max(p.x);
+                                    min_y = min_y.min(p.y);
+                                    max_y = max_y.max(p.y);
+                                }
+                                if min_x.is_finite() {
+                                    let lo_m = [
+                                        (min_x - cache.origin[0]) / 1000.0,
+                                        level.elevation_mm / 1000.0,
+                                        -(max_y - cache.origin[1]) / 1000.0,
+                                    ];
+                                    let hi_m = [
+                                        (max_x - cache.origin[0]) / 1000.0,
+                                        (level.elevation_mm + level.default_wall_height_mm)
+                                            / 1000.0,
+                                        -(min_y - cache.origin[1]) / 1000.0,
+                                    ];
+                                    hints.target_bounds = Some((lo_m, hi_m));
+
+                                    // Sample visibility probes strictly inside `poly.outer` and
+                                    // outside every `poly.holes` ring so concave/courtyard rooms
+                                    // never probe exterior voids or solid islands.
+                                    let is_strictly_inside = |pt: domowik_format::Point| -> bool {
+                                        domowik_geometry::arrangement::classify_point(
+                                            pt,
+                                            &poly.outer,
+                                        ) == domowik_geometry::arrangement::Containment::Inside
+                                            && poly.holes.iter().all(|h| {
+                                                domowik_geometry::arrangement::classify_point(pt, h)
+                                                    == domowik_geometry::arrangement::Containment::Outside
+                                            })
+                                    };
+                                    let probe_y_m = (level.elevation_mm
+                                        + level.default_wall_height_mm * 0.35)
+                                        / 1000.0;
+                                    let mut accepted_plan: Vec<domowik_format::Point> =
+                                        Vec::with_capacity(5);
+                                    let mut try_push = |pt: domowik_format::Point| {
+                                        if accepted_plan.len() >= 5 || !is_strictly_inside(pt) {
+                                            return;
+                                        }
+                                        if accepted_plan.iter().all(|prev| {
+                                            (prev.x - pt.x).hypot(prev.y - pt.y) >= 350.0
+                                        }) {
+                                            accepted_plan.push(pt);
+                                        }
+                                    };
+                                    if let Some(anchor) =
+                                        domowik_geometry::rooms::interior_point(poly)
+                                    {
+                                        try_push(anchor);
+                                        for v in &poly.outer {
+                                            try_push(domowik_format::Point::new(
+                                                anchor.x + (v.x - anchor.x) * 0.5,
+                                                anchor.y + (v.y - anchor.y) * 0.5,
+                                            ));
+                                        }
+                                        for v in &poly.outer {
+                                            try_push(domowik_format::Point::new(
+                                                anchor.x + (v.x - anchor.x) * 0.25,
+                                                anchor.y + (v.y - anchor.y) * 0.25,
+                                            ));
+                                        }
+                                    }
+                                    hints.target_probes = accepted_plan
+                                        .into_iter()
+                                        .map(|pt| {
+                                            [
+                                                (pt.x - cache.origin[0]) / 1000.0,
+                                                probe_y_m,
+                                                -(pt.y - cache.origin[1]) / 1000.0,
+                                            ]
+                                        })
+                                        .collect();
+                                }
                             }
                         }
                     }
@@ -6384,6 +6444,53 @@ mod tests {
         assert!(
             ((after_x - before_x) - 1.0).abs() < 1e-3,
             "expected +1.0 m preview shift: before={before_x}, after={after_x}"
+        );
+
+        // Framing a RoomRecord whose level is NOT in levelIds must return {"frame": null}.
+        let hidden_level = Uuid::now_v7();
+        let hidden_wall = Uuid::now_v7();
+        let hidden_setup = json!({"operations": [
+            {"operationId": Uuid::now_v7(), "entityId": hidden_level, "kind": "createEntity",
+             "entity": {"type":"level","id":hidden_level,"name":"Upper","elevationMm":2700,"floorThicknessMm":200,"defaultWallHeightMm":2500,"defaultCeilingHeightMm":2500}},
+            {"operationId": Uuid::now_v7(), "entityId": hidden_wall, "kind": "createEntity",
+             "entity": {"type":"wall","id":hidden_wall,"levelId":hidden_level,"startMm":[0,0],"endMm":[3000,0],"thicknessMm":200,"heightMm":2500}},
+        ]});
+        let hidden_bytes = serde_json::to_vec(&hidden_setup).unwrap();
+        let mut hidden_out = DomowikBuf {
+            data: std::ptr::null_mut(),
+            len: 0,
+            token: 0,
+        };
+        assert_eq!(
+            unsafe {
+                crate::domowik_plan_execute(
+                    h,
+                    hidden_bytes.as_ptr(),
+                    hidden_bytes.len() as u64,
+                    &mut hidden_out,
+                )
+            },
+            status::OK
+        );
+        assert_eq!(domowik_buffer_free(hidden_out.token), status::OK);
+        let upper_only_scene =
+            request(h, json!({"kind":"scene","levelIds":[hidden_level]})).unwrap();
+        let hidden_room_frame = request(
+            h,
+            json!({
+                "kind":"frame3d",
+                "levelIds":[hidden_level],
+                "sceneToken":upper_only_scene["sceneToken"],
+                "poseVersion":upper_only_scene["poseVersion"],
+                "entityIds":[room_rec],
+                "aspect":1.5
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            hidden_room_frame["frame"],
+            Value::Null,
+            "room on hidden floor must not return a 3D framing pose: {hidden_room_frame}"
         );
 
         assert_eq!(domowik_plan_close(h), status::OK);

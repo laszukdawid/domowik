@@ -4,12 +4,28 @@ import 'dart:io';
 
 import 'package:domowik_bridge_plugin/domowik_bridge_plugin.dart';
 import 'package:domowik_editor/core/ffi_core.dart';
+import 'package:domowik_editor/file_workflows.dart';
 import 'package:domowik_editor/main.dart';
+import 'package:domowik_editor/plan_session.dart';
 import 'package:domowik_editor/three_d_view.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+class _StaticOpenDialog implements FileDialogs {
+  _StaticOpenDialog(this._source);
+  final PlanSource _source;
+
+  @override
+  Future<PlanSource?> openPlan() async => _source;
+
+  @override
+  Future<PlanTarget?> savePlan(String suggestedName) async => null;
+
+  @override
+  void setCloseHandler(Future<bool> Function()? handler) {}
+}
 
 Bridge _openBridge() {
   final suffix = Platform.isMacOS ? 'dylib' : 'so';
@@ -139,7 +155,10 @@ void main() {
                         floorElevationMm: 0,
                         active: true,
                         selectedIds: const [fridgeId],
-                        onFrameOccluded: () => occludedCalls++,
+                        onFrameOccluded: (_) {
+                          occludedCalls++;
+                          return true;
+                        },
                       ),
                     ),
                   ),
@@ -195,6 +214,23 @@ void main() {
           closeTo(afterDragYaw, 1e-6),
           reason: 'Dragging must cancel an in-flight camera animation',
         );
+
+        // Holding F (KeyRepeatEvent) must not restart an active camera flight.
+        await tester.tap(find.byType(ThreeDView));
+        await tester.pump();
+        state.camera.yaw = -2.4;
+        state.camera.distance = 9.0;
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.keyF);
+        await tester.pump(const Duration(milliseconds: 16));
+        await tester.pump(const Duration(milliseconds: 120));
+        final midRepeatYaw = state.camera.yaw;
+        expect(midRepeatYaw, isNot(closeTo(-2.4, 1e-3)));
+        await tester.sendKeyRepeatEvent(LogicalKeyboardKey.keyF);
+        await tester.pump(const Duration(milliseconds: 140));
+        final afterRepeatHit =
+            state.pickAt(const Offset(400, 300))?['hit'] as Map?;
+        expect(afterRepeatHit?['entityId'], fridgeId);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.keyF);
 
         // Reduced-motion mode snaps immediately in 1 frame without running the flight ticker.
         await pumpView(disableAnimations: true);
@@ -308,6 +344,8 @@ void main() {
 
         final viewKey = GlobalKey<ThreeDViewState>();
         var occludedCalls = 0;
+        List<String>? occludedIds;
+        var hostHandlesOccluded = true;
         await tester.runAsync(() async {
           await tester.pumpWidget(
             MaterialApp(
@@ -325,7 +363,11 @@ void main() {
                     floorElevationMm: 0,
                     active: true,
                     selectedIds: const [closetItemId],
-                    onFrameOccluded: () => occludedCalls++,
+                    onFrameOccluded: (ids) {
+                      occludedCalls++;
+                      occludedIds = ids;
+                      return hostHandlesOccluded;
+                    },
                   ),
                 ),
               ),
@@ -342,6 +384,178 @@ void main() {
           1,
           reason: 'Tight sealed closet capped by upper floor slab must trigger 2D fallback',
         );
+        expect(occludedIds, [closetItemId]);
+
+        // When host declines 2D fallback (returns false), 3D retains a fallback pose fit.
+        hostHandlesOccluded = false;
+        final retained = viewKey.currentState!.frameEntities([closetItemId]);
+        expect(retained, isTrue);
+        expect(occludedCalls, 2);
+      },
+    );
+
+    testWidgets(
+      'ThreeDView queues cross-floor frameEntities until the matching scene installs and cancels on handle switch',
+      (tester) async {
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          ThreeDViewState.channel,
+          (call) async =>
+              call.method == 'create' ? {'textureId': 90, 'session': 10} : null,
+        );
+        addTearDown(
+          () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+            ThreeDViewState.channel,
+            null,
+          ),
+        );
+
+        final core = FfiCore(bridge);
+        final opened = core.createDefault();
+        final handle = opened.handle;
+        final otherHandle = core.createDefault().handle;
+        addTearDown(() {
+          core.close(handle);
+          core.close(otherHandle);
+        });
+
+        final snap = jsonDecode(core.snapshot(handle).text!) as Map;
+        final level1 = (snap['levels'] as List).single['id'] as String;
+        const level2 = '01950300-0000-7000-8000-000000000300';
+        const l1Wall = '01950301-0000-7000-8000-000000000301';
+        const l1Fridge = '01950302-0000-7000-8000-000000000302';
+        const l2Wall = '01950303-0000-7000-8000-000000000303';
+        final setup = core.execute(
+          handle,
+          jsonEncode({
+            'operations': [
+              {
+                'operationId': '01950310-0000-7000-8000-000000000310',
+                'entityId': level2,
+                'kind': 'createEntity',
+                'entity': {
+                  'type': 'level',
+                  'id': level2,
+                  'name': 'Upper',
+                  'elevationMm': 2700.0,
+                  'floorThicknessMm': 200.0,
+                  'defaultWallHeightMm': 2500.0,
+                  'defaultCeilingHeightMm': 2500.0,
+                },
+              },
+              {
+                'operationId': '01950311-0000-7000-8000-000000000311',
+                'entityId': l1Wall,
+                'kind': 'createEntity',
+                'entity': {
+                  'type': 'wall',
+                  'id': l1Wall,
+                  'levelId': level1,
+                  'startMm': [0.0, 0.0],
+                  'endMm': [4000.0, 0.0],
+                  'thicknessMm': 200.0,
+                  'heightMm': 2500.0,
+                },
+              },
+              {
+                'operationId': '01950312-0000-7000-8000-000000000312',
+                'entityId': l1Fridge,
+                'kind': 'createEntity',
+                'entity': {
+                  'type': 'assetInstance',
+                  'id': l1Fridge,
+                  'levelId': level1,
+                  'digest':
+                      'sha256:0000000000000000000000000000000000000000000000000000000000000000',
+                  'transform': {
+                    'translationMm': [2000.0, 1500.0],
+                    'scaleUniform': 1.0,
+                    'rotationDeg': 0.0,
+                  },
+                  'editorFootprintMm': [800.0, 700.0],
+                  'editorHeightMm': 1800.0,
+                },
+              },
+              {
+                'operationId': '01950313-0000-7000-8000-000000000313',
+                'entityId': l2Wall,
+                'kind': 'createEntity',
+                'entity': {
+                  'type': 'wall',
+                  'id': l2Wall,
+                  'levelId': level2,
+                  'startMm': [8000.0, 8000.0],
+                  'endMm': [12000.0, 8000.0],
+                  'thicknessMm': 200.0,
+                  'heightMm': 2500.0,
+                },
+              },
+            ],
+          }),
+        );
+        expect(setup.succeeded, isTrue, reason: core.lastError(handle));
+
+        final viewKey = GlobalKey<ThreeDViewState>();
+        Widget buildView(int planHandle, List<String> levels) => MaterialApp(
+          home: MediaQuery(
+            data: const MediaQueryData(
+              size: Size(800, 600),
+              disableAnimations: true,
+            ),
+            child: Scaffold(
+              body: SizedBox(
+                width: 800,
+                height: 600,
+                child: ThreeDView(
+                  key: viewKey,
+                  core: core,
+                  handle: planHandle,
+                  revision: 1,
+                  levelIds: levels,
+                  ghostedIds: const [],
+                  floorElevationMm: 0,
+                  active: true,
+                  selectedIds: const [l1Fridge],
+                ),
+              ),
+            ),
+          ),
+        );
+
+        // Start on Level 2 only.
+        await tester.runAsync(() async {
+          await tester.pumpWidget(buildView(handle, const [level2]));
+          await Future<void>.delayed(const Duration(milliseconds: 200));
+        });
+        await tester.pumpAndSettle();
+
+        // Switch to Level 1 and immediately request framing BEFORE the async Level 1 scene finishes installing!
+        await tester.pumpWidget(buildView(handle, [level1]));
+        final queued = viewKey.currentState!.frameEntities(const [l1Fridge]);
+        expect(queued, isTrue);
+
+        // Let the async Level 1 scene install and execute the queued frame request.
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 250)),
+        );
+        await tester.pumpAndSettle();
+
+        final hit =
+            viewKey.currentState!.pickAt(const Offset(400, 300))?['hit']
+                as Map?;
+        expect(
+          hit?['entityId'],
+          l1Fridge,
+          reason:
+              'Queued cross-floor frameEntities must run once the Level 1 scene installs',
+        );
+
+        // Switching plan handles cancels any queued frame request cleanly.
+        await tester.pumpWidget(buildView(otherHandle, const []));
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 200)),
+        );
+        await tester.pumpAndSettle();
+        expect(viewKey.currentState!.camera.target.every((v) => v.isFinite), isTrue);
       },
     );
 
@@ -469,6 +683,177 @@ void main() {
           pageKey.currentState!.focusEntityIn2d(level1Id, 'nonexistent'),
           isFalse,
         );
+      },
+    );
+
+    testWidgets(
+      'PlanPage occluded 3D fallback switches to 2D and preserves target focus over automatic mode-change fit',
+      (tester) async {
+        tester.view.physicalSize = const Size(1440, 960);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          ThreeDViewState.channel,
+          (call) async =>
+              call.method == 'create' ? {'textureId': 91, 'session': 11} : null,
+        );
+        addTearDown(
+          () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+            ThreeDViewState.channel,
+            null,
+          ),
+        );
+
+        final core = FfiCore(bridge);
+        final opened = core.createDefault();
+        final h = opened.handle;
+        final snap = jsonDecode(core.snapshot(h).text!) as Map;
+        final levelId = (snap['levels'] as List).single['id'] as String;
+        const slabId = '01950400-0000-7000-8000-000000000400';
+        const farWallId = '01950401-0000-7000-8000-000000000401';
+        const closetItemId = '01950409-0000-7000-8000-000000000409';
+        // Tight sealed 900x900 mm closet at (0..900, 0..900) capped by an opaque
+        // slab bulkhead on Level 1, PLUS a faraway wall at x=15000..20000 mm so
+        // whole-plan fit is far from the closet!
+        final setup = core.execute(
+          h,
+          jsonEncode({
+            'operations': [
+              {
+                'operationId': '01950410-0000-7000-8000-000000000410',
+                'entityId': slabId,
+                'kind': 'createEntity',
+                'entity': {
+                  'type': 'constructionBody',
+                  'id': slabId,
+                  'levelId': levelId,
+                  'name': 'Closet Bulkhead',
+                  'role': 'slab',
+                  'footprint': {
+                    'startMm': [-300.0, 450.0],
+                    'endMm': [1200.0, 450.0],
+                    'widthMm': 1500.0,
+                  },
+                  'bottomOffsetsMm': [2000.0, 2000.0],
+                  'thicknessMm': 200.0,
+                },
+              },
+              for (final (op, id, lvl, s, e) in [
+                ('01950411-0000-7000-8000-000000000411', '01950402-0000-7000-8000-000000000402', levelId, [0.0, 0.0], [900.0, 0.0]),
+                ('01950412-0000-7000-8000-000000000412', '01950403-0000-7000-8000-000000000403', levelId, [900.0, 0.0], [900.0, 900.0]),
+                ('01950413-0000-7000-8000-000000000413', '01950404-0000-7000-8000-000000000404', levelId, [900.0, 900.0], [0.0, 900.0]),
+                ('01950414-0000-7000-8000-000000000414', '01950405-0000-7000-8000-000000000405', levelId, [0.0, 900.0], [0.0, 0.0]),
+                ('01950419-0000-7000-8000-000000000419', farWallId, levelId, [15000.0, 0.0], [20000.0, 0.0]),
+              ])
+                {
+                  'operationId': op,
+                  'entityId': id,
+                  'kind': 'createEntity',
+                  'entity': {
+                    'type': 'wall',
+                    'id': id,
+                    'levelId': lvl,
+                    'startMm': s,
+                    'endMm': e,
+                    'thicknessMm': 150.0,
+                    'heightMm': 2200.0,
+                  },
+                },
+              {
+                'operationId': '0195041a-0000-7000-8000-00000000041a',
+                'entityId': closetItemId,
+                'kind': 'createEntity',
+                'entity': {
+                  'type': 'assetInstance',
+                  'id': closetItemId,
+                  'levelId': levelId,
+                  'digest':
+                      'sha256:0000000000000000000000000000000000000000000000000000000000000000',
+                  'transform': {
+                    'translationMm': [450.0, 450.0],
+                    'scaleUniform': 1.0,
+                    'rotationDeg': 0.0,
+                  },
+                  'editorFootprintMm': [500.0, 500.0],
+                  'editorHeightMm': 800.0,
+                },
+              },
+            ],
+          }),
+        );
+        expect(setup.succeeded, isTrue, reason: core.lastError(h));
+        final encoded = core.encode(h);
+        expect(encoded.code, 0, reason: core.lastError(h));
+        final domoBytes = encoded.bytes!;
+        core.close(h);
+
+        final pageKey = GlobalKey<PlanPageState>();
+        await tester.runAsync(() async {
+          await tester.pumpWidget(
+            MaterialApp(
+              home: PlanPage(
+                key: pageKey,
+                bridgeLoader: () => FfiCore(bridge),
+                fileDialogs: _StaticOpenDialog(
+                  PlanBytes('closet.domo', domoBytes),
+                ),
+              ),
+            ),
+          );
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        });
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const ValueKey('plan-file-menu')));
+        await tester.pumpAndSettle();
+        await tester.runAsync(() async {
+          await tester.tap(find.byKey(const ValueKey('plan-menu-open')));
+          await tester.pump();
+          await Future<void>.delayed(const Duration(milliseconds: 250));
+        });
+        await tester.pumpAndSettle();
+
+        // Switch PlanPage into 3D-only mode.
+        await tester.tap(find.byKey(const ValueKey('view-mode-menu')));
+        await tester.pumpAndSettle();
+        await tester.runAsync(() async {
+          await tester.tap(find.text('3D view'));
+          await tester.pump();
+          await Future<void>.delayed(const Duration(milliseconds: 250));
+        });
+        await tester.pumpAndSettle();
+
+        // Focus the sealed closet item while in 3D mode -> triggers occluded 3D -> 2D fallback!
+        expect(
+          pageKey.currentState!.focusEntity(levelId, closetItemId),
+          isTrue,
+        );
+        await tester.pump();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 300)),
+        );
+        await tester.pumpAndSettle();
+
+        // PlanPage must have switched back to 2D AND centered directly on (450, 450),
+        // NOT reset to whole-plan fit centered around x=10000!
+        final painter =
+            tester
+                    .widgetList<CustomPaint>(find.byType(CustomPaint))
+                    .firstWhere((cp) => cp.painter is PlanPainter)
+                    .painter!
+                as PlanPainter;
+        final canvasRect = tester.getRect(
+          find.byKey(const ValueKey('plan-input')),
+        );
+        final projected = painter.toScreen(const Offset(450.0, 450.0));
+        expect(
+          projected.dx,
+          closeTo(canvasRect.width / 2, 2.0),
+          reason:
+              'Occluded 3D->2D fallback must preserve target focus instead of whole-plan fit',
+        );
+        expect(projected.dy, closeTo(canvasRect.height / 2, 2.0));
       },
     );
   });
