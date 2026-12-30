@@ -1053,6 +1053,121 @@ void main() {
         expect(find.text('Late Sign-In Study'), findsOneWidget);
       },
     );
+
+    test('guided doorway hint helpers pick open exterior door and align opposite face', () {
+      const roomA = [
+        Offset(0, 0),
+        Offset(4000, 0),
+        Offset(4000, 3000),
+        Offset(0, 3000),
+      ];
+      const roomB = [
+        Offset(4000, 0),
+        Offset(8000, 0),
+        Offset(8000, 3000),
+        Offset(4000, 3000),
+      ];
+      const sharedDoor = DoorwayHintTarget(
+        id: 'door-shared',
+        hostWallStart: Offset(4000, 0),
+        hostWallEnd: Offset(4000, 3000),
+        hostWallThicknessMm: 150,
+        midpointMm: Offset(4000, 1500),
+        isNewlyCreated: true,
+      );
+      const exteriorDoor = DoorwayHintTarget(
+        id: 'door-exterior',
+        hostWallStart: Offset(0, 0),
+        hostWallEnd: Offset(4000, 0),
+        hostWallThicknessMm: 150,
+        midpointMm: Offset(1450, 0),
+        isNewlyCreated: true,
+      );
+      final picked = pickOpenDoorwayHint(
+        doors: const [sharedDoor, exteriorDoor],
+        existingRooms: const [
+          RoomFootprintPolygon(outer: roomA),
+          RoomFootprintPolygon(outer: roomB),
+        ],
+        placedRoomRing: roomA,
+      );
+      expect(picked, 'door-exterior');
+
+      // Door bounded on both sides by mapped rooms is never recommended and
+      // yields no initial poses.
+      expect(
+        pickOpenDoorwayHint(
+          doors: const [sharedDoor],
+          existingRooms: const [
+            RoomFootprintPolygon(outer: roomA),
+            RoomFootprintPolygon(outer: roomB),
+          ],
+          placedRoomRing: roomA,
+        ),
+        isNull,
+      );
+
+      final frag = RoomFragmentSource.parseBytes(
+        'Hallway.domo-room.json',
+        Uint8List.fromList(
+          utf8.encode(
+            jsonEncode(
+              _rectFragment(
+                name: 'Hallway',
+                widthMm: 4000,
+                heightMm: 2000,
+                thicknessMm: 150,
+                openings: const [
+                  {
+                    'kind': 'door',
+                    'wallIndex': 0,
+                    'nearJambMm': 1000.0,
+                    'widthMm': 900.0,
+                    'heightMm': 2050.0,
+                    'sillMm': 0.0,
+                  },
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      expect(
+        computeDoorwayHintInitialPoses(
+          fragment: frag,
+          doorway: sharedDoor,
+          existingRooms: const [
+            RoomFootprintPolygon(outer: roomA),
+            RoomFootprintPolygon(outer: roomB),
+          ],
+        ),
+        isEmpty,
+      );
+
+      // Courtyard hole inside a wrapping room counts as unoccupied space.
+      const wrappingOuter = [
+        Offset(-2000, -2000),
+        Offset(6000, -2000),
+        Offset(6000, 5000),
+        Offset(-2000, 5000),
+      ];
+      const courtyardHole = [
+        Offset(0, -1500),
+        Offset(4000, -1500),
+        Offset(4000, 0),
+        Offset(0, 0),
+      ];
+      final poses = computeDoorwayHintInitialPoses(
+        fragment: frag,
+        doorway: exteriorDoor,
+        existingRooms: const [
+          RoomFootprintPolygon(outer: wrappingOuter, holes: [courtyardHole]),
+        ],
+      );
+      expect(poses, isNotEmpty);
+      expect(poses.first.rotationDeg, closeTo(180.0, 0.5));
+      expect(poses.first.cursorMm.dy, lessThan(0));
+    });
   });
 }
 

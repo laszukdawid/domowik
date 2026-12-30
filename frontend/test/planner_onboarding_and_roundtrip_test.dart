@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ffi' hide Size;
 import 'dart:io';
 
@@ -83,6 +84,7 @@ class _FakeHostedScannerClient
   >
   handoffEvents = [];
   final List<void Function(RoomDraftPublishedEvent)> _eventListeners = [];
+  Completer<void>? listRoomDraftsGate;
 
   @override
   void sendRoomDraftPlacementHandoff({
@@ -127,11 +129,16 @@ class _FakeHostedScannerClient
   }
 
   @override
-  Future<HostedRoomDraftList> listRoomDrafts(AccountSession session) async =>
-      HostedRoomDraftList(
-        drafts: [for (final entry in drafts.values) entry.$1],
-        source: capabilities.roomDraftSource,
-      );
+  Future<HostedRoomDraftList> listRoomDrafts(AccountSession session) async {
+    final gate = listRoomDraftsGate;
+    if (gate != null) {
+      await gate.future;
+    }
+    return HostedRoomDraftList(
+      drafts: [for (final entry in drafts.values) entry.$1],
+      source: capabilities.roomDraftSource,
+    );
+  }
 
   @override
   Future<HostedRoomDraftDetail> getRoomDraft(
@@ -706,6 +713,318 @@ void main() {
         find.byKey(const ValueKey('editor-inspector-panel')),
         findsNothing,
       );
+    },
+  );
+
+  testWidgets(
+    'guided multi-room & multi-floor capture loop hints open doorway, snaps adjacent room, and switches target level',
+    (tester) async {
+      final client = _FakeHostedScannerClient(
+        session: _testSession,
+        drafts: {
+          'draft-room-1': (
+            const HostedRoomDraftSummary(
+              id: 'draft-room-1',
+              name: 'Kitchen',
+              vertexCount: 4,
+              openingCount: 1,
+              clearAreaM2: 12.8,
+              createdAt: '2026-12-30T00:00:00Z',
+              expiresAt: '2027-01-06T00:00:00Z',
+            ),
+            _rectRoomFragment(name: 'Kitchen'),
+          ),
+        },
+      );
+
+      // 1) Start by placing Room 1 via placeDraft.
+      await pumpPlanner(
+        tester,
+        accountClient: client,
+        startupUri: Uri.parse(
+          'https://planner.example/?placeDraft=draft-room-1',
+        ),
+      );
+      expect(find.byKey(const ValueKey('room-placement-hud')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('room-placement-confirm')));
+      await tester.pumpAndSettle();
+
+      // Non-blocking post-placement prompt appears with both guided actions.
+      expect(
+        find.byKey(const ValueKey('post-placement-scan-prompt')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('post-placement-scan-adjacent')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('post-placement-scan-floor')),
+        findsOneWidget,
+      );
+
+      // 2) Tap "Scan adjacent room" -> carries targetLevelId + open hintDoorwayId.
+      await tester.tap(
+        find.byKey(const ValueKey('post-placement-scan-adjacent')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('post-placement-scan-prompt')),
+        findsNothing,
+      );
+      expect(client.openedSources, hasLength(1));
+      final adjacentLaunch = Uri.parse(client.openedSources.single);
+      final token2 = adjacentLaunch.queryParameters['launchToken'];
+      final level1Id = adjacentLaunch.queryParameters['targetLevelId'];
+      final hintDoorId = adjacentLaunch.queryParameters['hintDoorwayId'];
+      expect(token2, isNotNull);
+      expect(level1Id, isNotNull);
+      expect(hintDoorId, isNotNull);
+
+      // Publish Room 2 (Hallway) with echoed context -> immediately snaps to hinted doorway!
+      client.drafts['draft-room-2'] = (
+        const HostedRoomDraftSummary(
+          id: 'draft-room-2',
+          name: 'Hallway',
+          vertexCount: 4,
+          openingCount: 1,
+          clearAreaM2: 12.8,
+          createdAt: '2026-12-30T00:01:00Z',
+          expiresAt: '2027-01-06T00:01:00Z',
+        ),
+        _rectRoomFragment(name: 'Hallway'),
+      );
+      client.emitDraftPublished(
+        RoomDraftPublishedEvent(
+          draftId: 'draft-room-2',
+          name: 'Hallway',
+          launchToken: token2,
+          targetLevelId: level1Id,
+          hintDoorwayId: hintDoorId,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const ValueKey('room-placement-hud')), findsOneWidget);
+      expect(
+        find.textContaining('Snapped to opening'),
+        findsOneWidget,
+        reason: 'hintDoorwayId must bias initial placement onto doorway snap',
+      );
+      await tester.tap(find.byKey(const ValueKey('room-placement-confirm')));
+      await tester.pumpAndSettle();
+      expect(painter(tester).derived.rooms.length, 2);
+
+      // 3) Tap "Scan another floor" -> creates Level 2 and carries its targetLevelId.
+      expect(
+        find.byKey(const ValueKey('post-placement-scan-floor')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const ValueKey('post-placement-scan-floor')));
+      await tester.pumpAndSettle();
+      expect(client.openedSources, hasLength(2));
+      final floorLaunch = Uri.parse(client.openedSources.last);
+      final token3 = floorLaunch.queryParameters['launchToken'];
+      final level2Id = floorLaunch.queryParameters['targetLevelId'];
+      expect(token3, isNotNull);
+      expect(level2Id, isNotNull);
+      expect(level2Id, isNot(equals(level1Id)));
+      expect(floorLaunch.queryParameters['hintDoorwayId'], isNull);
+
+      // Switch back to Level 1 while waiting so the inbound BroadcastChannel
+      // event genuinely exercises switching back to Level 2!
+      await tester.tap(find.byKey(const ValueKey('inspector-toggle')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('inspector-floor-tab')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Level 1'));
+      await tester.pumpAndSettle();
+      expect(painter(tester).derived.rooms.length, 2);
+
+      // Publish Room 3 (Bedroom) for Level 2 -> switches to Level 2, enters
+      // placement on Level 2, and commits cleanly.
+      client.drafts['draft-room-3'] = (
+        const HostedRoomDraftSummary(
+          id: 'draft-room-3',
+          name: 'Bedroom',
+          vertexCount: 4,
+          openingCount: 1,
+          clearAreaM2: 12.8,
+          createdAt: '2026-12-30T00:02:00Z',
+          expiresAt: '2027-01-06T00:02:00Z',
+        ),
+        _rectRoomFragment(name: 'Bedroom'),
+      );
+      client.emitDraftPublished(
+        RoomDraftPublishedEvent(
+          draftId: 'draft-room-3',
+          name: 'Bedroom',
+          launchToken: token3,
+          targetLevelId: level2Id,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const ValueKey('room-placement-hud')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('room-placement-confirm')));
+      await tester.pumpAndSettle();
+      expect(painter(tester).derived.rooms.length, 1);
+
+      // Dismissing the post-placement bar leaves normal editing undisturbed.
+      expect(
+        find.byKey(const ValueKey('post-placement-scan-prompt')),
+        findsOneWidget,
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('post-placement-scan-dismiss')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('post-placement-scan-prompt')),
+        findsNothing,
+      );
+    },
+  );
+
+  testWidgets(
+    'startup placeDraft refuses silent misplacement when returnToPlanId or targetLevelId does not match',
+    (tester) async {
+      // 1) Missing target plan (e.g., original tab holds lease or plan absent)
+      final clientPlanMismatch = _FakeHostedScannerClient(
+        session: _testSession,
+        drafts: {
+          'draft-55': (
+            const HostedRoomDraftSummary(
+              id: 'draft-55',
+              name: 'Office',
+              vertexCount: 4,
+              openingCount: 1,
+              clearAreaM2: 12.8,
+              createdAt: '2026-12-30T00:00:00Z',
+              expiresAt: '2027-01-06T00:00:00Z',
+            ),
+            _rectRoomFragment(name: 'Office'),
+          ),
+        },
+      );
+
+      await pumpPlanner(
+        tester,
+        accountClient: clientPlanMismatch,
+        startupUri: Uri.parse(
+          'https://planner.example/?placeDraft=draft-55&targetLevelId=lvl-x&hintDoorwayId=door-y&returnToPlanId=plan-z',
+        ),
+      );
+
+      expect(clientPlanMismatch.fetchedDraftIds, isEmpty);
+      expect(clientPlanMismatch.removedQueryParams, [
+        {'placeDraft', 'targetLevelId', 'hintDoorwayId', 'returnToPlanId'},
+      ]);
+      expect(find.byKey(const ValueKey('room-placement-hud')), findsNothing);
+      expect(
+        find.textContaining('original plan could not be opened'),
+        findsOneWidget,
+      );
+    },
+  );
+
+  testWidgets(
+    'startup placeDraft refuses silent misplacement when targetLevelId is absent from the loaded plan',
+    (tester) async {
+      final clientLevelMismatch = _FakeHostedScannerClient(
+        session: _testSession,
+        drafts: {
+          'draft-56': (
+            const HostedRoomDraftSummary(
+              id: 'draft-56',
+              name: 'Upstairs Bath',
+              vertexCount: 4,
+              openingCount: 1,
+              clearAreaM2: 8.0,
+              createdAt: '2026-12-30T00:00:00Z',
+              expiresAt: '2027-01-06T00:00:00Z',
+            ),
+            _rectRoomFragment(name: 'Upstairs Bath'),
+          ),
+        },
+      );
+
+      await pumpPlanner(
+        tester,
+        accountClient: clientLevelMismatch,
+        startupUri: Uri.parse(
+          'https://planner.example/?placeDraft=draft-56&targetLevelId=unsaved-floor-2',
+        ),
+      );
+
+      expect(clientLevelMismatch.fetchedDraftIds, isEmpty);
+      expect(clientLevelMismatch.removedQueryParams, [
+        {'placeDraft', 'targetLevelId'},
+      ]);
+      expect(find.byKey(const ValueKey('room-placement-hud')), findsNothing);
+      expect(
+        find.textContaining('target floor is not in this saved plan'),
+        findsOneWidget,
+      );
+    },
+  );
+
+  testWidgets(
+    'claimed BroadcastChannel handoff declines if user replaces plan while draft refresh is in flight',
+    (tester) async {
+      final client = _FakeHostedScannerClient(session: _testSession);
+      await pumpPlanner(tester, accountClient: client);
+
+      await tester.tap(find.byKey(const ValueKey('tool-scan-room')));
+      await tester.pumpAndSettle();
+      final launchToken = Uri.parse(client.openedSources.single)
+          .queryParameters['launchToken']!;
+
+      client.drafts['draft-race'] = (
+        const HostedRoomDraftSummary(
+          id: 'draft-race',
+          name: 'Race Kitchen',
+          vertexCount: 4,
+          openingCount: 1,
+          clearAreaM2: 12.8,
+          createdAt: '2026-12-30T00:00:00Z',
+          expiresAt: '2027-01-06T00:00:00Z',
+        ),
+        _rectRoomFragment(name: 'Race Kitchen'),
+      );
+
+      // Pause listRoomDrafts after synchronous claim so user can switch plans mid-await.
+      final gate = Completer<void>();
+      client.listRoomDraftsGate = gate;
+
+      client.emitDraftPublished(
+        RoomDraftPublishedEvent(
+          draftId: 'draft-race',
+          name: 'Race Kitchen',
+          launchToken: launchToken,
+        ),
+      );
+      await tester.pump();
+
+      expect(client.handoffEvents, [
+        ('draft-race', launchToken, RoomDraftPlacementHandoffState.claiming),
+      ]);
+
+      // User replaces the plan via File -> New while the handoff awaits listRoomDrafts.
+      await tester.tap(find.byKey(const ValueKey('plan-file-menu')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('plan-menu-new')));
+      await tester.pumpAndSettle();
+
+      gate.complete();
+      await tester.pumpAndSettle();
+
+      expect(client.fetchedDraftIds, isEmpty);
+      expect(find.byKey(const ValueKey('room-placement-hud')), findsNothing);
+      expect(client.handoffEvents, [
+        ('draft-race', launchToken, RoomDraftPlacementHandoffState.claiming),
+        ('draft-race', launchToken, RoomDraftPlacementHandoffState.declined),
+      ]);
     },
   );
 }

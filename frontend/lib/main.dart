@@ -274,9 +274,23 @@ class _PlanPageState extends State<PlanPage>
   HostedCapabilities? _publicCapabilities;
   int _capabilitiesGen = 0;
   final List<String> _pendingScanLaunchTokens = <String>[];
+  final Map<String, ({String? targetLevelId, String? hintDoorwayId})>
+  _pendingScanLaunchContext =
+      <String, ({String? targetLevelId, String? hintDoorwayId})>{};
   late String? _pendingPlaceDraftId = validatedOpaqueQueryParam(
     _startupUri.queryParameters['placeDraft'],
   );
+  late String? _pendingPlaceReturnToPlanId = validatedOpaqueQueryParam(
+    _startupUri.queryParameters['returnToPlanId'],
+  );
+  late String? _pendingPlaceTargetLevelId = validatedOpaqueQueryParam(
+    _startupUri.queryParameters['targetLevelId'],
+  );
+  late String? _pendingPlaceHintDoorwayId = validatedOpaqueQueryParam(
+    _startupUri.queryParameters['hintDoorwayId'],
+  );
+  ({String roomName, String levelId, String? hintDoorwayId})?
+  _postPlacementScanPrompt;
   bool _placeDraftInFlight = false;
   Future<void>? _propertyAutoOpenInFlight;
   int _hostedRoomDraftCount = 0;
@@ -2849,28 +2863,115 @@ class _PlanPageState extends State<PlanPage>
     return null;
   }
 
+  List<DoorwayHintTarget> _doorwayHintTargets({
+    Set<String> newlyCreatedOpeningIds = const {},
+  }) {
+    final wallsById = <String, Wall>{for (final w in _walls) w.id: w};
+    final out = <DoorwayHintTarget>[];
+    for (final op in _derived.openings) {
+      if (!op.isDoor || op.cut.isEmpty) continue;
+      final hostWallId = op.hostWallId;
+      if (hostWallId == null) continue;
+      final wall = wallsById[hostWallId];
+      if (wall == null) continue;
+      var sx = 0.0;
+      var sy = 0.0;
+      for (final pt in op.cut) {
+        sx += pt.dx;
+        sy += pt.dy;
+      }
+      final mid = Offset(sx / op.cut.length, sy / op.cut.length);
+      out.add(
+        DoorwayHintTarget(
+          id: op.id,
+          hostWallStart: wall.start,
+          hostWallEnd: wall.end,
+          hostWallThicknessMm: wall.thicknessMm,
+          midpointMm: mid,
+          isNewlyCreated: newlyCreatedOpeningIds.contains(op.id),
+        ),
+      );
+    }
+    return out;
+  }
+
   bool _beginRoomPlacement(
     RoomFragmentSource fragment, {
     String? statusMessage,
+    String? hintDoorwayId,
   }) {
     final core = _bridge;
     final levelId = _levelId;
     if (core == null || levelId == null) return false;
     _cancelDrag();
-    final initialCursor =
-        _hoverPlanMm ??
-        (_contentBounds != null ? _contentBounds!.center : Offset.zero);
     final effectiveSnap =
         _roomSnap && !HardwareKeyboard.instance.isShiftPressed;
-    final preview = _evaluateRoomPreview(
+
+    Offset initialCursor =
+        _hoverPlanMm ??
+        (_contentBounds != null ? _contentBounds!.center : Offset.zero);
+    double initialRotationDeg = 0.0;
+    RoomPreviewState? preview;
+
+    if (hintDoorwayId != null && effectiveSnap) {
+      final targetDoor = _doorwayHintTargets()
+          .where((d) => d.id == hintDoorwayId)
+          .firstOrNull;
+      if (targetDoor != null) {
+        final roomPolygons = [
+          for (final r in _derived.rooms)
+            RoomFootprintPolygon(outer: r.outer, holes: r.holes),
+        ];
+        final candidates = computeDoorwayHintInitialPoses(
+          fragment: fragment,
+          doorway: targetDoor,
+          existingRooms: roomPolygons,
+        );
+        RoomPreviewState? bestFallback;
+        DoorwayHintInitialPose? bestFallbackPose;
+        for (final pose in candidates) {
+          final trial = _evaluateRoomPreview(
+            fragment,
+            pose.cursorMm,
+            rotationDeg: pose.rotationDeg,
+            snap: true,
+          );
+          if (trial == null) continue;
+          final snappedToHintedDoor =
+              trial.valid &&
+              trial.snappedTo == RoomSnapTarget.opening &&
+              trial.resolvedPlacement['hostOpeningId'] == hintDoorwayId;
+          if (snappedToHintedDoor) {
+            preview = trial;
+            initialCursor = pose.cursorMm;
+            initialRotationDeg = pose.rotationDeg;
+            break;
+          }
+          if (bestFallback == null || (trial.valid && !bestFallback.valid)) {
+            bestFallback = trial;
+            bestFallbackPose = pose;
+          }
+        }
+        if (preview == null &&
+            bestFallback != null &&
+            bestFallbackPose != null) {
+          preview = bestFallback;
+          initialCursor = bestFallbackPose.cursorMm;
+          initialRotationDeg = bestFallbackPose.rotationDeg;
+        }
+      }
+    }
+
+    preview ??= _evaluateRoomPreview(
       fragment,
       initialCursor,
-      rotationDeg: 0.0,
+      rotationDeg: initialRotationDeg,
       snap: effectiveSnap,
     );
     if (preview == null) return false;
     setState(() {
       _startCardDismissedForPlan = true;
+      _postPlacementScanPrompt = null;
       _roomPlacementGen++;
       if (_viewMode == '3d') {
         _viewMode = '2d';
@@ -2881,7 +2982,7 @@ class _PlanPageState extends State<PlanPage>
       _chain.clear();
       _placing = 'room';
       _roomFragment = fragment;
-      _roomRotationDeg = 0.0;
+      _roomRotationDeg = initialRotationDeg;
       _roomCursorMm = initialCursor;
       _roomPendingHoverMm = null;
       _paintedRoomPreview = null;
@@ -3073,6 +3174,7 @@ class _PlanPageState extends State<PlanPage>
     final levelId = _levelId;
     if (core == null || levelId == null || !preview.valid) return;
     final existingRoomIds = _derived.roomRecords.map((r) => r.id).toSet();
+    final existingOpeningIds = _derived.openings.map((o) => o.id).toSet();
     final reply = core.edit(
       _handle,
       jsonEncode({
@@ -3104,6 +3206,21 @@ class _PlanPageState extends State<PlanPage>
         .where((r) => !existingRoomIds.contains(r.id))
         .firstOrNull
         ?.id;
+    final newOpeningIds = _derived.openings
+        .map((o) => o.id)
+        .where((id) => !existingOpeningIds.contains(id))
+        .toSet();
+    final canGuideNextScan = _canScanFromPhotos && _accountSession != null;
+    final hintDoorwayId = canGuideNextScan
+        ? pickOpenDoorwayHint(
+            doors: _doorwayHintTargets(newlyCreatedOpeningIds: newOpeningIds),
+            existingRooms: [
+              for (final r in _derived.rooms)
+                RoomFootprintPolygon(outer: r.outer, holes: r.holes),
+            ],
+            placedRoomRing: preview.clearRingMm,
+          )
+        : null;
     final assets = (jsonDecode(reply.text ?? '{}') as Map)['roomAssets'];
     final boxes = assets is Map && assets['fallback'] is int
         ? assets['fallback'] as int
@@ -3113,6 +3230,13 @@ class _PlanPageState extends State<PlanPage>
         _selection.selectForDrag(newRecordId);
       }
       _startRoomCommitPulse(preview);
+      _postPlacementScanPrompt = canGuideNextScan
+          ? (
+              roomName: fragment.name,
+              levelId: levelId,
+              hintDoorwayId: hintDoorwayId,
+            )
+          : null;
       _setStatus(
         boxes == 0
             ? preview.commitStatusSummary
@@ -3575,6 +3699,147 @@ class _PlanPageState extends State<PlanPage>
     );
   }
 
+  Widget _postPlacementScanBar(
+    BuildContext context,
+    ({String roomName, String levelId, String? hintDoorwayId}) prompt,
+  ) {
+    final otherLevels = [
+      for (final level in _levels)
+        if (level.id != _levelId) level,
+    ];
+    void launchAdjacent() {
+      if (_accountSession == null) return;
+      setState(() => _postPlacementScanPrompt = null);
+      if (_levels.any((l) => l.id == prompt.levelId) &&
+          _levelId != prompt.levelId) {
+        _activateLevel(prompt.levelId);
+      }
+      final validHint =
+          _levelId == prompt.levelId &&
+              prompt.hintDoorwayId != null &&
+              _derived.openings.any(
+                (o) => o.isDoor && o.id == prompt.hintDoorwayId,
+              )
+          ? prompt.hintDoorwayId
+          : null;
+      unawaited(
+        _startRoomScan(
+          targetLevelId: _levelId ?? prompt.levelId,
+          hintDoorwayId: validHint,
+        ),
+      );
+    }
+
+    void launchFloor(String choice) {
+      if (_accountSession == null) return;
+      String? targetId;
+      if (choice == '__new__') {
+        targetId = _addLevel();
+      } else if (_levels.any((l) => l.id == choice)) {
+        _activateLevel(choice);
+        targetId = _levelId == choice ? choice : null;
+      }
+      if (targetId != null) {
+        setState(() => _postPlacementScanPrompt = null);
+        unawaited(_startRoomScan(targetLevelId: targetId));
+      }
+    }
+
+    return Positioned(
+      top: 12,
+      left: 16,
+      right: 16,
+      child: Align(
+        alignment: Alignment.topCenter,
+        child: Material(
+          key: const ValueKey('post-placement-scan-prompt'),
+          elevation: 3,
+          borderRadius: BorderRadius.circular(10),
+          color: Theme.of(context).colorScheme.surface.withValues(alpha: 0.96),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 160),
+                  child: Text(
+                    'Keep mapping',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.labelMedium
+                        ?.copyWith(fontWeight: FontWeight.w600),
+                  ),
+                ),
+                FilledButton.tonalIcon(
+                  key: const ValueKey('post-placement-scan-adjacent'),
+                  onPressed: launchAdjacent,
+                  style: FilledButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                  ),
+                  icon: const Icon(Icons.door_front_door_outlined, size: 16),
+                  label: const Text('Scan adjacent room'),
+                ),
+                if (otherLevels.isEmpty)
+                  OutlinedButton.icon(
+                    key: const ValueKey('post-placement-scan-floor'),
+                    onPressed: () => launchFloor('__new__'),
+                    style: OutlinedButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                    ),
+                    icon: const Icon(Icons.layers_outlined, size: 16),
+                    label: const Text('Scan another floor'),
+                  )
+                else
+                  PopupMenuButton<String>(
+                    key: const ValueKey('post-placement-scan-floor'),
+                    tooltip: 'Choose floor to scan',
+                    onSelected: launchFloor,
+                    itemBuilder: (_) => [
+                      for (final level in otherLevels)
+                        PopupMenuItem<String>(
+                          value: level.id,
+                          child: Text(level.name),
+                        ),
+                      const PopupMenuDivider(),
+                      PopupMenuItem<String>(
+                        value: '__new__',
+                        child: Text('New floor (Level ${_levels.length + 1})'),
+                      ),
+                    ],
+                    child: IgnorePointer(
+                      child: OutlinedButton.icon(
+                        onPressed: () {},
+                        style: OutlinedButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                        ),
+                        icon: const Icon(Icons.layers_outlined, size: 16),
+                        label: const Text('Scan another floor'),
+                      ),
+                    ),
+                  ),
+                IconButton(
+                  key: const ValueKey('post-placement-scan-dismiss'),
+                  tooltip: 'Dismiss',
+                  visualDensity: VisualDensity.compact,
+                  iconSize: 18,
+                  onPressed: () =>
+                      setState(() => _postPlacementScanPrompt = null),
+                  icon: const Icon(Icons.close),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   void _placeAssetIn3d(ThreeDPlacementRequest request) {
     if (_placing != 'asset' || _activePointer != null || !_acceptAssetPose()) {
       return;
@@ -3592,11 +3857,7 @@ class _PlanPageState extends State<PlanPage>
       return;
     }
     unawaited(
-      _placeChosenAsset(
-        choice,
-        Offset.zero,
-        placement3d: request.placement3d,
-      ),
+      _placeChosenAsset(choice, Offset.zero, placement3d: request.placement3d),
     );
   }
 
@@ -5582,11 +5843,20 @@ class _PlanPageState extends State<PlanPage>
       !_fileActionPending &&
       _effectiveViewMode != '3d';
 
-  void _rememberScanLaunchToken(String token) {
+  void _rememberScanLaunchToken(
+    String token, {
+    String? targetLevelId,
+    String? hintDoorwayId,
+  }) {
     _pendingScanLaunchTokens.remove(token);
     _pendingScanLaunchTokens.add(token);
+    _pendingScanLaunchContext[token] = (
+      targetLevelId: targetLevelId,
+      hintDoorwayId: hintDoorwayId,
+    );
     while (_pendingScanLaunchTokens.length > 8) {
-      _pendingScanLaunchTokens.removeAt(0);
+      final evicted = _pendingScanLaunchTokens.removeAt(0);
+      _pendingScanLaunchContext.remove(evicted);
     }
   }
 
@@ -5619,19 +5889,31 @@ class _PlanPageState extends State<PlanPage>
     }
   }
 
-  Future<void> _startRoomScan({HostedRoomDraftSource? sourceOverride}) async {
+  Future<void> _startRoomScan({
+    HostedRoomDraftSource? sourceOverride,
+    String? targetLevelId,
+    String? hintDoorwayId,
+  }) async {
     if (!_acceptAssetPose()) return;
     final source = sourceOverride ?? _effectiveRoomSource;
     if (source == null || !source.enabled) return;
     if (_accountSession != null) {
       final client = _hostedRoomDraftClient;
       if (client != null && source.safeLaunchPath != null) {
+        final effectiveLevelId = targetLevelId ?? _levelId;
         final token = nonce(16);
-        _rememberScanLaunchToken(token);
+        _rememberScanLaunchToken(
+          token,
+          targetLevelId: effectiveLevelId,
+          hintDoorwayId: hintDoorwayId,
+        );
         final url =
             source.safeLaunchPathWithParams(
               launchToken: token,
               propertyId: _activePlanPropertyId ?? _pendingPropertyId,
+              returnToPlanId: _hostedPlan?.id,
+              targetLevelId: effectiveLevelId,
+              hintDoorwayId: hintDoorwayId,
             ) ??
             source.safeLaunchPath!;
         await client.openSameOriginRoomSource(url);
@@ -5721,7 +6003,12 @@ class _PlanPageState extends State<PlanPage>
       _publicCapabilities = null;
       _capabilitiesGen++;
       _pendingScanLaunchTokens.clear();
+      _pendingScanLaunchContext.clear();
       _pendingPlaceDraftId = null;
+      _pendingPlaceReturnToPlanId = null;
+      _pendingPlaceTargetLevelId = null;
+      _pendingPlaceHintDoorwayId = null;
+      _postPlacementScanPrompt = null;
       _hostedRoomDraftCount = 0;
       _hostedRoomSource = null;
       _roomDraftCountGen++;
@@ -5833,14 +6120,30 @@ class _PlanPageState extends State<PlanPage>
         DateTime.now().millisecondsSinceEpoch <= deadlineMs;
 
     // Phase 1 (synchronous, before any await): claim the correlated handoff if
-    // this tab owns the launch token, is currently ready to place, and the
-    // capture tab has not already timed out into direct navigation.
+    // this tab owns the launch token, is currently ready to place, matches any
+    // specified hosted plan id, and the capture tab has not already timed out
+    // into direct navigation.
+    final eventPlanId = event?.returnToPlanId;
+    final matchesHostedPlan =
+        eventPlanId == null ||
+        _hostedPlan == null ||
+        eventPlanId == _hostedPlan!.id;
     final claimedLaunch =
         draftId != null &&
         launchToken != null &&
         withinDeadline &&
+        matchesHostedPlan &&
         _canAutoPlaceNow() &&
         _pendingScanLaunchTokens.remove(launchToken);
+    final launchContext = claimedLaunch
+        ? _pendingScanLaunchContext.remove(launchToken)
+        : null;
+    final targetLevelId = event?.targetLevelId ?? launchContext?.targetLevelId;
+    final hintDoorwayId = event?.hintDoorwayId ?? launchContext?.hintDoorwayId;
+    final claimedHandle = _handle;
+    final claimedDocumentId = _documentId;
+    final claimedHostedPlanId = _hostedPlan?.id;
+    final claimedAccountGen = _accountClientGeneration;
 
     if (claimedLaunch) {
       _sendPlacementHandoff(
@@ -5885,7 +6188,21 @@ class _PlanPageState extends State<PlanPage>
       await _refreshHostedRoomDraftCount(announceNew: !claimedLaunch);
 
       if (!claimedLaunch || !mounted) return;
-      placed = await _autoPlaceRoomDraftById(draftId);
+      if (_handle != claimedHandle ||
+          _documentId != claimedDocumentId ||
+          _hostedPlan?.id != claimedHostedPlanId ||
+          _accountClientGeneration != claimedAccountGen) {
+        return;
+      }
+      placed = await _autoPlaceRoomDraftById(
+        draftId,
+        targetLevelId: targetLevelId,
+        hintDoorwayId: hintDoorwayId,
+        expectedDocumentId: claimedDocumentId,
+        expectedHostedPlanId: claimedHostedPlanId,
+        expectedAccountGen: claimedAccountGen,
+        requireTargetLevel: targetLevelId != null,
+      );
     } finally {
       if (claimedLaunch) {
         _sendPlacementHandoff(
@@ -5900,36 +6217,61 @@ class _PlanPageState extends State<PlanPage>
     }
   }
 
-  Future<bool> _autoPlaceRoomDraftById(String draftId) async {
+  Future<bool> _autoPlaceRoomDraftById(
+    String draftId, {
+    String? targetLevelId,
+    String? hintDoorwayId,
+    String? expectedDocumentId,
+    String? expectedHostedPlanId,
+    int? expectedAccountGen,
+    bool requireTargetLevel = false,
+  }) async {
     final session = _accountSession;
     final roomClient = _hostedRoomDraftClient;
     final core = _bridge;
     final handle = _handle;
-    final levelId = _levelId;
+    final initialLevelId = _levelId;
+    final docId = expectedDocumentId ?? _documentId;
+    final accountGen = expectedAccountGen ?? _accountClientGeneration;
     if (session == null ||
         roomClient == null ||
         core == null ||
         handle == 0 ||
-        levelId == null ||
+        initialLevelId == null ||
+        _documentId != docId ||
+        (expectedHostedPlanId != null &&
+            _hostedPlan?.id != expectedHostedPlanId) ||
+        _accountClientGeneration != accountGen ||
         _fileActionPending ||
         _activePointer != null ||
         _mode != _DragMode.none ||
         ModalRoute.of(context)?.isCurrent != true) {
       return false;
     }
+    if (requireTargetLevel &&
+        targetLevelId != null &&
+        !_levels.any((l) => l.id == targetLevelId)) {
+      return false;
+    }
     final gen = ++_roomPlacementGen;
+    bool destinationStillMatches() =>
+        mounted &&
+        gen == _roomPlacementGen &&
+        _handle == handle &&
+        _documentId == docId &&
+        _levelId == initialLevelId &&
+        (expectedHostedPlanId == null ||
+            _hostedPlan?.id == expectedHostedPlanId) &&
+        _accountClientGeneration == accountGen &&
+        _accountSession?.token == session.token &&
+        _accountSession?.tokenId == session.tokenId &&
+        !_fileActionPending &&
+        _activePointer == null &&
+        _mode == _DragMode.none &&
+        ModalRoute.of(context)?.isCurrent == true;
     try {
       final detail = await roomClient.getRoomDraft(session, draftId);
-      if (!mounted ||
-          gen != _roomPlacementGen ||
-          _handle != handle ||
-          _levelId != levelId ||
-          _accountSession?.token != session.token ||
-          _accountSession?.tokenId != session.tokenId ||
-          _fileActionPending ||
-          _activePointer != null ||
-          _mode != _DragMode.none ||
-          ModalRoute.of(context)?.isCurrent != true) {
+      if (!destinationStillMatches()) {
         return false;
       }
       final bytes = Uint8List.fromList(
@@ -5942,21 +6284,25 @@ class _PlanPageState extends State<PlanPage>
         ),
         draft: (roomClient, session, draftId),
       );
-      if (!mounted ||
-          gen != _roomPlacementGen ||
-          _handle != handle ||
-          _levelId != levelId ||
-          _accountSession?.token != session.token ||
-          _accountSession?.tokenId != session.tokenId ||
-          _fileActionPending ||
-          _activePointer != null ||
-          _mode != _DragMode.none ||
-          ModalRoute.of(context)?.isCurrent != true) {
+      if (!destinationStillMatches()) {
         return false;
+      }
+      String? effectiveHintDoorwayId = hintDoorwayId;
+      if (targetLevelId != null) {
+        if (!_levels.any((l) => l.id == targetLevelId)) {
+          if (requireTargetLevel) return false;
+          effectiveHintDoorwayId = null;
+        } else if (targetLevelId != _levelId) {
+          _activateLevel(targetLevelId);
+          if (_levelId != targetLevelId) {
+            return false;
+          }
+        }
       }
       return _beginRoomPlacement(
         fragment,
         statusMessage: 'Click anywhere to place ${detail.summary.name}',
+        hintDoorwayId: effectiveHintDoorwayId,
       );
     } on Object catch (error) {
       if (!mounted || gen != _roomPlacementGen) return false;
@@ -6055,6 +6401,50 @@ class _PlanPageState extends State<PlanPage>
     }
   }
 
+  Future<void> _maybeAutoOpenReturnPlan() async {
+    final planId = _pendingPlaceReturnToPlanId;
+    final accountSession = _accountSession;
+    final planClient = _hostedPlanClient;
+    // Only open `returnToPlanId` as part of a genuine `placeDraft` handoff so
+    // a standalone query parameter cannot acquire a writer lease on its own.
+    if (_pendingPlaceDraftId == null ||
+        planId == null ||
+        _hostedPlan != null ||
+        _filePath != null ||
+        _customPlanTitle != null ||
+        _dirty ||
+        _fileActionPending ||
+        accountSession == null ||
+        planClient == null ||
+        _session == null ||
+        _handle == 0 ||
+        ModalRoute.of(context)?.isCurrent != true) {
+      return;
+    }
+    final sessionRevision = _accountSessionChanges.value;
+    final initialActionGeneration = _userDocumentActionGeneration;
+    final initialDocumentRevision = _documentRevision;
+    try {
+      final plan = await planClient.getPlan(accountSession, planId);
+      if (!mounted ||
+          !identical(_accountSession, accountSession) ||
+          _accountSessionChanges.value != sessionRevision ||
+          _hostedPlan != null ||
+          _filePath != null ||
+          _customPlanTitle != null ||
+          _dirty ||
+          _fileActionPending ||
+          _userDocumentActionGeneration != initialActionGeneration ||
+          _documentRevision != initialDocumentRevision ||
+          ModalRoute.of(context)?.isCurrent != true) {
+        return;
+      }
+      await _requestOpenHostedPlan(plan);
+    } on Object {
+      // Fall back calmly to the current open plan if returnToPlanId is gone.
+    }
+  }
+
   Future<void> _runStartupAutoFlows() async {
     final pendingProperty = _propertyAutoOpenInFlight;
     if (pendingProperty != null) {
@@ -6071,11 +6461,16 @@ class _PlanPageState extends State<PlanPage>
       }
     }
     if (!mounted) return;
+    await _maybeAutoOpenReturnPlan();
+    if (!mounted) return;
     await _maybeConsumePendingPlaceDraft();
   }
 
   Future<void> _maybeConsumePendingPlaceDraft() async {
     final draftId = _pendingPlaceDraftId;
+    final returnToPlanId = _pendingPlaceReturnToPlanId;
+    final targetLevelId = _pendingPlaceTargetLevelId;
+    final hintDoorwayId = _pendingPlaceHintDoorwayId;
     final session = _accountSession;
     final client = _hostedRoomDraftClient;
     final core = _bridge;
@@ -6094,9 +6489,51 @@ class _PlanPageState extends State<PlanPage>
     }
     _placeDraftInFlight = true;
     _pendingPlaceDraftId = null;
-    _stripBrowserQueryParams({'placeDraft'});
+    _pendingPlaceReturnToPlanId = null;
+    _pendingPlaceTargetLevelId = null;
+    _pendingPlaceHintDoorwayId = null;
+    final paramsToStrip = <String>{
+      'placeDraft',
+      if (_startupUri.queryParameters.containsKey('targetLevelId'))
+        'targetLevelId',
+      if (_startupUri.queryParameters.containsKey('hintDoorwayId'))
+        'hintDoorwayId',
+      if (_startupUri.queryParameters.containsKey('returnToPlanId'))
+        'returnToPlanId',
+    };
+    _stripBrowserQueryParams(paramsToStrip);
     try {
-      await _autoPlaceRoomDraftById(draftId);
+      if (returnToPlanId != null && _hostedPlan?.id != returnToPlanId) {
+        if (mounted) {
+          setState(() {
+            _setStatus(
+              'Scanned room is ready, but the original plan could not be opened here — '
+              'return to the original tab or open that plan and choose Ready rooms to place it.',
+              isError: false,
+            );
+          });
+        }
+        return;
+      }
+      if (targetLevelId != null && !_levels.any((l) => l.id == targetLevelId)) {
+        if (mounted) {
+          setState(() {
+            _setStatus(
+              'Scanned room is ready, but its target floor is not in this saved plan — '
+              'switch to or add that floor, then choose Ready rooms to place it.',
+              isError: false,
+            );
+          });
+        }
+        return;
+      }
+      await _autoPlaceRoomDraftById(
+        draftId,
+        targetLevelId: targetLevelId,
+        hintDoorwayId: hintDoorwayId,
+        expectedHostedPlanId: returnToPlanId,
+        requireTargetLevel: targetLevelId != null,
+      );
     } finally {
       _placeDraftInFlight = false;
     }
@@ -6173,8 +6610,15 @@ class _PlanPageState extends State<PlanPage>
             plan,
       ];
       if (linkedPlans.isNotEmpty) {
+        final preferredPlan =
+            (_pendingPlaceDraftId != null && _pendingPlaceReturnToPlanId != null
+                ? linkedPlans
+                      .where((p) => p.id == _pendingPlaceReturnToPlanId)
+                      .firstOrNull
+                : null) ??
+            linkedPlans.first;
         final opened = await _requestOpenHostedPlan(
-          linkedPlans.first,
+          preferredPlan,
           linkedPropertyId: overview.property.id,
         );
         if (opened ||
@@ -7649,8 +8093,8 @@ class _PlanPageState extends State<PlanPage>
     _gesture({'kind': 'deleteLevel', 'levelId': id}, 'delete level');
   }
 
-  /// Adds a storey above the highest one.
-  void _addLevel() {
+  /// Adds a storey above the highest one and returns its id when created.
+  String? _addLevel() {
     _cancelDrag();
     final id = _mintId();
     final elevation = _levels.isEmpty ? 0.0 : _levels.last.elevationMm + 3000.0;
@@ -7672,7 +8116,11 @@ class _PlanPageState extends State<PlanPage>
         },
       ],
     }, 'add level');
-    if (code == ok) _activateLevel(id);
+    if (code == ok) {
+      _activateLevel(id);
+      return id;
+    }
+    return null;
   }
 
   Future<bool> _openFile() async {
@@ -7859,6 +8307,8 @@ class _PlanPageState extends State<PlanPage>
     _activePlanPropertyLookupFailed = false;
     _inspectorPinned = null;
     _pendingScanLaunchTokens.clear();
+    _pendingScanLaunchContext.clear();
+    _postPlacementScanPrompt = null;
     _totalStaircaseCount = 0;
     _totalConstructionBodyCount = 0;
     _selection.clear();
@@ -7971,12 +8421,15 @@ class _PlanPageState extends State<PlanPage>
       }
       final response = jsonDecode(reply.text!) as Map<String, Object?>;
       final batch = response['batch_id'] as String;
-      setState(
-        () => _setStatus(
+      setState(() {
+        if (batch.isNotEmpty) {
+          _postPlacementScanPrompt = null;
+        }
+        _setStatus(
           batch.isEmpty ? 'nothing left to $action' : '$action applied',
           isError: false,
-        ),
-      );
+        );
+      });
     } finally {
       _refresh();
     }
@@ -8366,6 +8819,11 @@ class _PlanPageState extends State<PlanPage>
                   ),
                 ),
               if (_placing == 'room') _roomPlacementHud(context),
+              if (_placing != 'room' &&
+                  _postPlacementScanPrompt != null &&
+                  _canScanFromPhotos &&
+                  _accountSession != null)
+                _postPlacementScanBar(context, _postPlacementScanPrompt!),
               if (_activeChord case final prefix?)
                 Positioned(
                   left: 16,
