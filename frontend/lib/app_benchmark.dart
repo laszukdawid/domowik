@@ -20,7 +20,7 @@ const String benchmarkInterruptVariable = 'DOMOWIK_BENCHMARK_INTERRUPT';
 class _AppBenchmark {
   _AppBenchmark(this.page, this.output);
 
-  final _PlanPageState page;
+  final PlanPageState page;
   final String output;
   final List<FrameSample> _frames = [];
   final List<Map<String, Object?>> _scenarios = [];

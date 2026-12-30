@@ -13,8 +13,8 @@ void main() {
     core = await WebCore.instantiate(await fetchBytes('domowik_bridge.wasm'));
   });
 
-  test('the browser core is the ABI 30 bridge and round-trips a plan', () {
-    expect(core.abiVersion(), 30);
+  test('the browser core is the ABI 31 bridge and round-trips a plan', () {
+    expect(core.abiVersion(), 31);
     final plan = core.createDefault();
     expect(plan.code, ok);
     final snapshot = jsonDecode(core.snapshot(plan.handle).text!) as Map;
@@ -488,6 +488,109 @@ void main() {
 
         expect(core.undo(plan.handle).code, ok);
         expect(snapshot(), before);
+      } finally {
+        expect(core.close(plan.handle), ok);
+      }
+      expect(core.outstandingBuffers(), 0);
+      expect(core.openPlans(), 0);
+    },
+  );
+
+  test(
+    'ABI 31 frame3d computes unobstructed occlusion-scored 3D framing in WASM',
+    () {
+      final plan = core.createDefault();
+      expect(plan.code, ok);
+      try {
+        Map snapshot() => jsonDecode(core.snapshot(plan.handle).text!) as Map;
+        final level = (snapshot()['levels'] as List).single['id'] as String;
+        const nWallId = '01949301-6b18-7d3a-a153-1ee2f33cc901';
+        const wWallId = '01949302-6b18-7d3a-a153-1ee2f33cc902';
+        const fridgeId = '01949303-6b18-7d3a-a153-1ee2f33cc903';
+        final setup = core.execute(
+          plan.handle,
+          jsonEncode({
+            'operations': [
+              {
+                'operationId': '01949311-6b18-7d3a-a153-1ee2f33cc911',
+                'entityId': nWallId,
+                'kind': 'createEntity',
+                'entity': {
+                  'type': 'wall',
+                  'id': nWallId,
+                  'levelId': level,
+                  'startMm': [0.0, 4000.0],
+                  'endMm': [5000.0, 4000.0],
+                  'thicknessMm': 200.0,
+                  'heightMm': 2500.0,
+                },
+              },
+              {
+                'operationId': '01949312-6b18-7d3a-a153-1ee2f33cc912',
+                'entityId': wWallId,
+                'kind': 'createEntity',
+                'entity': {
+                  'type': 'wall',
+                  'id': wWallId,
+                  'levelId': level,
+                  'startMm': [0.0, 0.0],
+                  'endMm': [0.0, 4000.0],
+                  'thicknessMm': 200.0,
+                  'heightMm': 2500.0,
+                },
+              },
+              {
+                'operationId': '01949313-6b18-7d3a-a153-1ee2f33cc913',
+                'entityId': fridgeId,
+                'kind': 'createEntity',
+                'entity': {
+                  'type': 'assetInstance',
+                  'id': fridgeId,
+                  'levelId': level,
+                  'digest':
+                      'sha256:0000000000000000000000000000000000000000000000000000000000000000',
+                  'transform': {
+                    'translationMm': [550.0, 3450.0],
+                    'scaleUniform': 1.0,
+                    'rotationDeg': 180.0,
+                  },
+                  'editorFootprintMm': [800.0, 700.0],
+                  'editorHeightMm': 1800.0,
+                },
+              },
+            ],
+          }),
+        );
+        expect(setup.code, ok, reason: core.lastError(plan.handle));
+        final sceneReply = core.assets(
+          plan.handle,
+          jsonEncode({
+            'kind': 'scene',
+            'levelIds': [level],
+            'ghostedIds': const [],
+          }),
+        );
+        expect(sceneReply.code, ok, reason: core.lastError(plan.handle));
+        final scene = jsonDecode(sceneReply.text!) as Map<String, Object?>;
+        final frameReply = core.assets(
+          plan.handle,
+          jsonEncode({
+            'kind': 'frame3d',
+            'levelIds': [level],
+            'ghostedIds': const [],
+            'sceneToken': scene['sceneToken'],
+            'poseVersion': scene['poseVersion'],
+            'entityIds': [fridgeId],
+            'aspect': 16.0 / 9.0,
+          }),
+        );
+        expect(frameReply.code, ok, reason: core.lastError(plan.handle));
+        final frame =
+            (jsonDecode(frameReply.text!) as Map<String, Object?>)['frame']
+                as Map<String, Object?>?;
+        expect(frame, isNotNull);
+        expect(frame!['occluded'], isFalse);
+        expect((frame['visibleProbes'] as num), greaterThanOrEqualTo(4));
       } finally {
         expect(core.close(plan.handle), ok);
       }

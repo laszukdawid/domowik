@@ -10,7 +10,15 @@
 //! error. Each query is linear in nodes, plus triangles of AABB-hit meshes.
 
 use crate::Node;
+use std::collections::HashSet;
 use uuid::Uuid;
+
+/// Default elevated 3/4 architectural dollhouse azimuth (radians), matching `Camera3D.defaultYaw`.
+pub const DEFAULT_FRAME_YAW_RAD: f64 = 0.62;
+/// Default elevated 3/4 architectural dollhouse elevation (radians), matching `Camera3D.defaultPitch`.
+pub const DEFAULT_FRAME_PITCH_RAD: f64 = 0.62;
+const MIN_FRAME_PITCH_RAD: f64 = 0.05;
+const MAX_FRAME_PITCH_RAD: f64 = 1.45;
 
 /// What a scene node depicts in the plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -332,6 +340,367 @@ pub fn world_bounds<'a>(
     low[0].is_finite().then_some((low, high))
 }
 
+/// Deterministic occlusion-scored 3D camera framing pose in scene metres (+Y up).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FramePose {
+    pub target_m: [f64; 3],
+    pub extent_m: f64,
+    pub yaw_rad: f64,
+    pub pitch_rad: f64,
+    pub distance_m: f64,
+    pub occluded: bool,
+    pub visible_probes: u8,
+    pub total_probes: u8,
+}
+
+/// Contextual hints guiding candidate camera viewpoint generation for [`frame_entity`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FrameHints {
+    /// Viewport aspect ratio (`width / height`). Non-finite or `<= 0` defaults to `1.0`.
+    pub aspect: f64,
+    /// Optional world-space horizontal vector `[fx, fz]` pointing out of the
+    /// target's front face (for example, local `-Z` rotated by asset yaw).
+    pub preferred_front_xz: Option<[f64; 2]>,
+    /// Optional world-space horizontal `[cx, cz]` centroid of the host room interior.
+    pub room_centroid_xz: Option<[f64; 2]>,
+    /// Optional explicit world-space bounding box override (e.g., for framing a
+    /// room polygon that has no single mesh node).
+    pub target_bounds: Option<Bounds>,
+}
+
+/// Orbit distance that fits a bounding sphere of `extent_m` metres inside a
+/// viewport of `aspect` (`width / height`) with 15% margin, matching
+/// `Camera3D.framingDistance`.
+pub fn framing_distance(extent_m: f64, aspect: f64) -> f64 {
+    let half = std::f64::consts::FRAC_PI_6;
+    let narrow = if aspect.is_finite() && aspect > 0.0 && aspect < 1.0 {
+        (half.tan() * aspect).atan()
+    } else {
+        half
+    };
+    let eff = if extent_m.is_finite() {
+        extent_m.max(0.25)
+    } else {
+        0.25
+    };
+    (eff * 1.15 / narrow.sin()).max(0.15)
+}
+
+/// Resolves the selectable entity UUID carried by a scene node id, including
+/// architectural construction bodies (`body:<uuid>:*`) and staircases
+/// (`stair:<uuid>:*`) in addition to walls, openings, and assets.
+pub fn target_entity_id(id: &str) -> Option<Uuid> {
+    if let Some((kind, uuid)) = node_entity(id) {
+        return (kind != EntityKind::Structure).then_some(uuid);
+    }
+    let mut parts = id.split(':');
+    let prefix = parts.next()?;
+    let second = parts.next()?;
+    if matches!(prefix, "body" | "stair") {
+        return Uuid::parse_str(second).ok();
+    }
+    None
+}
+
+fn normalize_rad(mut angle: f64) -> f64 {
+    while angle > std::f64::consts::PI {
+        angle -= std::f64::consts::TAU;
+    }
+    while angle <= -std::f64::consts::PI {
+        angle += std::f64::consts::TAU;
+    }
+    angle
+}
+
+fn angle_diff_abs(a: f64, b: f64) -> f64 {
+    normalize_rad(a - b).abs()
+}
+
+fn unit_xz(v: [f64; 2]) -> Option<[f64; 2]> {
+    if !v[0].is_finite() || !v[1].is_finite() {
+        return None;
+    }
+    let len = v[0].hypot(v[1]);
+    if !len.is_finite() || len <= 1e-6 {
+        return None;
+    }
+    Some([v[0] / len, v[1] / len])
+}
+
+/// Selects a deterministic, occlusion-scored 3D orbit camera pose for
+/// `target_ids` in `nodes`.
+///
+/// Generates ordered candidate viewpoints from:
+/// 1. the target's front normal (`preferred_front_xz`),
+/// 2. the vector toward the host room interior (`room_centroid_xz`),
+/// 3. the architectural 3/4 default azimuth (`0.62 rad`) and 6 evenly spaced
+///    azimuths across low under-stair/under-slab (`12°`), interior (`22°`, `32°`),
+///    and high dollhouse (`45°`) elevations.
+///
+/// Each candidate is scored by raycasting from `target_m` outward (pulling the
+/// camera inside compact rooms clear of walls when safe) and from the camera eye
+/// back to 5 target visibility probes (center + 4 inset corners), skipping target
+/// nodes, transparent glass/ghost surfaces, and `shadow:`/`ghost:` overlays.
+///
+/// When no unobstructed viewpoint exists (for example, an object sealed inside a
+/// tight enclosed closet), returns the best fallback pose with `occluded: true`
+/// so callers can fall back cleanly to 2D framing on the entity's level.
+pub fn frame_entity<'a>(
+    nodes: &[Node],
+    target_ids: &HashSet<Uuid>,
+    hints: FrameHints,
+    mesh: impl Fn(&str) -> Option<MeshView<'a>>,
+    skip_occluder: impl Fn(&Node) -> bool,
+) -> Option<FramePose> {
+    let (low, high) = match hints.target_bounds {
+        Some((lo, hi))
+            if lo.iter().all(|v| v.is_finite())
+                && hi.iter().all(|v| v.is_finite())
+                && (0..3).all(|k| lo[k] <= hi[k]) =>
+        {
+            (lo, hi)
+        }
+        Some(_) => return None,
+        None => {
+            if target_ids.is_empty() {
+                return None;
+            }
+            let target_nodes = nodes.iter().filter(|n| {
+                !n.id.starts_with("shadow:")
+                    && !n.id.starts_with("ghost:")
+                    && target_entity_id(&n.id).is_some_and(|id| target_ids.contains(&id))
+            });
+            world_bounds(target_nodes, |k| mesh(k).map(|m| m.bounds))?
+        }
+    };
+
+    let target_m: [f64; 3] = std::array::from_fn(|k| (low[k] + high[k]) * 0.5);
+    let half: [f64; 3] = std::array::from_fn(|k| ((high[k] - low[k]) * 0.5).max(0.0));
+    let extent_m = (half[0] * half[0] + half[1] * half[1] + half[2] * half[2]).sqrt();
+    if !extent_m.is_finite() || target_m.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+
+    let aspect = if hints.aspect.is_finite() && hints.aspect > 0.0 {
+        hints.aspect
+    } else {
+        1.0
+    };
+    let base_dist = framing_distance(extent_m, aspect);
+    let min_safe_dist = (extent_m * 1.35).max(0.75).min(base_dist);
+
+    // 5 visibility probes strictly inside the target AABB (center + 4 inset corners)
+    // so probes never graze an adjacent wall or floor slab.
+    let inset: [f64; 3] = std::array::from_fn(|k| half[k] * 0.6);
+    let probes: [[f64; 3]; 5] = [
+        target_m,
+        [
+            target_m[0] - inset[0],
+            target_m[1] + inset[1],
+            target_m[2] - inset[2],
+        ],
+        [
+            target_m[0] + inset[0],
+            target_m[1] + inset[1],
+            target_m[2] + inset[2],
+        ],
+        [
+            target_m[0] - inset[0],
+            target_m[1] - inset[1],
+            target_m[2] + inset[2],
+        ],
+        [
+            target_m[0] + inset[0],
+            target_m[1] - inset[1],
+            target_m[2] - inset[2],
+        ],
+    ];
+
+    let mut candidates: Vec<(f64, f64, f64)> = Vec::with_capacity(28);
+    let mut push_cand = |yaw: f64, pitch: f64, bonus: f64| {
+        let yaw = normalize_rad(yaw);
+        let pitch = pitch.clamp(MIN_FRAME_PITCH_RAD, MAX_FRAME_PITCH_RAD);
+        if !candidates
+            .iter()
+            .any(|&(cy, cp, _)| angle_diff_abs(cy, yaw) < 0.03 && (cp - pitch).abs() < 0.03)
+        {
+            candidates.push((yaw, pitch, bonus));
+        }
+    };
+
+    // 1. Object front normal (-Z in local space) when known.
+    let front_yaw = hints
+        .preferred_front_xz
+        .and_then(unit_xz)
+        .map(|[fx, fz]| fx.atan2(fz));
+    if let Some(fy) = front_yaw {
+        push_cand(fy, 28.0_f64.to_radians(), 0.28);
+        push_cand(fy, 20.0_f64.to_radians(), 0.26);
+        push_cand(fy, 12.0_f64.to_radians(), 0.23);
+        push_cand(fy, 38.0_f64.to_radians(), 0.20);
+    }
+
+    // 2. Host room interior centroid vector when clearly separated from target.
+    let room_yaw = hints.room_centroid_xz.and_then(|[cx, cz]| {
+        let dx = cx - target_m[0];
+        let dz = cz - target_m[2];
+        if dx.is_finite() && dz.is_finite() && dx.hypot(dz) > 0.15 {
+            Some(dx.atan2(dz))
+        } else {
+            None
+        }
+    });
+    if let Some(ry) = room_yaw {
+        push_cand(ry, 30.0_f64.to_radians(), 0.25);
+        push_cand(ry, 20.0_f64.to_radians(), 0.23);
+        push_cand(ry, 12.0_f64.to_radians(), 0.20);
+        push_cand(ry, 42.0_f64.to_radians(), 0.18);
+    }
+
+    // 3. Default architectural 3/4 view (preferred when open-space framing has no
+    //    object front or room centroid hints).
+    push_cand(DEFAULT_FRAME_YAW_RAD, DEFAULT_FRAME_PITCH_RAD, 0.12);
+
+    // 4. Six evenly spaced azimuths across interior (30°, 20°) and low
+    //    under-staircase/under-slab (12°) elevations.
+    for step in 0..6 {
+        let az = (step as f64) * (std::f64::consts::TAU / 6.0);
+        push_cand(az, 30.0_f64.to_radians(), 0.06);
+        push_cand(az, 20.0_f64.to_radians(), 0.05);
+        push_cand(az, 12.0_f64.to_radians(), 0.03);
+    }
+
+    // 5. High dollhouse 45° viewpoints (and steeper 58° overhead views when framing
+    //    an open room polygon so surrounding walls never block the room interior).
+    push_cand(DEFAULT_FRAME_YAW_RAD, 45.0_f64.to_radians(), 0.04);
+    if hints.target_bounds.is_some() {
+        push_cand(DEFAULT_FRAME_YAW_RAD, 58.0_f64.to_radians(), 0.07);
+        for step in 0..4 {
+            let az = (step as f64) * std::f64::consts::FRAC_PI_2 + std::f64::consts::FRAC_PI_4;
+            push_cand(az, 58.0_f64.to_radians(), 0.05);
+        }
+    }
+    if let Some(fy) = front_yaw {
+        push_cand(fy, 45.0_f64.to_radians(), 0.09);
+    }
+    if let Some(ry) = room_yaw {
+        push_cand(ry, 45.0_f64.to_radians(), 0.08);
+    }
+    for step in 0..4 {
+        let az = (step as f64) * std::f64::consts::FRAC_PI_2 + std::f64::consts::FRAC_PI_4;
+        push_cand(az, 45.0_f64.to_radians(), 0.02);
+    }
+
+    let is_skipped_for_occlusion = |node: &Node| -> bool {
+        if skip_occluder(node)
+            || node.transparent
+            || node.id.starts_with("shadow:")
+            || node.id.starts_with("ghost:")
+        {
+            return true;
+        }
+        target_entity_id(&node.id).is_some_and(|id| target_ids.contains(&id))
+    };
+
+    let mut best: Option<(bool, f64, FramePose)> = None;
+    for (yaw, pitch, bonus) in candidates {
+        let dir_to_eye = [
+            pitch.cos() * yaw.sin(),
+            pitch.sin(),
+            pitch.cos() * yaw.cos(),
+        ];
+
+        // Outward clearance check from target center toward desired eye position.
+        // If an enclosing wall/slab sits closer than `base_dist`, pull inside the
+        // room by 0.25 m clear of that surface whenever >= `min_safe_dist`.
+        let outward_hit = pick(
+            nodes,
+            target_m,
+            dir_to_eye,
+            [0.02, base_dist + 0.15],
+            &mesh,
+            is_skipped_for_occlusion,
+        );
+        let (dist, eye_blocked) = match outward_hit {
+            None => (base_dist, false),
+            Some(hit) if hit.distance >= base_dist + 0.05 => (base_dist, false),
+            Some(hit) => {
+                // Keep at least 0.25 m perpendicular clearance from the hit wall/slab
+                // so oblique corner angles never tuck the camera frustum into a corner.
+                let cos_inc = (hit.normal[0] * dir_to_eye[0]
+                    + hit.normal[1] * dir_to_eye[1]
+                    + hit.normal[2] * dir_to_eye[2])
+                    .abs()
+                    .clamp(0.35, 1.0);
+                let clearance_along_ray = 0.25 / cos_inc;
+                let pulled = hit.distance - clearance_along_ray;
+                if pulled >= min_safe_dist {
+                    (pulled.min(base_dist), false)
+                } else {
+                    (base_dist, true)
+                }
+            }
+        };
+
+        let eye: [f64; 3] = std::array::from_fn(|k| target_m[k] + dist * dir_to_eye[k]);
+        let mut visible_probes: u8 = 0;
+        let mut center_visible = false;
+        for (idx, probe) in probes.iter().enumerate() {
+            let v: [f64; 3] = std::array::from_fn(|k| probe[k] - eye[k]);
+            let d_probe = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            if !d_probe.is_finite() || d_probe <= 0.05 {
+                continue;
+            }
+            let max_t = (d_probe - 0.03).max(0.01);
+            let blocked = pick(
+                nodes,
+                eye,
+                v,
+                [0.01, max_t],
+                &mesh,
+                is_skipped_for_occlusion,
+            )
+            .is_some();
+            if !blocked {
+                visible_probes += 1;
+                if idx == 0 {
+                    center_visible = true;
+                }
+            }
+        }
+
+        let unobstructed = !eye_blocked && center_visible && visible_probes >= 3;
+        let pull_penalty = 0.35 * (1.0 - (dist / base_dist).clamp(0.0, 1.0));
+        let score = if unobstructed {
+            (f64::from(visible_probes) / 5.0) + bonus - pull_penalty
+        } else {
+            (if !eye_blocked { 0.5 } else { 0.0 }) + (f64::from(visible_probes) / 5.0) + bonus
+        };
+
+        let pose = FramePose {
+            target_m,
+            extent_m,
+            yaw_rad: yaw,
+            pitch_rad: pitch,
+            distance_m: dist,
+            occluded: !unobstructed,
+            visible_probes,
+            total_probes: 5,
+        };
+        let is_better = match best {
+            None => true,
+            Some((best_ok, best_score, _)) => {
+                (unobstructed && !best_ok) || (unobstructed == best_ok && score > best_score)
+            }
+        };
+        if is_better {
+            best = Some((unobstructed, score, pose));
+        }
+    }
+
+    best.map(|(_, _, pose)| pose)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -530,5 +899,192 @@ mod tests {
         assert!((from_neg_x.normal[0] + 1.).abs() < 1e-6);
         assert!(from_neg_x.normal[1].abs() < 1e-6);
         assert!(from_neg_x.normal[2].abs() < 1e-6);
+    }
+
+    #[test]
+    fn frame_entity_corner_appliance_picks_unobstructed_interior_view() {
+        let cube = crate::cube();
+        let view = cube_view(&cube);
+        let mesh = |_: &str| Some(view);
+
+        let fridge_id = Uuid::from_u128(101);
+        let north_wall_id = Uuid::from_u128(102);
+        let west_wall_id = Uuid::from_u128(103);
+        let floor_id = Uuid::from_u128(104);
+
+        // North wall along z = 0 (thickness 0.2 m, height 2.6 m, x in [0, 5]),
+        // West wall along x = 0 (thickness 0.2 m, height 2.6 m, z in [0, 4]).
+        // Fridge tucked in corner at x = 0.5, z = 0.45 (0.8 m x 1.8 m x 0.7 m)
+        // facing into the room (+Z, so eye should sit in +X/+Z room interior!).
+        let nodes = [
+            cube_node(
+                &format!("wall:{north_wall_id}:0:0"),
+                [2.5, 0., 0.],
+                [5., 2.6, 0.2],
+            ),
+            cube_node(
+                &format!("wall:{west_wall_id}:0:0"),
+                [0., 0., 2.0],
+                [0.2, 2.6, 4.],
+            ),
+            cube_node(
+                &format!("floor:{floor_id}:0"),
+                [2.5, -0.2, 2.0],
+                [5., 0.2, 4.],
+            ),
+            cube_node(&fridge_id.to_string(), [0.55, 0., 0.5], [0.8, 1.8, 0.7]),
+        ];
+
+        let target = HashSet::from([fridge_id]);
+        let pose = frame_entity(
+            &nodes,
+            &target,
+            FrameHints {
+                aspect: 16.0 / 9.0,
+                preferred_front_xz: Some([0.0, 1.0]), // facing +Z into room
+                room_centroid_xz: Some([2.5, 2.0]),
+                target_bounds: None,
+            },
+            mesh,
+            |_| false,
+        )
+        .expect("pose computed");
+
+        assert!(
+            !pose.occluded,
+            "corner fridge must have unobstructed interior pose"
+        );
+        assert!(pose.visible_probes >= 4);
+        // Camera eye must sit strictly inside the +X/+Z interior (never behind north or west wall!).
+        let eye = [
+            pose.target_m[0] + pose.distance_m * pose.pitch_rad.cos() * pose.yaw_rad.sin(),
+            pose.target_m[1] + pose.distance_m * pose.pitch_rad.sin(),
+            pose.target_m[2] + pose.distance_m * pose.pitch_rad.cos() * pose.yaw_rad.cos(),
+        ];
+        assert!(eye[0] > 0.2, "eye landed behind west wall: eye={eye:?}");
+        assert!(eye[2] > 0.2, "eye landed behind north wall: eye={eye:?}");
+
+        // Ray from chosen camera eye to target center must hit the fridge itself, never a wall!
+        let to_target = [
+            pose.target_m[0] - eye[0],
+            pose.target_m[1] - eye[1],
+            pose.target_m[2] - eye[2],
+        ];
+        let first_hit = pick(&nodes, eye, to_target, ALL, mesh, |_| false).expect("hits target");
+        assert_eq!(
+            nodes[first_hit.node].id,
+            fridge_id.to_string(),
+            "first surface along view ray must be the target fridge, not an occluding wall"
+        );
+    }
+
+    #[test]
+    fn frame_entity_under_staircase_avoids_stair_soffit_occlusion() {
+        let cube = crate::cube();
+        let view = cube_view(&cube);
+        let mesh = |_: &str| Some(view);
+
+        let washer_id = Uuid::from_u128(201);
+        let stair_id = Uuid::from_u128(202);
+        let back_wall_id = Uuid::from_u128(203);
+
+        // Washer (0.6 x 0.85 x 0.6 m) sitting underneath an overhead stair landing/soffit
+        // at y in [1.08, 1.28] spanning x in [-1.5, 1.5], z in [-1.5, 1.5], plus a back wall at z = -0.6.
+        // Any high 28°–45° orbit pose shoots straight through the stair slab above.
+        let nodes = [
+            cube_node(
+                &format!("stair:{stair_id}:0:0"),
+                [0., 1.08, 0.],
+                [3.0, 0.2, 3.0],
+            ),
+            cube_node(
+                &format!("wall:{back_wall_id}:0:0"),
+                [0., 0., -0.6],
+                [3.0, 2.5, 0.2],
+            ),
+            cube_node(&washer_id.to_string(), [0., 0., 0.], [0.6, 0.85, 0.6]),
+        ];
+
+        let target = HashSet::from([washer_id]);
+        let pose = frame_entity(
+            &nodes,
+            &target,
+            FrameHints {
+                aspect: 4.0 / 3.0,
+                preferred_front_xz: Some([0.0, 1.0]),
+                room_centroid_xz: Some([0.0, 2.5]),
+                target_bounds: None,
+            },
+            mesh,
+            |_| false,
+        )
+        .expect("pose computed");
+
+        assert!(
+            !pose.occluded,
+            "under-staircase washer must select a low unobstructed pose"
+        );
+        assert!(
+            pose.pitch_rad < 25.0_f64.to_radians(),
+            "expected low clearance pitch under stair slab, got {:.1}°",
+            pose.pitch_rad.to_degrees()
+        );
+        let eye = [
+            pose.target_m[0] + pose.distance_m * pose.pitch_rad.cos() * pose.yaw_rad.sin(),
+            pose.target_m[1] + pose.distance_m * pose.pitch_rad.sin(),
+            pose.target_m[2] + pose.distance_m * pose.pitch_rad.cos() * pose.yaw_rad.cos(),
+        ];
+        assert!(
+            eye[2] > 0.2,
+            "eye must stay in front of back wall: eye={eye:?}"
+        );
+        let to_target = [
+            pose.target_m[0] - eye[0],
+            pose.target_m[1] - eye[1],
+            pose.target_m[2] - eye[2],
+        ];
+        let first_hit = pick(&nodes, eye, to_target, ALL, mesh, |_| false).expect("hits washer");
+        assert_eq!(nodes[first_hit.node].id, washer_id.to_string());
+    }
+
+    #[test]
+    fn frame_entity_sealed_closet_reports_occluded_for_2d_fallback() {
+        let cube = crate::cube();
+        let view = cube_view(&cube);
+        let mesh = |_: &str| Some(view);
+
+        let item_id = Uuid::from_u128(301);
+        let w1 = Uuid::from_u128(302);
+        let w2 = Uuid::from_u128(303);
+        let w3 = Uuid::from_u128(304);
+        let w4 = Uuid::from_u128(305);
+        let ceil = Uuid::from_u128(306);
+
+        // 0.9 m x 0.9 m sealed box surrounded by opaque walls + ceiling.
+        let nodes = [
+            cube_node(&format!("wall:{w1}:0:0"), [0., 0., -0.5], [1.2, 2.2, 0.1]),
+            cube_node(&format!("wall:{w2}:0:0"), [0., 0., 0.5], [1.2, 2.2, 0.1]),
+            cube_node(&format!("wall:{w3}:0:0"), [-0.5, 0., 0.], [0.1, 2.2, 1.2]),
+            cube_node(&format!("wall:{w4}:0:0"), [0.5, 0., 0.], [0.1, 2.2, 1.2]),
+            cube_node(&format!("ceiling:{ceil}:0"), [0., 1.8, 0.], [1.2, 0.1, 1.2]),
+            cube_node(&item_id.to_string(), [0., 0., 0.], [0.5, 0.8, 0.5]),
+        ];
+
+        let target = HashSet::from([item_id]);
+        let pose = frame_entity(
+            &nodes,
+            &target,
+            FrameHints {
+                aspect: 1.0,
+                ..Default::default()
+            },
+            mesh,
+            |_| false,
+        )
+        .expect("pose returned");
+        assert!(
+            pose.occluded,
+            "sealed tight closet with no unobstructed 3D viewpoint must set occluded=true"
+        );
     }
 }

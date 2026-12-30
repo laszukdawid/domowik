@@ -2010,6 +2010,17 @@ enum Request {
         entity_ids: Vec<String>,
     },
     #[serde(rename_all = "camelCase")]
+    Frame3d {
+        level_ids: Vec<Uuid>,
+        #[serde(default)]
+        ghosted_ids: Vec<Uuid>,
+        scene_token: u64,
+        pose_version: u64,
+        entity_ids: Vec<String>,
+        #[serde(default)]
+        aspect: Option<f64>,
+    },
+    #[serde(rename_all = "camelCase")]
     Delete {
         instance_id: Uuid,
     },
@@ -2605,6 +2616,167 @@ fn run(plan: &mut Plan, request: Request) -> Result<Value, String> {
             return Ok(
                 json!({"bounds": bounds.map(|(low, high)| json!({"lowM": low, "highM": high}))}),
             );
+        }
+        Request::Frame3d {
+            level_ids,
+            ghosted_ids,
+            scene_token,
+            pose_version,
+            entity_ids,
+            aspect,
+        } => {
+            let Some(cache) =
+                current_view_scene(plan, &level_ids, &ghosted_ids, scene_token, pose_version)
+            else {
+                return Ok(json!({"stale": true}));
+            };
+            let doc = plan.session().document();
+            let wanted = entity_set(&entity_ids);
+            let ghosted_levels: HashSet<Uuid> = ghosted_ids.iter().copied().collect();
+            let mut hidden: HashSet<Uuid> = ghosted_levels.clone();
+            let ghost_walls: HashSet<Uuid> = doc
+                .walls
+                .iter()
+                .filter(|w| ghosted_levels.contains(&w.level_id))
+                .map(|w| w.id)
+                .collect();
+            hidden.extend(&ghost_walls);
+            hidden.extend(
+                doc.openings
+                    .iter()
+                    .filter(|o| ghost_walls.contains(&o.host_wall_id))
+                    .map(|o| o.id),
+            );
+            hidden.extend(
+                doc.asset_instances
+                    .iter()
+                    .filter(|a| ghosted_levels.contains(&a.level_id))
+                    .map(|a| a.id),
+            );
+            hidden.extend(
+                doc.construction_bodies
+                    .iter()
+                    .filter(|b| ghosted_levels.contains(&b.level_id))
+                    .map(|b| b.id),
+            );
+
+            let mut hints = domowik_scene::pick::FrameHints {
+                aspect: aspect.unwrap_or(1.0),
+                ..Default::default()
+            };
+
+            if wanted.len() == 1 {
+                let single_id = *wanted.iter().next().unwrap();
+                let preview_asset = plan.pose_previews().and_then(|p| p.get(&single_id));
+                if let Some(asset) = preview_asset.or_else(|| doc.asset_instance(single_id)) {
+                    let ratio = domowik_scene::asset_base_mesh_key(asset)
+                        .and_then(|k| plan.scene_models.get(&k))
+                        .map(|m| {
+                            if m.height_ratio > 0.0 {
+                                m.height_ratio
+                            } else {
+                                0.001
+                            }
+                        })
+                        .unwrap_or(1.0);
+                    let level_elev = doc
+                        .level(asset.level_id)
+                        .map(|l| l.elevation_mm)
+                        .unwrap_or(0.0);
+                    let placement = domowik_scene::asset_pose::placement_in_doc(
+                        doc,
+                        asset,
+                        cache.origin,
+                        level_elev,
+                        ratio,
+                    );
+                    let front =
+                        domowik_scene::asset_pose::rotate([0.0, 0.0, -1.0], placement.angles_deg);
+                    hints.preferred_front_xz = Some([front[0], front[2]]);
+
+                    // Resolve host room interior centroid so camera prefers standing inside the room.
+                    let plan_pt = domowik_format::Point::new(
+                        cache.origin[0] + placement.position_m[0] * 1000.0,
+                        cache.origin[1] - placement.position_m[2] * 1000.0,
+                    );
+                    let level_rooms = domowik_geometry::rooms::project_level(doc, asset.level_id);
+                    if let Some(face) = level_rooms.faces.iter().find(|poly| {
+                        domowik_geometry::arrangement::classify_point(plan_pt, &poly.outer)
+                            == domowik_geometry::arrangement::Containment::Inside
+                            && poly.holes.iter().all(|h| {
+                                domowik_geometry::arrangement::classify_point(plan_pt, h)
+                                    == domowik_geometry::arrangement::Containment::Outside
+                            })
+                    }) {
+                        if let Some(anchor) = domowik_geometry::rooms::interior_point(face) {
+                            hints.room_centroid_xz = Some([
+                                (anchor.x - cache.origin[0]) / 1000.0,
+                                -(anchor.y - cache.origin[1]) / 1000.0,
+                            ]);
+                        }
+                    }
+                } else if let Some(rec) = doc.room_record(single_id) {
+                    if let Some(level) = doc.level(rec.level_id) {
+                        let level_rooms = domowik_geometry::rooms::project_level(doc, rec.level_id);
+                        if let Some((_, poly)) = level_rooms
+                            .faces
+                            .iter()
+                            .enumerate()
+                            .find(|(idx, _)| level_rooms.effective_record(*idx) == Some(rec.id))
+                        {
+                            let mut min_x = f64::INFINITY;
+                            let mut max_x = f64::NEG_INFINITY;
+                            let mut min_y = f64::INFINITY;
+                            let mut max_y = f64::NEG_INFINITY;
+                            for p in &poly.outer {
+                                min_x = min_x.min(p.x);
+                                max_x = max_x.max(p.x);
+                                min_y = min_y.min(p.y);
+                                max_y = max_y.max(p.y);
+                            }
+                            if min_x.is_finite() {
+                                let lo_m = [
+                                    (min_x - cache.origin[0]) / 1000.0,
+                                    level.elevation_mm / 1000.0,
+                                    -(max_y - cache.origin[1]) / 1000.0,
+                                ];
+                                let hi_m = [
+                                    (max_x - cache.origin[0]) / 1000.0,
+                                    (level.elevation_mm + level.default_wall_height_mm) / 1000.0,
+                                    -(min_y - cache.origin[1]) / 1000.0,
+                                ];
+                                hints.target_bounds = Some((lo_m, hi_m));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let presented = presented_nodes(plan, cache);
+            let framed = domowik_scene::pick::frame_entity(
+                &presented,
+                &wanted,
+                hints,
+                |key| scene_mesh(plan, cache, key),
+                |node| {
+                    domowik_scene::pick::node_entity(&node.id)
+                        .is_some_and(|(_, id)| hidden.contains(&id))
+                        || domowik_scene::pick::target_entity_id(&node.id)
+                            .is_some_and(|id| hidden.contains(&id))
+                },
+            );
+            return Ok(json!({
+                "frame": framed.map(|f| json!({
+                    "targetM": f.target_m,
+                    "extentM": f.extent_m,
+                    "yawRad": f.yaw_rad,
+                    "pitchRad": f.pitch_rad,
+                    "distanceM": f.distance_m,
+                    "occluded": f.occluded,
+                    "visibleProbes": f.visible_probes,
+                    "totalProbes": f.total_probes,
+                }))
+            }));
         }
         Request::TranslatePreview {
             instance_ids,
@@ -4554,10 +4726,10 @@ pub(crate) fn derive_scene(
 /// `clearPosePreview` discards that plan-local overlay. Preview is invalidated
 /// by an accepted document revision and dies with the plan handle.
 ///
-/// `pick3d`, `placement3d` and `bounds3d` query the last presented 3D scene
-/// identified by `levelIds`, `ghostedIds` and `sceneToken`, in that scene's
-/// origin-rebased metres. `pick3d` casts `originM` along `direction` and
-/// answers `{"hit":{kind,surface,entityId,levelId,pointM,normalM,distanceM}}`
+/// `pick3d`, `placement3d`, `bounds3d` and `frame3d` query the last presented
+/// 3D scene identified by `levelIds`, `ghostedIds` and `sceneToken`, in that
+/// scene's origin-rebased metres. `pick3d` casts `originM` along `direction`
+/// and answers `{"hit":{kind,surface,entityId,levelId,pointM,normalM,distanceM}}`
 /// (`entityId` is null for floors and join patches) or `{"hit":null}`; ghosted
 /// levels are skipped, and optional `rangeM` [near, far] limits hits to the
 /// camera's visible distances along the ray. `placement3d` resolves the same
@@ -4565,10 +4737,13 @@ pub(crate) fn derive_scene(
 /// surface-pinned placement target (floor, ground, wall, againstWall, assetTop,
 /// assetSide, or ceiling) with preview quad vertices in world metres, or
 /// `{"target":null,"reason":...}`. `bounds3d` answers
-/// `{"bounds":{lowM,highM}}` for `entityIds`, or null. All three name the
+/// `{"bounds":{lowM,highM}}` for `entityIds`, or null. `frame3d` scores
+/// deterministic camera viewpoints against scene geometry and answers
+/// `{"frame":{targetM,extentM,yawRad,pitchRad,distanceM,occluded,visibleProbes,totalProbes}}`
+/// (or `{"frame":null}` when no target resolves). All four name the
 /// `poseVersion` of the last presented frame and answer `{"stale":true}` when
 /// that scene, or the pose overlay it drew, is no longer current.
-/// All three are view queries, linear in scene nodes, and never change the plan.
+/// All four are view queries, linear in scene nodes, and never change the plan.
 ///
 /// `copy`/`cut` capture asset instances into the plan-local clipboard (issue
 /// 0113); `cut` also deletes them in one batch, refused atomically. `paste`
@@ -6075,6 +6250,142 @@ mod tests {
             Value::Null
         );
         drop(lease);
+        assert_eq!(domowik_plan_close(h), status::OK);
+    }
+
+    #[test]
+    fn frame3d_resolves_pose_and_respects_stale_preview_and_room_record() {
+        let (h, level) = create();
+        let imported = import(
+            h,
+            "fridge.obj",
+            b"v -0.35 0 -0.35\nv 0.35 0 -0.35\nv 0.35 1.8 0.35\nv -0.35 1.8 0.35\nf 1 2 3\nf 1 3 4\n",
+        )
+        .unwrap();
+
+        // Build an enclosed 4 m x 4 m room with a named RoomRecord and a corner fridge.
+        let w1 = Uuid::now_v7();
+        let w2 = Uuid::now_v7();
+        let w3 = Uuid::now_v7();
+        let w4 = Uuid::now_v7();
+        let room_rec = Uuid::now_v7();
+        let setup = json!({"operations": [
+            {"operationId": Uuid::now_v7(), "entityId": w1, "kind": "createEntity",
+             "entity": {"type":"wall","id":w1,"levelId":level,"startMm":[0,0],"endMm":[4000,0],"thicknessMm":200,"heightMm":2500}},
+            {"operationId": Uuid::now_v7(), "entityId": w2, "kind": "createEntity",
+             "entity": {"type":"wall","id":w2,"levelId":level,"startMm":[4000,0],"endMm":[4000,4000],"thicknessMm":200,"heightMm":2500}},
+            {"operationId": Uuid::now_v7(), "entityId": w3, "kind": "createEntity",
+             "entity": {"type":"wall","id":w3,"levelId":level,"startMm":[4000,4000],"endMm":[0,4000],"thicknessMm":200,"heightMm":2500}},
+            {"operationId": Uuid::now_v7(), "entityId": w4, "kind": "createEntity",
+             "entity": {"type":"wall","id":w4,"levelId":level,"startMm":[0,4000],"endMm":[0,0],"thicknessMm":200,"heightMm":2500}},
+            {"operationId": Uuid::now_v7(), "entityId": room_rec, "kind": "createEntity",
+             "entity": {"type":"roomRecord","id":room_rec,"levelId":level,"seedMm":[2000,2000],"name":"Kitchen"}},
+        ]});
+        let setup_bytes = serde_json::to_vec(&setup).unwrap();
+        let mut out = DomowikBuf {
+            data: std::ptr::null_mut(),
+            len: 0,
+            token: 0,
+        };
+        assert_eq!(
+            unsafe {
+                crate::domowik_plan_execute(
+                    h,
+                    setup_bytes.as_ptr(),
+                    setup_bytes.len() as u64,
+                    &mut out,
+                )
+            },
+            status::OK
+        );
+        assert_eq!(domowik_buffer_free(out.token), status::OK);
+
+        let placed = request(
+            h,
+            json!({"kind":"place","digest":imported["digest"],"levelId":level,"positionMm":[700,700],"rotationDeg":0.0}),
+        )
+        .unwrap();
+        let asset = placed["instanceId"].as_str().unwrap().to_string();
+
+        let scene = request(h, json!({"kind":"scene","levelIds":[level]})).unwrap();
+        let token = scene["sceneToken"].as_u64().unwrap();
+        let pose_v = scene["poseVersion"].as_u64().unwrap();
+
+        // Stale sceneToken returns {"stale": true}.
+        assert_eq!(
+            request(
+                h,
+                json!({"kind":"frame3d","levelIds":[level],"sceneToken":token + 99,"poseVersion":pose_v,"entityIds":[asset],"aspect":1.5})
+            )
+            .unwrap(),
+            json!({"stale": true})
+        );
+
+        // Framing the corner fridge resolves an unobstructed interior pose.
+        let framed = request(
+            h,
+            json!({"kind":"frame3d","levelIds":[level],"sceneToken":token,"poseVersion":pose_v,"entityIds":[asset],"aspect":1.5}),
+        )
+        .unwrap();
+        let f = &framed["frame"];
+        assert_eq!(f["occluded"], json!(false), "corner fridge frame: {framed}");
+        assert!(f["visibleProbes"].as_u64().unwrap() >= 3);
+        assert_eq!(f["totalProbes"], json!(5));
+        assert!(f["distanceM"].as_f64().unwrap() > 0.5);
+
+        // Framing the named RoomRecord resolves an unobstructed dollhouse room pose.
+        let room_frame = request(
+            h,
+            json!({"kind":"frame3d","levelIds":[level],"sceneToken":token,"poseVersion":pose_v,"entityIds":[room_rec],"aspect":1.5}),
+        )
+        .unwrap();
+        assert_eq!(
+            room_frame["frame"]["occluded"],
+            json!(false),
+            "room frame: {room_frame}"
+        );
+        assert!(room_frame["frame"]["extentM"].as_f64().unwrap() > 2.0);
+
+        // Framing an unknown entity returns {"frame": null}.
+        let missing = request(
+            h,
+            json!({"kind":"frame3d","levelIds":[level],"sceneToken":token,"poseVersion":pose_v,"entityIds":[Uuid::now_v7()],"aspect":1.0}),
+        )
+        .unwrap();
+        assert_eq!(missing["frame"], Value::Null);
+
+        // Framing follows presented pose previews and reports stale before present.
+        let before_x = f["targetM"][0].as_f64().unwrap();
+        request(
+            h,
+            json!({"kind":"translatePreview","instanceIds":[asset],"deltaMm":[1000,0]}),
+        )
+        .unwrap();
+        assert_eq!(
+            request(
+                h,
+                json!({"kind":"frame3d","levelIds":[level],"sceneToken":token,"poseVersion":pose_v,"entityIds":[asset],"aspect":1.5})
+            )
+            .unwrap(),
+            json!({"stale": true})
+        );
+        let warm = request(
+            h,
+            json!({"kind":"scene","levelIds":[level],"poseOnly":true,"sceneToken":token}),
+        )
+        .unwrap();
+        let next_pose_v = warm["poseVersion"].as_u64().unwrap();
+        let moved = request(
+            h,
+            json!({"kind":"frame3d","levelIds":[level],"sceneToken":token,"poseVersion":next_pose_v,"entityIds":[asset],"aspect":1.5}),
+        )
+        .unwrap();
+        let after_x = moved["frame"]["targetM"][0].as_f64().unwrap();
+        assert!(
+            ((after_x - before_x) - 1.0).abs() < 1e-3,
+            "expected +1.0 m preview shift: before={before_x}, after={after_x}"
+        );
+
         assert_eq!(domowik_plan_close(h), status::OK);
     }
 

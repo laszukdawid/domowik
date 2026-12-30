@@ -70,8 +70,11 @@ typedef struct {
   uint64_t token;
 } domowik_buf;
 
-/* The ABI revision, currently 30. A caller reading a different number must
+/* The ABI revision, currently 31. A caller reading a different number must
  * not proceed.
+ *
+ * 31 adds the `frame3d` query on domowik_plan_assets returning deterministic
+ * occlusion-scored 3D orbit framing poses with `occluded` fallback metadata.
  *
  * 30 adds domowik_plan_align_level_preview, the alignLevel edit kind, and
  * loopClosureDiscrepancies diagnostics on room-placement previews.
@@ -244,6 +247,11 @@ int32_t domowik_plan_execute(uint64_t handle, const uint8_t *req,
  * (accepting optional digest or parametricSpec so preview and commit share one
  * Rust default resolver), and with preview:true install a view-only 3D ghost
  * mesh cleared by clearPlacementPreview (with optional ifSeq/keepWarm) or commit.
+ * frame3d scores deterministic camera viewpoints against the presented scene
+ * for entityIds (walls, openings, assets, construction bodies, staircases, or
+ * named roomRecords) with optional viewport aspect, returning a target/yaw/pitch/
+ * distance pose and occluded flag (or {"stale":true} when the scene/pose token
+ * is out of date).
  * Without dimensionsMm it derives GLB metre dimensions or unitless proportions;
  * unreadable bounds use a labelled 1 m cube. Legacy explicit footprints remain
  * accepted. Size/placement decode is synchronous; import should use a worker.

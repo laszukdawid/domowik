@@ -18,6 +18,8 @@ use domowik_format::{
     OpeningKind, Point, RoomRecord, Wall,
 };
 use domowik_geometry::rooms;
+use domowik_scene::pick::{frame_entity, mesh_bounds, FrameHints, MeshView};
+use std::collections::HashSet;
 use uuid::Uuid;
 
 fn synthetic_two_storey_house() -> (Document, AlignLevelRequest) {
@@ -262,6 +264,49 @@ fn bench_multifloor(c: &mut Criterion) {
         })
     });
     lc_group.finish();
+
+    // Benchmark WP-2.4 occlusion-scored 3D framing over a multi-room house scene.
+    let level_ids: Vec<Uuid> = doc.levels.iter().map(|l| l.id).collect();
+    let scene = domowik_scene::build(
+        &doc,
+        &level_ids,
+        &std::collections::BTreeSet::new(),
+        &std::collections::BTreeMap::new(),
+    )
+    .expect("build benchmark 3d scene");
+    let bounds_map: std::collections::HashMap<String, domowik_scene::pick::Bounds> = scene
+        .meshes
+        .iter()
+        .filter_map(|(k, v)| mesh_bounds(v).map(|b| (k.clone(), b)))
+        .collect();
+    let target_asset = doc.asset_instances[0].id;
+    let target_set = HashSet::from([target_asset]);
+    let mut frame_group = c.benchmark_group("frame3d");
+    frame_group.bench_function("occlusion_scored_2floor", |b| {
+        b.iter(|| {
+            frame_entity(
+                black_box(&scene.nodes),
+                black_box(&target_set),
+                FrameHints {
+                    aspect: 16.0 / 9.0,
+                    preferred_front_xz: Some([0.0, -1.0]),
+                    room_centroid_xz: Some([1.5, -1.5]),
+                    target_bounds: None,
+                },
+                |k| {
+                    scene.meshes.get(k).and_then(|v| {
+                        bounds_map.get(k).copied().map(|bounds| MeshView {
+                            vertices: v,
+                            bounds,
+                        })
+                    })
+                },
+                |_| false,
+            )
+            .expect("framed")
+        })
+    });
+    frame_group.finish();
 }
 
 criterion_group!(benches, bench_multifloor);

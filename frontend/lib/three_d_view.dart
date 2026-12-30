@@ -177,6 +177,7 @@ class ThreeDView extends StatefulWidget {
     this.onUndo,
     this.onRedo,
     this.onUnavailable,
+    this.onFrameOccluded,
   });
   final DomowikCore core;
   final int handle, revision;
@@ -218,6 +219,10 @@ class ThreeDView extends StatefulWidget {
   /// Reports a recoverable WebGPU startup refusal after the current frame.
   /// Hosts can keep editing in 2D; native browser crashes cannot be reported here.
   final ValueChanged<String>? onUnavailable;
+
+  /// Invoked when occlusion-scored 3D framing finds no unobstructed viewpoint
+  /// for the requested selection so the host can fall back cleanly to 2D focus.
+  final VoidCallback? onFrameOccluded;
   @override
   State<ThreeDView> createState() => ThreeDViewState();
 }
@@ -267,11 +272,13 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
   Duration? _lastClickTime;
   Offset? _lastClickAt;
   List<double>? _pivot;
-  // Animated framing: interpolates target and distance.
+  // Animated framing: interpolates target, distance, yaw (shortest arc), and pitch.
   late final Ticker _flight;
   Duration? _flightStart;
   List<double> _flightFrom = const [], _flightTo = const [];
   double _flightFromDistance = 0, _flightToDistance = 0;
+  double _flightFromYaw = 0, _flightYawDelta = 0;
+  double _flightFromPitch = 0, _flightToPitch = 0;
   double _lastScale = 1;
   Size _size = const Size(800, 600);
   List<double> _center = [0, 1, 0], _origin = [0, 0];
@@ -1072,18 +1079,66 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
     );
   }
 
-  /// Frames the selection, or the whole scene when nothing selected is drawn.
-  void frameSelection() {
-    final bounds = widget.selectedIds.isEmpty
-        ? null
-        : _sceneQuery({
-                'kind': 'bounds3d',
-                'entityIds': widget.selectedIds,
-              })?['bounds']
-              as Map<String, Object?>?;
+  /// Frames [entityIds] using occlusion-scored 3D viewpoint selection when
+  /// available, falling back to bounding-sphere framing or [onFrameOccluded]
+  /// when no unobstructed 3D viewpoint exists.
+  ///
+  /// Returns `true` when 3D camera framing started/applied, or `false` when
+  /// framing deferred to [onFrameOccluded] or had nothing to frame.
+  bool frameEntities(List<String> entityIds, {bool fallbackToScene = false}) {
+    if (entityIds.isEmpty) {
+      if (fallbackToScene) {
+        _flyTo(_center, _radius);
+        return true;
+      }
+      return false;
+    }
+    final frameReply = _sceneQuery({
+      'kind': 'frame3d',
+      'entityIds': entityIds,
+      'aspect': _viewportAspect,
+    });
+    final frame = frameReply?['frame'] as Map<String, Object?>?;
+    if (frame != null) {
+      final occluded = frame['occluded'] == true;
+      if (occluded && widget.onFrameOccluded != null) {
+        _interrupt();
+        widget.onFrameOccluded!();
+        return false;
+      }
+      final target = (frame['targetM'] as List?)
+          ?.cast<num>()
+          .map((v) => v.toDouble())
+          .toList();
+      final extent = (frame['extentM'] as num?)?.toDouble();
+      final yaw = (frame['yawRad'] as num?)?.toDouble();
+      final pitch = (frame['pitchRad'] as num?)?.toDouble();
+      final distance = (frame['distanceM'] as num?)?.toDouble();
+      if (target != null &&
+          target.length == 3 &&
+          extent != null &&
+          yaw != null &&
+          pitch != null &&
+          distance != null &&
+          target.every((v) => v.isFinite) &&
+          extent.isFinite &&
+          yaw.isFinite &&
+          pitch.isFinite &&
+          distance.isFinite) {
+        _flyTo(target, extent, yaw: yaw, pitch: pitch, distance: distance);
+        return true;
+      }
+    }
+    final bounds = _sceneQuery({
+      'kind': 'bounds3d',
+      'entityIds': entityIds,
+    })?['bounds'] as Map<String, Object?>?;
     if (bounds == null) {
-      _flyTo(_center, _radius);
-      return;
+      if (fallbackToScene) {
+        _flyTo(_center, _radius);
+        return true;
+      }
+      return false;
     }
     final low = (bounds['lowM'] as List).cast<num>();
     final high = (bounds['highM'] as List).cast<num>();
@@ -1091,19 +1146,57 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
     _flyTo([
       for (var i = 0; i < 3; i++) (low[i] + high[i]) / 2,
     ], math.sqrt(half.fold<double>(0, (s, v) => s + v * v)));
+    return true;
   }
 
-  /// Animates the orbit camera to frame a sphere over 250 ms.
-  void _flyTo(List<double> center, double extent) {
+  /// Frames the selection, or the whole scene when nothing selected is drawn.
+  void frameSelection() {
+    frameEntities(widget.selectedIds, fallbackToScene: true);
+  }
+
+  /// Animates the orbit camera to frame a target sphere (and optional yaw,
+  /// pitch, and distance) over 250 ms, snapping immediately under reduced motion.
+  void _flyTo(
+    List<double> center,
+    double extent, {
+    double? yaw,
+    double? pitch,
+    double? distance,
+  }) {
+    final targetDistance = (distance != null && distance.isFinite)
+        ? math.max(0.15, distance)
+        : camera.framingDistance(
+            extent,
+            _size.width / math.max(1, _size.height),
+          );
+    final targetYaw = (yaw != null && yaw.isFinite) ? yaw : camera.yaw;
+    final targetPitch = (pitch != null && pitch.isFinite)
+        ? pitch.clamp(0.05, 1.45)
+        : camera.pitch.clamp(0.05, 1.45);
+    final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+    if (reduceMotion) {
+      _interrupt();
+      camera.framePose(
+        target: center,
+        extent: extent,
+        yaw: targetYaw,
+        pitch: targetPitch,
+        distance: targetDistance,
+      );
+      _sendCamera();
+      setState(() {});
+      return;
+    }
     camera.walking = false;
     _flightFrom = List.of(camera.target);
     _flightFromDistance = camera.distance;
+    _flightFromYaw = camera.yaw;
+    _flightYawDelta = Camera3D.shortestAngleDelta(camera.yaw, targetYaw);
+    _flightFromPitch = camera.pitch;
     _flightTo = List.of(center);
     camera.radius = math.max(camera.radius, extent);
-    _flightToDistance = camera.framingDistance(
-      extent,
-      _size.width / math.max(1, _size.height),
-    );
+    _flightToDistance = targetDistance;
+    _flightToPitch = targetPitch;
     _flightStart = null;
     if (!_flight.isActive) _flight.start();
     setState(() {});
@@ -1119,6 +1212,8 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
     ];
     camera.distance =
         _flightFromDistance + (_flightToDistance - _flightFromDistance) * k;
+    camera.yaw = _flightFromYaw + _flightYawDelta * k;
+    camera.pitch = _flightFromPitch + (_flightToPitch - _flightFromPitch) * k;
     _sendCamera();
     if (t >= 1) _flight.stop();
   }

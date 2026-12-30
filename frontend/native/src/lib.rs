@@ -219,12 +219,12 @@ pub mod status {
 /// surface normals (`normalM`/`surface`) on `pick3d`. Existing symbols,
 /// ownership, panic transport, threading and platform support are unchanged.
 /// **30** adds read-only rigid multi-floor level alignment preview
-/// (`domowik_plan_align_level_preview`), atomic rigid level alignment
-/// (`alignLevel` in `domowik_plan_edit`), and structured near-miss
-/// `loopClosureDiscrepancies` diagnostics on `domowik_plan_room_preview` and
-/// `placeRoom` reports. Existing symbols, ownership, panic transport,
-/// threading and platform support are unchanged.
-const ABI_VERSION: i32 = 30;
+/// ABI 31 adds occlusion-scored 3D camera framing (`frame3d` query on
+/// `domowik_plan_assets`) returning deterministic unobstructed orbit poses
+/// (`targetM`, `extentM`, `yawRad`, `pitchRad`, `distanceM`, `occluded`) for
+/// assets, walls, openings, staircases, and room records. Existing symbols,
+/// ownership, panic transport, threading and platform support are unchanged.
+const ABI_VERSION: i32 = 31;
 
 /// An owned byte buffer handed to the caller.
 ///
