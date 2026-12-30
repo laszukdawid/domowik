@@ -1040,13 +1040,16 @@ class _PropertyPlannerDialogState extends State<_PropertyPlannerDialog> {
           expectedPropertyId: expectedPropertyId,
         );
         if (!_requestIsCurrent(generation)) return;
-        if (status.propertyId != expectedPropertyId) {
+        if (status.propertyId != expectedPropertyId ||
+            status.planId != plan.id ||
+            !status.isCurrentHome) {
           setState(() => _working = false);
           await _refresh();
           if (mounted && _sessionIsCurrent) {
             setState(() {
-              _error =
-                  'This plan is linked to a different property. Refreshed property plans.';
+              _error = status.propertyId != expectedPropertyId
+                  ? 'This plan is linked to a different property. Refreshed property plans.'
+                  : 'Could not confirm Current Home update. Refreshed property plans.';
             });
           }
           return;

@@ -6756,10 +6756,15 @@ class PlanPageState extends State<PlanPage>
     widget.propertyHint ?? _startupUri.queryParameters['property'],
   );
 
+  /// True when a `ref` parameter was explicitly supplied (even if empty or
+  /// malformed), distinguishing absent from invalid refs.
+  bool get _hasSuppliedLocateRef =>
+      widget.locateRef != null ||
+      _startupUri.queryParameters.containsKey('ref');
+
   String? get _rawLocateRef {
-    final value = widget.locateRef ?? _startupUri.queryParameters['ref'];
-    if (value == null || value.trim().isEmpty) return null;
-    return value;
+    if (!_hasSuppliedLocateRef) return null;
+    return widget.locateRef ?? _startupUri.queryParameters['ref'];
   }
 
   /// When arriving at Planner with a `?ref=locref_...` deep-link reference and
@@ -6768,13 +6773,12 @@ class PlanPageState extends State<PlanPage>
   /// unsaved edits), switches to the target level, selects the entity, and
   /// frames it cleanly.
   ///
-  /// Distinguishes absent, malformed, deferred (busy), and resolved refs so a
-  /// malformed or failed deep link NEVER falls back to `linkedPlans.first`,
-  /// busy states defer cleanly without losing `ref`, and transient errors keep
-  /// an explicit Retry path.
+  /// Distinguishes absent, empty/malformed, deferred (busy/modal), and resolved
+  /// refs so a malformed or failed deep link NEVER falls back to
+  /// `linkedPlans.first`, busy/modal states defer cleanly without losing `ref`,
+  /// and transient errors keep an explicit Retry path.
   Future<bool> _maybeConsumeLocateRef() async {
-    final rawRef = _rawLocateRef;
-    if (rawRef == null) return false;
+    if (!_hasSuppliedLocateRef) return false;
     if (_serverSwitched) return false;
     if (_initialLocateRefHandled) return true;
     // Always suppress property auto-open whenever any `ref` param is supplied.
@@ -6786,7 +6790,7 @@ class PlanPageState extends State<PlanPage>
       return true;
     }
 
-    final ref = validatedLocateRef(rawRef);
+    final ref = validatedLocateRef(_rawLocateRef);
     if (ref == null) {
       _initialLocateRefHandled = true;
       _stripBrowserQueryParams({'ref'});
@@ -6837,11 +6841,13 @@ class PlanPageState extends State<PlanPage>
     _initialPropertyHintHandled = true;
 
     final sessionRevision = _accountSessionChanges.value;
+    final accountGen = _accountClientGeneration;
     final initialActionGeneration = _userDocumentActionGeneration;
     bool sessionStillCurrent() =>
         mounted &&
         identical(_accountSession, accountSession) &&
         _accountSessionChanges.value == sessionRevision &&
+        _accountClientGeneration == accountGen &&
         !_serverSwitched;
 
     void showRetryableFailure(String message) {
@@ -6873,11 +6879,18 @@ class PlanPageState extends State<PlanPage>
                 _userDocumentActionGeneration != initialActionGeneration)) {
           return;
         }
+        // If another file action or modal opened while resolving, defer cleanly
+        // without stripping `ref` or mistaking busy-skip for user cancel.
+        if (_fileActionPending || ModalRoute.of(context)?.isCurrent != true) {
+          _pendingLocateRefDeferred = true;
+          return;
+        }
         final opened = await _requestOpenHostedPlan(
           plan,
           linkedPropertyId: target.propertyId,
           expectedSession: accountSession,
           expectedSessionRevision: sessionRevision,
+          expectedAccountGen: accountGen,
         );
         if (!sessionStillCurrent()) return;
         if (!opened) {
@@ -7213,17 +7226,21 @@ class PlanPageState extends State<PlanPage>
     String? linkedPropertyId,
     AccountSession? expectedSession,
     int? expectedSessionRevision,
+    int? expectedAccountGen,
   }) {
     _hostedLibraryActionError = null;
     final originatingSession = expectedSession ?? _accountSession;
     final originatingRevision =
         expectedSessionRevision ?? _accountSessionChanges.value;
+    final originatingAccountGen =
+        expectedAccountGen ?? _accountClientGeneration;
     return _fileWorkflow.replace(
       () => _checkoutHostedPlan(
         plan,
         linkedPropertyId: linkedPropertyId,
         expectedSession: originatingSession,
         expectedSessionRevision: originatingRevision,
+        expectedAccountGen: originatingAccountGen,
       ),
     );
   }
@@ -7521,6 +7538,7 @@ class PlanPageState extends State<PlanPage>
     bool isNewBlankPlan = false,
     AccountSession? expectedSession,
     int? expectedSessionRevision,
+    int? expectedAccountGen,
   }) async {
     final client = _hostedPlanClient;
     final accountSession = _accountSession;
@@ -7531,11 +7549,13 @@ class PlanPageState extends State<PlanPage>
     final originatingSession = expectedSession ?? accountSession;
     final originatingRevision =
         expectedSessionRevision ?? _accountSessionChanges.value;
+    final originatingAccountGen =
+        expectedAccountGen ?? _accountClientGeneration;
     bool isOriginatingSessionCurrent() =>
         mounted &&
         identical(_accountSession, originatingSession) &&
         _accountSessionChanges.value == originatingRevision &&
-        !_serverSwitched;
+        _accountClientGeneration == originatingAccountGen;
     if (!isOriginatingSessionCurrent()) {
       return false;
     }
@@ -8873,6 +8893,15 @@ class PlanPageState extends State<PlanPage>
 
   @override
   Widget build(BuildContext context) {
+    if (_pendingLocateRefDeferred &&
+        !_fileActionPending &&
+        !_locateRefInFlight &&
+        ModalRoute.of(context)?.isCurrent == true) {
+      _pendingLocateRefDeferred = false;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_maybeConsumeLocateRef());
+      });
+    }
     final accountClient = _accountClient;
     final error = _loadError;
     if (error != null) {

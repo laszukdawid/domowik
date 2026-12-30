@@ -1112,7 +1112,9 @@ void main() {
   testWidgets('changing the server settles online work and starts signed out', (
     tester,
   ) async {
-    final other = _HostedClient(seedBytes)..restored = null;
+    final other = _HostedClient(seedBytes)
+      ..restored = null
+      ..leavesEditor = false;
     final requested = <String?>[];
     final store = UserConfigStore.inMemory();
     await start(
@@ -1156,6 +1158,16 @@ void main() {
     expectOfflineTitle('Untitled plan • Unsaved');
     expect(find.text('Sign in'), findsOneWidget);
     expect(find.text('Server changed to planner.example'), findsOneWidget);
+
+    // Signing in and opening a plan on the switched server still succeeds.
+    final otherPlan = other._newPlan('New Server Home', seedBytes);
+    await tap(tester, find.byKey(const ValueKey('account')));
+    await tester.pumpAndSettle();
+    await showOnlinePlans(tester);
+    await tap(tester, find.byKey(ValueKey('online-open-${otherPlan.id}')));
+    await tap(tester, find.text("Don't save"));
+    await tester.pumpAndSettle();
+    expectOnlineTitle('New Server Home');
   });
 
   testWidgets('turning the server off removes accounts', (tester) async {
@@ -1875,7 +1887,33 @@ void main() {
       expect(dirtyClient.calls.where((c) => c.startsWith('download:')), isEmpty);
       expectOfflineTitle('Untitled plan • Unsaved');
 
-      // 4. Malformed ?ref=bad&property=... NEVER falls back to linkedPlans.first.
+      // 4. Empty or malformed ?ref=&property=... NEVER falls back to linkedPlans.first.
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      final emptyRefClient = _PropertyHostedClient(seedBytes);
+      final emptyRefDraft = emptyRefClient._newPlan('Remodel Draft', seedBytes);
+      emptyRefClient.linked.add(
+        PlannerPlanSummary(
+          id: emptyRefDraft.id,
+          title: emptyRefDraft.title,
+          isCurrentHome: false,
+        ),
+      );
+      await start(
+        tester,
+        accountClient: emptyRefClient,
+        startupUri: Uri.parse(
+          'https://planner.example/?property=${emptyRefClient.propertyId}&ref=',
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(emptyRefClient.locateRefRequests, isEmpty);
+      expect(
+        emptyRefClient.calls.where((c) => c.startsWith('download:')),
+        isEmpty,
+      );
+      expect(find.textContaining('invalid reference'), findsOneWidget);
+
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();
       final badRefClient = _PropertyHostedClient(seedBytes);
