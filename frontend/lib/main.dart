@@ -246,10 +246,10 @@ class PlanPage extends StatefulWidget {
   final Duration? liveSyncPollInterval;
 
   @override
-  State<PlanPage> createState() => _PlanPageState();
+  State<PlanPage> createState() => PlanPageState();
 }
 
-class _PlanPageState extends State<PlanPage>
+class PlanPageState extends State<PlanPage>
     with WidgetsBindingObserver, TickerProviderStateMixin {
   late final TabController _inspectorTabs;
   final ScrollController _selectionScroll = ScrollController();
@@ -526,6 +526,7 @@ class _PlanPageState extends State<PlanPage>
   Rect? _contentBounds;
   bool _fitRequested = true;
   Offset? _pendingCenterPlanMm;
+  Rect? _pendingFocusBoundsMm;
   String _laidOutViewMode = '2d';
   bool _showGrid = true;
   bool _showClearances = false;
@@ -5440,6 +5441,169 @@ class _PlanPageState extends State<PlanPage>
     },
   ];
 
+  Rect? _boundsForEntityOnActiveLevel(String entityId) {
+    Rect? rectOfPoints(Iterable<Offset> points) {
+      var minX = double.infinity;
+      var minY = double.infinity;
+      var maxX = double.negativeInfinity;
+      var maxY = double.negativeInfinity;
+      for (final p in points) {
+        if (!p.dx.isFinite || !p.dy.isFinite) continue;
+        if (p.dx < minX) minX = p.dx;
+        if (p.dy < minY) minY = p.dy;
+        if (p.dx > maxX) maxX = p.dx;
+        if (p.dy > maxY) maxY = p.dy;
+      }
+      if (!minX.isFinite || !minY.isFinite) return null;
+      return Rect.fromLTRB(minX, minY, maxX, maxY);
+    }
+
+    final asset = _activeAssets.where((a) => a.id == entityId).firstOrNull;
+    if (asset != null) {
+      final raw =
+          rectOfPoints(asset.corners) ??
+          Rect.fromCenter(
+            center: asset.position,
+            width: math.max(asset.widthMm, 100),
+            height: math.max(asset.depthMm, 100),
+          );
+      final pad = math.max(900.0, raw.longestSide * 0.75);
+      return raw.inflate(pad);
+    }
+    final room = _derived.rooms
+        .where((r) => r.recordId == entityId)
+        .firstOrNull;
+    if (room != null) {
+      return rectOfPoints(room.outer)?.inflate(450.0);
+    }
+    final wall = _walls.where((w) => w.id == entityId).firstOrNull;
+    if (wall != null) {
+      return Rect.fromPoints(
+        wall.start,
+        wall.end,
+      ).inflate(wall.thicknessMm + 600.0);
+    }
+    final opening = _derived.openings
+        .where((o) => o.id == entityId)
+        .firstOrNull;
+    if (opening != null) {
+      return rectOfPoints(opening.cut)?.inflate(800.0);
+    }
+    final construction = _derived.construction
+        .where((c) => c.id == entityId)
+        .firstOrNull;
+    if (construction != null) {
+      return rectOfPoints(construction.outline)?.inflate(600.0);
+    }
+    return null;
+  }
+
+  /// Deterministically activates [levelId], selects [entityId], and frames its
+  /// plan-space bounds on the 2D canvas (or queues the fit if the 2D viewport
+  /// has not laid out yet, e.g., when switching out of 3D-only mode).
+  ///
+  /// Supports assets, named rooms (`recordId`), walls, openings, and
+  /// architectural construction/staircase entities. Returns `true` when the
+  /// target was found and framed.
+  bool focusEntityIn2d(String levelId, String entityId) {
+    if (!_levels.any((level) => level.id == levelId)) return false;
+    if (_levelId != levelId) {
+      _activateLevel(levelId);
+      if (_levelId != levelId) return false;
+    }
+
+    final bounds = _boundsForEntityOnActiveLevel(entityId);
+    if (bounds == null || !bounds.isFinite) return false;
+
+    setState(() {
+      _selection.selectForDrag(entityId);
+      _fitRequested = false;
+      _pendingCenterPlanMm = null;
+      // Always defer fit to LayoutBuilder so any inspector open/close or view-mode
+      // resize triggered by selection is reflected in the final canvas size.
+      _pendingFocusBoundsMm = bounds;
+    });
+    return true;
+  }
+
+  /// Focuses [entityId] on [levelId] in 2D and, when 3D or Split view is
+  /// active, flies the 3D orbit camera to an unobstructed viewpoint.
+  bool focusEntity(String levelId, String entityId) {
+    final ok2d = focusEntityIn2d(levelId, entityId);
+    if (!ok2d) return false;
+    if (_effectiveViewMode != '2d') {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || _effectiveViewMode == '2d') return;
+        _threeDKey.currentState?.frameEntities([entityId]);
+      });
+    }
+    return true;
+  }
+
+  void _focusRoomInView(Ring room) {
+    final levelId = _levelId;
+    if (levelId == null) return;
+    if (room.recordId case final recordId?) {
+      focusEntity(levelId, recordId);
+      return;
+    }
+    var minX = double.infinity, minY = double.infinity;
+    var maxX = double.negativeInfinity, maxY = double.negativeInfinity;
+    for (final p in room.outer) {
+      if (p.dx < minX) minX = p.dx;
+      if (p.dy < minY) minY = p.dy;
+      if (p.dx > maxX) maxX = p.dx;
+      if (p.dy > maxY) maxY = p.dy;
+    }
+    if (!minX.isFinite) return;
+    final bounds = Rect.fromLTRB(minX, minY, maxX, maxY).inflate(450.0);
+    setState(() {
+      _fitRequested = false;
+      _pendingCenterPlanMm = null;
+      _pendingFocusBoundsMm = bounds;
+    });
+  }
+
+  bool _handle3dFrameOccluded(List<String> entityIds) {
+    if (entityIds.isEmpty || _levelId == null) return false;
+    Rect? combined;
+    for (final id in entityIds) {
+      final b = _boundsForEntityOnActiveLevel(id);
+      if (b != null && b.isFinite) {
+        combined = combined == null ? b : combined.expandToInclude(b);
+      }
+    }
+    // If none matched the active floor, resolve a single cross-floor asset's level.
+    if (combined == null && entityIds.length == 1) {
+      final targetAsset = _assetInstances
+          .where((a) => a.id == entityIds.single)
+          .firstOrNull;
+      if (targetAsset != null &&
+          targetAsset.levelId != _levelId &&
+          _levels.any((l) => l.id == targetAsset.levelId)) {
+        _activateLevel(targetAsset.levelId);
+        if (_levelId == targetAsset.levelId) {
+          combined = _boundsForEntityOnActiveLevel(targetAsset.id);
+        }
+      }
+    }
+    if (combined == null || !combined.isFinite) return false;
+    final targetBounds = combined;
+    setState(() {
+      if (_viewMode == '3d') {
+        _viewMode = '2d';
+      }
+      _fitRequested = false;
+      _pendingCenterPlanMm = null;
+      _pendingFocusBoundsMm = targetBounds;
+    });
+    _setStatus(
+      'Framed in 2D (no unobstructed 3D viewpoint)',
+      isError: false,
+    );
+    return true;
+  }
+
   void _activateLevel(String id) {
     if (!_levels.any((level) => level.id == id)) return;
     if (id == _levelId) {
@@ -9199,7 +9363,9 @@ class _PlanPageState extends State<PlanPage>
     // content again on the next layout.
     if (_viewMode != _laidOutViewMode) {
       _laidOutViewMode = _viewMode;
-      _fitRequested = true;
+      if (_pendingFocusBoundsMm == null) {
+        _fitRequested = true;
+      }
     }
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -9277,6 +9443,7 @@ class _PlanPageState extends State<PlanPage>
                   ),
                   onRotatePlacement: _rotateAssetPlacement,
                   onUnavailable: _on3dUnavailable,
+                  onFrameOccluded: _handle3dFrameOccluded,
                   onUndo:
                       !_isLiveSyncActive &&
                           !_hostedReloadInFlight &&
@@ -9943,7 +10110,13 @@ class _PlanPageState extends State<PlanPage>
         final inspectorOpen = _effectiveInspectorOpen;
         final inspectorChanged = inspectorOpen != _lastCanvasInspectorOpen;
         _lastCanvasInspectorOpen = inspectorOpen;
-        if (_fitRequested && !size.isEmpty) {
+        if (_pendingFocusBoundsMm != null && !size.isEmpty) {
+          final targetBounds = _pendingFocusBoundsMm!;
+          _pendingFocusBoundsMm = null;
+          _pendingCenterPlanMm = null;
+          _fitRequested = false;
+          _applyView(PlanViewport.fit(size, targetBounds));
+        } else if (_fitRequested && !size.isEmpty) {
           _applyView(PlanViewport.fit(size, _contentBounds));
           _fitRequested = false;
           _pendingCenterPlanMm = null;
@@ -12307,10 +12480,26 @@ class _PlanPageState extends State<PlanPage>
                 style: theme.textTheme.bodySmall,
               ),
               IconButton(
+                key: ValueKey('focus-room-$i'),
+                tooltip: 'Focus room',
+                style: IconButton.styleFrom(
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  minimumSize: const Size(28, 28),
+                  padding: EdgeInsets.zero,
+                ),
+                icon: const Icon(Icons.center_focus_strong_outlined, size: 18),
+                onPressed: () => _focusRoomInView(_derived.rooms[i]),
+              ),
+              IconButton(
                 key: ValueKey('name-room-$i'),
                 tooltip: _derived.rooms[i].recordId == null
                     ? 'Name this room'
                     : 'Rename this room',
+                style: IconButton.styleFrom(
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  minimumSize: const Size(28, 28),
+                  padding: EdgeInsets.zero,
+                ),
                 icon: const Icon(Icons.label_outline, size: 18),
                 onPressed: () => _nameRoom(_derived.rooms[i]),
               ),
@@ -12319,6 +12508,11 @@ class _PlanPageState extends State<PlanPage>
                 tooltip: _derived.rooms[i].recordId == null
                     ? 'Name this room to paint its walls'
                     : 'Paint walls',
+                style: IconButton.styleFrom(
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  minimumSize: const Size(28, 28),
+                  padding: EdgeInsets.zero,
+                ),
                 icon: const Icon(Icons.format_paint_outlined, size: 18),
                 onPressed: _derived.rooms[i].recordId == null
                     ? null
@@ -12329,6 +12523,11 @@ class _PlanPageState extends State<PlanPage>
                 tooltip: _derived.rooms[i].recordId == null
                     ? 'Name this room to choose floor finish'
                     : 'Floor finish',
+                style: IconButton.styleFrom(
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  minimumSize: const Size(28, 28),
+                  padding: EdgeInsets.zero,
+                ),
                 icon: const Icon(Icons.grid_view_outlined, size: 18),
                 onPressed: _derived.rooms[i].recordId == null
                     ? null
@@ -12863,6 +13062,16 @@ class _PlanPageState extends State<PlanPage>
       padding: const EdgeInsets.all(16),
       children: [
         _counter('Selected', '${_selection.ids.length}'),
+        if (!bulkWalls && _selected != null && _levelId != null && !_joins.containsKey(_selected)) ...[
+          const SizedBox(height: 4),
+          OutlinedButton.icon(
+            key: const ValueKey('focus-selected-entity'),
+            onPressed: () => focusEntity(_levelId!, _selected!),
+            icon: const Icon(Icons.center_focus_strong_outlined, size: 18),
+            label: const Text('Focus in view'),
+          ),
+          const SizedBox(height: 8),
+        ],
         if (!bulkWalls && _selection.ids.isNotEmpty && _selected == null) ...[
           const Text('No primary selected'),
           Text(

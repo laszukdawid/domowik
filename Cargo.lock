@@ -372,6 +372,7 @@ dependencies = [
  "domowik-edit",
  "domowik-format",
  "domowik-geometry",
+ "domowik-scene",
  "serde_json",
  "uuid",
 ]

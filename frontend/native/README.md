@@ -20,7 +20,7 @@ See [Getting started](../../docs/GETTING-STARTED.md),
 ## ABI summary (internal, not a stable product contract)
 
 ```c
-int32_t domowik_abi_version(void); /* 30 */
+int32_t domowik_abi_version(void); /* 31 */
 int32_t domowik_plan_create(uint64_t* out_handle);
 int32_t domowik_plan_create_default(uint64_t* out_handle);
 int32_t domowik_plan_execute(uint64_t, const uint8_t*, uint64_t, domowik_buf*);
@@ -154,6 +154,13 @@ ABI 29 adds 3D surface-pinned item placement (`placement3d` with optional
 `place.placement3d`/`rotationDeg`/`elevationMm`, `placeParametric.placement3d`,
 read-only file-backed `size`, view-only 3D ghost nodes, and `pick3d` normals);
 see `include/domowik_bridge.h`.
+
+ABI 30 adds read-only rigid multi-floor level alignment preview
+(`domowik_plan_align_level_preview`), atomic rigid alignment (`alignLevel` edit),
+and non-warping `loopClosureDiscrepancies` diagnostics.
+
+ABI 31 adds deterministic occlusion-scored 3D camera framing (`frame3d` on
+`domowik_plan_assets`) for assets, walls, openings, staircases, and room records.
 
 The plan-local model library embeds placed content by digest. Model decoding,
 texturing and preview limits are described in [Compatibility](../../docs/COMPATIBILITY.md).

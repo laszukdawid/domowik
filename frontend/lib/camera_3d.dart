@@ -154,6 +154,38 @@ class Camera3D {
     distance = framingDistance(extent, aspect);
   }
 
+  /// Shortest signed angular delta from [fromRad] to [toRad] in `(-pi, pi]`.
+  static double shortestAngleDelta(double fromRad, double toRad) {
+    if (!fromRad.isFinite || !toRad.isFinite) return 0;
+    var delta = (toRad - fromRad) % (2 * math.pi);
+    if (delta > math.pi) delta -= 2 * math.pi;
+    if (delta <= -math.pi) delta += 2 * math.pi;
+    return delta;
+  }
+
+  /// Applies an explicit occlusion-scored orbit framing pose directly.
+  void framePose({
+    required List<double> target,
+    required double extent,
+    required double yaw,
+    required double pitch,
+    required double distance,
+  }) {
+    if (target.length != 3 || target.any((v) => !v.isFinite)) return;
+    if (!extent.isFinite ||
+        !yaw.isFinite ||
+        !pitch.isFinite ||
+        !distance.isFinite) {
+      return;
+    }
+    walking = false;
+    this.target = List.of(target);
+    radius = math.max(radius, extent);
+    this.yaw = yaw;
+    this.pitch = pitch.clamp(0.05, 1.45);
+    this.distance = math.max(0.15, distance);
+  }
+
   /// Clip-plane depths along the view axis, metres.
   double get nearPlane => walking ? 0.025 : math.max(0.025, distance * 0.0005);
   double get farPlane => math.max(100, distance + radius * 10).toDouble();

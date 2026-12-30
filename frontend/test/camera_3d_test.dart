@@ -298,4 +298,33 @@ void _cursorTests() {
       isNull,
     );
   });
+
+  test('shortestAngleDelta wraps cleanly across +/-pi and framePose clamps pitch/distance', () {
+    // Crossing the +/-pi wrap takes the short 0.2 rad arc, never 2*pi - 0.2.
+    expect(
+      Camera3D.shortestAngleDelta(math.pi - 0.1, -math.pi + 0.1),
+      closeTo(0.2, 1e-12),
+    );
+    expect(
+      Camera3D.shortestAngleDelta(-math.pi + 0.1, math.pi - 0.1),
+      closeTo(-0.2, 1e-12),
+    );
+    expect(Camera3D.shortestAngleDelta(0.5, 0.5), closeTo(0.0, 1e-12));
+    expect(Camera3D.shortestAngleDelta(double.nan, 1.0), 0.0);
+
+    final c = Camera3D()
+      ..enterWalk(2.0)
+      ..framePose(
+        target: [3.0, 1.0, -2.0],
+        extent: 1.5,
+        yaw: -0.75,
+        pitch: 9.0,
+        distance: 0.01,
+      );
+    expect(c.walking, isFalse);
+    expect(c.target, [3.0, 1.0, -2.0]);
+    expect(c.yaw, closeTo(-0.75, 1e-12));
+    expect(c.pitch, closeTo(1.45, 1e-12));
+    expect(c.distance, closeTo(0.15, 1e-12));
+  });
 }

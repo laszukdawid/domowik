@@ -44,6 +44,20 @@ multi-floor plans, walls, staircases, openings, and room polygons; no external
 source, personal plan, photograph, new dependency, distributed content, or
 notice obligation was introduced.
 
+## Deterministic 2D focus and occlusion-scored 3D camera framing
+
+The pure-Rust occlusion-scored 3D camera framing solver
+(`domowik-scene::pick::frame_entity`), ABI 31 `frame3d` query on
+`domowik_plan_assets`, `Camera3D` shortest-arc yaw/pitch/distance framing,
+`ThreeDView` reduced-motion/interruptible flight animation with occluded-view
+fallback, and `PlanPageState.focusEntityIn2d` are original Domowik product
+behavior. Candidate pose selection evaluates elementary spherical viewpoints
+against the existing Möller–Trumbore ray picker without external libraries or
+persisted format changes. All Rust, benchmark, browser WASM, and Flutter tests
+use original synthetic rooms, walls, staircases, closets, and placeholder
+assets; no external source, personal plan, new dependency, distributed content,
+or notice obligation was introduced.
+
 ## Browser graphics safety
 
 Safe 2D admission and its page-only overrides are original owner-approved product

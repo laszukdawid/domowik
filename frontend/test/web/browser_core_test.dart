@@ -13,8 +13,8 @@ void main() {
     core = await WebCore.instantiate(await fetchBytes('domowik_bridge.wasm'));
   });
 
-  test('the browser core is the ABI 30 bridge and round-trips a plan', () {
-    expect(core.abiVersion(), 30);
+  test('the browser core is the ABI 31 bridge and round-trips a plan', () {
+    expect(core.abiVersion(), 31);
     final plan = core.createDefault();
     expect(plan.code, ok);
     final snapshot = jsonDecode(core.snapshot(plan.handle).text!) as Map;
@@ -488,6 +488,220 @@ void main() {
 
         expect(core.undo(plan.handle).code, ok);
         expect(snapshot(), before);
+      } finally {
+        expect(core.close(plan.handle), ok);
+      }
+      expect(core.outstandingBuffers(), 0);
+      expect(core.openPlans(), 0);
+    },
+  );
+
+  test(
+    'ABI 31 frame3d computes unobstructed occlusion-scored 3D framing in WASM',
+    () {
+      final plan = core.createDefault();
+      expect(plan.code, ok);
+      try {
+        Map snapshot() => jsonDecode(core.snapshot(plan.handle).text!) as Map;
+        final level = (snapshot()['levels'] as List).single['id'] as String;
+        const nWallId = '01949301-6b18-7d3a-a153-1ee2f33cc901';
+        const wWallId = '01949302-6b18-7d3a-a153-1ee2f33cc902';
+        const fridgeId = '01949303-6b18-7d3a-a153-1ee2f33cc903';
+        final setup = core.execute(
+          plan.handle,
+          jsonEncode({
+            'operations': [
+              {
+                'operationId': '01949311-6b18-7d3a-a153-1ee2f33cc911',
+                'entityId': nWallId,
+                'kind': 'createEntity',
+                'entity': {
+                  'type': 'wall',
+                  'id': nWallId,
+                  'levelId': level,
+                  'startMm': [0.0, 4000.0],
+                  'endMm': [5000.0, 4000.0],
+                  'thicknessMm': 200.0,
+                  'heightMm': 2500.0,
+                },
+              },
+              {
+                'operationId': '01949312-6b18-7d3a-a153-1ee2f33cc912',
+                'entityId': wWallId,
+                'kind': 'createEntity',
+                'entity': {
+                  'type': 'wall',
+                  'id': wWallId,
+                  'levelId': level,
+                  'startMm': [0.0, 0.0],
+                  'endMm': [0.0, 4000.0],
+                  'thicknessMm': 200.0,
+                  'heightMm': 2500.0,
+                },
+              },
+              {
+                'operationId': '01949313-6b18-7d3a-a153-1ee2f33cc913',
+                'entityId': fridgeId,
+                'kind': 'createEntity',
+                'entity': {
+                  'type': 'assetInstance',
+                  'id': fridgeId,
+                  'levelId': level,
+                  'digest':
+                      'sha256:0000000000000000000000000000000000000000000000000000000000000000',
+                  'transform': {
+                    'translationMm': [550.0, 3450.0],
+                    'scaleUniform': 1.0,
+                    'rotationDeg': 180.0,
+                  },
+                  'editorFootprintMm': [800.0, 700.0],
+                  'editorHeightMm': 1800.0,
+                },
+              },
+            ],
+          }),
+        );
+        expect(setup.code, ok, reason: core.lastError(plan.handle));
+        final sceneReply = core.assets(
+          plan.handle,
+          jsonEncode({
+            'kind': 'scene',
+            'levelIds': [level],
+            'ghostedIds': const [],
+          }),
+        );
+        expect(sceneReply.code, ok, reason: core.lastError(plan.handle));
+        final scene = jsonDecode(sceneReply.text!) as Map<String, Object?>;
+        final frameReply = core.assets(
+          plan.handle,
+          jsonEncode({
+            'kind': 'frame3d',
+            'levelIds': [level],
+            'ghostedIds': const [],
+            'sceneToken': scene['sceneToken'],
+            'poseVersion': scene['poseVersion'],
+            'entityIds': [fridgeId],
+            'aspect': 16.0 / 9.0,
+          }),
+        );
+        expect(frameReply.code, ok, reason: core.lastError(plan.handle));
+        final frame =
+            (jsonDecode(frameReply.text!) as Map<String, Object?>)['frame']
+                as Map<String, Object?>?;
+        expect(frame, isNotNull);
+        expect(frame!['occluded'], isFalse);
+        expect((frame['visibleProbes'] as num), greaterThanOrEqualTo(4));
+
+        // Framing a RoomRecord whose level is hidden (absent from levelIds) must return null.
+        const upperId = '01949304-6b18-7d3a-a153-1ee2f33cc904';
+        const sWallId = '01949305-6b18-7d3a-a153-1ee2f33cc905';
+        const eWallId = '01949306-6b18-7d3a-a153-1ee2f33cc906';
+        const roomRecId = '01949307-6b18-7d3a-a153-1ee2f33cc907';
+        const uWallId = '01949308-6b18-7d3a-a153-1ee2f33cc908';
+        final roomSetup = core.execute(
+          plan.handle,
+          jsonEncode({
+            'operations': [
+              {
+                'operationId': '01949314-6b18-7d3a-a153-1ee2f33cc914',
+                'entityId': sWallId,
+                'kind': 'createEntity',
+                'entity': {
+                  'type': 'wall',
+                  'id': sWallId,
+                  'levelId': level,
+                  'startMm': [0.0, 0.0],
+                  'endMm': [5000.0, 0.0],
+                  'thicknessMm': 200.0,
+                  'heightMm': 2500.0,
+                },
+              },
+              {
+                'operationId': '01949315-6b18-7d3a-a153-1ee2f33cc915',
+                'entityId': eWallId,
+                'kind': 'createEntity',
+                'entity': {
+                  'type': 'wall',
+                  'id': eWallId,
+                  'levelId': level,
+                  'startMm': [5000.0, 0.0],
+                  'endMm': [5000.0, 4000.0],
+                  'thicknessMm': 200.0,
+                  'heightMm': 2500.0,
+                },
+              },
+              {
+                'operationId': '01949316-6b18-7d3a-a153-1ee2f33cc916',
+                'entityId': roomRecId,
+                'kind': 'createEntity',
+                'entity': {
+                  'type': 'roomRecord',
+                  'id': roomRecId,
+                  'levelId': level,
+                  'seedMm': [2500.0, 2000.0],
+                  'name': 'Kitchen',
+                },
+              },
+              {
+                'operationId': '01949317-6b18-7d3a-a153-1ee2f33cc917',
+                'entityId': upperId,
+                'kind': 'createEntity',
+                'entity': {
+                  'type': 'level',
+                  'id': upperId,
+                  'name': 'Upper',
+                  'elevationMm': 2700.0,
+                  'floorThicknessMm': 200.0,
+                  'defaultWallHeightMm': 2500.0,
+                  'defaultCeilingHeightMm': 2500.0,
+                },
+              },
+              {
+                'operationId': '01949318-6b18-7d3a-a153-1ee2f33cc918',
+                'entityId': uWallId,
+                'kind': 'createEntity',
+                'entity': {
+                  'type': 'wall',
+                  'id': uWallId,
+                  'levelId': upperId,
+                  'startMm': [0.0, 0.0],
+                  'endMm': [3000.0, 0.0],
+                  'thicknessMm': 200.0,
+                  'heightMm': 2500.0,
+                },
+              },
+            ],
+          }),
+        );
+        expect(roomSetup.code, ok, reason: core.lastError(plan.handle));
+        final upperSceneReply = core.assets(
+          plan.handle,
+          jsonEncode({
+            'kind': 'scene',
+            'levelIds': [upperId],
+            'ghostedIds': const [],
+          }),
+        );
+        expect(upperSceneReply.code, ok, reason: core.lastError(plan.handle));
+        final upperScene =
+            jsonDecode(upperSceneReply.text!) as Map<String, Object?>;
+        final hiddenRoomReply = core.assets(
+          plan.handle,
+          jsonEncode({
+            'kind': 'frame3d',
+            'levelIds': [upperId],
+            'ghostedIds': const [],
+            'sceneToken': upperScene['sceneToken'],
+            'poseVersion': upperScene['poseVersion'],
+            'entityIds': [roomRecId],
+            'aspect': 16.0 / 9.0,
+          }),
+        );
+        expect(hiddenRoomReply.code, ok, reason: core.lastError(plan.handle));
+        expect(
+          (jsonDecode(hiddenRoomReply.text!) as Map<String, Object?>)['frame'],
+          isNull,
+        );
       } finally {
         expect(core.close(plan.handle), ok);
       }

@@ -16,6 +16,7 @@ domowik-document = { path = "../domowik-document" }
 domowik-edit = { path = "../domowik-edit" }
 domowik-format = { path = "../domowik-format" }
 domowik-geometry = { path = "../domowik-geometry" }
+domowik-scene = { path = "../domowik-scene" }
 serde_json = { workspace = true }
 uuid = { workspace = true }
 
