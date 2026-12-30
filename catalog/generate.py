@@ -486,6 +486,14 @@ LAYOUT_HINTS = {
     "wall-mirror": {"defaultAttachment": "wall", "role": "decor", "defaultElevationMm": 1200},
     "framed-wall-art": {"defaultAttachment": "wall", "role": "decor", "defaultElevationMm": 1450},
     "potted-houseplant": {"defaultAttachment": "floor", "role": "decor"},
+    "computer-monitor": {"defaultAttachment": "floor", "role": "decor"},
+    "desktop-pc": {"defaultAttachment": "floor", "role": "furniture"},
+    "office-printer": {"defaultAttachment": "floor", "role": "decor"},
+    "tv-screen": {"defaultAttachment": "floor", "role": "decor"},
+    "wall-tv": {"defaultAttachment": "wall", "role": "decor", "defaultElevationMm": 1100},
+    "chest-freezer": {"defaultAttachment": "floor", "role": "furniture"},
+    "water-heater": {"defaultAttachment": "floor", "role": "furniture"},
+    "furnace": {"defaultAttachment": "floor", "role": "furniture"},
 }
 
 # Independently invented generic designs and dimensions, not branded products.
@@ -842,6 +850,14 @@ RECIPES = [
     ("na_appliance", "microwave-oven", "Countertop microwave", "Kitchen and bathroom", 540, 410, 310, "microwave"),
     ("na_appliance", "clothes-dryer", "Clothes dryer (27 in)", "Kitchen and bathroom", 685, 760, 1060, "dryer"),
     ("na_appliance", "french-door-fridge", "French-door fridge (36 in)", "Kitchen and bathroom", 910, 820, 1780, "fridge"),
+    ("na_appliance", "chest-freezer", "Chest freezer", "Kitchen and bathroom", 950, 620, 850, "chest_freezer"),
+    ("na_appliance", "water-heater", "Water heater", "Electrical and HVAC", 560, 560, 1520, "water_heater"),
+    ("na_appliance", "furnace", "HVAC furnace", "Electrical and HVAC", 540, 720, 1320, "furnace"),
+    ("electronics", "computer-monitor", "Computer monitor", "Office", 610, 220, 450, "monitor"),
+    ("electronics", "desktop-pc", "Desktop PC tower", "Office", 220, 460, 470, "tower"),
+    ("electronics", "office-printer", "Office printer", "Office", 430, 390, 280, "printer"),
+    ("electronics", "tv-screen", "Television (stand)", "Storage", 1240, 240, 760, "tv_stand_screen"),
+    ("electronics", "wall-tv", "Wall-mounted TV", "Textiles and decor", 1240, 60, 710, "wall_tv"),
 ]
 
 
@@ -1582,6 +1598,45 @@ def geometry(recipe):
             add(0, body_h / 2, 0, w, body_h, d, WHITE)
             add(0, body_h + (h - body_h) / 2, d / 2 - 0.06, w, h - body_h, 0.12, LIGHT)
             add(0, body_h * 0.54, -d / 2 + 0.01, w * 0.62, body_h * 0.52, 0.02, DARK)
+        elif style == "chest_freezer":
+            plinth_h = 0.05
+            lid_h = 0.09
+            body_h = h - plinth_h - lid_h
+            add(0, plinth_h / 2, 0.006, w - 0.04, plinth_h, d - 0.05, DARK)
+            add(0, plinth_h + body_h / 2, 0.006, w - 0.01, body_h, d - 0.022, WHITE)
+            parts.append(
+                bevel_box(0, h - lid_h / 2, 0.004, w, lid_h, d - 0.008, 0.012, 0.008, WHITE)
+            )
+            # Horizontal top-lid handle & lower temperature control panel proud on -Z
+            parts.append(hcyl(0, h - lid_h * 0.55, -d / 2 + 0.011, 0.011, w * 0.36, "x", METAL, segments=8))
+            add(w * 0.34, plinth_h + 0.10, -d / 2 + 0.014, 0.11, 0.06, 0.012, DARK)
+        elif style == "water_heater":
+            r = w / 2.0
+            pan_h = 0.04
+            tank_h = h - pan_h - 0.18
+            parts.append(cyl(0, pan_h / 2, 0, r, r, pan_h, DARK, segments=16))
+            parts.append(cyl(0, pan_h + tank_h / 2, 0, r * 0.96, r * 0.96, tank_h, LIGHT, segments=16))
+            # Top draft hood & twin supply risers reaching full height h
+            parts.append(cyl(0, pan_h + tank_h + 0.06, 0, r * 0.34, r * 0.24, 0.12, METAL, segments=12))
+            parts.append(cyl(0, h - 0.03, 0, r * 0.22, r * 0.22, 0.06, METAL, segments=12))
+            for sx in (-1, 1):
+                parts.append(cyl(sx * r * 0.44, pan_h + tank_h + 0.08, 0, 0.016, 0.016, 0.16, BRASS, segments=8))
+            # Front access cover & thermostat box proud on -Z
+            add(0, pan_h + tank_h * 0.28, -r * 0.95, w * 0.26, 0.22, 0.024, DARK)
+            add(0, pan_h + tank_h * 0.72, -r * 0.95, w * 0.24, 0.16, 0.020, WHITE)
+        elif style == "furnace":
+            plenum_h = 0.16
+            body_h = h - plenum_h
+            # Main insulated HVAC cabinet + slightly narrower upper supply plenum
+            add(0, body_h / 2, 0.008, w, body_h, d - 0.016, METAL)
+            add(0, body_h + plenum_h / 2, 0.008, w * 0.88, plenum_h, d * 0.86, LIGHT)
+            # Split upper blower & lower burner access doors proud on -Z
+            add(0, body_h * 0.73, -d / 2 + 0.010, w * 0.90, body_h * 0.44, 0.012, DARK)
+            add(0, body_h * 0.25, -d / 2 + 0.010, w * 0.90, body_h * 0.42, 0.012, DARK)
+            # Intake louver bands proud of lower service panel
+            for row in range(3):
+                ly = body_h * (0.16 + row * 0.07)
+                add(0, ly, -d / 2 + 0.002, w * 0.68, 0.018, 0.004, LIGHT)
         else:  # french-door fridge (36 in counter-depth)
             plinth_h = 0.068
             add(0, plinth_h / 2, 0.024, w - 0.06, plinth_h, d - 0.09, DARK)
@@ -1627,6 +1682,77 @@ def geometry(recipe):
             parts.append(hcyl(0, fhy, hz, 0.011, fhl, "x", METAL, segments=8))
             for sx in (-1, 1):
                 add(sx * (fhl * 0.38), fhy, door_z - 0.021, 0.013, 0.013, 0.024, DARK)
+    elif kind == "electronics":
+        if style == "monitor":
+            base_h = 0.014
+            panel_h = h * 0.72
+            panel_d = min(0.032, d * 0.18)
+            panel_y = h - panel_h / 2
+            panel_z = -d * 0.12
+            # Weighted desktop foot spanning full depth d
+            add(0, base_h / 2, 0, w * 0.42, base_h, d, DARK)
+            # Support neck + horizontal VESA arm firmly joining neck to back of display housing
+            neck_h = max(0.08, panel_y - base_h)
+            neck_z = d * 0.14
+            neck_d = d * 0.16
+            add(0, base_h + neck_h / 2, neck_z, w * 0.09, neck_h, neck_d, METAL)
+            arm_z0 = panel_z + panel_d / 2 - 0.008
+            arm_z1 = neck_z + neck_d / 2
+            add(
+                0,
+                panel_y,
+                (arm_z0 + arm_z1) / 2,
+                w * 0.16,
+                panel_h * 0.24,
+                max(0.016, arm_z1 - arm_z0),
+                METAL,
+            )
+            # Display housing + proud front screen & chin facing -Z
+            add(0, panel_y, panel_z, w, panel_h, panel_d, DARK)
+            front_z = panel_z - panel_d / 2
+            add(0, panel_y + 0.008, front_z - 0.002, w * 0.94, panel_h * 0.88, 0.004, GLASS_MIRROR)
+            add(0, panel_y - panel_h / 2 + 0.010, front_z - 0.002, w * 0.96, 0.018, 0.004, METAL)
+        elif style == "tower":
+            foot_h = 0.016
+            body_h = h - foot_h
+            for sx in (-1, 1):
+                for sz in (-1, 1):
+                    add(sx * (w * 0.36), foot_h / 2, sz * (d * 0.38), 0.035, foot_h, 0.045, DARK)
+            add(0.002, foot_h + body_h / 2, 0.006, w - 0.004, body_h, d - 0.012, DARK)
+            # Front brushed-metal intake bezel & top I/O accent proud on -Z
+            add(0.002, foot_h + body_h * 0.50, -d / 2 + 0.007, w * 0.82, body_h * 0.86, 0.010, METAL)
+            add(0.002, foot_h + body_h * 0.88, -d / 2 + 0.001, w * 0.50, 0.014, 0.002, LIGHT)
+            # Side tempered-glass window accent proud on -X side
+            add(-w / 2 + 0.002, foot_h + body_h * 0.52, 0.02, 0.004, body_h * 0.72, d * 0.72, GLASS_MIRROR)
+        elif style == "printer":
+            base_h = h * 0.62
+            lid_top_h = 0.024
+            lid_body_h = h - base_h - lid_top_h
+            add(0, base_h / 2, 0.006, w, base_h, d - 0.012, WHITE)
+            # Scanner body below a distinct dark top cover (no coplanar top faces)
+            add(0, base_h + lid_body_h / 2, d * 0.04, w * 0.94, lid_body_h, d * 0.90, LIGHT)
+            add(0, h - lid_top_h / 2, d * 0.04, w * 0.88, lid_top_h, d * 0.84, DARK)
+            # Front output slot, lower paper tray, and metal pull proud on -Z
+            add(0, base_h * 0.78, -d / 2 + 0.007, w * 0.74, base_h * 0.24, 0.010, DARK)
+            add(0, base_h * 0.26, -d / 2 + 0.007, w * 0.78, base_h * 0.34, 0.010, LIGHT)
+            add(0, base_h * 0.30, -d / 2 + 0.001, w * 0.26, 0.016, 0.002, METAL)
+        elif style == "tv_stand_screen":
+            base_h = 0.022
+            panel_h = h * 0.86
+            panel_d = min(0.050, d * 0.24)
+            panel_y = h - panel_h / 2
+            add(0, base_h / 2, 0, w * 0.46, base_h, d, DARK)
+            neck_h = max(0.08, panel_y - panel_h * 0.25 - base_h)
+            for sx in (-1, 1):
+                add(sx * (w * 0.14), base_h + neck_h / 2, d * 0.06, 0.035, neck_h, 0.05, METAL)
+            add(0, panel_y, 0, w, panel_h, panel_d, DARK)
+            add(0, panel_y + 0.006, -panel_d / 2 - 0.002, w * 0.96, panel_h * 0.92, 0.004, GLASS_MIRROR)
+        else:  # wall_tv (wall bracket on +Z, screen facing -Z)
+            bracket_d = d * 0.35
+            panel_d = d - bracket_d - 0.004
+            add(0, h / 2, d / 2 - bracket_d / 2, w * 0.45, h * 0.45, bracket_d, METAL)
+            add(0, h / 2, -d / 2 + 0.004 + panel_d / 2, w, h, panel_d, DARK)
+            add(0, h / 2 + 0.005, -d / 2 + 0.002, w * 0.96, h * 0.93, 0.004, GLASS_MIRROR)
     return parts
 
 

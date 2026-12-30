@@ -35,11 +35,11 @@ class CatalogGenerationTests(unittest.TestCase):
             generator.generate(cls.second, cls.bridge)
         cls.index = json.loads((cls.first / "index.json").read_text())
 
-    def test_exactly_128_distinct_inventory_entries_and_small_files(self):
+    def test_exactly_136_distinct_inventory_entries_and_small_files(self):
         entries = self.index["models"]
-        self.assertEqual(len(entries), 128)
-        self.assertEqual(len({m["id"] for m in entries}), 128)
-        self.assertEqual(len({m["model"]["sha256"] for m in entries}), 128)
+        self.assertEqual(len(entries), 136)
+        self.assertEqual(len({m["id"] for m in entries}), 136)
+        self.assertEqual(len({m["model"]["sha256"] for m in entries}), 136)
         self.assertLess((self.first / "index.json").stat().st_size, 96 * 1024)
         for entry in entries:
             self.assertEqual(entry["license"], "Apache-2.0")
@@ -122,6 +122,47 @@ class CatalogGenerationTests(unittest.TestCase):
                     self.assertAlmostEqual(actual, declared, delta=0.51)
         finally:
             lib.domowik_plan_close(h)
+
+    def test_big_object_geometry_contact_and_layout_hints(self):
+        by_id = {m["id"]: m for m in self.index["models"]}
+        recipes_by_id = {r[1]: r for r in generator.RECIPES}
+
+        # Monitor stand neck & VESA arm must physically connect base to display housing.
+        mon_parts = generator.geometry(recipes_by_id["computer-monitor"])
+        mon_bounds = [generator.part_bounds(p) for p in mon_parts]
+        base_lo, base_hi = mon_bounds[0]
+        neck_lo, neck_hi = mon_bounds[1]
+        arm_lo, arm_hi = mon_bounds[2]
+        panel_lo, panel_hi = mon_bounds[3]
+        self.assertLessEqual(neck_lo[1], base_hi[1] + 1e-6)
+        self.assertGreaterEqual(neck_hi[1], arm_lo[1] - 1e-6)
+        self.assertLessEqual(arm_lo[2], panel_hi[2] + 1e-6)
+        self.assertGreaterEqual(arm_hi[2], neck_lo[2] - 1e-6)
+
+        # Printer dark top cover sits strictly above the light scanner body (no coplanar top).
+        prt_parts = generator.geometry(recipes_by_id["office-printer"])
+        prt_bounds = [generator.part_bounds(p) for p in prt_parts]
+        body_lo, body_hi = prt_bounds[1]
+        cover_lo, cover_hi = prt_bounds[2]
+        self.assertLess(body_hi[1], cover_hi[1] - 0.01)
+        self.assertAlmostEqual(body_hi[1], cover_lo[1], delta=1e-6)
+
+        # Wall TV emits wall-mount hint with 1100 mm bottom elevation; floor models emit floor.
+        wall_tv = by_id["wall-tv"]
+        self.assertEqual(wall_tv["defaultAttachment"], "wall")
+        self.assertEqual(wall_tv["role"], "decor")
+        self.assertEqual(wall_tv["defaultElevationMm"], 1100)
+        for slug, expected_role in (
+            ("computer-monitor", "decor"),
+            ("desktop-pc", "furniture"),
+            ("office-printer", "decor"),
+            ("tv-screen", "decor"),
+            ("chest-freezer", "furniture"),
+            ("water-heater", "furniture"),
+            ("furnace", "furniture"),
+        ):
+            self.assertEqual(by_id[slug]["defaultAttachment"], "floor")
+            self.assertEqual(by_id[slug]["role"], expected_role)
 
     def test_refuses_overwriting_existing_distribution(self):
         with self.assertRaises(FileExistsError):
