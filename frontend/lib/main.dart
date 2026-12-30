@@ -2476,12 +2476,17 @@ class PlanPageState extends State<PlanPage>
     }
   }
 
+  @visibleForTesting
+  bool canAcceptModelDropAtForTest(Offset clientPosition) =>
+      _captureModelDropTarget(clientPosition) != null;
+
   ({int handle, String levelId, Offset planPoint})? _captureModelDropTarget(
     Offset clientPosition,
   ) {
     if (!mounted ||
         _bridge == null ||
-        _blockEditWhileLiveSyncing() ||
+        _hostedReloadInFlight ||
+        _isLiveSyncActive ||
         _effectiveViewMode == '3d' ||
         _viewMode == '3d') {
       return null;
@@ -6586,16 +6591,49 @@ class PlanPageState extends State<PlanPage>
 
   void _accountSessionChanged(AccountSession? session) {
     if (!mounted) return;
+    final previousSession = _accountSession;
+    final sessionChanged = !identical(previousSession, session);
     _accountSessionChanges.value++;
     _assetItemController.reset();
     _roomDraftCountGen++;
+    HostedWorkflowCoordinator? detachedWorkflow;
+    final detachedPlan = sessionChanged ? _hostedPlan : null;
+    if (sessionChanged) {
+      _liveSync.stop();
+      if (_hostedPlan != null || _hostedWorkflow != null) {
+        detachedWorkflow = _hostedWorkflow;
+      }
+    }
     setState(() {
       _accountSession = session;
+      if (sessionChanged &&
+          (detachedPlan != null || detachedWorkflow != null)) {
+        _hostedWorkflow = null;
+        _hostedPlan = null;
+        _hostedSaveBlocked = false;
+        _hostedLeaseReloadSuggested = false;
+        _activePlanPropertyId = null;
+        _activePlanPropertyLookupFailed = false;
+        _pendingPropertyDiscovery = false;
+        if (detachedPlan != null) {
+          _customPlanTitle ??= detachedPlan.title;
+          _pendingPropertyId = _serverSwitched ? null : _propertyHint;
+          _setStatus(
+            session == null
+                ? 'Signed out — your open plan stays loaded locally.'
+                : 'Account changed — your open plan stays loaded locally.',
+            isError: false,
+          );
+        }
+      }
       if (session == null) {
         _hostedRoomDraftCount = 0;
         _hostedRoomSource = null;
       }
     });
+    if (detachedWorkflow != null) {
+      unawaited(detachedWorkflow.dispose());
+    }
     if (session != null) {
       unawaited(_runStartupAutoFlows());
       unawaited(_refreshHostedRoomDraftCount());
@@ -7384,6 +7422,8 @@ class PlanPageState extends State<PlanPage>
       return false;
     }
     final sourceHostedPlan = _hostedPlan;
+    final originatingRevision = _accountSessionChanges.value;
+    final originatingAccountGen = _accountClientGeneration;
     final suspendedObserver = _liveSync.suspend();
     var adoptedNewPlan = false;
     try {
@@ -7542,6 +7582,9 @@ class PlanPageState extends State<PlanPage>
       if (!adoptedNewPlan &&
           suspendedObserver != null &&
           mounted &&
+          identical(_accountSession, accountSession) &&
+          _accountSessionChanges.value == originatingRevision &&
+          _accountClientGeneration == originatingAccountGen &&
           _hostedPlan?.id == suspendedObserver.plan.id &&
           _hostedWorkflow == null &&
           !_liveSync.isActive) {
@@ -7689,6 +7732,7 @@ class PlanPageState extends State<PlanPage>
             previous,
             previousPlan,
             previousBaseline,
+            isSessionCurrent: isOriginatingSessionCurrent,
           );
         } else if (suspendedObserver != null &&
             isOriginatingSessionCurrent() &&
@@ -7767,6 +7811,7 @@ class PlanPageState extends State<PlanPage>
           previous,
           previousPlan,
           previousBaseline,
+          isSessionCurrent: isOriginatingSessionCurrent,
         );
       } else if (suspendedObserver != null &&
           isOriginatingSessionCurrent() &&
@@ -7783,12 +7828,16 @@ class PlanPageState extends State<PlanPage>
   Future<void> _restoreHostedLeaseAfterFailedReopen(
     HostedWorkflowCoordinator previous,
     HostedPlan previousPlan,
-    String? baseline,
-  ) async {
+    String? baseline, {
+    required bool Function() isSessionCurrent,
+  }) async {
     try {
       if (baseline == null) throw StateError('no confirmed revision');
       final attached = await previous.attach(previousPlan, baseline: baseline);
-      if (!mounted) return;
+      if (!isSessionCurrent()) {
+        await previous.dispose();
+        return;
+      }
       setState(() {
         _hostedWorkflow = previous;
         _hostedPlan = previousPlan;
@@ -7802,7 +7851,7 @@ class PlanPageState extends State<PlanPage>
       });
     } on Object {
       await previous.dispose();
-      if (!mounted) return;
+      if (!isSessionCurrent()) return;
       setState(() {
         _hostedWorkflow = null;
         _hostedPlan = previousPlan;
@@ -8039,15 +8088,18 @@ class PlanPageState extends State<PlanPage>
     final originatingSession = _accountSession;
     final originatingRevision = _accountSessionChanges.value;
     final originatingAccountGen = _accountClientGeneration;
+    bool isStillCurrent() =>
+        mounted &&
+        identical(_accountSession, originatingSession) &&
+        _accountSessionChanges.value == originatingRevision &&
+        _accountClientGeneration == originatingAccountGen;
     try {
       final outcome = await _liveSync.resume(
         createWorkflow: _hostedWorkflowFor,
+        isStillCurrent: isStillCurrent,
         force: force,
         applyLatestRevision: (update) async {
-          if (!mounted ||
-              !identical(_accountSession, originatingSession) ||
-              _accountSessionChanges.value != originatingRevision ||
-              _accountClientGeneration != originatingAccountGen ||
+          if (!isStillCurrent() ||
               _hostedPlan?.id != update.plan.id ||
               _hostedReloadInFlight ||
               _fileActionPending) {
@@ -8066,10 +8118,7 @@ class PlanPageState extends State<PlanPage>
         },
       );
       if (outcome == null) return false;
-      if (!mounted ||
-          !identical(_accountSession, originatingSession) ||
-          _accountSessionChanges.value != originatingRevision ||
-          _accountClientGeneration != originatingAccountGen) {
+      if (!isStillCurrent()) {
         await outcome.workflow.dispose();
         return false;
       }
@@ -8201,8 +8250,16 @@ class PlanPageState extends State<PlanPage>
       }
       return false;
     }
+    final originatingRevision = _accountSessionChanges.value;
+    final originatingAccountGen = _accountClientGeneration;
     bool canReplaceDocument() {
-      if (!mounted || _hostedPlan?.id != hosted.id) return false;
+      if (!mounted ||
+          !identical(_accountSession, accountSession) ||
+          _accountSessionChanges.value != originatingRevision ||
+          _accountClientGeneration != originatingAccountGen ||
+          _hostedPlan?.id != hosted.id) {
+        return false;
+      }
       if (!identical(_session, session) ||
           session.handle != startHandle ||
           session.generation != startGeneration) {
@@ -8283,8 +8340,8 @@ class PlanPageState extends State<PlanPage>
           updatedPlan,
           download,
           statusMessage:
-              'Reloaded latest online plan (rev $rev); switched to AI live '
-              'sync while another session holds the editing lock',
+              'Reloaded latest online plan (rev $rev); viewing read-only '
+              'while another session holds the editing lock',
         );
         if (!applied) return false;
         _activateSelectTool();
@@ -8298,6 +8355,7 @@ class PlanPageState extends State<PlanPage>
           session: accountSession,
           plan: updatedPlan,
           currentRevision: rev,
+          reason: HostedObserveReason.lockedElsewhere,
           onRemoteRevision: _handleLiveSyncRemoteRevision,
           onPollError: _handleLiveSyncPollError,
         );
@@ -12677,6 +12735,7 @@ class PlanPageState extends State<PlanPage>
         planId: planId,
         roomId: roomId,
         roomName: roomName,
+        readOnly: !_canEditHostedAssociations,
         isContextCurrent: isCurrent,
         sessionChanges: _accountSessionChanges,
         contextChanges: _propertyContextChanges,
@@ -12691,7 +12750,11 @@ class PlanPageState extends State<PlanPage>
       _hostedPlan != null &&
       _activePlanPropertyId != null;
 
+  bool get _canEditHostedAssociations =>
+      !_isLiveSyncActive && !_hostedReloadInFlight;
+
   Future<void> _openAssetItemLinkPicker(AssetFootprint asset) async {
+    if (!_canEditHostedAssociations) return;
     final client = _propertyPlannerClient;
     final session = _accountSession;
     final planId = _hostedPlan?.id;
@@ -12710,6 +12773,7 @@ class PlanPageState extends State<PlanPage>
       planId: planId,
     );
     if (!mounted ||
+        !_canEditHostedAssociations ||
         !identical(_accountSession, session) ||
         _hostedPlan?.id != planId ||
         _accountSessionChanges.value != accountSessionRevision) {
@@ -12722,6 +12786,7 @@ class PlanPageState extends State<PlanPage>
     final currentCard = _assetItemController.cardFor(asset.id);
     bool isCurrent() =>
         mounted &&
+        _canEditHostedAssociations &&
         identical(_accountSession, session) &&
         _accountSessionChanges.value == accountSessionRevision &&
         _propertyContextChanges.value == propertyContextRevision &&
@@ -12775,13 +12840,22 @@ class PlanPageState extends State<PlanPage>
             item: item,
           );
         },
-        onLink: () => _openAssetItemLinkPicker(asset),
-        onUnlink: () => _assetItemController.unlinkAsset(
-          client: client,
-          session: session,
-          planId: planId,
-          assetInstanceId: asset.id,
-        ),
+        onLink: _canEditHostedAssociations
+            ? () => _openAssetItemLinkPicker(asset)
+            : null,
+        onUnlink: _canEditHostedAssociations
+            ? () {
+                if (!_canEditHostedAssociations) return;
+                unawaited(
+                  _assetItemController.unlinkAsset(
+                    client: client,
+                    session: session,
+                    planId: planId,
+                    assetInstanceId: asset.id,
+                  ),
+                );
+              }
+            : null,
         onRetry: () => _assetItemController.loadAssetCard(
           client: client,
           session: session,

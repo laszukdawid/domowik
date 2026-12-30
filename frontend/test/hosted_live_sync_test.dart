@@ -838,6 +838,53 @@ void main() {
       expect(controller.phase, HostedLiveSyncPhase.idle);
       await outcome!.workflow.dispose();
     });
+
+    test(
+      'same-revision resume checks isStillCurrent before clearing observation',
+      () async {
+        final pendingAcquire = Completer<HostedPlanLease>();
+        final client = _FakeHostedClient()
+          ..onAcquire = () => pendingAcquire.future;
+        final controller = HostedLiveSyncController(
+          pollInterval: const Duration(days: 1),
+        );
+        addTearDown(controller.dispose);
+
+        controller.startObservingDetached(
+          client: client,
+          session: _session,
+          plan: _plan(revision: '1'),
+          currentRevision: '1',
+          reason: HostedObserveReason.lockedElsewhere,
+          onRemoteRevision: (_) async => true,
+        );
+
+        var stillCurrent = true;
+        final resumeFuture = controller.resume(
+          force: true,
+          isStillCurrent: () => stillCurrent,
+          createWorkflow: (c, s) => HostedWorkflowCoordinator(
+            client: c,
+            session: s,
+            renewalInterval: const Duration(days: 1),
+          ),
+          applyLatestRevision: (_) async => true,
+        );
+        expect(controller.phase, HostedLiveSyncPhase.resuming);
+
+        // Session goes stale before the same-revision acquire completes.
+        stillCurrent = false;
+        pendingAcquire.complete(
+          const HostedPlanLease(
+            leaseId: 'stale-takeover-lease',
+            revision: '1',
+            expiresInSeconds: 90,
+          ),
+        );
+        expect(await resumeFuture, isNull);
+        expect(client.calls, contains('release:plan-1:stale-takeover-lease'));
+      },
+    );
   });
 
   group('HostedLiveSyncPill widget', () {

@@ -424,6 +424,7 @@ class HostedLiveSyncController {
     createWorkflow,
     required Future<bool> Function(HostedLiveSyncUpdate update)
     applyLatestRevision,
+    bool Function()? isStillCurrent,
     bool force = false,
   }) async {
     if (_disposed || !isObserving) return null;
@@ -434,6 +435,9 @@ class HostedLiveSyncController {
       stop();
       return null;
     }
+    bool current() =>
+        !_disposed && (isStillCurrent == null || isStillCurrent());
+    if (!current()) return null;
     final lastKnownRevision = _currentRevision;
     _pollTimer?.cancel();
     _pollTimer = null;
@@ -447,7 +451,7 @@ class HostedLiveSyncController {
         currentRevision: lastKnownRevision,
         force: force,
       );
-      if (_disposed || generation != _generation) {
+      if (!current() || generation != _generation) {
         await candidate.dispose();
         return null;
       }
@@ -460,7 +464,7 @@ class HostedLiveSyncController {
             revision: resumed.lease.revision,
           ),
         );
-        if (_disposed || generation != _generation) {
+        if (!current() || generation != _generation) {
           await candidate.dispose();
           return null;
         }
@@ -474,6 +478,10 @@ class HostedLiveSyncController {
         _currentRevision = resumed.lease.revision;
         _lastSyncedAt = DateTime.now();
       }
+      if (!current() || generation != _generation) {
+        await candidate.dispose();
+        return null;
+      }
       _clearBindings();
       _setPhase(HostedLiveSyncPhase.idle);
       return HostedLiveSyncResumeOutcome(
@@ -483,7 +491,7 @@ class HostedLiveSyncController {
       );
     } on Object {
       await candidate.dispose();
-      if (!_disposed && generation == _generation) {
+      if (current() && generation == _generation) {
         _setPhase(HostedLiveSyncPhase.observing);
         _startPollingTimer();
         rethrow;
@@ -831,127 +839,154 @@ class HostedLiveSyncPill extends StatelessWidget {
           HostedObserveReason.lockedElsewhere => 'Take over',
         };
         final dotAccent = hasError ? errorAccent : liveAccent;
+        final statusBadge = Tooltip(
+          message: statusTooltip,
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              color: hasError
+                  ? colors.errorContainer.withValues(alpha: 0.85)
+                  : liveBackground,
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(color: dotAccent.withValues(alpha: 0.45)),
+            ),
+            child: Padding(
+              padding: EdgeInsets.symmetric(
+                horizontal: compact ? 7 : 8,
+                vertical: compact ? 4 : 5,
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    key: const ValueKey('ai-live-sync-indicator'),
+                    width: 10,
+                    height: 10,
+                    decoration: BoxDecoration(
+                      color: dotAccent.withValues(alpha: 0.25),
+                      shape: BoxShape.circle,
+                    ),
+                    alignment: Alignment.center,
+                    child: Container(
+                      width: 5.5,
+                      height: 5.5,
+                      decoration: BoxDecoration(
+                        color: dotAccent,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 5),
+                  Flexible(
+                    child: Text(
+                      label,
+                      key: const ValueKey('ai-live-sync-label'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      softWrap: false,
+                      style: TextStyle(
+                        fontSize: compact ? 10.5 : 11,
+                        fontWeight: FontWeight.w600,
+                        color: hasError
+                            ? colors.onErrorContainer
+                            : liveForeground,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+        final actionButton = Semantics(
+          container: true,
+          button: true,
+          enabled: actionCallback != null,
+          label: actionSemantics,
+          child: Tooltip(
+            message: actionTooltip,
+            child: Material(
+              color: Colors.transparent,
+              child: InkWell(
+                key: actionKey,
+                onTap: actionCallback,
+                customBorder: const StadiumBorder(),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(
+                    minWidth: minHitTargetWidth,
+                    minHeight: minHitTargetHeight,
+                  ),
+                  child: Center(
+                    widthFactor: 1,
+                    child: DecoratedBox(
+                      decoration: ShapeDecoration(
+                        color: actionCallback == null
+                            ? liveAccent.withValues(alpha: 0.45)
+                            : liveAccent,
+                        shape: const StadiumBorder(),
+                      ),
+                      child: Padding(
+                        padding: EdgeInsets.symmetric(
+                          horizontal: compact ? 8 : 10,
+                          vertical: compact ? 4.5 : 5.5,
+                        ),
+                        child: ExcludeSemantics(
+                          child: Text(
+                            actionText,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            softWrap: false,
+                            style: TextStyle(
+                              fontSize: compact ? 10.5 : 11,
+                              fontWeight: FontWeight.w600,
+                              color: actionForeground,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
         return Container(
           key: const ValueKey('ai-live-sync-active-pill'),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Flexible(
-                child: Tooltip(
-                  message: statusTooltip,
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      color: hasError
-                          ? colors.errorContainer.withValues(alpha: 0.85)
-                          : liveBackground,
-                      borderRadius: BorderRadius.circular(999),
-                      border: Border.all(
-                        color: dotAccent.withValues(alpha: 0.45),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final textScale = MediaQuery.textScalerOf(context).scale(14) / 14;
+              final minInlineWidth = (compact ? 170.0 : 210.0) * textScale;
+              if (constraints.maxWidth.isFinite &&
+                  constraints.maxWidth < minInlineWidth) {
+                return Wrap(
+                  spacing: compact ? 4 : 6,
+                  runSpacing: 2,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxWidth: constraints.maxWidth,
                       ),
+                      child: statusBadge,
                     ),
-                    child: Padding(
-                      padding: EdgeInsets.symmetric(
-                        horizontal: compact ? 7 : 8,
-                        vertical: compact ? 4 : 5,
+                    ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxWidth: constraints.maxWidth,
                       ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Container(
-                            key: const ValueKey('ai-live-sync-indicator'),
-                            width: 10,
-                            height: 10,
-                            decoration: BoxDecoration(
-                              color: dotAccent.withValues(alpha: 0.25),
-                              shape: BoxShape.circle,
-                            ),
-                            alignment: Alignment.center,
-                            child: Container(
-                              width: 5.5,
-                              height: 5.5,
-                              decoration: BoxDecoration(
-                                color: dotAccent,
-                                shape: BoxShape.circle,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 5),
-                          Flexible(
-                            child: Text(
-                              label,
-                              key: const ValueKey('ai-live-sync-label'),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              softWrap: false,
-                              style: TextStyle(
-                                fontSize: compact ? 10.5 : 11,
-                                fontWeight: FontWeight.w600,
-                                color: hasError
-                                    ? colors.onErrorContainer
-                                    : liveForeground,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
+                      child: actionButton,
                     ),
-                  ),
-                ),
-              ),
-              SizedBox(width: compact ? 4 : 6),
-              Semantics(
-                container: true,
-                button: true,
-                enabled: actionCallback != null,
-                label: actionSemantics,
-                child: Tooltip(
-                  message: actionTooltip,
-                  child: Material(
-                    color: Colors.transparent,
-                    child: InkWell(
-                      key: actionKey,
-                      onTap: actionCallback,
-                      customBorder: const StadiumBorder(),
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(
-                          minWidth: minHitTargetWidth,
-                          minHeight: minHitTargetHeight,
-                        ),
-                        child: Center(
-                          widthFactor: 1,
-                          child: DecoratedBox(
-                            decoration: ShapeDecoration(
-                              color: actionCallback == null
-                                  ? liveAccent.withValues(alpha: 0.45)
-                                  : liveAccent,
-                              shape: const StadiumBorder(),
-                            ),
-                            child: Padding(
-                              padding: EdgeInsets.symmetric(
-                                horizontal: compact ? 8 : 10,
-                                vertical: compact ? 4.5 : 5.5,
-                              ),
-                              child: ExcludeSemantics(
-                                child: Text(
-                                  actionText,
-                                  maxLines: 1,
-                                  softWrap: false,
-                                  style: TextStyle(
-                                    fontSize: compact ? 10.5 : 11,
-                                    fontWeight: FontWeight.w600,
-                                    color: actionForeground,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ],
+                  ],
+                );
+              }
+              return Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(child: statusBadge),
+                  SizedBox(width: compact ? 4 : 6),
+                  actionButton,
+                ],
+              );
+            },
           ),
         );
     }

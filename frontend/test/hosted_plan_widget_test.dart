@@ -29,6 +29,7 @@ class _HostedClient implements AccountClient, HostedPlanClient {
   final savedBytes = <Uint8List>[];
   Completer<HostedPlan>? pendingSave;
   Completer<HostedPlanDownload>? pendingDownload;
+  Completer<HostedPlanLease>? pendingAcquire;
   String? failSaveCode;
   String? failAcquireCode;
   bool holdLeaseUntilForce = false;
@@ -154,6 +155,11 @@ class _HostedClient implements AccountClient, HostedPlanClient {
     bool force = false,
   }) async {
     calls.add('acquire:$planId:$force');
+    final pending = pendingAcquire;
+    if (pending != null) {
+      pendingAcquire = null;
+      return pending.future;
+    }
     if (holdLeaseUntilForce && !force) {
       throw const AccountException(
         'another writer holds this plan',
@@ -2151,6 +2157,128 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Old Account Home'), findsNothing);
       expect(raceClient.calls.where((c) => c.startsWith('acquire:')), isEmpty);
+    },
+  );
+
+  testWidgets(
+    'session expiry, account change, and drag hover keep read-only observation safe without acquiring stale leases',
+    (tester) async {
+      // Part 1: Drag hover over a view-only ?ref= plan is side-effect-free and
+      // never acquires a writer lease even when the plan is unlocked.
+      const hoverRef = 'locref_abcdef0123456789abcdef0123456789';
+      final hoverClient = _PropertyHostedClient(seedBytes);
+      final hoverPlan = hoverClient._newPlan('Unlocked Home', seedBytes);
+      hoverClient.linked.add(
+        PlannerPlanSummary(
+          id: hoverPlan.id,
+          title: hoverPlan.title,
+          isCurrentHome: true,
+        ),
+      );
+      hoverClient.locateTargets[hoverRef] = PlannerLocateTarget(
+        planId: hoverPlan.id,
+        propertyId: hoverClient.propertyId,
+        levelId: 'GROUND',
+        entityKind: 'room',
+        entityId: 'room-1',
+      );
+      await start(
+        tester,
+        accountClient: hoverClient,
+        propertyHint: hoverClient.propertyId,
+        locateRef: hoverRef,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('View only · rev 1'), findsOneWidget);
+
+      final pageState = tester.state<PlanPageState>(find.byType(PlanPage));
+      expect(
+        pageState.canAcceptModelDropAtForTest(const Offset(400, 300)),
+        isFalse,
+      );
+      await tester.pumpAndSettle();
+      expect(
+        hoverClient.calls.where((c) => c.startsWith('acquire:')),
+        isEmpty,
+        reason: 'dragover/dragenter hover must never acquire a writer lease',
+      );
+      expect(find.text('View only · rev 1'), findsOneWidget);
+
+      // Part 2: Background session expiry stops read-only observer polling and
+      // detaches hosted state while keeping open plan geometry loaded locally.
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      final expiryClient = _HostedClient(seedBytes)..holdLeaseUntilForce = true;
+      final observedPlan = expiryClient._newPlan('Shared Home', seedBytes);
+      await start(tester, accountClient: expiryClient);
+      await openHosted(tester, observedPlan);
+      expectOnlineTitle('Shared Home');
+      expect(find.text('Editing elsewhere · rev 1'), findsOneWidget);
+
+      final callsBeforeExpiry = expiryClient.calls
+          .where((c) => c.startsWith('get:'))
+          .length;
+      tester
+          .widget<AccountButton>(find.byType(AccountButton))
+          .onSessionChanged!(null);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 3));
+      expect(
+        expiryClient.calls.where((c) => c.startsWith('get:')).length,
+        callsBeforeExpiry,
+        reason: 'expired session must stop observer polling immediately',
+      );
+      expect(
+        find.byKey(const ValueKey('ai-live-sync-active-pill')),
+        findsNothing,
+      );
+      expectOfflineTitle('Shared Home');
+
+      // Part 3: Account replacement while a same-revision Take over is in
+      // flight releases the stale lease and never strands the plan online.
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      final takeoverClient = _HostedClient(seedBytes)
+        ..holdLeaseUntilForce = true;
+      final takeoverPlan = takeoverClient._newPlan('Account A Home', seedBytes);
+      await start(tester, accountClient: takeoverClient);
+      await openHosted(tester, takeoverPlan);
+      expectOnlineTitle('Account A Home');
+      expect(
+        find.byKey(const ValueKey('ai-live-sync-takeover')),
+        findsOneWidget,
+      );
+
+      final pendingTakeover = Completer<HostedPlanLease>();
+      takeoverClient.pendingAcquire = pendingTakeover;
+      await tester.tap(find.byKey(const ValueKey('ai-live-sync-takeover')));
+      await tester.pump();
+      expect(
+        find.byKey(const ValueKey('ai-live-sync-busy-pill')),
+        findsOneWidget,
+      );
+
+      // Account changes before the same-revision takeover resolves.
+      tester
+          .widget<AccountButton>(find.byType(AccountButton))
+          .onSessionChanged!(const AccountSession(token: 'account-b-token'));
+      await tester.pump();
+      pendingTakeover.complete(
+        HostedPlanLease(
+          leaseId: 'stale-lease-a',
+          revision: takeoverPlan.revision,
+          expiresInSeconds: 90,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(takeoverClient.calls, contains('release:${takeoverPlan.id}'));
+      expectOfflineTitle('Account A Home');
+      expect(
+        find.byKey(const ValueKey('ai-live-sync-active-pill')),
+        findsNothing,
+      );
+      expect(find.byKey(const ValueKey('ai-live-sync-toggle')), findsNothing);
     },
   );
 }

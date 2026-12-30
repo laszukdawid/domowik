@@ -533,50 +533,104 @@ void main() {
     );
   });
 
-  test('validatedLocateRef and Stage 3 model parsers validate strict bounds', () {
-    const validRef = 'locref_0123456789abcdef0123456789abcdef';
-    expect(validatedLocateRef(validRef), validRef);
-    expect(validatedLocateRef('locref_short'), isNull);
-    expect(validatedLocateRef('not_locref_1234567890'), isNull);
-    expect(validatedLocateRef('locref_../traversal0000'), isNull);
-    expect(validatedLocateRef(null), isNull);
+  testWidgets(
+    'PropertyRoomInventoryDialog readOnly keeps item viewing enabled while disabling location writes',
+    (tester) async {
+      final client = _PropertyClient()..links['room-1'] = 'location-1';
+      final sessionChanges = ValueNotifier<int>(0);
+      addTearDown(sessionChanges.dispose);
+      final contextChanges = ValueNotifier<int>(0);
+      addTearDown(contextChanges.dispose);
+      await tester.pumpWidget(
+        _app(
+          PropertyRoomInventoryDialog(
+            client: client,
+            session: _session,
+            planId: 'plan-1',
+            roomId: 'room-1',
+            roomName: 'Kitchen room',
+            readOnly: true,
+            isContextCurrent: () => true,
+            sessionChanges: sessionChanges,
+            contextChanges: contextChanges,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
 
-    final target = PlannerLocateTarget.fromJson({
-      'planId': 'plan-1',
-      'propertyId': 'prop-1',
-      'levelId': 'level-2',
-      'entityKind': 'asset',
-      'entityId': 'asset-9',
-    });
-    expect(target.planId, 'plan-1');
-    expect(target.levelId, 'level-2');
-    expect(target.entityKind, 'asset');
-    expect(target.entityId, 'asset-9');
+      // Reading linked items and opening them in HomeHero stays enabled.
+      expect(
+        find.byKey(const ValueKey('homehero-item-item/1')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byTooltip('Open item in HomeHero'));
+      await tester.pump();
+      expect(
+        client.calls,
+        contains('open:https://console.homehero.pro/view/item%2F1'),
+      );
 
-    expect(
-      () => PlannerLocateTarget.fromJson({
+      // Location picker, Link location, and Unlink location are disabled.
+      final linkBtn = tester.widget<FilledButton>(
+        find.byKey(const ValueKey('room-location-link')),
+      );
+      final unlinkBtn = tester.widget<OutlinedButton>(
+        find.byKey(const ValueKey('room-location-unlink')),
+      );
+      expect(linkBtn.onPressed, isNull);
+      expect(unlinkBtn.onPressed, isNull);
+      expect(client.calls.where((c) => c.startsWith('link-room:')), isEmpty);
+      expect(client.calls.where((c) => c.startsWith('unlink-room:')), isEmpty);
+    },
+  );
+
+  test(
+    'validatedLocateRef and Stage 3 model parsers validate strict bounds',
+    () {
+      const validRef = 'locref_0123456789abcdef0123456789abcdef';
+      expect(validatedLocateRef(validRef), validRef);
+      expect(validatedLocateRef('locref_short'), isNull);
+      expect(validatedLocateRef('not_locref_1234567890'), isNull);
+      expect(validatedLocateRef('locref_../traversal0000'), isNull);
+      expect(validatedLocateRef(null), isNull);
+
+      final target = PlannerLocateTarget.fromJson({
         'planId': 'plan-1',
         'propertyId': 'prop-1',
         'levelId': 'level-2',
-        'entityKind': 'wall',
-        'entityId': 'w-1',
-      }),
-      throwsA(isA<AccountException>()),
-    );
+        'entityKind': 'asset',
+        'entityId': 'asset-9',
+      });
+      expect(target.planId, 'plan-1');
+      expect(target.levelId, 'level-2');
+      expect(target.entityKind, 'asset');
+      expect(target.entityId, 'asset-9');
 
-    final ctx = PlannerPlanContext.fromJson({
-      'plan': {'id': 'plan-1', 'title': 'Our Home', 'isCurrentHome': true},
-      'property': {'id': 'prop-1', 'name': 'Home'},
-      'locations': const [],
-      'roomLinks': const [],
-      'assetLocationLinks': [
-        {'assetInstanceId': 'desk-1', 'locationId': 'loc-desk'},
-      ],
-    });
-    expect(ctx.plan.isCurrentHome, isTrue);
-    expect(ctx.assetLocationLinks, hasLength(1));
-    expect(ctx.assetLocationLinks.single.locationId, 'loc-desk');
-  });
+      expect(
+        () => PlannerLocateTarget.fromJson({
+          'planId': 'plan-1',
+          'propertyId': 'prop-1',
+          'levelId': 'level-2',
+          'entityKind': 'wall',
+          'entityId': 'w-1',
+        }),
+        throwsA(isA<AccountException>()),
+      );
+
+      final ctx = PlannerPlanContext.fromJson({
+        'plan': {'id': 'plan-1', 'title': 'Our Home', 'isCurrentHome': true},
+        'property': {'id': 'prop-1', 'name': 'Home'},
+        'locations': const [],
+        'roomLinks': const [],
+        'assetLocationLinks': [
+          {'assetInstanceId': 'desk-1', 'locationId': 'loc-desk'},
+        ],
+      });
+      expect(ctx.plan.isCurrentHome, isTrue);
+      expect(ctx.assetLocationLinks, hasLength(1));
+      expect(ctx.assetLocationLinks.single.locationId, 'loc-desk');
+    },
+  );
 
   testWidgets(
     'Property plans dialog shows Current Home vs Draft / Alternative badges and toggles authority',

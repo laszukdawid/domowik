@@ -450,7 +450,8 @@ class EditorShell extends StatelessWidget {
     final colors = Theme.of(context).colorScheme;
     final hasLiveSync = liveSyncControl != null;
     final highTextScale = MediaQuery.textScalerOf(context).scale(14) > 18;
-    final inlineLiveSync = hasLiveSync && (!highTextScale || maxWidth >= 1260);
+    final inlineLiveSync =
+        hasLiveSync && maxWidth >= 1040 && (!highTextScale || maxWidth >= 1320);
     final showTopCenter =
         topCenter != null && maxWidth >= (inlineLiveSync ? 1380 : 1220);
     final tight = maxWidth < 1080;
@@ -643,7 +644,7 @@ class EditorShell extends StatelessWidget {
     final showStoragePill = maxWidth >= 540;
     final highTextScale = MediaQuery.textScalerOf(context).scale(14) > 18;
     final inlineLiveSync =
-        liveSyncControl != null && maxWidth >= 660 && !highTextScale;
+        liveSyncControl != null && maxWidth >= 820 && !highTextScale;
     final iconOnlySave = maxWidth < 460;
     final tight = maxWidth < 420;
     return Column(

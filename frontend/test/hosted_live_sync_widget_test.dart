@@ -807,7 +807,11 @@ void main() {
 
       expect(readPainter(tester).walls, hasLength(2));
       expect(readPainter(tester).view, savedView);
-      expect(find.text('AI live sync · rev 3'), findsOneWidget);
+      expect(find.text('Editing elsewhere · rev 3'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('ai-live-sync-takeover')),
+        findsOneWidget,
+      );
     },
   );
 
@@ -1190,7 +1194,11 @@ void main() {
         tester,
         find.byKey(const ValueKey('reload-latest-online-plan')),
       );
-      expect(find.text('AI live sync · rev 2'), findsOneWidget);
+      expect(find.text('Editing elsewhere · rev 2'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('ai-live-sync-takeover')),
+        findsOneWidget,
+      );
 
       // Now simulate polling connectivity failure -> error surfaces in status
       // bar and pill!
@@ -1198,7 +1206,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 250));
       await tester.pumpAndSettle();
       expect(
-        find.textContaining('AI live sync could not reach the server'),
+        find.textContaining('Live updates could not reach the server'),
         findsOneWidget,
       );
       final pill = tester.widget<HostedLiveSyncPill>(
@@ -1400,52 +1408,142 @@ void main() {
   testWidgets('EditorShell renders liveSyncControl cleanly across widths', (
     tester,
   ) async {
-    for (final size in const [
-      Size(1280, 800),
-      Size(920, 800),
-      Size(390, 844),
-    ]) {
-      await tester.binding.setSurfaceSize(size);
-      await tester.pumpWidget(
-        MaterialApp(
-          home: EditorShell(
-            fileName: 'My Floor Plan',
-            isOnline: true,
-            liveSyncControl: Builder(
-              builder: (context) => HostedLiveSyncPill(
-                phase: HostedLiveSyncPhase.observing,
-                revision: '12',
-                compact: EditorCompactScope.of(context),
-                onEnterLiveSync: () {},
-                onResumeEditing: () {},
+    for (final reason in HostedObserveReason.values) {
+      for (final size in const [
+        Size(1280, 800),
+        Size(1040, 800),
+        Size(920, 800),
+        Size(820, 800),
+        Size(660, 800),
+        Size(390, 844),
+      ]) {
+        var actionTapped = 0;
+        await tester.binding.setSurfaceSize(size);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: EditorShell(
+              fileName: 'My Floor Plan',
+              isOnline: true,
+              liveSyncControl: Builder(
+                builder: (context) => HostedLiveSyncPill(
+                  phase: HostedLiveSyncPhase.observing,
+                  reason: reason,
+                  revision: '12',
+                  compact: EditorCompactScope.of(context),
+                  onEnterLiveSync: () {},
+                  onResumeEditing: () => actionTapped++,
+                  onTakeOverEditing: () => actionTapped++,
+                ),
               ),
+              onNew: () {},
+              onOpen: () {},
+              onSave: () {},
+              onSaveAs: () {},
+              onUndo: null,
+              onRedo: null,
+              leftRail: const SizedBox(width: 56),
+              mobileBottomDock: const SizedBox(height: 56),
+              tools: const SizedBox(),
+              inspector: const SizedBox(),
+              canvas: const SizedBox(),
+              status: 'Updated from online plan (rev 12)',
+              statusIsError: false,
+              showStatusBar: false,
             ),
-            onNew: () {},
-            onOpen: () {},
-            onSave: () {},
-            onSaveAs: () {},
-            onUndo: null,
-            onRedo: null,
-            leftRail: const SizedBox(width: 56),
-            mobileBottomDock: const SizedBox(height: 56),
-            tools: const SizedBox(),
-            inspector: const SizedBox(),
-            canvas: const SizedBox(),
-            status: 'Updated by assistant (rev 12)',
-            statusIsError: false,
-            showStatusBar: false,
           ),
-        ),
-      );
-      await tester.pumpAndSettle();
-      expect(
-        tester.takeException(),
-        isNull,
-        reason: 'No layout overflow at $size',
-      );
+        );
+        await tester.pumpAndSettle();
+        expect(
+          tester.takeException(),
+          isNull,
+          reason: 'No layout overflow at $size for $reason',
+        );
+        final actionKey = reason == HostedObserveReason.lockedElsewhere
+            ? const ValueKey('ai-live-sync-takeover')
+            : const ValueKey('ai-live-sync-resume');
+        await tester.tap(find.byKey(actionKey));
+        expect(
+          actionTapped,
+          1,
+          reason: 'Action button must remain hittable at $size for $reason',
+        );
+      }
     }
     await tester.binding.setSurfaceSize(null);
   });
+
+  testWidgets(
+    'EditorShell renders viewOnly and lockedElsewhere cleanly at 200% text scale and narrow widths',
+    (tester) async {
+      for (final reason in const [
+        HostedObserveReason.viewOnly,
+        HostedObserveReason.lockedElsewhere,
+      ]) {
+        for (final size in const [
+          Size(390, 844),
+          Size(660, 800),
+          Size(920, 800),
+        ]) {
+          var tapped = 0;
+          await tester.binding.setSurfaceSize(size);
+          await tester.pumpWidget(
+            MaterialApp(
+              home: MediaQuery(
+                data: MediaQueryData(
+                  size: size,
+                  textScaler: const TextScaler.linear(2.0),
+                ),
+                child: EditorShell(
+                  fileName: 'Maple Street Home (Current)',
+                  isOnline: true,
+                  liveSyncControl: Builder(
+                    builder: (context) => HostedLiveSyncPill(
+                      phase: HostedLiveSyncPhase.observing,
+                      reason: reason,
+                      revision: '42',
+                      compact: EditorCompactScope.of(context),
+                      onEnterLiveSync: () {},
+                      onResumeEditing: () => tapped++,
+                      onTakeOverEditing: () => tapped++,
+                    ),
+                  ),
+                  onNew: () {},
+                  onOpen: () {},
+                  onSave: () {},
+                  onSaveAs: () {},
+                  onUndo: null,
+                  onRedo: null,
+                  leftRail: const SizedBox(width: 56),
+                  mobileBottomDock: const SizedBox(height: 56),
+                  tools: const SizedBox(),
+                  inspector: const SizedBox(),
+                  canvas: const SizedBox(),
+                  status: 'View-only mode',
+                  statusIsError: false,
+                  showStatusBar: false,
+                ),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(
+            tester.takeException(),
+            isNull,
+            reason: 'No overflow at $size / 200% scale for $reason',
+          );
+          final actionKey = reason == HostedObserveReason.lockedElsewhere
+              ? const ValueKey('ai-live-sync-takeover')
+              : const ValueKey('ai-live-sync-resume');
+          final finder = find.byKey(actionKey);
+          expect(finder, findsOneWidget);
+          expect(tester.getSize(finder).height, greaterThanOrEqualTo(44.0));
+          await tester.tap(finder);
+          expect(tapped, 1);
+        }
+      }
+      await tester.binding.setSurfaceSize(null);
+    },
+  );
 
   testWidgets(
     'EditorShell preserves accessible Resume hit target (>= 44px) and semantics at narrow widths and 200% text scale',

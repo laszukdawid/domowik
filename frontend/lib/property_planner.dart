@@ -635,7 +635,9 @@ Uri? validatedHomeHeroItemUri(String value, {String? expectedItemId}) {
   } on ArgumentError {
     return null;
   }
-  if (segments.length != 2 || segments.first != 'view' || segments.last.isEmpty) {
+  if (segments.length != 2 ||
+      segments.first != 'view' ||
+      segments.last.isEmpty) {
     return null;
   }
   if (expectedItemId != null &&
@@ -1222,7 +1224,9 @@ class _PropertyPlannerDialogState extends State<_PropertyPlannerDialog> {
                           const SizedBox(width: 6),
                           Flexible(
                             child: Container(
-                              key: ValueKey('property-plan-badge-${summary.id}'),
+                              key: ValueKey(
+                                'property-plan-badge-${summary.id}',
+                              ),
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 7,
                                 vertical: 1,
@@ -1275,9 +1279,7 @@ class _PropertyPlannerDialogState extends State<_PropertyPlannerDialog> {
               icon: Icon(
                 isCurrentHome ? Icons.home : Icons.home_outlined,
                 size: 18,
-                color: isCurrentHome
-                    ? scheme.primary
-                    : scheme.onSurfaceVariant,
+                color: isCurrentHome ? scheme.primary : scheme.onSurfaceVariant,
               ),
             ),
           IconButton(
@@ -1343,6 +1345,7 @@ class PropertyRoomInventoryDialog extends StatefulWidget {
     required this.isContextCurrent,
     required this.sessionChanges,
     required this.contextChanges,
+    this.readOnly = false,
     super.key,
   });
 
@@ -1354,6 +1357,7 @@ class PropertyRoomInventoryDialog extends StatefulWidget {
   final bool Function() isContextCurrent;
   final Listenable sessionChanges;
   final Listenable contextChanges;
+  final bool readOnly;
 
   @override
   State<PropertyRoomInventoryDialog> createState() =>
@@ -1483,6 +1487,7 @@ class _PropertyRoomInventoryDialogState
   }
 
   Future<void> _changeLocation({required bool unlink}) async {
+    if (widget.readOnly) return;
     final locationId = _selectedLocation;
     if (!unlink && (locationId == null || locationId.isEmpty)) return;
     if (!widget.isContextCurrent()) {
@@ -1595,7 +1600,7 @@ class _PropertyRoomInventoryDialogState
                         child: Text(location.name),
                       ),
                   ],
-                  onChanged: _working
+                  onChanged: _working || widget.readOnly
                       ? null
                       : (value) => setState(() => _selectedLocation = value),
                 ),
@@ -1646,6 +1651,7 @@ class _PropertyRoomInventoryDialogState
                       key: const ValueKey('room-location-unlink'),
                       onPressed:
                           _working ||
+                              widget.readOnly ||
                               !_context!.roomLinks.any(
                                 (link) => link.roomId == widget.roomId,
                               )
@@ -1655,7 +1661,10 @@ class _PropertyRoomInventoryDialogState
                     ),
                     FilledButton(
                       key: const ValueKey('room-location-link'),
-                      onPressed: _working || _selectedLocation == null
+                      onPressed:
+                          _working ||
+                              widget.readOnly ||
+                              _selectedLocation == null
                           ? null
                           : () => _changeLocation(unlink: false),
                       child: const Text('Link location'),
