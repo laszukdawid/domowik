@@ -5613,10 +5613,7 @@ class PlanPageState extends State<PlanPage>
       _pendingCenterPlanMm = null;
       _pendingFocusBoundsMm = targetBounds;
     });
-    _setStatus(
-      'Framed in 2D (no unobstructed 3D viewpoint)',
-      isError: false,
-    );
+    _setStatus('Framed in 2D (no unobstructed 3D viewpoint)', isError: false);
     return true;
   }
 
@@ -6909,6 +6906,7 @@ class PlanPageState extends State<PlanPage>
         final opened = await _requestOpenHostedPlan(
           plan,
           linkedPropertyId: target.propertyId,
+          readOnly: true,
           expectedSession: accountSession,
           expectedSessionRevision: sessionRevision,
           expectedAccountGen: accountGen,
@@ -7245,6 +7243,7 @@ class PlanPageState extends State<PlanPage>
   Future<bool> _requestOpenHostedPlan(
     HostedPlan plan, {
     String? linkedPropertyId,
+    bool readOnly = false,
     AccountSession? expectedSession,
     int? expectedSessionRevision,
     int? expectedAccountGen,
@@ -7259,6 +7258,7 @@ class PlanPageState extends State<PlanPage>
       () => _checkoutHostedPlan(
         plan,
         linkedPropertyId: linkedPropertyId,
+        readOnly: readOnly,
         expectedSession: originatingSession,
         expectedSessionRevision: originatingRevision,
         expectedAccountGen: originatingAccountGen,
@@ -7557,6 +7557,7 @@ class PlanPageState extends State<PlanPage>
     bool pendingPropertyDiscovery = false,
     bool resolvePropertyLink = true,
     bool isNewBlankPlan = false,
+    bool readOnly = false,
     AccountSession? expectedSession,
     int? expectedSessionRevision,
     int? expectedAccountGen,
@@ -7600,11 +7601,36 @@ class PlanPageState extends State<PlanPage>
         return false;
       }
     }
-    final candidate = _hostedWorkflowFor(client, originatingSession);
+    HostedWorkflowCoordinator? candidate;
     try {
-      final checkout = await candidate.checkout(plan);
+      HostedPlanDownload download;
+      HostedObserveReason? observeReason;
+      if (readOnly) {
+        download = await client
+            .downloadPlan(originatingSession, plan.id)
+            .timeout(_liveSync.downloadTimeout);
+        observeReason = HostedObserveReason.viewOnly;
+      } else {
+        final wf = _hostedWorkflowFor(client, originatingSession);
+        try {
+          final checkout = await wf.checkout(plan);
+          candidate = wf;
+          download = checkout.download;
+        } on AccountException catch (error) {
+          await wf.dispose();
+          if (error.code != 'lease-held') rethrow;
+          if (!isOriginatingSessionCurrent()) return false;
+          download = await client
+              .downloadPlan(originatingSession, plan.id)
+              .timeout(_liveSync.downloadTimeout);
+          observeReason = HostedObserveReason.lockedElsewhere;
+        } on Object {
+          await wf.dispose();
+          rethrow;
+        }
+      }
       if (!isOriginatingSessionCurrent()) {
-        await candidate.dispose();
+        await candidate?.dispose();
         return false;
       }
       String? resolvedPropertyId = linkedPropertyId;
@@ -7632,14 +7658,23 @@ class PlanPageState extends State<PlanPage>
         }
       }
       if (!isOriginatingSessionCurrent()) {
-        await candidate.dispose();
+        await candidate?.dispose();
         return false;
       }
+      final effectiveRevision = download.revision.isNotEmpty
+          ? download.revision
+          : plan.revision;
+      final effectivePlan = HostedPlan(
+        id: plan.id,
+        title: plan.title,
+        revision: effectiveRevision,
+        updatedAt: plan.updatedAt,
+      );
       final result = session.open(
-        PlanBytes(plan.title, checkout.download.bytes),
+        PlanBytes(effectivePlan.title, download.bytes),
       );
       if (!result.succeeded) {
-        await candidate.dispose();
+        await candidate?.dispose();
         final message = 'Could not open online plan: ${_describe(result.code)}';
         setState(() {
           _hostedLibraryActionError = message;
@@ -7663,18 +7698,27 @@ class PlanPageState extends State<PlanPage>
         return false;
       }
       // The title names the online plan, never a local file to write.
-      session.detachFile(plan.title);
+      session.detachFile(effectivePlan.title);
+      final openedStatus = switch (observeReason) {
+        null => 'opened online plan "${effectivePlan.title}"',
+        HostedObserveReason.viewOnly =>
+          'Opened "${effectivePlan.title}" in view-only mode — click Edit plan to make changes',
+        HostedObserveReason.lockedElsewhere =>
+          'Opened "${effectivePlan.title}" in view-only mode (editing in another tab or device)',
+        HostedObserveReason.aiLiveSync =>
+          'opened online plan "${effectivePlan.title}"',
+      };
       setState(() {
         _resetForPlanReplacement();
         if (resolvedPlanContext != null) {
           _assetItemController.seedPlanContext(
             originatingSession,
-            plan.id,
+            effectivePlan.id,
             resolvedPlanContext,
           );
         }
         _startCardDismissedForPlan = !isNewBlankPlan;
-        _hostedPlan = plan;
+        _hostedPlan = effectivePlan;
         _hostedWorkflow = candidate;
         _hostedSaveBlocked = false;
         _hostedLeaseReloadSuggested = false;
@@ -7692,16 +7736,30 @@ class PlanPageState extends State<PlanPage>
             (reopeningSamePlan && !resolvePropertyLink
                 ? previousPropertyLookupFailed
                 : propertyLookupFailed);
-        _setStatus('opened online plan "${plan.title}"', isError: false);
+        _setStatus(openedStatus, isError: false);
       });
+      if (observeReason != null) {
+        _activateSelectTool();
+      }
       _refresh();
+      if (observeReason != null) {
+        _liveSync.startObservingDetached(
+          client: client,
+          session: originatingSession,
+          plan: effectivePlan,
+          currentRevision: effectiveRevision,
+          reason: observeReason,
+          onRemoteRevision: _handleLiveSyncRemoteRevision,
+          onPollError: _handleLiveSyncPollError,
+        );
+      }
       if (previous != null && !identical(previous, candidate)) {
         await previous.release();
         await previous.dispose();
       }
       return true;
     } on Object {
-      await candidate.dispose();
+      await candidate?.dispose();
       if (reopeningSamePlan &&
           previousPlan != null &&
           isOriginatingSessionCurrent()) {
@@ -7817,22 +7875,23 @@ class PlanPageState extends State<PlanPage>
         _fileActionPending) {
       return false;
     }
+    final statusMessage = _liveSync.reason == HostedObserveReason.aiLiveSync
+        ? 'Updated by assistant (rev ${update.revision})'
+        : 'Updated from online plan (rev ${update.revision})';
     return _hotReloadHostedPlanBytes(
       update.plan,
       update.download,
-      statusMessage: 'Updated by assistant (rev ${update.revision})',
+      statusMessage: statusMessage,
     );
   }
 
   void _handleLiveSyncPollError(Object error) {
     if (!mounted || !_liveSync.isObserving) return;
     final detail = error is AccountException ? error.message : '$error';
-    setState(
-      () => _setStatus(
-        'AI live sync could not reach the server ($detail); retrying…',
-        isError: true,
-      ),
-    );
+    final prefix = _liveSync.reason == HostedObserveReason.aiLiveSync
+        ? 'AI live sync could not reach the server'
+        : 'Live updates could not reach the server';
+    setState(() => _setStatus('$prefix ($detail); retrying…', isError: true));
   }
 
   /// Replaces the open core document handle in place with [download] while
@@ -7971,28 +8030,46 @@ class PlanPageState extends State<PlanPage>
     return entered;
   }
 
-  Future<bool> _resumeFromLiveSync({bool triggeredByEdit = false}) async {
+  Future<bool> _resumeFromLiveSync({
+    bool triggeredByEdit = false,
+    bool force = false,
+  }) async {
     if (!_liveSync.isObserving) return false;
+    final observeReason = _liveSync.reason;
+    final originatingSession = _accountSession;
+    final originatingRevision = _accountSessionChanges.value;
+    final originatingAccountGen = _accountClientGeneration;
     try {
       final outcome = await _liveSync.resume(
         createWorkflow: _hostedWorkflowFor,
+        force: force,
         applyLatestRevision: (update) async {
           if (!mounted ||
+              !identical(_accountSession, originatingSession) ||
+              _accountSessionChanges.value != originatingRevision ||
+              _accountClientGeneration != originatingAccountGen ||
               _hostedPlan?.id != update.plan.id ||
               _hostedReloadInFlight ||
               _fileActionPending) {
             return false;
           }
+          final statusMessage = force
+              ? 'Took over editing (updated to rev ${update.revision})'
+              : observeReason == HostedObserveReason.viewOnly
+              ? 'Editing enabled (updated to rev ${update.revision})'
+              : 'Resumed editing (updated to rev ${update.revision})';
           return _hotReloadHostedPlanBytes(
             update.plan,
             update.download,
-            statusMessage:
-                'Resumed editing (updated to rev ${update.revision})',
+            statusMessage: statusMessage,
           );
         },
       );
       if (outcome == null) return false;
-      if (!mounted) {
+      if (!mounted ||
+          !identical(_accountSession, originatingSession) ||
+          _accountSessionChanges.value != originatingRevision ||
+          _accountClientGeneration != originatingAccountGen) {
         await outcome.workflow.dispose();
         return false;
       }
@@ -8002,23 +8079,46 @@ class PlanPageState extends State<PlanPage>
         _hostedSaveBlocked = false;
         _hostedLeaseReloadSuggested = false;
         if (!outcome.revisionAdvanced) {
-          _setStatus(
-            triggeredByEdit
-                ? 'Resumed editing — ready for your changes'
-                : 'Resumed editing',
-            isError: false,
-          );
+          final statusMessage = force
+              ? 'Took over editing — ready for your changes'
+              : observeReason == HostedObserveReason.viewOnly
+              ? 'Editing enabled — ready for your changes'
+              : (triggeredByEdit
+                    ? 'Resumed editing — ready for your changes'
+                    : 'Resumed editing');
+          _setStatus(statusMessage, isError: false);
         }
       });
       return true;
     } on Object catch (error) {
-      if (mounted) {
-        final message = error is AccountException && error.code == 'lease-held'
-            ? 'Another session or assistant is currently editing this plan. '
-                  'Staying in AI live sync — try Resume editing again shortly.'
-            : 'Could not resume editing '
-                  '(${error is AccountException ? error.message : error}). '
-                  'Still in AI live sync.';
+      if (mounted &&
+          identical(_accountSession, originatingSession) &&
+          _accountSessionChanges.value == originatingRevision &&
+          _accountClientGeneration == originatingAccountGen) {
+        final isLeaseHeld =
+            error is AccountException && error.code == 'lease-held';
+        if (isLeaseHeld &&
+            observeReason == HostedObserveReason.viewOnly &&
+            !force) {
+          _liveSync.markLockedElsewhere();
+        }
+        if (triggeredByEdit &&
+            observeReason != HostedObserveReason.aiLiveSync) {
+          _activateSelectTool();
+        }
+        final String message;
+        if (isLeaseHeld) {
+          message = observeReason == HostedObserveReason.aiLiveSync
+              ? 'Another session or assistant is currently editing this plan. '
+                    'Staying in AI live sync — try Resume editing again shortly.'
+              : 'Another tab or device is currently editing this plan. '
+                    'Click Take over to edit here.';
+        } else {
+          final detail = error is AccountException ? error.message : '$error';
+          message = observeReason == HostedObserveReason.aiLiveSync
+              ? 'Could not resume editing ($detail). Still in AI live sync.'
+              : 'Could not start editing ($detail). Still in view-only mode.';
+        }
         setState(() => _setStatus(message, isError: true));
       }
       return false;
@@ -8233,6 +8333,7 @@ class PlanPageState extends State<PlanPage>
     return Builder(
       builder: (context) => HostedLiveSyncPill(
         phase: _liveSync.phase,
+        reason: _liveSync.reason,
         revision: revision,
         compact: EditorCompactScope.of(context),
         hasError: _liveSync.lastError != null,
@@ -8243,6 +8344,9 @@ class PlanPageState extends State<PlanPage>
         onResumeEditing: _fileActionPending || _hostedReloadInFlight
             ? null
             : () => unawaited(_resumeFromLiveSync()),
+        onTakeOverEditing: _fileActionPending || _hostedReloadInFlight
+            ? null
+            : () => unawaited(_resumeFromLiveSync(force: true)),
       ),
     );
   }
@@ -8348,11 +8452,14 @@ class PlanPageState extends State<PlanPage>
     if (session == null || hosted == null) return false;
     if (_liveSync.isObserving) {
       final rev = _liveSync.currentRevision;
+      final modeLabel = _liveSync.reason == HostedObserveReason.aiLiveSync
+          ? 'AI live sync is active'
+          : 'View-only mode is active';
       setState(
         () => _setStatus(
           rev.isEmpty
-              ? 'AI live sync is active — plan is synced online'
-              : 'AI live sync is active (rev $rev) — plan is synced online',
+              ? '$modeLabel — plan is synced online'
+              : '$modeLabel (rev $rev) — plan is synced online',
           isError: false,
         ),
       );
@@ -13337,7 +13444,10 @@ class PlanPageState extends State<PlanPage>
       padding: const EdgeInsets.all(16),
       children: [
         _counter('Selected', '${_selection.ids.length}'),
-        if (!bulkWalls && _selected != null && _levelId != null && !_joins.containsKey(_selected)) ...[
+        if (!bulkWalls &&
+            _selected != null &&
+            _levelId != null &&
+            !_joins.containsKey(_selected)) ...[
           const SizedBox(height: 4),
           OutlinedButton.icon(
             key: const ValueKey('focus-selected-entity'),

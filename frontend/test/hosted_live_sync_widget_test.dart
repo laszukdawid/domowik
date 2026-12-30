@@ -1092,8 +1092,8 @@ void main() {
       await tap(tester, find.byKey(const ValueKey('ai-live-sync-toggle')));
       expect(find.text('AI live sync · rev 1'), findsOneWidget);
 
-      // Switching to Plan B fails with lease-held.
-      client.failAcquireCode = 'lease-held';
+      // Switching to Plan B fails with a server error (non-lease failure).
+      client.failAcquireCode = 'service-unavailable';
       await openHosted(tester, planB);
       if (find.text('Close').evaluate().isNotEmpty) {
         await tap(tester, find.text('Close'));
@@ -1246,7 +1246,10 @@ void main() {
       client.onAcquire = (planId) {
         if (planId == planA.id) return delayedAcquireA.future;
         return Future.error(
-          const AccountException('locked elsewhere', code: 'lease-held'),
+          const AccountException(
+            'temporarily unavailable',
+            code: 'service-unavailable',
+          ),
         );
       };
       await tester.tap(find.byKey(const ValueKey('ai-live-sync-resume')));

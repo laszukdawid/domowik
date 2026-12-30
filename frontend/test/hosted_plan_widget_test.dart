@@ -31,6 +31,7 @@ class _HostedClient implements AccountClient, HostedPlanClient {
   Completer<HostedPlanDownload>? pendingDownload;
   String? failSaveCode;
   String? failAcquireCode;
+  bool holdLeaseUntilForce = false;
   String? failRenewCode;
   String? failDeleteCode;
   String? failSignOutMessage;
@@ -153,10 +154,19 @@ class _HostedClient implements AccountClient, HostedPlanClient {
     bool force = false,
   }) async {
     calls.add('acquire:$planId:$force');
+    if (holdLeaseUntilForce && !force) {
+      throw const AccountException(
+        'another writer holds this plan',
+        code: 'lease-held',
+      );
+    }
     final code = failAcquireCode;
     failAcquireCode = null;
     if (code != null) {
       throw AccountException('another writer holds this plan', code: code);
+    }
+    if (force) {
+      holdLeaseUntilForce = false;
     }
     return HostedPlanLease(
       leaseId: 'lease-$planId',
@@ -354,10 +364,8 @@ class _PropertyHostedClient extends _HostedClient
     AccountSession session,
     String planId,
     String assetInstanceId,
-  ) async => PlannerAssetItemCard(
-    linked: false,
-    assetInstanceId: assetInstanceId,
-  );
+  ) async =>
+      PlannerAssetItemCard(linked: false, assetInstanceId: assetInstanceId);
 
   @override
   Future<PlannerAssetItemCard> linkAssetItem(
@@ -741,7 +749,7 @@ void main() {
     },
   );
 
-  testWidgets('lease-held open failure is visible in the library', (
+  testWidgets('non-lease open failure is visible in the library', (
     tester,
   ) async {
     await start(tester);
@@ -749,19 +757,12 @@ void main() {
     await openHosted(tester, current);
     expectOnlineTitle('Current');
 
-    final held = client._newPlan('Held elsewhere', seedBytes);
-    client.failAcquireCode = 'lease-held';
-    await openHosted(tester, held);
+    final broken = client._newPlan('Unavailable elsewhere', seedBytes);
+    client.failAcquireCode = 'service-unavailable';
+    await openHosted(tester, broken);
 
     final error = find.byKey(const ValueKey('online-plans-action-error'));
     expect(error, findsOneWidget);
-    expect(
-      find.descendant(
-        of: error,
-        matching: find.textContaining('Close it there'),
-      ),
-      findsOneWidget,
-    );
     expect(
       find.descendant(
         of: error,
@@ -773,6 +774,56 @@ void main() {
     expect(find.byKey(const ValueKey('online-plans-dialog')), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+    'lease-held open falls back to read-only view mode and Take over acquires with force',
+    (tester) async {
+      await start(tester);
+      final current = client._newPlan('Current', seedBytes);
+      await openHosted(tester, current);
+      expectOnlineTitle('Current');
+
+      final held = client._newPlan('Held elsewhere', seedBytes);
+      client.holdLeaseUntilForce = true;
+      await openHosted(tester, held);
+
+      // Opened cleanly in read-only locked-elsewhere mode, releasing Current's lease.
+      expectOnlineTitle('Held elsewhere');
+      expect(find.byKey(const ValueKey('online-plans-dialog')), findsNothing);
+      expect(find.text('Editing elsewhere · rev 1'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('ai-live-sync-takeover')),
+        findsOneWidget,
+      );
+      expect(
+        client.calls.where((c) => c == 'release:${current.id}'),
+        hasLength(1),
+      );
+
+      // Accidental edits stay blocked while another tab holds the lease (never force-steals).
+      await drawWall(tester);
+      await tester.pumpAndSettle();
+      expect(
+        client.calls.where((c) => c == 'acquire:${held.id}:true'),
+        isEmpty,
+      );
+      expect(
+        find.byKey(const ValueKey('ai-live-sync-takeover')),
+        findsOneWidget,
+      );
+
+      // Explicit Take over calls acquire with force=true and takes the lock from the other holder.
+      await tap(tester, find.byKey(const ValueKey('ai-live-sync-takeover')));
+      await tester.pumpAndSettle();
+      expect(
+        client.calls.where((c) => c == 'acquire:${held.id}:true'),
+        hasLength(1),
+      );
+      expect(find.byKey(const ValueKey('ai-live-sync-toggle')), findsOneWidget);
+      expect(find.byKey(const ValueKey('ai-live-sync-takeover')), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets('signed-in Save defaults to online storage and adopts the plan', (
     tester,
@@ -1277,7 +1328,7 @@ void main() {
     'failed auto-open checkout falls back to Property plans with alternatives',
     (tester) async {
       final propertyClient = _PropertyHostedClient(seedBytes)
-        ..failAcquireCode = 'lease-held';
+        ..failAcquireCode = 'service-unavailable';
       final first = propertyClient._newPlan('Ground Floor', seedBytes);
       final second = propertyClient._newPlan('Renovation', seedBytes);
       propertyClient.linked.addAll([
@@ -1302,9 +1353,43 @@ void main() {
       expect(find.text('Ground Floor'), findsOneWidget);
       expect(find.text('Renovation'), findsOneWidget);
 
-      // Clicking the alternative plan card opens it directly.
+      // Clicking the alternative plan card opens it directly once server recovers.
+      propertyClient.failAcquireCode = null;
       await tap(tester, find.byKey(ValueKey('property-plan-${second.id}')));
       expectOnlineTitle('Renovation');
+    },
+  );
+
+  testWidgets(
+    'property auto-open falls back to read-only view when another tab holds the lease',
+    (tester) async {
+      final propertyClient = _PropertyHostedClient(seedBytes)
+        ..failAcquireCode = 'lease-held';
+      final first = propertyClient._newPlan('Ground Floor', seedBytes);
+      propertyClient.linked.add(
+        PlannerPlanSummary(
+          id: first.id,
+          title: first.title,
+          isCurrentHome: true,
+        ),
+      );
+
+      await start(
+        tester,
+        accountClient: propertyClient,
+        propertyHint: 'property-1',
+      );
+
+      expectOnlineTitle('Ground Floor');
+      expect(
+        find.byKey(const ValueKey('property-planner-dialog')),
+        findsNothing,
+      );
+      expect(find.text('Editing elsewhere · rev 1'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('ai-live-sync-takeover')),
+        findsOneWidget,
+      );
     },
   );
 
@@ -1771,7 +1856,8 @@ void main() {
         }),
       );
       expect(r.succeeded, isTrue, reason: core.lastError(handle));
-      final afterRoom = (jsonDecode(core.derived(handle, level2Id).text!) as Map);
+      final afterRoom =
+          (jsonDecode(core.derived(handle, level2Id).text!) as Map);
       final roomRecords = afterRoom['roomRecords'] as List;
       final officeRoomId = (roomRecords.first as Map)['id'] as String;
       final targetBytes = core.encode(handle).bytes!;
@@ -1805,8 +1891,9 @@ void main() {
         entityId: officeRoomId,
       );
 
-      // 1. Valid ref opens Our Home (NOT Remodel Draft), switches to Second floor,
-      //    and selects the target room.
+      // 1. Valid ref opens Our Home (NOT Remodel Draft) in view-only mode without
+      //    claiming a writer lease, switches to Second floor, and selects the target room.
+      propertyClient.failAcquireCode = 'lease-held';
       await start(
         tester,
         accountClient: propertyClient,
@@ -1815,7 +1902,13 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(propertyClient.locateRefRequests, [validRef]);
+      expect(
+        propertyClient.calls.where((c) => c.startsWith('acquire:')),
+        isEmpty,
+      );
       expectOnlineTitle('Our Home');
+      expect(find.text('View only · rev 1'), findsOneWidget);
+      expect(find.byKey(const ValueKey('ai-live-sync-resume')), findsOneWidget);
       final painter =
           tester
                   .widgetList<CustomPaint>(find.byType(CustomPaint))
@@ -1825,6 +1918,40 @@ void main() {
       expect(painter.walls, hasLength(4));
       expect(painter.derived.rooms.map((r) => r.label), contains('Office'));
       expect(painter.selected, officeRoomId);
+
+      // Clicking Edit plan while another tab holds the lease transitions cleanly
+      // from View only -> Editing elsewhere + Take over (without force-stealing).
+      await tap(tester, find.byKey(const ValueKey('ai-live-sync-resume')));
+      await tester.pumpAndSettle();
+      expect(
+        propertyClient.calls.where(
+          (c) => c == 'acquire:${currentHome.id}:false',
+        ),
+        hasLength(1),
+      );
+      expect(
+        propertyClient.calls.where(
+          (c) => c == 'acquire:${currentHome.id}:true',
+        ),
+        isEmpty,
+      );
+      expect(find.text('Editing elsewhere · rev 1'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('ai-live-sync-takeover')),
+        findsOneWidget,
+      );
+
+      // Clicking Take over acquires with force=true and enables editing.
+      propertyClient.failAcquireCode = null;
+      await tap(tester, find.byKey(const ValueKey('ai-live-sync-takeover')));
+      await tester.pumpAndSettle();
+      expect(
+        propertyClient.calls.where(
+          (c) => c == 'acquire:${currentHome.id}:true',
+        ),
+        hasLength(1),
+      );
+      expect(find.byKey(const ValueKey('ai-live-sync-toggle')), findsOneWidget);
 
       // 2. Missing/expired ref shows clean error and NEVER falls back to Remodel Draft.
       await tester.pumpWidget(const SizedBox.shrink());
@@ -1846,8 +1973,14 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(freshClient.locateRefRequests, [missingRef]);
-      expect(freshClient.calls.where((c) => c.startsWith('download:')), isEmpty);
-      expect(find.textContaining('Could not open linked target'), findsOneWidget);
+      expect(
+        freshClient.calls.where((c) => c.startsWith('download:')),
+        isEmpty,
+      );
+      expect(
+        find.textContaining('Could not open linked target'),
+        findsOneWidget,
+      );
 
       // 3. Unsaved edits before sign-in trigger the unsaved-changes guard when
       //    ?ref= resolves after desktop sign-in (cancel preserves edits).
@@ -1884,7 +2017,10 @@ void main() {
       expect(find.text('Save your changes?'), findsOneWidget);
       await tap(tester, find.text('Cancel'));
       await tester.pumpAndSettle();
-      expect(dirtyClient.calls.where((c) => c.startsWith('download:')), isEmpty);
+      expect(
+        dirtyClient.calls.where((c) => c.startsWith('download:')),
+        isEmpty,
+      );
       expectOfflineTitle('Untitled plan • Unsaved');
 
       // 4. Empty or malformed ?ref=&property=... NEVER falls back to linkedPlans.first.
@@ -1933,7 +2069,10 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(badRefClient.locateRefRequests, isEmpty);
-      expect(badRefClient.calls.where((c) => c.startsWith('download:')), isEmpty);
+      expect(
+        badRefClient.calls.where((c) => c.startsWith('download:')),
+        isEmpty,
+      );
       expect(find.textContaining('invalid reference'), findsOneWidget);
 
       // 5. Transient 503 on ?ref= preserves a Retry SnackBar action and opens on retry.
@@ -2011,7 +2150,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.text('Old Account Home'), findsNothing);
-      expect(raceClient.calls, contains('release:${racePlan.id}'));
+      expect(raceClient.calls.where((c) => c.startsWith('acquire:')), isEmpty);
     },
   );
 }
