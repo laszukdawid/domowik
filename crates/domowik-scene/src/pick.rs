@@ -601,12 +601,15 @@ pub fn frame_entity<'a>(
             world.iter().all(|v| v.is_finite()).then_some(world)
         };
         if !entity_nodes.is_empty() {
-            const MAX_PROBES: usize = 5;
+            const MIN_PROBES: usize = 5;
+            const MAX_MULTI_ENTITY_PROBES: usize = 64;
             let n_entities = entity_nodes.len();
-            // Distribute 5 probes round-robin across entities (and across their
-            // triangles) so multi-entity selections probe every represented entity.
+            // Distribute at least 5 probes (and at least 1 per entity up to 64
+            // entities) round-robin across entities so a hidden 6th+ entity can
+            // never escape occlusion scoring.
+            let probe_budget = MIN_PROBES.max(n_entities).min(MAX_MULTI_ENTITY_PROBES);
             let mut per_entity_counts = vec![0usize; n_entities];
-            for slot in 0..MAX_PROBES {
+            for slot in 0..probe_budget {
                 per_entity_counts[slot % n_entities] += 1;
             }
             for ((eid, list), count) in entity_nodes.iter().zip(per_entity_counts) {
@@ -1469,6 +1472,66 @@ mod tests {
             pose.yaw_rad.cos() > 0.5,
             "camera must stay on +Z front side of wall: yaw={}",
             pose.yaw_rad
+        );
+    }
+
+    #[test]
+    fn frame_entity_six_entity_selection_detects_occluded_sixth_entity() {
+        let cube = crate::cube();
+        let view = cube_view(&cube);
+        let mesh = |_: &str| Some(view);
+
+        let ids: Vec<Uuid> = (701u128..=706).map(Uuid::from_u128).collect();
+        let shield_id = Uuid::from_u128(799);
+        let mut nodes: Vec<Node> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| cube_node(&id.to_string(), [(i as f32) * 1.2, 0., 0.], [0.5, 0.7, 0.5]))
+            .collect();
+        // Completely encase only the 6th entity (index 5, x = 6.0) in opaque walls + ceiling.
+        let sx = 5.0 * 1.2;
+        nodes.push(cube_node(
+            &format!("wall:{shield_id}:0:0"),
+            [sx, 0., -0.5],
+            [1.1, 1.3, 0.1],
+        ));
+        nodes.push(cube_node(
+            &format!("wall:{shield_id}:0:1"),
+            [sx, 0., 0.5],
+            [1.1, 1.3, 0.1],
+        ));
+        nodes.push(cube_node(
+            &format!("wall:{shield_id}:0:2"),
+            [sx - 0.5, 0., 0.],
+            [0.1, 1.3, 1.1],
+        ));
+        nodes.push(cube_node(
+            &format!("wall:{shield_id}:0:3"),
+            [sx + 0.5, 0., 0.],
+            [0.1, 1.3, 1.1],
+        ));
+        nodes.push(cube_node(
+            &format!("ceiling:{shield_id}:0"),
+            [sx, 1.25, 0.],
+            [1.1, 0.1, 1.1],
+        ));
+
+        let target: HashSet<Uuid> = ids.into_iter().collect();
+        let pose = frame_entity(
+            &nodes,
+            &target,
+            FrameHints {
+                aspect: 16.0 / 9.0,
+                ..Default::default()
+            },
+            mesh,
+            |_| false,
+        )
+        .expect("pose returned");
+        assert_eq!(pose.total_probes, 6);
+        assert!(
+            pose.occluded,
+            "6-entity selection with a completely encased 6th entity must report occluded=true, got {pose:?}"
         );
     }
 }

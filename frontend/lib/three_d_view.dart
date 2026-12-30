@@ -282,7 +282,6 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
   double _flightFromPitch = 0, _flightToPitch = 0;
   List<String>? _pendingFrameEntityIds;
   bool _pendingFrameFallbackToScene = false;
-  bool _pendingFrameRetried = false;
   double _lastScale = 1;
   Size _size = const Size(800, 600);
   List<double> _center = [0, 1, 0], _origin = [0, 0];
@@ -382,7 +381,6 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
     _poseVersion = null;
     _pendingFrameEntityIds = null;
     _pendingFrameFallbackToScene = false;
-    _pendingFrameRetried = false;
     _uploadedModels.clear();
     _pendingCamera = null;
     _cameraScheduled = false;
@@ -408,9 +406,6 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
       _poseOnly = false;
       if (old.handle != widget.handle) {
         _interrupt();
-        _pendingFrameEntityIds = null;
-        _pendingFrameFallbackToScene = false;
-        _pendingFrameRetried = false;
         _uploadedModels.clear();
         _nativePlacementGhostSeq = null;
         _resetSurface = true;
@@ -430,6 +425,12 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
       // During a full load, the pending update can reuse that load's baseline.
       if (!_sceneDirty) _poseOnly = _hasScene || _loading;
       _sceneDirty = true;
+    }
+    if (old.selectedIds.join(',') != widget.selectedIds.join(',') &&
+        _pendingFrameEntityIds != null &&
+        _pendingFrameEntityIds!.join(',') != widget.selectedIds.join(',')) {
+      _pendingFrameEntityIds = null;
+      _pendingFrameFallbackToScene = false;
     }
     if (old.placement != widget.placement) {
       if (widget.placement == null) {
@@ -452,7 +453,6 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
       _flight.stop();
       _pendingFrameEntityIds = null;
       _pendingFrameFallbackToScene = false;
-      _pendingFrameRetried = false;
       _focus.unfocus();
       _clearNativePlacementGhostAsync(refreshScene: false);
       if (old.active && session != null) {
@@ -506,6 +506,8 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
             // A rejected adapter is not made available by another edit, resize
             // or file open. Do not repeatedly initialize it on widget updates.
             _surfaceUnavailable = true;
+            _pendingFrameEntityIds = null;
+            _pendingFrameFallbackToScene = false;
             WidgetsBinding.instance.addPostFrameCallback((_) {
               if (mounted) widget.onUnavailable?.call(details);
             });
@@ -699,11 +701,7 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
           final pendingFallback = _pendingFrameFallbackToScene;
           _pendingFrameEntityIds = null;
           _pendingFrameFallbackToScene = false;
-          _executeFrameEntities(
-            pendingIds,
-            fallbackToScene: pendingFallback,
-            allowRetryOnStale: false,
-          );
+          _executeFrameEntities(pendingIds, fallbackToScene: pendingFallback);
         }
       }
     }
@@ -1121,13 +1119,11 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
     if (!widget.active || _surfaceUnavailable) {
       _pendingFrameEntityIds = null;
       _pendingFrameFallbackToScene = false;
-      _pendingFrameRetried = false;
       return false;
     }
     if (entityIds.isEmpty) {
       _pendingFrameEntityIds = null;
       _pendingFrameFallbackToScene = false;
-      _pendingFrameRetried = false;
       if (fallbackToScene && _hasScene) {
         _flyTo(_center, _radius);
         return true;
@@ -1146,44 +1142,16 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
         _poseVersion == null) {
       _pendingFrameEntityIds = List<String>.of(entityIds);
       _pendingFrameFallbackToScene = fallbackToScene;
-      _pendingFrameRetried = false;
       return true;
     }
     _pendingFrameEntityIds = null;
     _pendingFrameFallbackToScene = false;
-    _pendingFrameRetried = false;
-    return _executeFrameEntities(
-      entityIds,
-      fallbackToScene: fallbackToScene,
-      allowRetryOnStale: true,
-    );
-  }
-
-  (Map<String, Object?>?, bool) _rawSceneQuery(Map<String, Object?> request) {
-    final token = _sceneToken, poseVersion = _poseVersion;
-    if (!_hasScene || token == null || poseVersion == null) {
-      return (null, true);
-    }
-    final reply = widget.core.assets(
-      widget.handle,
-      jsonEncode({
-        ...request,
-        'levelIds': widget.levelIds,
-        'ghostedIds': widget.ghostedIds,
-        'sceneToken': token,
-        'poseVersion': poseVersion,
-      }),
-    );
-    if (!reply.succeeded) return (null, false);
-    final result = jsonDecode(reply.text!) as Map<String, Object?>;
-    if (result['stale'] == true) return (null, true);
-    return (result, false);
+    return _executeFrameEntities(entityIds, fallbackToScene: fallbackToScene);
   }
 
   bool _executeFrameEntities(
     List<String> entityIds, {
     required bool fallbackToScene,
-    required bool allowRetryOnStale,
   }) {
     if (entityIds.isEmpty) {
       if (fallbackToScene) {
@@ -1192,20 +1160,11 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
       }
       return false;
     }
-    final (frameReply, frameStale) = _rawSceneQuery({
+    final frameReply = _sceneQuery({
       'kind': 'frame3d',
       'entityIds': entityIds,
       'aspect': _viewportAspect,
     });
-    if (frameStale && allowRetryOnStale && !_pendingFrameRetried) {
-      _pendingFrameEntityIds = List<String>.of(entityIds);
-      _pendingFrameFallbackToScene = fallbackToScene;
-      _pendingFrameRetried = true;
-      if (fallbackToScene && _hasScene) {
-        _flyTo(_center, _radius);
-      }
-      return true;
-    }
     final frame = frameReply?['frame'] as Map<String, Object?>?;
     if (frame != null) {
       final occluded = frame['occluded'] == true;
@@ -1241,20 +1200,10 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
         return true;
       }
     }
-    final (boundsReply, boundsStale) = _rawSceneQuery({
+    final bounds = _sceneQuery({
       'kind': 'bounds3d',
       'entityIds': entityIds,
-    });
-    if (boundsStale && allowRetryOnStale && !_pendingFrameRetried) {
-      _pendingFrameEntityIds = List<String>.of(entityIds);
-      _pendingFrameFallbackToScene = fallbackToScene;
-      _pendingFrameRetried = true;
-      if (fallbackToScene && _hasScene) {
-        _flyTo(_center, _radius);
-      }
-      return true;
-    }
-    final bounds = boundsReply?['bounds'] as Map<String, Object?>?;
+    })?['bounds'] as Map<String, Object?>?;
     if (bounds == null) {
       if (fallbackToScene) {
         _flyTo(_center, _radius);
@@ -1297,7 +1246,7 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
         : camera.pitch.clamp(0.05, 1.45);
     final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     if (reduceMotion) {
-      _interrupt();
+      _stopFlight();
       camera.framePose(
         target: center,
         extent: extent,
@@ -1340,12 +1289,15 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
     if (t >= 1) _flight.stop();
   }
 
+  void _stopFlight() {
+    if (_flight.isActive) _flight.stop();
+  }
+
   /// Any direct navigation takes over from an animated or queued framing.
   void _interrupt() {
-    if (_flight.isActive) _flight.stop();
+    _stopFlight();
     _pendingFrameEntityIds = null;
     _pendingFrameFallbackToScene = false;
-    _pendingFrameRetried = false;
   }
 
   Future<Map<String, Object?>> stats() async => (await _presenter

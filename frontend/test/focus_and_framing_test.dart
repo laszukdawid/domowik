@@ -495,7 +495,11 @@ void main() {
         expect(setup.succeeded, isTrue, reason: core.lastError(handle));
 
         final viewKey = GlobalKey<ThreeDViewState>();
-        Widget buildView(int planHandle, List<String> levels) => MaterialApp(
+        Widget buildView(
+          int planHandle,
+          List<String> levels, {
+          List<String> selected = const [l1Fridge],
+        }) => MaterialApp(
           home: MediaQuery(
             data: const MediaQueryData(
               size: Size(800, 600),
@@ -514,7 +518,7 @@ void main() {
                   ghostedIds: const [],
                   floorElevationMm: 0,
                   active: true,
-                  selectedIds: const [l1Fridge],
+                  selectedIds: selected,
                 ),
               ),
             ),
@@ -549,8 +553,37 @@ void main() {
               'Queued cross-floor frameEntities must run once the Level 1 scene installs',
         );
 
-        // Switching plan handles cancels any queued frame request cleanly.
-        await tester.pumpWidget(buildView(otherHandle, const []));
+        // Selecting a different target while a focus request is queued cancels the stale queued focus.
+        await tester.runAsync(() async {
+          await tester.pumpWidget(buildView(handle, const [level2], selected: const [l1Fridge]));
+          await Future<void>.delayed(const Duration(milliseconds: 200));
+        });
+        await tester.pumpAndSettle();
+        // Aim camera far away from l1Fridge so only an executed frameEntities([l1Fridge]) would hit it.
+        viewKey.currentState!.camera.target = [15.0, 1.0, 15.0];
+        viewKey.currentState!.camera.yaw = -2.4;
+        viewKey.currentState!.camera.distance = 12.0;
+        await tester.pumpWidget(buildView(handle, [level1], selected: const [l1Fridge]));
+        expect(viewKey.currentState!.frameEntities(const [l1Fridge]), isTrue);
+        // Immediately change selection to l1Wall while l1Fridge focus is still queued!
+        await tester.pumpWidget(buildView(handle, [level1], selected: const [l1Wall]));
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 250)),
+        );
+        await tester.pumpAndSettle();
+        final afterSelectionChangeHit =
+            viewKey.currentState!.pickAt(const Offset(400, 300))?['hit']
+                as Map?;
+        expect(
+          afterSelectionChangeHit?['entityId'],
+          isNot(l1Fridge),
+          reason: 'Changing selection while queued must drop the stale queued focus target',
+        );
+
+        // Switching plan handles WHILE a focus request is still queued cancels it cleanly.
+        await tester.pumpWidget(buildView(handle, const [level2], selected: const [l1Fridge]));
+        expect(viewKey.currentState!.frameEntities(const [l1Fridge]), isTrue);
+        await tester.pumpWidget(buildView(otherHandle, const [], selected: const []));
         await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 200)),
         );
