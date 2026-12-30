@@ -1,9 +1,11 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:ffi' hide Size;
 import 'dart:io';
 
 import 'package:domowik_bridge_plugin/domowik_bridge_plugin.dart';
 import 'package:domowik_editor/account.dart';
+import 'package:domowik_editor/account_button.dart';
 import 'package:domowik_editor/core/ffi_core.dart';
 import 'package:domowik_editor/file_workflows.dart';
 import 'package:domowik_editor/main.dart';
@@ -26,8 +28,14 @@ class _HostedClient implements AccountClient, HostedPlanClient {
   final savedRevisions = <String>[];
   final savedBytes = <Uint8List>[];
   Completer<HostedPlan>? pendingSave;
+  Completer<HostedPlan>? pendingImport;
+  Completer<HostedPlanDownload>? pendingDownload;
+  Completer<HostedPlanLease>? pendingAcquire;
   String? failSaveCode;
+  String? failGetCode;
+  int? failGetStatusCode;
   String? failAcquireCode;
+  bool holdLeaseUntilForce = false;
   String? failRenewCode;
   String? failDeleteCode;
   String? failSignOutMessage;
@@ -87,6 +95,13 @@ class _HostedClient implements AccountClient, HostedPlanClient {
   @override
   Future<HostedPlan> getPlan(AccountSession session, String planId) async {
     calls.add('get:$planId');
+    if (failGetCode != null || failGetStatusCode != null) {
+      throw AccountException(
+        'getPlan refused',
+        statusCode: failGetStatusCode,
+        code: failGetCode,
+      );
+    }
     final plan = plans[planId];
     if (plan == null) {
       throw const AccountException('missing plan', code: 'plan-not-found');
@@ -140,6 +155,11 @@ class _HostedClient implements AccountClient, HostedPlanClient {
     Uint8List bytes,
   ) async {
     calls.add('import:$title');
+    final pending = pendingImport;
+    if (pending != null) {
+      pendingImport = null;
+      return pending.future;
+    }
     return _newPlan(title, bytes);
   }
 
@@ -150,10 +170,24 @@ class _HostedClient implements AccountClient, HostedPlanClient {
     bool force = false,
   }) async {
     calls.add('acquire:$planId:$force');
+    final pending = pendingAcquire;
+    if (pending != null) {
+      pendingAcquire = null;
+      return pending.future;
+    }
+    if (holdLeaseUntilForce && !force) {
+      throw const AccountException(
+        'another writer holds this plan',
+        code: 'lease-held',
+      );
+    }
     final code = failAcquireCode;
     failAcquireCode = null;
     if (code != null) {
       throw AccountException('another writer holds this plan', code: code);
+    }
+    if (force) {
+      holdLeaseUntilForce = false;
     }
     return HostedPlanLease(
       leaseId: 'lease-$planId',
@@ -194,6 +228,11 @@ class _HostedClient implements AccountClient, HostedPlanClient {
     String planId,
   ) async {
     calls.add('download:$planId');
+    final pending = pendingDownload;
+    if (pending != null) {
+      pendingDownload = null;
+      return pending.future;
+    }
     final plan = plans[planId]!;
     return HostedPlanDownload(
       bytes: Uint8List.fromList(packages[planId]!),
@@ -346,10 +385,8 @@ class _PropertyHostedClient extends _HostedClient
     AccountSession session,
     String planId,
     String assetInstanceId,
-  ) async => PlannerAssetItemCard(
-    linked: false,
-    assetInstanceId: assetInstanceId,
-  );
+  ) async =>
+      PlannerAssetItemCard(linked: false, assetInstanceId: assetInstanceId);
 
   @override
   Future<PlannerAssetItemCard> linkAssetItem(
@@ -376,6 +413,109 @@ class _PropertyHostedClient extends _HostedClient
     String planId, {
     String? locationId,
   }) async => const [];
+
+  String? currentHomePlanId;
+  final locateTargets = <String, PlannerLocateTarget>{};
+  final locateRefRequests = <String>[];
+  int transientLocateFailures = 0;
+
+  @override
+  Future<PlannerCurrentHomeStatus> setCurrentHomePlan(
+    AccountSession session,
+    String planId, {
+    String? expectedPropertyId,
+  }) async {
+    calls.add('setCurrentHome:$planId:${expectedPropertyId ?? ''}');
+    currentHomePlanId = planId;
+    for (var i = 0; i < linked.length; i++) {
+      final s = linked[i];
+      linked[i] = PlannerPlanSummary(
+        id: s.id,
+        title: s.title,
+        isCurrentHome: s.id == planId,
+      );
+    }
+    return PlannerCurrentHomeStatus(
+      planId: planId,
+      propertyId: propertyId,
+      isCurrentHome: true,
+      confirmedRevision: plans[planId]?.revision ?? '1',
+    );
+  }
+
+  @override
+  Future<void> clearCurrentHomePlan(
+    AccountSession session,
+    String planId, {
+    String? expectedPropertyId,
+  }) async {
+    calls.add('clearCurrentHome:$planId:${expectedPropertyId ?? ''}');
+    if (currentHomePlanId == planId) currentHomePlanId = null;
+    for (var i = 0; i < linked.length; i++) {
+      final s = linked[i];
+      if (s.id == planId) {
+        linked[i] = PlannerPlanSummary(
+          id: s.id,
+          title: s.title,
+          isCurrentHome: false,
+        );
+      }
+    }
+  }
+
+  @override
+  Future<PlannerLocateTarget> resolveLocateRef(
+    AccountSession session,
+    String locateRef,
+  ) async {
+    locateRefRequests.add(locateRef);
+    if (transientLocateFailures > 0) {
+      transientLocateFailures--;
+      throw const AccountException(
+        'temporary planner outage',
+        statusCode: 503,
+        code: 'service-unavailable',
+      );
+    }
+    final target = locateTargets[locateRef];
+    if (target == null) {
+      throw const AccountException(
+        'deep-link target reference was not found or has expired',
+        statusCode: 404,
+        code: 'locate-ref-not-found',
+      );
+    }
+    return target;
+  }
+
+  @override
+  Future<PlannerAssetLocationBinding> fetchAssetLocation(
+    AccountSession session,
+    String planId,
+    String assetInstanceId,
+  ) async => PlannerAssetLocationBinding(
+    linked: false,
+    assetInstanceId: assetInstanceId,
+  );
+
+  @override
+  Future<PlannerAssetLocationBinding> linkAssetLocation(
+    AccountSession session,
+    String planId,
+    String assetInstanceId,
+    String locationId,
+  ) async => PlannerAssetLocationBinding(
+    linked: true,
+    assetInstanceId: assetInstanceId,
+    locationId: locationId,
+  );
+
+  @override
+  Future<void> unlinkAssetLocation(
+    AccountSession session,
+    String planId,
+    String assetInstanceId,
+  ) async {}
 
   @override
   Future<bool> openItemUri(Uri uri) async => true;
@@ -431,6 +571,7 @@ void main() {
     AccountClient? Function(String? savedServerUrl)? accountClients,
     UserConfigStore? configStore,
     String? propertyHint,
+    String? locateRef,
     Uri? startupUri,
   }) async {
     await tester.binding.setSurfaceSize(const Size(1200, 850));
@@ -446,6 +587,7 @@ void main() {
           configStore: configStore,
           fileDialogs: dialogs,
           propertyHint: propertyHint,
+          locateRef: locateRef,
           startupUri: startupUri,
         ),
       ),
@@ -628,7 +770,7 @@ void main() {
     },
   );
 
-  testWidgets('lease-held open failure is visible in the library', (
+  testWidgets('non-lease open failure is visible in the library', (
     tester,
   ) async {
     await start(tester);
@@ -636,19 +778,12 @@ void main() {
     await openHosted(tester, current);
     expectOnlineTitle('Current');
 
-    final held = client._newPlan('Held elsewhere', seedBytes);
-    client.failAcquireCode = 'lease-held';
-    await openHosted(tester, held);
+    final broken = client._newPlan('Unavailable elsewhere', seedBytes);
+    client.failAcquireCode = 'service-unavailable';
+    await openHosted(tester, broken);
 
     final error = find.byKey(const ValueKey('online-plans-action-error'));
     expect(error, findsOneWidget);
-    expect(
-      find.descendant(
-        of: error,
-        matching: find.textContaining('Close it there'),
-      ),
-      findsOneWidget,
-    );
     expect(
       find.descendant(
         of: error,
@@ -660,6 +795,56 @@ void main() {
     expect(find.byKey(const ValueKey('online-plans-dialog')), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+    'lease-held open falls back to read-only view mode and Take over acquires with force',
+    (tester) async {
+      await start(tester);
+      final current = client._newPlan('Current', seedBytes);
+      await openHosted(tester, current);
+      expectOnlineTitle('Current');
+
+      final held = client._newPlan('Held elsewhere', seedBytes);
+      client.holdLeaseUntilForce = true;
+      await openHosted(tester, held);
+
+      // Opened cleanly in read-only locked-elsewhere mode, releasing Current's lease.
+      expectOnlineTitle('Held elsewhere');
+      expect(find.byKey(const ValueKey('online-plans-dialog')), findsNothing);
+      expect(find.text('Editing elsewhere · rev 1'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('ai-live-sync-takeover')),
+        findsOneWidget,
+      );
+      expect(
+        client.calls.where((c) => c == 'release:${current.id}'),
+        hasLength(1),
+      );
+
+      // Accidental edits stay blocked while another tab holds the lease (never force-steals).
+      await drawWall(tester);
+      await tester.pumpAndSettle();
+      expect(
+        client.calls.where((c) => c == 'acquire:${held.id}:true'),
+        isEmpty,
+      );
+      expect(
+        find.byKey(const ValueKey('ai-live-sync-takeover')),
+        findsOneWidget,
+      );
+
+      // Explicit Take over calls acquire with force=true and takes the lock from the other holder.
+      await tap(tester, find.byKey(const ValueKey('ai-live-sync-takeover')));
+      await tester.pumpAndSettle();
+      expect(
+        client.calls.where((c) => c == 'acquire:${held.id}:true'),
+        hasLength(1),
+      );
+      expect(find.byKey(const ValueKey('ai-live-sync-toggle')), findsOneWidget);
+      expect(find.byKey(const ValueKey('ai-live-sync-takeover')), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets('signed-in Save defaults to online storage and adopts the plan', (
     tester,
@@ -999,7 +1184,9 @@ void main() {
   testWidgets('changing the server settles online work and starts signed out', (
     tester,
   ) async {
-    final other = _HostedClient(seedBytes)..restored = null;
+    final other = _HostedClient(seedBytes)
+      ..restored = null
+      ..leavesEditor = false;
     final requested = <String?>[];
     final store = UserConfigStore.inMemory();
     await start(
@@ -1043,6 +1230,16 @@ void main() {
     expectOfflineTitle('Untitled plan • Unsaved');
     expect(find.text('Sign in'), findsOneWidget);
     expect(find.text('Server changed to planner.example'), findsOneWidget);
+
+    // Signing in and opening a plan on the switched server still succeeds.
+    final otherPlan = other._newPlan('New Server Home', seedBytes);
+    await tap(tester, find.byKey(const ValueKey('account')));
+    await tester.pumpAndSettle();
+    await showOnlinePlans(tester);
+    await tap(tester, find.byKey(ValueKey('online-open-${otherPlan.id}')));
+    await tap(tester, find.text("Don't save"));
+    await tester.pumpAndSettle();
+    expectOnlineTitle('New Server Home');
   });
 
   testWidgets('turning the server off removes accounts', (tester) async {
@@ -1152,7 +1349,7 @@ void main() {
     'failed auto-open checkout falls back to Property plans with alternatives',
     (tester) async {
       final propertyClient = _PropertyHostedClient(seedBytes)
-        ..failAcquireCode = 'lease-held';
+        ..failAcquireCode = 'service-unavailable';
       final first = propertyClient._newPlan('Ground Floor', seedBytes);
       final second = propertyClient._newPlan('Renovation', seedBytes);
       propertyClient.linked.addAll([
@@ -1177,9 +1374,43 @@ void main() {
       expect(find.text('Ground Floor'), findsOneWidget);
       expect(find.text('Renovation'), findsOneWidget);
 
-      // Clicking the alternative plan card opens it directly.
+      // Clicking the alternative plan card opens it directly once server recovers.
+      propertyClient.failAcquireCode = null;
       await tap(tester, find.byKey(ValueKey('property-plan-${second.id}')));
       expectOnlineTitle('Renovation');
+    },
+  );
+
+  testWidgets(
+    'property auto-open falls back to read-only view when another tab holds the lease',
+    (tester) async {
+      final propertyClient = _PropertyHostedClient(seedBytes)
+        ..failAcquireCode = 'lease-held';
+      final first = propertyClient._newPlan('Ground Floor', seedBytes);
+      propertyClient.linked.add(
+        PlannerPlanSummary(
+          id: first.id,
+          title: first.title,
+          isCurrentHome: true,
+        ),
+      );
+
+      await start(
+        tester,
+        accountClient: propertyClient,
+        propertyHint: 'property-1',
+      );
+
+      expectOnlineTitle('Ground Floor');
+      expect(
+        find.byKey(const ValueKey('property-planner-dialog')),
+        findsNothing,
+      );
+      expect(find.text('Editing elsewhere · rev 1'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('ai-live-sync-takeover')),
+        findsOneWidget,
+      );
     },
   );
 
@@ -1571,6 +1802,590 @@ void main() {
         isEmpty,
       );
       expectOnlineTitle('Unlinked Copy');
+    },
+  );
+
+  testWidgets(
+    'startup ?ref= deep link opens exact target plan, switches floor, selects target, and never falls back on 404',
+    (tester) async {
+      // Build a two-level plan with an enclosed room on the second level.
+      final core = FfiCore(bridge);
+      final opened = core.createDefault();
+      final handle = opened.handle;
+      const level2Id = '01950000-0000-7000-8000-000000000202';
+      final addLevel = core.execute(
+        handle,
+        jsonEncode({
+          'batchId': '01950000-0000-7000-8000-000000000200',
+          'label': 'add level',
+          'operations': [
+            {
+              'operationId': '01950000-0000-7000-8000-000000000201',
+              'entityId': level2Id,
+              'kind': 'createEntity',
+              'entity': {
+                'type': 'level',
+                'id': level2Id,
+                'name': 'Second floor',
+                'elevationMm': 3000.0,
+                'floorThicknessMm': 200.0,
+                'defaultWallHeightMm': 2500.0,
+                'defaultCeilingHeightMm': 2500.0,
+              },
+            },
+          ],
+        }),
+      );
+      expect(addLevel.succeeded, isTrue, reason: core.lastError(handle));
+      for (final seg in const [
+        [
+          [0.0, 0.0],
+          [4000.0, 0.0],
+        ],
+        [
+          [4000.0, 0.0],
+          [4000.0, 3000.0],
+        ],
+        [
+          [4000.0, 3000.0],
+          [0.0, 3000.0],
+        ],
+        [
+          [0.0, 3000.0],
+          [0.0, 0.0],
+        ],
+      ]) {
+        final w = core.edit(
+          handle,
+          jsonEncode({
+            'kind': 'addWall',
+            'levelId': level2Id,
+            'start': seg[0],
+            'end': seg[1],
+            'thicknessMm': 150.0,
+          }),
+        );
+        expect(w.succeeded, isTrue, reason: core.lastError(handle));
+      }
+      final r = core.edit(
+        handle,
+        jsonEncode({
+          'kind': 'addRoom',
+          'levelId': level2Id,
+          'seed': [2000.0, 1500.0],
+          'name': 'Office',
+        }),
+      );
+      expect(r.succeeded, isTrue, reason: core.lastError(handle));
+      final afterRoom =
+          (jsonDecode(core.derived(handle, level2Id).text!) as Map);
+      final roomRecords = afterRoom['roomRecords'] as List;
+      final officeRoomId = (roomRecords.first as Map)['id'] as String;
+      final targetBytes = core.encode(handle).bytes!;
+      core.close(handle);
+
+      const validRef = 'locref_0123456789abcdef0123456789abcdef';
+      const missingRef = 'locref_fedcba9876543210fedcba9876543210';
+
+      final propertyClient = _PropertyHostedClient(seedBytes);
+      // Put a DIFFERENT plan first in linkedPlans to prove ?ref= opens the
+      // exact target plan and never falls back to linkedPlans.first.
+      final draftFirst = propertyClient._newPlan('Remodel Draft', seedBytes);
+      final currentHome = propertyClient._newPlan('Our Home', targetBytes);
+      propertyClient.linked.addAll([
+        PlannerPlanSummary(
+          id: draftFirst.id,
+          title: draftFirst.title,
+          isCurrentHome: false,
+        ),
+        PlannerPlanSummary(
+          id: currentHome.id,
+          title: currentHome.title,
+          isCurrentHome: true,
+        ),
+      ]);
+      propertyClient.locateTargets[validRef] = PlannerLocateTarget(
+        planId: currentHome.id,
+        propertyId: propertyClient.propertyId,
+        levelId: level2Id,
+        entityKind: 'room',
+        entityId: officeRoomId,
+      );
+
+      // 1. Valid ref opens Our Home (NOT Remodel Draft) in view-only mode without
+      //    claiming a writer lease, switches to Second floor, and selects the target room.
+      propertyClient.failAcquireCode = 'lease-held';
+      await start(
+        tester,
+        accountClient: propertyClient,
+        propertyHint: propertyClient.propertyId,
+        locateRef: validRef,
+      );
+      await tester.pumpAndSettle();
+      expect(propertyClient.locateRefRequests, [validRef]);
+      expect(
+        propertyClient.calls.where((c) => c.startsWith('acquire:')),
+        isEmpty,
+      );
+      expectOnlineTitle('Our Home');
+      expect(find.text('View only · rev 1'), findsOneWidget);
+      expect(find.byKey(const ValueKey('ai-live-sync-resume')), findsOneWidget);
+      final painter =
+          tester
+                  .widgetList<CustomPaint>(find.byType(CustomPaint))
+                  .firstWhere((cp) => cp.painter is PlanPainter)
+                  .painter!
+              as PlanPainter;
+      expect(painter.walls, hasLength(4));
+      expect(painter.derived.rooms.map((r) => r.label), contains('Office'));
+      expect(painter.selected, officeRoomId);
+
+      // Clicking Edit plan while another tab holds the lease transitions cleanly
+      // from View only -> Editing elsewhere + Take over (without force-stealing).
+      await tap(tester, find.byKey(const ValueKey('ai-live-sync-resume')));
+      await tester.pumpAndSettle();
+      expect(
+        propertyClient.calls.where(
+          (c) => c == 'acquire:${currentHome.id}:false',
+        ),
+        hasLength(1),
+      );
+      expect(
+        propertyClient.calls.where(
+          (c) => c == 'acquire:${currentHome.id}:true',
+        ),
+        isEmpty,
+      );
+      expect(find.text('Editing elsewhere · rev 1'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('ai-live-sync-takeover')),
+        findsOneWidget,
+      );
+
+      // Clicking Take over acquires with force=true and enables editing.
+      propertyClient.failAcquireCode = null;
+      await tap(tester, find.byKey(const ValueKey('ai-live-sync-takeover')));
+      await tester.pumpAndSettle();
+      expect(
+        propertyClient.calls.where(
+          (c) => c == 'acquire:${currentHome.id}:true',
+        ),
+        hasLength(1),
+      );
+      expect(find.byKey(const ValueKey('ai-live-sync-toggle')), findsOneWidget);
+
+      // 2. Missing/expired ref shows clean error and NEVER falls back to Remodel Draft.
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      final freshClient = _PropertyHostedClient(seedBytes);
+      final draftOnly = freshClient._newPlan('Remodel Draft', seedBytes);
+      freshClient.linked.add(
+        PlannerPlanSummary(
+          id: draftOnly.id,
+          title: draftOnly.title,
+          isCurrentHome: false,
+        ),
+      );
+      await start(
+        tester,
+        accountClient: freshClient,
+        propertyHint: freshClient.propertyId,
+        locateRef: missingRef,
+      );
+      await tester.pumpAndSettle();
+      expect(freshClient.locateRefRequests, [missingRef]);
+      expect(
+        freshClient.calls.where((c) => c.startsWith('download:')),
+        isEmpty,
+      );
+      expect(
+        find.textContaining('Could not open linked target'),
+        findsOneWidget,
+      );
+
+      // 3. Unsaved edits before sign-in trigger the unsaved-changes guard when
+      //    ?ref= resolves after desktop sign-in (cancel preserves edits).
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      final dirtyClient = _PropertyHostedClient(seedBytes)
+        ..restored = null
+        ..leavesEditor = false;
+      final targetAfterDirty = dirtyClient._newPlan('Our Home', targetBytes);
+      dirtyClient.linked.add(
+        PlannerPlanSummary(
+          id: targetAfterDirty.id,
+          title: targetAfterDirty.title,
+          isCurrentHome: true,
+        ),
+      );
+      dirtyClient.locateTargets[validRef] = PlannerLocateTarget(
+        planId: targetAfterDirty.id,
+        propertyId: dirtyClient.propertyId,
+        levelId: level2Id,
+        entityKind: 'room',
+        entityId: officeRoomId,
+      );
+      await start(
+        tester,
+        accountClient: dirtyClient,
+        propertyHint: dirtyClient.propertyId,
+        locateRef: validRef,
+      );
+      await drawWall(tester);
+      await tap(tester, find.byKey(const ValueKey('account')));
+      await tester.pumpAndSettle();
+      expect(dirtyClient.locateRefRequests, [validRef]);
+      expect(find.text('Save your changes?'), findsOneWidget);
+      await tap(tester, find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(
+        dirtyClient.calls.where((c) => c.startsWith('download:')),
+        isEmpty,
+      );
+      expectOfflineTitle('Untitled plan • Unsaved');
+
+      // 4. Empty or malformed ?ref=&property=... NEVER falls back to linkedPlans.first.
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      final emptyRefClient = _PropertyHostedClient(seedBytes);
+      final emptyRefDraft = emptyRefClient._newPlan('Remodel Draft', seedBytes);
+      emptyRefClient.linked.add(
+        PlannerPlanSummary(
+          id: emptyRefDraft.id,
+          title: emptyRefDraft.title,
+          isCurrentHome: false,
+        ),
+      );
+      await start(
+        tester,
+        accountClient: emptyRefClient,
+        startupUri: Uri.parse(
+          'https://planner.example/?property=${emptyRefClient.propertyId}&ref=',
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(emptyRefClient.locateRefRequests, isEmpty);
+      expect(
+        emptyRefClient.calls.where((c) => c.startsWith('download:')),
+        isEmpty,
+      );
+      expect(find.textContaining('invalid reference'), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      final badRefClient = _PropertyHostedClient(seedBytes);
+      final badRefDraft = badRefClient._newPlan('Remodel Draft', seedBytes);
+      badRefClient.linked.add(
+        PlannerPlanSummary(
+          id: badRefDraft.id,
+          title: badRefDraft.title,
+          isCurrentHome: false,
+        ),
+      );
+      await start(
+        tester,
+        accountClient: badRefClient,
+        propertyHint: badRefClient.propertyId,
+        locateRef: 'bad',
+      );
+      await tester.pumpAndSettle();
+      expect(badRefClient.locateRefRequests, isEmpty);
+      expect(
+        badRefClient.calls.where((c) => c.startsWith('download:')),
+        isEmpty,
+      );
+      expect(find.textContaining('invalid reference'), findsOneWidget);
+
+      // 5. Transient 503 on ?ref= preserves a Retry SnackBar action and opens on retry.
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      final retryClient = _PropertyHostedClient(seedBytes)
+        ..transientLocateFailures = 1;
+      final retryPlan = retryClient._newPlan('Our Home', targetBytes);
+      retryClient.linked.add(
+        PlannerPlanSummary(
+          id: retryPlan.id,
+          title: retryPlan.title,
+          isCurrentHome: true,
+        ),
+      );
+      retryClient.locateTargets[validRef] = PlannerLocateTarget(
+        planId: retryPlan.id,
+        propertyId: retryClient.propertyId,
+        levelId: level2Id,
+        entityKind: 'room',
+        entityId: officeRoomId,
+      );
+      await start(
+        tester,
+        accountClient: retryClient,
+        propertyHint: retryClient.propertyId,
+        locateRef: validRef,
+      );
+      await tester.pumpAndSettle();
+      expect(retryClient.locateRefRequests, [validRef]);
+      expect(find.text('Retry'), findsOneWidget);
+      await tap(tester, find.text('Retry'));
+      await tester.pumpAndSettle();
+      expect(retryClient.locateRefRequests, [validRef, validRef]);
+      expectOnlineTitle('Our Home');
+
+      // 6. Account change while ?ref= checkout download is in-flight disposes
+      //    the stale checkout and NEVER installs the previous account's plan.
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      final stalledDownload = Completer<HostedPlanDownload>();
+      final raceClient = _PropertyHostedClient(seedBytes)
+        ..leavesEditor = false
+        ..pendingDownload = stalledDownload;
+      final racePlan = raceClient._newPlan('Old Account Home', targetBytes);
+      raceClient.linked.add(
+        PlannerPlanSummary(
+          id: racePlan.id,
+          title: racePlan.title,
+          isCurrentHome: true,
+        ),
+      );
+      raceClient.locateTargets[validRef] = PlannerLocateTarget(
+        planId: racePlan.id,
+        propertyId: raceClient.propertyId,
+        levelId: level2Id,
+        entityKind: 'room',
+        entityId: officeRoomId,
+      );
+      await start(
+        tester,
+        accountClient: raceClient,
+        propertyHint: raceClient.propertyId,
+        locateRef: validRef,
+      );
+      await tester.pump();
+      expect(raceClient.calls, contains('download:${racePlan.id}'));
+      // Background session change/expiry while the checkout download is pending.
+      tester
+          .widget<AccountButton>(find.byType(AccountButton))
+          .onSessionChanged!(null);
+      await tester.pump();
+      stalledDownload.complete(
+        HostedPlanDownload(bytes: targetBytes, revision: racePlan.revision),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Old Account Home'), findsNothing);
+      expect(raceClient.calls.where((c) => c.startsWith('acquire:')), isEmpty);
+    },
+  );
+
+  testWidgets(
+    'session expiry, account change, and drag hover keep read-only observation safe without acquiring stale leases',
+    (tester) async {
+      // Part 1: Drag hover over a view-only ?ref= plan is side-effect-free and
+      // never acquires a writer lease even when the plan is unlocked.
+      const hoverRef = 'locref_abcdef0123456789abcdef0123456789';
+      final hoverClient = _PropertyHostedClient(seedBytes);
+      final hoverPlan = hoverClient._newPlan('Unlocked Home', seedBytes);
+      hoverClient.linked.add(
+        PlannerPlanSummary(
+          id: hoverPlan.id,
+          title: hoverPlan.title,
+          isCurrentHome: true,
+        ),
+      );
+      hoverClient.locateTargets[hoverRef] = PlannerLocateTarget(
+        planId: hoverPlan.id,
+        propertyId: hoverClient.propertyId,
+        levelId: 'GROUND',
+        entityKind: 'room',
+        entityId: 'room-1',
+      );
+      await start(
+        tester,
+        accountClient: hoverClient,
+        propertyHint: hoverClient.propertyId,
+        locateRef: hoverRef,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('View only · rev 1'), findsOneWidget);
+
+      final pageState = tester.state<PlanPageState>(find.byType(PlanPage));
+      expect(
+        pageState.canAcceptModelDropAtForTest(const Offset(400, 300)),
+        isFalse,
+      );
+      await tester.pumpAndSettle();
+      expect(
+        hoverClient.calls.where((c) => c.startsWith('acquire:')),
+        isEmpty,
+        reason: 'dragover/dragenter hover must never acquire a writer lease',
+      );
+      expect(find.text('View only · rev 1'), findsOneWidget);
+
+      // Part 2: Background session expiry stops read-only observer polling and
+      // detaches hosted state while keeping open plan geometry loaded locally.
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      final expiryClient = _HostedClient(seedBytes)..holdLeaseUntilForce = true;
+      final observedPlan = expiryClient._newPlan('Shared Home', seedBytes);
+      await start(tester, accountClient: expiryClient);
+      await openHosted(tester, observedPlan);
+      expectOnlineTitle('Shared Home');
+      expect(find.text('Editing elsewhere · rev 1'), findsOneWidget);
+
+      final callsBeforeExpiry = expiryClient.calls
+          .where((c) => c.startsWith('get:'))
+          .length;
+      tester
+          .widget<AccountButton>(find.byType(AccountButton))
+          .onSessionChanged!(null);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 3));
+      expect(
+        expiryClient.calls.where((c) => c.startsWith('get:')).length,
+        callsBeforeExpiry,
+        reason: 'expired session must stop observer polling immediately',
+      );
+      expect(
+        find.byKey(const ValueKey('ai-live-sync-active-pill')),
+        findsNothing,
+      );
+      expectOfflineTitle('Shared Home');
+
+      // Part 3: Account replacement while a same-revision Take over is in
+      // flight releases the stale lease and never strands the plan online.
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      final takeoverClient = _HostedClient(seedBytes)
+        ..holdLeaseUntilForce = true;
+      final takeoverPlan = takeoverClient._newPlan('Account A Home', seedBytes);
+      await start(tester, accountClient: takeoverClient);
+      await openHosted(tester, takeoverPlan);
+      expectOnlineTitle('Account A Home');
+      expect(
+        find.byKey(const ValueKey('ai-live-sync-takeover')),
+        findsOneWidget,
+      );
+
+      final pendingTakeover = Completer<HostedPlanLease>();
+      takeoverClient.pendingAcquire = pendingTakeover;
+      await tester.tap(find.byKey(const ValueKey('ai-live-sync-takeover')));
+      await tester.pump();
+      expect(
+        find.byKey(const ValueKey('ai-live-sync-busy-pill')),
+        findsOneWidget,
+      );
+
+      // Account changes before the same-revision takeover resolves.
+      tester
+          .widget<AccountButton>(find.byType(AccountButton))
+          .onSessionChanged!(const AccountSession(token: 'account-b-token'));
+      await tester.pump();
+      pendingTakeover.complete(
+        HostedPlanLease(
+          leaseId: 'stale-lease-a',
+          revision: takeoverPlan.revision,
+          expiresInSeconds: 90,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(takeoverClient.calls, contains('release:${takeoverPlan.id}'));
+      expectOfflineTitle('Account A Home');
+      expect(
+        find.byKey(const ValueKey('ai-live-sync-active-pill')),
+        findsNothing,
+      );
+      expect(find.byKey(const ValueKey('ai-live-sync-toggle')), findsNothing);
+
+      // Part 4: Server-returned HTTP 401 on observer poll stops observation,
+      // detaches hosted plan (preserving open bytes), and resets AccountButton.
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      final auth401Client = _HostedClient(seedBytes)
+        ..holdLeaseUntilForce = true;
+      final auth401Plan = auth401Client._newPlan('Expiring Home', seedBytes);
+      await start(tester, accountClient: auth401Client);
+      await openHosted(tester, auth401Plan);
+      expectOnlineTitle('Expiring Home');
+      expect(find.text('Editing elsewhere · rev 1'), findsOneWidget);
+
+      auth401Client
+        ..failGetStatusCode = 401
+        ..failGetCode = 'unauthenticated';
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pumpAndSettle();
+      final getsAfter401 = auth401Client.calls
+          .where((c) => c.startsWith('get:'))
+          .length;
+      await tester.pump(const Duration(seconds: 3));
+      expect(
+        auth401Client.calls.where((c) => c.startsWith('get:')).length,
+        getsAfter401,
+        reason: 'HTTP 401 on poll must stop observation immediately',
+      );
+      expect(
+        find.byKey(const ValueKey('ai-live-sync-active-pill')),
+        findsNothing,
+      );
+      expectOfflineTitle('Expiring Home');
+      expect(find.textContaining('Session expired'), findsOneWidget);
+
+      // Part 5: Account change while Save as new online plan is in-flight
+      // never attaches the previous account's workflow.
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      final saveAsClient = _HostedClient(seedBytes);
+      await start(tester, accountClient: saveAsClient);
+      await drawWall(tester);
+      final pendingImport = Completer<HostedPlan>();
+      saveAsClient.pendingImport = pendingImport;
+      await saveMenu(tester, 'save-as-online');
+      await tester.enterText(
+        find.byKey(const ValueKey('online-plan-title')),
+        'Stale Account Upload',
+      );
+      await tester.tap(find.byKey(const ValueKey('online-title-confirm')));
+      await tester.pump();
+      expect(saveAsClient.calls, contains('import:Stale Account Upload'));
+
+      tester
+          .widget<AccountButton>(find.byType(AccountButton))
+          .onSessionChanged!(const AccountSession(token: 'account-b-token'));
+      await tester.pump();
+      final uploaded = saveAsClient._newPlan('Stale Account Upload', seedBytes);
+      pendingImport.complete(uploaded);
+      await tester.pumpAndSettle();
+
+      expect(
+        saveAsClient.calls.where((c) => c.startsWith('acquire:')),
+        isEmpty,
+        reason: 'stale Save as online must not attach old account workflow',
+      );
+      expectOfflineTitle('Untitled plan • Unsaved');
+
+      // Part 6: Rejected importPlan after an account change is suppressed
+      // instead of surfacing the old account's failure to the new session.
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      final rejectSaveClient = _HostedClient(seedBytes);
+      await start(tester, accountClient: rejectSaveClient);
+      await drawWall(tester);
+      final rejectedImport = Completer<HostedPlan>();
+      rejectSaveClient.pendingImport = rejectedImport;
+      await saveMenu(tester, 'save-as-online');
+      await tester.enterText(
+        find.byKey(const ValueKey('online-plan-title')),
+        'Stale Failed Upload',
+      );
+      await tester.tap(find.byKey(const ValueKey('online-title-confirm')));
+      await tester.pump();
+      tester
+          .widget<AccountButton>(find.byType(AccountButton))
+          .onSessionChanged!(const AccountSession(token: 'account-c-token'));
+      await tester.pump();
+      rejectedImport.completeError(
+        const AccountException('stale upload error', statusCode: 401),
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('stale upload error'), findsNothing);
     },
   );
 }

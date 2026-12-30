@@ -26,6 +26,21 @@ enum HostedLiveSyncPhase {
   resuming,
 }
 
+/// Why the open hosted plan is being observed without holding a writer lease.
+enum HostedObserveReason {
+  /// User explicitly entered AI live sync (or reloaded after losing the lease
+  /// during editing) to watch external assistant edits.
+  aiLiveSync,
+
+  /// Opened via a read-only lookup link (such as `?ref=`) without claiming a
+  /// writer lease until the user chooses to edit.
+  viewOnly,
+
+  /// Another browser tab, device, or API session currently holds the writer
+  /// lease; observing live updates read-only with an explicit takeover option.
+  lockedElsewhere,
+}
+
 /// One remote revision fetched during observer mode or resume-time sync.
 class HostedLiveSyncUpdate {
   const HostedLiveSyncUpdate({
@@ -67,6 +82,7 @@ class HostedLiveSyncSuspension {
     required this.session,
     required this.plan,
     required this.currentRevision,
+    required this.reason,
     required this.onRemoteRevision,
     required this.onPollError,
   });
@@ -75,6 +91,7 @@ class HostedLiveSyncSuspension {
   final AccountSession session;
   final HostedPlan plan;
   final String currentRevision;
+  final HostedObserveReason reason;
   final Future<bool> Function(HostedLiveSyncUpdate update) onRemoteRevision;
   final void Function(Object error)? onPollError;
 }
@@ -107,6 +124,13 @@ String? resolveHotReloadActiveLevelId(
   return levels.first.id;
 }
 
+bool _isAuthExpiredError(Object error) =>
+    error is AccountException &&
+    (error.statusCode == 401 ||
+        error.code == 'unauthenticated' ||
+        error.code == 'unauthorized' ||
+        error.code == 'session-expired');
+
 /// Coordinates observer mode (AI live sync) for a single open hosted plan.
 ///
 /// Owns phase transitions, strictly non-overlapping polling with an in-flight
@@ -127,6 +151,7 @@ class HostedLiveSyncController {
   final VoidCallback? onChanged;
 
   HostedLiveSyncPhase _phase = HostedLiveSyncPhase.idle;
+  HostedObserveReason _reason = HostedObserveReason.aiLiveSync;
   HostedPlanClient? _client;
   AccountSession? _session;
   HostedPlan? _plan;
@@ -142,6 +167,7 @@ class HostedLiveSyncController {
   DateTime? _lastSyncedAt;
 
   HostedLiveSyncPhase get phase => _phase;
+  HostedObserveReason get reason => _reason;
   bool get isActive => _phase != HostedLiveSyncPhase.idle;
   bool get isObserving =>
       _phase == HostedLiveSyncPhase.observing ||
@@ -185,6 +211,7 @@ class HostedLiveSyncController {
     if (_disposed || _phase != HostedLiveSyncPhase.idle) return false;
     final generation = ++_generation;
     _lastError = null;
+    _reason = HostedObserveReason.aiLiveSync;
     _setPhase(HostedLiveSyncPhase.entering);
     try {
       if (isDirty) {
@@ -215,6 +242,7 @@ class HostedLiveSyncController {
           updatedAt: plan.updatedAt,
         ),
         currentRevision: currentRevision,
+        reason: HostedObserveReason.aiLiveSync,
         onRemoteRevision: onRemoteRevision,
         onPollError: onPollError,
         pollImmediately: pollImmediately,
@@ -230,7 +258,8 @@ class HostedLiveSyncController {
 
   /// Enters observer mode directly when no writer lease is currently held (for
   /// example after reloading the latest revision while another session holds
-  /// the lock).
+  /// the lock, opening a read-only `?ref=` deep link, or falling back when a
+  /// plan's writer lease is held elsewhere).
   void startObservingDetached({
     required HostedPlanClient client,
     required AccountSession session,
@@ -240,6 +269,7 @@ class HostedLiveSyncController {
     onRemoteRevision,
     void Function(Object error)? onPollError,
     bool pollImmediately = false,
+    HostedObserveReason reason = HostedObserveReason.aiLiveSync,
   }) {
     if (_disposed) return;
     _pollTimer?.cancel();
@@ -251,10 +281,24 @@ class HostedLiveSyncController {
       session: session,
       plan: plan,
       currentRevision: currentRevision,
+      reason: reason,
       onRemoteRevision: onRemoteRevision,
       onPollError: onPollError,
       pollImmediately: pollImmediately,
     );
+  }
+
+  /// Marks an active observer as locked elsewhere (for example after a polite
+  /// edit attempt from `viewOnly` mode hits `lease-held`) so the UI surfaces
+  /// the explicit Take over control.
+  void markLockedElsewhere() {
+    if (_disposed ||
+        !isObserving ||
+        _reason == HostedObserveReason.lockedElsewhere) {
+      return;
+    }
+    _reason = HostedObserveReason.lockedElsewhere;
+    _notify();
   }
 
   void _installObserver({
@@ -262,6 +306,7 @@ class HostedLiveSyncController {
     required AccountSession session,
     required HostedPlan plan,
     required String currentRevision,
+    required HostedObserveReason reason,
     required Future<bool> Function(HostedLiveSyncUpdate update)
     onRemoteRevision,
     void Function(Object error)? onPollError,
@@ -273,6 +318,7 @@ class HostedLiveSyncController {
     _currentRevision = currentRevision.isNotEmpty
         ? currentRevision
         : plan.revision;
+    _reason = reason;
     _onRemoteRevision = onRemoteRevision;
     _onPollError = onPollError;
     _setPhase(HostedLiveSyncPhase.observing);
@@ -355,6 +401,12 @@ class HostedLiveSyncController {
       return applied;
     } on Object catch (error) {
       if (!_disposed && generation == _generation && isObserving) {
+        if (_isAuthExpiredError(error)) {
+          final onPollError = _onPollError;
+          stop();
+          onPollError?.call(error);
+          return false;
+        }
         _lastError = error is AccountException ? error.message : '$error';
         if (_phase == HostedLiveSyncPhase.syncing) {
           _setPhase(HostedLiveSyncPhase.observing);
@@ -385,6 +437,8 @@ class HostedLiveSyncController {
     createWorkflow,
     required Future<bool> Function(HostedLiveSyncUpdate update)
     applyLatestRevision,
+    bool Function()? isStillCurrent,
+    bool force = false,
   }) async {
     if (_disposed || !isObserving) return null;
     final client = _client;
@@ -394,6 +448,9 @@ class HostedLiveSyncController {
       stop();
       return null;
     }
+    bool current() =>
+        !_disposed && (isStillCurrent == null || isStillCurrent());
+    if (!current()) return null;
     final lastKnownRevision = _currentRevision;
     _pollTimer?.cancel();
     _pollTimer = null;
@@ -405,8 +462,9 @@ class HostedLiveSyncController {
       final resumed = await candidate.acquireOrSync(
         plan,
         currentRevision: lastKnownRevision,
+        force: force,
       );
-      if (_disposed || generation != _generation) {
+      if (!current() || generation != _generation) {
         await candidate.dispose();
         return null;
       }
@@ -419,7 +477,7 @@ class HostedLiveSyncController {
             revision: resumed.lease.revision,
           ),
         );
-        if (_disposed || generation != _generation) {
+        if (!current() || generation != _generation) {
           await candidate.dispose();
           return null;
         }
@@ -433,6 +491,10 @@ class HostedLiveSyncController {
         _currentRevision = resumed.lease.revision;
         _lastSyncedAt = DateTime.now();
       }
+      if (!current() || generation != _generation) {
+        await candidate.dispose();
+        return null;
+      }
       _clearBindings();
       _setPhase(HostedLiveSyncPhase.idle);
       return HostedLiveSyncResumeOutcome(
@@ -440,9 +502,13 @@ class HostedLiveSyncController {
         workflow: candidate,
         download: download,
       );
-    } on Object {
+    } on Object catch (error) {
       await candidate.dispose();
-      if (!_disposed && generation == _generation) {
+      if (current() && generation == _generation) {
+        if (_isAuthExpiredError(error)) {
+          stop();
+          rethrow;
+        }
         _setPhase(HostedLiveSyncPhase.observing);
         _startPollingTimer();
         rethrow;
@@ -466,6 +532,7 @@ class HostedLiveSyncController {
     final onRemoteRevision = _onRemoteRevision;
     final onPollError = _onPollError;
     final currentRevision = _currentRevision;
+    final reason = _reason;
     final canRestoreObserver =
         (isObserving || _phase == HostedLiveSyncPhase.resuming) &&
         client != null &&
@@ -479,6 +546,7 @@ class HostedLiveSyncController {
       session: session,
       plan: plan,
       currentRevision: currentRevision,
+      reason: reason,
       onRemoteRevision: onRemoteRevision,
       onPollError: onPollError,
     );
@@ -494,6 +562,7 @@ class HostedLiveSyncController {
       session: suspension.session,
       plan: suspension.plan,
       currentRevision: suspension.currentRevision,
+      reason: suspension.reason,
       onRemoteRevision: suspension.onRemoteRevision,
       onPollError: suspension.onPollError,
       pollImmediately: pollImmediately,
@@ -519,6 +588,7 @@ class HostedLiveSyncController {
     _session = null;
     _plan = null;
     _currentRevision = '';
+    _reason = HostedObserveReason.aiLiveSync;
     _onRemoteRevision = null;
     _onPollError = null;
     _lastError = null;
@@ -546,6 +616,8 @@ class HostedLiveSyncPill extends StatelessWidget {
     required this.revision,
     required this.onEnterLiveSync,
     required this.onResumeEditing,
+    this.onTakeOverEditing,
+    this.reason = HostedObserveReason.aiLiveSync,
     this.compact = false,
     this.hasError = false,
   });
@@ -554,6 +626,8 @@ class HostedLiveSyncPill extends StatelessWidget {
   final String revision;
   final VoidCallback? onEnterLiveSync;
   final VoidCallback? onResumeEditing;
+  final VoidCallback? onTakeOverEditing;
+  final HostedObserveReason reason;
   final bool compact;
   final bool hasError;
 
@@ -567,13 +641,40 @@ class HostedLiveSyncPill extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     final dark = Theme.of(context).brightness == Brightness.dark;
-    final liveAccent = dark ? const Color(0xFF34D399) : const Color(0xFF0F766E);
-    final liveBackground = dark
-        ? const Color(0xFF064E3B).withValues(alpha: 0.72)
-        : const Color(0xFFCCFBF1).withValues(alpha: 0.9);
-    final liveForeground = dark
-        ? const Color(0xFFD1FAE5)
-        : const Color(0xFF115E59);
+    final liveAccent = switch (reason) {
+      HostedObserveReason.aiLiveSync =>
+        dark ? const Color(0xFF34D399) : const Color(0xFF0F766E),
+      HostedObserveReason.viewOnly => colors.primary,
+      HostedObserveReason.lockedElsewhere =>
+        dark ? const Color(0xFFFBBF24) : const Color(0xFFB45309),
+    };
+    final liveBackground = switch (reason) {
+      HostedObserveReason.aiLiveSync =>
+        dark
+            ? const Color(0xFF064E3B).withValues(alpha: 0.72)
+            : const Color(0xFFCCFBF1).withValues(alpha: 0.9),
+      HostedObserveReason.viewOnly => colors.primaryContainer.withValues(
+        alpha: dark ? 0.65 : 0.85,
+      ),
+      HostedObserveReason.lockedElsewhere =>
+        dark
+            ? const Color(0xFF78350F).withValues(alpha: 0.72)
+            : const Color(0xFFFEF3C7).withValues(alpha: 0.95),
+    };
+    final liveForeground = switch (reason) {
+      HostedObserveReason.aiLiveSync =>
+        dark ? const Color(0xFFD1FAE5) : const Color(0xFF115E59),
+      HostedObserveReason.viewOnly => colors.onPrimaryContainer,
+      HostedObserveReason.lockedElsewhere =>
+        dark ? const Color(0xFFFEF3C7) : const Color(0xFF92400E),
+    };
+    final actionForeground = switch (reason) {
+      HostedObserveReason.aiLiveSync =>
+        dark ? const Color(0xFF042F2E) : Colors.white,
+      HostedObserveReason.viewOnly => colors.onPrimary,
+      HostedObserveReason.lockedElsewhere =>
+        dark ? const Color(0xFF451A03) : Colors.white,
+    };
     final errorAccent = colors.error;
 
     switch (phase) {
@@ -653,7 +754,18 @@ class HostedLiveSyncPill extends StatelessWidget {
       case HostedLiveSyncPhase.resuming:
         final label = phase == HostedLiveSyncPhase.entering
             ? 'Entering AI live sync…'
-            : 'Resuming…';
+            : switch (reason) {
+                HostedObserveReason.aiLiveSync => 'Resuming…',
+                HostedObserveReason.viewOnly => 'Opening editor…',
+                HostedObserveReason.lockedElsewhere => 'Taking over…',
+              };
+        final compactLabel = phase == HostedLiveSyncPhase.entering
+            ? 'Syncing…'
+            : switch (reason) {
+                HostedObserveReason.aiLiveSync => 'Resuming…',
+                HostedObserveReason.viewOnly => 'Opening…',
+                HostedObserveReason.lockedElsewhere => 'Taking over…',
+              };
         return Container(
           key: const ValueKey('ai-live-sync-busy-pill'),
           padding: EdgeInsets.symmetric(
@@ -679,11 +791,7 @@ class HostedLiveSyncPill extends StatelessWidget {
               const SizedBox(width: 6),
               Flexible(
                 child: Text(
-                  compact
-                      ? (phase == HostedLiveSyncPhase.entering
-                            ? 'Syncing…'
-                            : 'Resuming…')
-                      : label,
+                  compact ? compactLabel : label,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   softWrap: false,
@@ -702,137 +810,200 @@ class HostedLiveSyncPill extends StatelessWidget {
       case HostedLiveSyncPhase.syncing:
         final revSuffix = revision.isEmpty ? '' : ' · rev $revision';
         final compactRevSuffix = revision.isEmpty ? '' : ' · r$revision';
-        final label = compact
-            ? 'Live$compactRevSuffix'
-            : 'AI live sync$revSuffix';
+        final label = switch (reason) {
+          HostedObserveReason.aiLiveSync =>
+            compact ? 'Live$compactRevSuffix' : 'AI live sync$revSuffix',
+          HostedObserveReason.viewOnly =>
+            compact ? 'View only' : 'View only$revSuffix',
+          HostedObserveReason.lockedElsewhere =>
+            compact ? 'Open elsewhere' : 'Editing elsewhere$revSuffix',
+        };
+        final statusTooltip = hasError
+            ? (reason == HostedObserveReason.aiLiveSync
+                  ? 'AI live sync could not reach the server; retrying…'
+                  : 'Live updates could not reach the server; retrying…')
+            : phase == HostedLiveSyncPhase.syncing
+            ? (reason == HostedObserveReason.aiLiveSync
+                  ? 'Applying live assistant update…'
+                  : 'Loading latest online update…')
+            : switch (reason) {
+                HostedObserveReason.aiLiveSync => 'Observing live assistant edits without holding the writer lock',
+                HostedObserveReason.viewOnly => 'Viewing without holding the editing lock. Click Edit plan to make changes.',
+                HostedObserveReason.lockedElsewhere => 'Another tab or device is editing this plan. Watching live updates — click Take over to edit here.',
+              };
+        final isTakeover = reason == HostedObserveReason.lockedElsewhere;
+        final actionCallback = isTakeover ? onTakeOverEditing : onResumeEditing;
+        final actionKey = isTakeover
+            ? const ValueKey('ai-live-sync-takeover')
+            : const ValueKey('ai-live-sync-resume');
+        final actionSemantics = switch (reason) {
+          HostedObserveReason.aiLiveSync => 'Resume editing',
+          HostedObserveReason.viewOnly => 'Edit plan',
+          HostedObserveReason.lockedElsewhere => 'Take over editing',
+        };
+        final actionTooltip = switch (reason) {
+          HostedObserveReason.aiLiveSync =>
+            'Re-acquire the editing lock and resume editing',
+          HostedObserveReason.viewOnly =>
+            'Acquire the editing lock and edit this plan',
+          HostedObserveReason.lockedElsewhere =>
+            'Take the editing lock from the other tab or device',
+        };
+        final actionText = switch (reason) {
+          HostedObserveReason.aiLiveSync =>
+            compact ? 'Resume' : 'Resume editing',
+          HostedObserveReason.viewOnly => compact ? 'Edit' : 'Edit plan',
+          HostedObserveReason.lockedElsewhere => 'Take over',
+        };
         final dotAccent = hasError ? errorAccent : liveAccent;
+        final statusBadge = Tooltip(
+          message: statusTooltip,
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              color: hasError
+                  ? colors.errorContainer.withValues(alpha: 0.85)
+                  : liveBackground,
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(color: dotAccent.withValues(alpha: 0.45)),
+            ),
+            child: Padding(
+              padding: EdgeInsets.symmetric(
+                horizontal: compact ? 7 : 8,
+                vertical: compact ? 4 : 5,
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    key: const ValueKey('ai-live-sync-indicator'),
+                    width: 10,
+                    height: 10,
+                    decoration: BoxDecoration(
+                      color: dotAccent.withValues(alpha: 0.25),
+                      shape: BoxShape.circle,
+                    ),
+                    alignment: Alignment.center,
+                    child: Container(
+                      width: 5.5,
+                      height: 5.5,
+                      decoration: BoxDecoration(
+                        color: dotAccent,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 5),
+                  Flexible(
+                    child: Text(
+                      label,
+                      key: const ValueKey('ai-live-sync-label'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      softWrap: false,
+                      style: TextStyle(
+                        fontSize: compact ? 10.5 : 11,
+                        fontWeight: FontWeight.w600,
+                        color: hasError
+                            ? colors.onErrorContainer
+                            : liveForeground,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+        final actionButton = Semantics(
+          container: true,
+          button: true,
+          enabled: actionCallback != null,
+          label: actionSemantics,
+          child: Tooltip(
+            message: actionTooltip,
+            child: Material(
+              color: Colors.transparent,
+              child: InkWell(
+                key: actionKey,
+                onTap: actionCallback,
+                customBorder: const StadiumBorder(),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(
+                    minWidth: minHitTargetWidth,
+                    minHeight: minHitTargetHeight,
+                  ),
+                  child: Center(
+                    widthFactor: 1,
+                    child: DecoratedBox(
+                      decoration: ShapeDecoration(
+                        color: actionCallback == null
+                            ? liveAccent.withValues(alpha: 0.45)
+                            : liveAccent,
+                        shape: const StadiumBorder(),
+                      ),
+                      child: Padding(
+                        padding: EdgeInsets.symmetric(
+                          horizontal: compact ? 8 : 10,
+                          vertical: compact ? 4.5 : 5.5,
+                        ),
+                        child: ExcludeSemantics(
+                          child: Text(
+                            actionText,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            softWrap: false,
+                            style: TextStyle(
+                              fontSize: compact ? 10.5 : 11,
+                              fontWeight: FontWeight.w600,
+                              color: actionForeground,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
         return Container(
           key: const ValueKey('ai-live-sync-active-pill'),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Flexible(
-                child: Tooltip(
-                  message: hasError
-                      ? 'AI live sync could not reach the server; retrying…'
-                      : phase == HostedLiveSyncPhase.syncing
-                      ? 'Applying live assistant update…'
-                      : 'Observing live assistant edits without holding the writer lock',
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      color: hasError
-                          ? colors.errorContainer.withValues(alpha: 0.85)
-                          : liveBackground,
-                      borderRadius: BorderRadius.circular(999),
-                      border: Border.all(
-                        color: dotAccent.withValues(alpha: 0.45),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final textScale = MediaQuery.textScalerOf(context).scale(14) / 14;
+              final minInlineWidth = (compact ? 170.0 : 210.0) * textScale;
+              if (constraints.maxWidth.isFinite &&
+                  constraints.maxWidth < minInlineWidth) {
+                return Wrap(
+                  spacing: compact ? 4 : 6,
+                  runSpacing: 2,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxWidth: constraints.maxWidth,
                       ),
+                      child: statusBadge,
                     ),
-                    child: Padding(
-                      padding: EdgeInsets.symmetric(
-                        horizontal: compact ? 7 : 8,
-                        vertical: compact ? 4 : 5,
+                    ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxWidth: constraints.maxWidth,
                       ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Container(
-                            key: const ValueKey('ai-live-sync-indicator'),
-                            width: 10,
-                            height: 10,
-                            decoration: BoxDecoration(
-                              color: dotAccent.withValues(alpha: 0.25),
-                              shape: BoxShape.circle,
-                            ),
-                            alignment: Alignment.center,
-                            child: Container(
-                              width: 5.5,
-                              height: 5.5,
-                              decoration: BoxDecoration(
-                                color: dotAccent,
-                                shape: BoxShape.circle,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 5),
-                          Flexible(
-                            child: Text(
-                              label,
-                              key: const ValueKey('ai-live-sync-label'),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              softWrap: false,
-                              style: TextStyle(
-                                fontSize: compact ? 10.5 : 11,
-                                fontWeight: FontWeight.w600,
-                                color: hasError
-                                    ? colors.onErrorContainer
-                                    : liveForeground,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
+                      child: actionButton,
                     ),
-                  ),
-                ),
-              ),
-              SizedBox(width: compact ? 4 : 6),
-              Semantics(
-                container: true,
-                button: true,
-                enabled: onResumeEditing != null,
-                label: 'Resume editing',
-                child: Tooltip(
-                  message: 'Re-acquire the editing lock and resume editing',
-                  child: Material(
-                    color: Colors.transparent,
-                    child: InkWell(
-                      key: const ValueKey('ai-live-sync-resume'),
-                      onTap: onResumeEditing,
-                      customBorder: const StadiumBorder(),
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(
-                          minWidth: minHitTargetWidth,
-                          minHeight: minHitTargetHeight,
-                        ),
-                        child: Center(
-                          widthFactor: 1,
-                          child: DecoratedBox(
-                            decoration: ShapeDecoration(
-                              color: onResumeEditing == null
-                                  ? liveAccent.withValues(alpha: 0.45)
-                                  : liveAccent,
-                              shape: const StadiumBorder(),
-                            ),
-                            child: Padding(
-                              padding: EdgeInsets.symmetric(
-                                horizontal: compact ? 8 : 10,
-                                vertical: compact ? 4.5 : 5.5,
-                              ),
-                              child: ExcludeSemantics(
-                                child: Text(
-                                  compact ? 'Resume' : 'Resume editing',
-                                  maxLines: 1,
-                                  softWrap: false,
-                                  style: TextStyle(
-                                    fontSize: compact ? 10.5 : 11,
-                                    fontWeight: FontWeight.w600,
-                                    color: dark
-                                        ? const Color(0xFF042F2E)
-                                        : Colors.white,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ],
+                  ],
+                );
+              }
+              return Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(child: statusBadge),
+                  SizedBox(width: compact ? 4 : 6),
+                  actionButton,
+                ],
+              );
+            },
           ),
         );
     }

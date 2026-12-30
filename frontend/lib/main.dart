@@ -185,6 +185,7 @@ class PlanPage extends StatefulWidget {
     this.graphicsPolicy,
     this.accountClients,
     this.propertyHint,
+    this.locateRef,
     this.startupUri,
     this.liveSyncPollInterval,
   });
@@ -236,6 +237,10 @@ class PlanPage extends StatefulWidget {
   /// Optional override for the `?property=` query parameter, primarily for
   /// tests. Defaults to `Uri.base.queryParameters['property']`.
   final String? propertyHint;
+
+  /// Optional override for the `?ref=` locate target reference, primarily for
+  /// tests. Defaults to `Uri.base.queryParameters['ref']`.
+  final String? locateRef;
 
   /// Optional override for the page's startup URL (e.g. `?local=1` or
   /// `?auth_error=<code>` in widget tests). Defaults to [Uri.base].
@@ -298,12 +303,18 @@ class PlanPageState extends State<PlanPage>
   bool _lastCanvasInspectorOpen = false;
   int _totalStaircaseCount = 0;
   int _totalConstructionBodyCount = 0;
+  bool _initialPlanReady = false;
+  bool _initialLocateRefHandled = false;
+  bool _locateRefInFlight = false;
+  bool _pendingLocateRefDeferred = false;
+  bool _deferredLocateRefIsRetry = false;
   bool _initialPropertyHintHandled = false;
   late String? _pendingPropertyId = _propertyHint;
   bool _pendingPropertyDiscovery = false;
   String? _activePlanPropertyId;
   bool _activePlanPropertyLookupFailed = false;
   bool _serverSwitched = false;
+  int _accountResetGeneration = 0;
   int _userDocumentActionGeneration = 0;
   final ValueNotifier<int> _propertyContextChanges = ValueNotifier(0);
   final ValueNotifier<int> _accountSessionChanges = ValueNotifier(0);
@@ -356,8 +367,13 @@ class PlanPageState extends State<PlanPage>
       }
       _cancelDrag();
     },
-    onBusyChanged: (_) {
-      if (mounted) setState(() {});
+    onBusyChanged: (busy) {
+      if (mounted) {
+        setState(() {});
+        if (!busy && _pendingLocateRefDeferred) {
+          _resumeDeferredLocateRef();
+        }
+      }
     },
     onError: (error) {
       if (mounted) {
@@ -1531,6 +1547,7 @@ class PlanPageState extends State<PlanPage>
       await _configReady;
       if (!mounted) return;
       await _newPlan(initial: true);
+      _initialPlanReady = true;
       final authError = _serverSwitched
           ? null
           : startupAuthErrorMessage(_startupUri);
@@ -2460,12 +2477,17 @@ class PlanPageState extends State<PlanPage>
     }
   }
 
+  @visibleForTesting
+  bool canAcceptModelDropAtForTest(Offset clientPosition) =>
+      _captureModelDropTarget(clientPosition) != null;
+
   ({int handle, String levelId, Offset planPoint})? _captureModelDropTarget(
     Offset clientPosition,
   ) {
     if (!mounted ||
         _bridge == null ||
-        _blockEditWhileLiveSyncing() ||
+        _hostedReloadInFlight ||
+        _isLiveSyncActive ||
         _effectiveViewMode == '3d' ||
         _viewMode == '3d') {
       return null;
@@ -5597,10 +5619,7 @@ class PlanPageState extends State<PlanPage>
       _pendingCenterPlanMm = null;
       _pendingFocusBoundsMm = targetBounds;
     });
-    _setStatus(
-      'Framed in 2D (no unobstructed 3D viewpoint)',
-      isError: false,
-    );
+    _setStatus('Framed in 2D (no unobstructed 3D viewpoint)', isError: false);
     return true;
   }
 
@@ -6571,18 +6590,76 @@ class PlanPageState extends State<PlanPage>
     }
   }
 
-  void _accountSessionChanged(AccountSession? session) {
+  bool _isAuthExpiredError(Object error) =>
+      error is AccountException &&
+      (error.statusCode == 401 ||
+          error.code == 'unauthenticated' ||
+          error.code == 'unauthorized' ||
+          error.code == 'session-expired');
+
+  void _handleHostedSessionExpired() {
     if (!mounted) return;
+    _accountResetGeneration++;
+    _accountSessionChanged(
+      null,
+      statusOverride: 'Session expired — sign in again to reconnect. Your open plan stays loaded locally.',
+    );
+  }
+
+  void _accountSessionChanged(
+    AccountSession? session, {
+    String? statusOverride,
+  }) {
+    if (!mounted) return;
+    final previousSession = _accountSession;
+    final sessionChanged = !identical(previousSession, session);
+    if (!sessionChanged && statusOverride == null) {
+      return;
+    }
     _accountSessionChanges.value++;
     _assetItemController.reset();
     _roomDraftCountGen++;
+    HostedWorkflowCoordinator? detachedWorkflow;
+    final detachedPlan = sessionChanged ? _hostedPlan : null;
+    if (sessionChanged) {
+      _liveSync.stop();
+      if (_hostedPlan != null || _hostedWorkflow != null) {
+        detachedWorkflow = _hostedWorkflow;
+      }
+    }
     setState(() {
       _accountSession = session;
+      if (sessionChanged &&
+          (detachedPlan != null || detachedWorkflow != null)) {
+        _hostedWorkflow = null;
+        _hostedPlan = null;
+        _hostedSaveBlocked = false;
+        _hostedLeaseReloadSuggested = false;
+        _activePlanPropertyId = null;
+        _activePlanPropertyLookupFailed = false;
+        _pendingPropertyDiscovery = false;
+        if (detachedPlan != null) {
+          _customPlanTitle ??= detachedPlan.title;
+          _pendingPropertyId = _serverSwitched ? null : _propertyHint;
+          _setStatus(
+            statusOverride ??
+                (session == null
+                    ? 'Signed out — your open plan stays loaded locally.'
+                    : 'Account changed — your open plan stays loaded locally.'),
+            isError: statusOverride != null,
+          );
+        }
+      } else if (statusOverride != null) {
+        _setStatus(statusOverride, isError: true);
+      }
       if (session == null) {
         _hostedRoomDraftCount = 0;
         _hostedRoomSource = null;
       }
     });
+    if (detachedWorkflow != null) {
+      unawaited(detachedWorkflow.dispose());
+    }
     if (session != null) {
       unawaited(_runStartupAutoFlows());
       unawaited(_refreshHostedRoomDraftCount());
@@ -6634,17 +6711,21 @@ class PlanPageState extends State<PlanPage>
   }
 
   Future<void> _runStartupAutoFlows() async {
-    final pendingProperty = _propertyAutoOpenInFlight;
-    if (pendingProperty != null) {
-      await pendingProperty;
-    } else {
-      final run = _maybeAutoOpenPropertyPlan();
-      _propertyAutoOpenInFlight = run;
-      try {
-        await run;
-      } finally {
-        if (identical(_propertyAutoOpenInFlight, run)) {
-          _propertyAutoOpenInFlight = null;
+    final handledLocateRef = await _maybeConsumeLocateRef();
+    if (!mounted) return;
+    if (!handledLocateRef) {
+      final pendingProperty = _propertyAutoOpenInFlight;
+      if (pendingProperty != null) {
+        await pendingProperty;
+      } else {
+        final run = _maybeAutoOpenPropertyPlan();
+        _propertyAutoOpenInFlight = run;
+        try {
+          await run;
+        } finally {
+          if (identical(_propertyAutoOpenInFlight, run)) {
+            _propertyAutoOpenInFlight = null;
+          }
         }
       }
     }
@@ -6735,6 +6816,217 @@ class PlanPageState extends State<PlanPage>
   String? get _propertyHint => validatedPropertyHint(
     widget.propertyHint ?? _startupUri.queryParameters['property'],
   );
+
+  /// True when a `ref` parameter was explicitly supplied (even if empty or
+  /// malformed), distinguishing absent from invalid refs.
+  bool get _hasSuppliedLocateRef =>
+      widget.locateRef != null ||
+      _startupUri.queryParameters.containsKey('ref');
+
+  String? get _rawLocateRef {
+    if (!_hasSuppliedLocateRef) return null;
+    return widget.locateRef ?? _startupUri.queryParameters['ref'];
+  }
+
+  /// When arriving at Planner with a `?ref=locref_...` deep-link reference and
+  /// an authenticated session, resolves the opaque target server-side, opens
+  /// the exact target plan (prompting to save/discard if another plan has
+  /// unsaved edits), switches to the target level, selects the entity, and
+  /// frames it cleanly.
+  ///
+  /// Distinguishes absent, empty/malformed, deferred (busy/modal), and resolved
+  /// refs so a malformed or failed deep link NEVER falls back to
+  /// `linkedPlans.first`, busy/modal states defer cleanly without losing `ref`,
+  /// and transient errors keep an explicit Retry path.
+  Future<bool> _maybeConsumeLocateRef() async {
+    if (!_hasSuppliedLocateRef) return false;
+    if (_serverSwitched) return false;
+    if (_initialLocateRefHandled) return true;
+    // Always suppress property auto-open whenever any `ref` param is supplied.
+    _initialPropertyHintHandled = true;
+
+    if (!_initialPlanReady || _session == null || _handle == 0) {
+      // Wait for core and initial plan setup before resolving or displaying
+      // ref errors so `_newPlan(initial: true)` does not overwrite the status.
+      return true;
+    }
+
+    final ref = validatedLocateRef(_rawLocateRef);
+    if (ref == null) {
+      _initialLocateRefHandled = true;
+      _stripBrowserQueryParams({'ref'});
+      if (mounted) {
+        setState(
+          () => _setStatus(
+            'Could not open linked target: invalid reference.',
+            isError: true,
+          ),
+        );
+      }
+      return true;
+    }
+
+    final accountSession = _accountSession;
+    final propertyClient = _propertyPlannerClient;
+    final planClient = _hostedPlanClient;
+    if (accountSession == null ||
+        propertyClient == null ||
+        planClient == null) {
+      // Wait for sign-in without falling back to property auto-open.
+      return true;
+    }
+    if (_locateRefInFlight) return true;
+    if (_fileActionPending || ModalRoute.of(context)?.isCurrent != true) {
+      _pendingLocateRefDeferred = true;
+      _initialPropertyHintHandled = true;
+      return true;
+    }
+
+    await _consumeLocateRef(ref);
+    return true;
+  }
+
+  void _resumeDeferredLocateRef() {
+    if (!_pendingLocateRefDeferred) return;
+    final wasRetry = _deferredLocateRefIsRetry;
+    _pendingLocateRefDeferred = false;
+    _deferredLocateRefIsRetry = false;
+    if (wasRetry) {
+      final ref = validatedLocateRef(_rawLocateRef);
+      if (ref != null) {
+        unawaited(_consumeLocateRef(ref, isRetry: true));
+      }
+    } else {
+      unawaited(_maybeConsumeLocateRef());
+    }
+  }
+
+  Future<void> _consumeLocateRef(String ref, {bool isRetry = false}) async {
+    if (_locateRefInFlight || _serverSwitched) return;
+    final accountSession = _accountSession;
+    final propertyClient = _propertyPlannerClient;
+    final planClient = _hostedPlanClient;
+    if (accountSession == null ||
+        propertyClient == null ||
+        planClient == null ||
+        _session == null ||
+        _handle == 0) {
+      return;
+    }
+    if (_fileActionPending || ModalRoute.of(context)?.isCurrent != true) {
+      _pendingLocateRefDeferred = true;
+      _deferredLocateRefIsRetry = isRetry;
+      return;
+    }
+    _locateRefInFlight = true;
+    _initialPropertyHintHandled = true;
+
+    final sessionRevision = _accountSessionChanges.value;
+    final accountGen = _accountClientGeneration;
+    final initialActionGeneration = _userDocumentActionGeneration;
+    bool sessionStillCurrent() =>
+        mounted &&
+        identical(_accountSession, accountSession) &&
+        _accountSessionChanges.value == sessionRevision &&
+        _accountClientGeneration == accountGen &&
+        !_serverSwitched;
+
+    void showRetryableFailure(String message) {
+      _initialLocateRefHandled = true;
+      setState(() => _setStatus(message, isError: true));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(message),
+          action: SnackBarAction(
+            label: 'Retry',
+            onPressed: () => unawaited(_consumeLocateRef(ref, isRetry: true)),
+          ),
+        ),
+      );
+    }
+
+    try {
+      final target = await propertyClient.resolveLocateRef(accountSession, ref);
+      if (!sessionStillCurrent() ||
+          (!isRetry &&
+              _userDocumentActionGeneration != initialActionGeneration)) {
+        return;
+      }
+
+      if (_hostedPlan?.id != target.planId) {
+        final plan = await planClient.getPlan(accountSession, target.planId);
+        if (!sessionStillCurrent() ||
+            (!isRetry &&
+                _userDocumentActionGeneration != initialActionGeneration)) {
+          return;
+        }
+        // If another file action or modal opened while resolving, defer cleanly
+        // without stripping `ref` or mistaking busy-skip for user cancel.
+        if (_fileActionPending || ModalRoute.of(context)?.isCurrent != true) {
+          _pendingLocateRefDeferred = true;
+          _deferredLocateRefIsRetry = isRetry;
+          return;
+        }
+        final opened = await _requestOpenHostedPlan(
+          plan,
+          linkedPropertyId: target.propertyId,
+          readOnly: true,
+          expectedSession: accountSession,
+          expectedSessionRevision: sessionRevision,
+          expectedAccountGen: accountGen,
+        );
+        if (!sessionStillCurrent()) return;
+        if (!opened) {
+          if (_hostedLibraryActionError case final err?) {
+            showRetryableFailure('Could not open linked plan: $err');
+          } else {
+            // User explicitly canceled the leave prompt.
+            _initialLocateRefHandled = true;
+            _stripBrowserQueryParams({'ref'});
+          }
+          return;
+        }
+      }
+
+      if (!sessionStillCurrent() || _hostedPlan?.id != target.planId) {
+        return;
+      }
+      _initialLocateRefHandled = true;
+      _stripBrowserQueryParams({'ref'});
+      final framed = focusEntity(target.levelId, target.entityId);
+      if (!framed && mounted) {
+        setState(
+          () => _setStatus(
+            'Opened plan, but the linked target was not found on this floor.',
+            isError: true,
+          ),
+        );
+      }
+    } on Object catch (error) {
+      if (!sessionStillCurrent()) return;
+      final detail = error is AccountException ? error.message : '$error';
+      final isTerminal =
+          error is AccountException &&
+          (error.statusCode == 400 ||
+              error.statusCode == 403 ||
+              error.statusCode == 404 ||
+              error.code == 'locate-ref-not-found');
+      if (isTerminal) {
+        _initialLocateRefHandled = true;
+        _stripBrowserQueryParams({'ref'});
+        setState(
+          () => _setStatus(
+            'Could not open linked target: $detail',
+            isError: true,
+          ),
+        );
+      } else {
+        showRetryableFailure('Could not open linked target: $detail');
+      }
+    } finally {
+      _locateRefInFlight = false;
+    }
+  }
 
   /// When arriving at Planner with a `?property=<id>` hint and a signed-in
   /// session, automatically opens the property's most recently updated linked
@@ -7015,10 +7307,26 @@ class PlanPageState extends State<PlanPage>
   Future<bool> _requestOpenHostedPlan(
     HostedPlan plan, {
     String? linkedPropertyId,
+    bool readOnly = false,
+    AccountSession? expectedSession,
+    int? expectedSessionRevision,
+    int? expectedAccountGen,
   }) {
     _hostedLibraryActionError = null;
+    final originatingSession = expectedSession ?? _accountSession;
+    final originatingRevision =
+        expectedSessionRevision ?? _accountSessionChanges.value;
+    final originatingAccountGen =
+        expectedAccountGen ?? _accountClientGeneration;
     return _fileWorkflow.replace(
-      () => _checkoutHostedPlan(plan, linkedPropertyId: linkedPropertyId),
+      () => _checkoutHostedPlan(
+        plan,
+        linkedPropertyId: linkedPropertyId,
+        readOnly: readOnly,
+        expectedSession: originatingSession,
+        expectedSessionRevision: originatingRevision,
+        expectedAccountGen: originatingAccountGen,
+      ),
     );
   }
 
@@ -7140,6 +7448,13 @@ class PlanPageState extends State<PlanPage>
       return false;
     }
     final sourceHostedPlan = _hostedPlan;
+    final originatingRevision = _accountSessionChanges.value;
+    final originatingAccountGen = _accountClientGeneration;
+    bool isOriginatingSessionCurrent() =>
+        mounted &&
+        identical(_accountSession, accountSession) &&
+        _accountSessionChanges.value == originatingRevision &&
+        _accountClientGeneration == originatingAccountGen;
     final suspendedObserver = _liveSync.suspend();
     var adoptedNewPlan = false;
     try {
@@ -7154,40 +7469,46 @@ class PlanPageState extends State<PlanPage>
             accountSession,
             sourceHostedPlan.id,
           );
+          if (!isOriginatingSessionCurrent()) return false;
           final resolvedId = context.property.id.isEmpty
               ? null
               : context.property.id;
-          if (mounted && _hostedPlan?.id == sourceHostedPlan.id) {
+          if (_hostedPlan?.id == sourceHostedPlan.id) {
             setState(() {
               _activePlanPropertyLookupFailed = false;
               _activePlanPropertyId = resolvedId;
             });
           }
         } on Object catch (error) {
+          if (!isOriginatingSessionCurrent()) return false;
           if (_isConfirmedPropertyUnlinked(error)) {
-            if (mounted && _hostedPlan?.id == sourceHostedPlan.id) {
+            if (_hostedPlan?.id == sourceHostedPlan.id) {
               setState(() {
                 _activePlanPropertyLookupFailed = false;
                 _activePlanPropertyId = null;
               });
             }
           } else {
-            if (!mounted) return false;
             final detail = error is AccountException ? error.message : '$error';
             final saveUnlinked = await _confirmSaveCopyWithoutPropertyLink(
               detail,
             );
-            if (!saveUnlinked || !mounted) return false;
+            if (!saveUnlinked || !isOriginatingSessionCurrent()) return false;
           }
         }
       }
-      if (!mounted || !identical(_session, session)) return false;
+      if (!isOriginatingSessionCurrent() || !identical(_session, session)) {
+        return false;
+      }
       final snapshot = session.captureForSave();
-      final plan = await client.importPlan(
-        accountSession,
-        title,
-        snapshot.bytes,
-      );
+      final HostedPlan plan;
+      try {
+        plan = await client.importPlan(accountSession, title, snapshot.bytes);
+      } on Object {
+        if (!isOriginatingSessionCurrent()) return false;
+        rethrow;
+      }
+      if (!isOriginatingSessionCurrent()) return false;
       var linkedProperty = false;
       String? propertyLinkError;
       var propertyIdToLink = _pendingPropertyId ?? _activePlanPropertyId;
@@ -7200,6 +7521,7 @@ class PlanPageState extends State<PlanPage>
               accountSession,
               propertyHint: _serverSwitched ? null : _propertyHint,
             );
+            if (!isOriginatingSessionCurrent()) return false;
             propertyIdToLink = overview.property.id;
           }
           await propertyClient.linkPlanProperty(
@@ -7209,13 +7531,14 @@ class PlanPageState extends State<PlanPage>
           );
           linkedProperty = true;
         } on Object catch (error) {
+          if (!isOriginatingSessionCurrent()) return false;
           retainPendingDiscovery = propertyIdToLink == null;
           propertyLinkError = error is AccountException
               ? error.message
               : '$error';
         }
       }
-      if (!mounted) return false;
+      if (!isOriginatingSessionCurrent()) return false;
       if (!identical(_session, session) || !session.isSameDocument(snapshot)) {
         setState(
           () => _setStatus(
@@ -7236,12 +7559,15 @@ class PlanPageState extends State<PlanPage>
       } on Object catch (error) {
         failure = error is AccountException ? error.message : error;
       }
+      if (!isOriginatingSessionCurrent()) {
+        await candidate.dispose();
+        return false;
+      }
       if (failure != null ||
-          !mounted ||
           !identical(_session, session) ||
           !session.isSameDocument(snapshot)) {
         await candidate.dispose();
-        if (mounted) {
+        if (isOriginatingSessionCurrent()) {
           final reason = failure ?? 'the open plan changed while saving';
           setState(
             () => _setStatus(
@@ -7298,6 +7624,9 @@ class PlanPageState extends State<PlanPage>
       if (!adoptedNewPlan &&
           suspendedObserver != null &&
           mounted &&
+          identical(_accountSession, accountSession) &&
+          _accountSessionChanges.value == originatingRevision &&
+          _accountClientGeneration == originatingAccountGen &&
           _hostedPlan?.id == suspendedObserver.plan.id &&
           _hostedWorkflow == null &&
           !_liveSync.isActive) {
@@ -7313,11 +7642,28 @@ class PlanPageState extends State<PlanPage>
     bool pendingPropertyDiscovery = false,
     bool resolvePropertyLink = true,
     bool isNewBlankPlan = false,
+    bool readOnly = false,
+    AccountSession? expectedSession,
+    int? expectedSessionRevision,
+    int? expectedAccountGen,
   }) async {
     final client = _hostedPlanClient;
     final accountSession = _accountSession;
     final session = _session;
     if (client == null || accountSession == null || session == null) {
+      return false;
+    }
+    final originatingSession = expectedSession ?? accountSession;
+    final originatingRevision =
+        expectedSessionRevision ?? _accountSessionChanges.value;
+    final originatingAccountGen =
+        expectedAccountGen ?? _accountClientGeneration;
+    bool isOriginatingSessionCurrent() =>
+        mounted &&
+        identical(_accountSession, originatingSession) &&
+        _accountSessionChanges.value == originatingRevision &&
+        _accountClientGeneration == originatingAccountGen;
+    if (!isOriginatingSessionCurrent()) {
       return false;
     }
     final previous = _hostedWorkflow;
@@ -7336,12 +7682,40 @@ class PlanPageState extends State<PlanPage>
           'Could not confirm release of the current hosted lease. The open plan is preserved; retry after the connection recovers.',
         );
       }
+      if (!isOriginatingSessionCurrent()) {
+        return false;
+      }
     }
-    final candidate = _hostedWorkflowFor(client, accountSession);
+    HostedWorkflowCoordinator? candidate;
     try {
-      final checkout = await candidate.checkout(plan);
-      if (!mounted) {
-        await candidate.dispose();
+      HostedPlanDownload download;
+      HostedObserveReason? observeReason;
+      if (readOnly) {
+        download = await client
+            .downloadPlan(originatingSession, plan.id)
+            .timeout(_liveSync.downloadTimeout);
+        observeReason = HostedObserveReason.viewOnly;
+      } else {
+        final wf = _hostedWorkflowFor(client, originatingSession);
+        try {
+          final checkout = await wf.checkout(plan);
+          candidate = wf;
+          download = checkout.download;
+        } on AccountException catch (error) {
+          await wf.dispose();
+          if (error.code != 'lease-held') rethrow;
+          if (!isOriginatingSessionCurrent()) return false;
+          download = await client
+              .downloadPlan(originatingSession, plan.id)
+              .timeout(_liveSync.downloadTimeout);
+          observeReason = HostedObserveReason.lockedElsewhere;
+        } on Object {
+          await wf.dispose();
+          rethrow;
+        }
+      }
+      if (!isOriginatingSessionCurrent()) {
+        await candidate?.dispose();
         return false;
       }
       String? resolvedPropertyId = linkedPropertyId;
@@ -7354,7 +7728,7 @@ class PlanPageState extends State<PlanPage>
         if (propertyClient != null) {
           try {
             final context = await propertyClient.planPropertyContext(
-              accountSession,
+              originatingSession,
               plan.id,
             );
             resolvedPlanContext = context;
@@ -7368,15 +7742,24 @@ class PlanPageState extends State<PlanPage>
           }
         }
       }
-      if (!mounted) {
-        await candidate.dispose();
+      if (!isOriginatingSessionCurrent()) {
+        await candidate?.dispose();
         return false;
       }
+      final effectiveRevision = download.revision.isNotEmpty
+          ? download.revision
+          : plan.revision;
+      final effectivePlan = HostedPlan(
+        id: plan.id,
+        title: plan.title,
+        revision: effectiveRevision,
+        updatedAt: plan.updatedAt,
+      );
       final result = session.open(
-        PlanBytes(plan.title, checkout.download.bytes),
+        PlanBytes(effectivePlan.title, download.bytes),
       );
       if (!result.succeeded) {
-        await candidate.dispose();
+        await candidate?.dispose();
         final message = 'Could not open online plan: ${_describe(result.code)}';
         setState(() {
           _hostedLibraryActionError = message;
@@ -7384,32 +7767,44 @@ class PlanPageState extends State<PlanPage>
         });
         ScaffoldMessenger.of(context)
             .showSnackBar(SnackBar(content: Text(message)));
-        if (reopeningSamePlan && previousPlan != null) {
+        if (reopeningSamePlan &&
+            previousPlan != null &&
+            isOriginatingSessionCurrent()) {
           await _restoreHostedLeaseAfterFailedReopen(
             previous,
             previousPlan,
             previousBaseline,
+            isSessionCurrent: isOriginatingSessionCurrent,
           );
         } else if (suspendedObserver != null &&
-            mounted &&
+            isOriginatingSessionCurrent() &&
             _hostedPlan?.id == suspendedObserver.plan.id) {
           _liveSync.restore(suspendedObserver);
         }
         return false;
       }
       // The title names the online plan, never a local file to write.
-      session.detachFile(plan.title);
+      session.detachFile(effectivePlan.title);
+      final openedStatus = switch (observeReason) {
+        null => 'opened online plan "${effectivePlan.title}"',
+        HostedObserveReason.viewOnly =>
+          'Opened "${effectivePlan.title}" in view-only mode — click Edit plan to make changes',
+        HostedObserveReason.lockedElsewhere =>
+          'Opened "${effectivePlan.title}" in view-only mode (editing in another tab or device)',
+        HostedObserveReason.aiLiveSync =>
+          'opened online plan "${effectivePlan.title}"',
+      };
       setState(() {
         _resetForPlanReplacement();
         if (resolvedPlanContext != null) {
           _assetItemController.seedPlanContext(
-            accountSession,
-            plan.id,
+            originatingSession,
+            effectivePlan.id,
             resolvedPlanContext,
           );
         }
         _startCardDismissedForPlan = !isNewBlankPlan;
-        _hostedPlan = plan;
+        _hostedPlan = effectivePlan;
         _hostedWorkflow = candidate;
         _hostedSaveBlocked = false;
         _hostedLeaseReloadSuggested = false;
@@ -7427,24 +7822,41 @@ class PlanPageState extends State<PlanPage>
             (reopeningSamePlan && !resolvePropertyLink
                 ? previousPropertyLookupFailed
                 : propertyLookupFailed);
-        _setStatus('opened online plan "${plan.title}"', isError: false);
+        _setStatus(openedStatus, isError: false);
       });
+      if (observeReason != null) {
+        _activateSelectTool();
+      }
       _refresh();
+      if (observeReason != null) {
+        _liveSync.startObservingDetached(
+          client: client,
+          session: originatingSession,
+          plan: effectivePlan,
+          currentRevision: effectiveRevision,
+          reason: observeReason,
+          onRemoteRevision: _handleLiveSyncRemoteRevision,
+          onPollError: _handleLiveSyncPollError,
+        );
+      }
       if (previous != null && !identical(previous, candidate)) {
         await previous.release();
         await previous.dispose();
       }
       return true;
     } on Object {
-      await candidate.dispose();
-      if (reopeningSamePlan && previousPlan != null) {
+      await candidate?.dispose();
+      if (reopeningSamePlan &&
+          previousPlan != null &&
+          isOriginatingSessionCurrent()) {
         await _restoreHostedLeaseAfterFailedReopen(
           previous,
           previousPlan,
           previousBaseline,
+          isSessionCurrent: isOriginatingSessionCurrent,
         );
       } else if (suspendedObserver != null &&
-          mounted &&
+          isOriginatingSessionCurrent() &&
           _hostedPlan?.id == suspendedObserver.plan.id) {
         _liveSync.restore(suspendedObserver);
       }
@@ -7458,12 +7870,16 @@ class PlanPageState extends State<PlanPage>
   Future<void> _restoreHostedLeaseAfterFailedReopen(
     HostedWorkflowCoordinator previous,
     HostedPlan previousPlan,
-    String? baseline,
-  ) async {
+    String? baseline, {
+    required bool Function() isSessionCurrent,
+  }) async {
     try {
       if (baseline == null) throw StateError('no confirmed revision');
       final attached = await previous.attach(previousPlan, baseline: baseline);
-      if (!mounted) return;
+      if (!isSessionCurrent()) {
+        await previous.dispose();
+        return;
+      }
       setState(() {
         _hostedWorkflow = previous;
         _hostedPlan = previousPlan;
@@ -7477,7 +7893,7 @@ class PlanPageState extends State<PlanPage>
       });
     } on Object {
       await previous.dispose();
-      if (!mounted) return;
+      if (!isSessionCurrent()) return;
       setState(() {
         _hostedWorkflow = null;
         _hostedPlan = previousPlan;
@@ -7550,22 +7966,28 @@ class PlanPageState extends State<PlanPage>
         _fileActionPending) {
       return false;
     }
+    final statusMessage = _liveSync.reason == HostedObserveReason.aiLiveSync
+        ? 'Updated by assistant (rev ${update.revision})'
+        : 'Updated from online plan (rev ${update.revision})';
     return _hotReloadHostedPlanBytes(
       update.plan,
       update.download,
-      statusMessage: 'Updated by assistant (rev ${update.revision})',
+      statusMessage: statusMessage,
     );
   }
 
   void _handleLiveSyncPollError(Object error) {
-    if (!mounted || !_liveSync.isObserving) return;
+    if (!mounted) return;
+    if (_isAuthExpiredError(error)) {
+      _handleHostedSessionExpired();
+      return;
+    }
+    if (!_liveSync.isObserving) return;
     final detail = error is AccountException ? error.message : '$error';
-    setState(
-      () => _setStatus(
-        'AI live sync could not reach the server ($detail); retrying…',
-        isError: true,
-      ),
-    );
+    final prefix = _liveSync.reason == HostedObserveReason.aiLiveSync
+        ? 'AI live sync could not reach the server'
+        : 'Live updates could not reach the server';
+    setState(() => _setStatus('$prefix ($detail); retrying…', isError: true));
   }
 
   /// Replaces the open core document handle in place with [download] while
@@ -7704,28 +8126,46 @@ class PlanPageState extends State<PlanPage>
     return entered;
   }
 
-  Future<bool> _resumeFromLiveSync({bool triggeredByEdit = false}) async {
+  Future<bool> _resumeFromLiveSync({
+    bool triggeredByEdit = false,
+    bool force = false,
+  }) async {
     if (!_liveSync.isObserving) return false;
+    final observeReason = _liveSync.reason;
+    final originatingSession = _accountSession;
+    final originatingRevision = _accountSessionChanges.value;
+    final originatingAccountGen = _accountClientGeneration;
+    bool isStillCurrent() =>
+        mounted &&
+        identical(_accountSession, originatingSession) &&
+        _accountSessionChanges.value == originatingRevision &&
+        _accountClientGeneration == originatingAccountGen;
     try {
       final outcome = await _liveSync.resume(
         createWorkflow: _hostedWorkflowFor,
+        isStillCurrent: isStillCurrent,
+        force: force,
         applyLatestRevision: (update) async {
-          if (!mounted ||
+          if (!isStillCurrent() ||
               _hostedPlan?.id != update.plan.id ||
               _hostedReloadInFlight ||
               _fileActionPending) {
             return false;
           }
+          final statusMessage = force
+              ? 'Took over editing (updated to rev ${update.revision})'
+              : observeReason == HostedObserveReason.viewOnly
+              ? 'Editing enabled (updated to rev ${update.revision})'
+              : 'Resumed editing (updated to rev ${update.revision})';
           return _hotReloadHostedPlanBytes(
             update.plan,
             update.download,
-            statusMessage:
-                'Resumed editing (updated to rev ${update.revision})',
+            statusMessage: statusMessage,
           );
         },
       );
       if (outcome == null) return false;
-      if (!mounted) {
+      if (!isStillCurrent()) {
         await outcome.workflow.dispose();
         return false;
       }
@@ -7735,23 +8175,50 @@ class PlanPageState extends State<PlanPage>
         _hostedSaveBlocked = false;
         _hostedLeaseReloadSuggested = false;
         if (!outcome.revisionAdvanced) {
-          _setStatus(
-            triggeredByEdit
-                ? 'Resumed editing — ready for your changes'
-                : 'Resumed editing',
-            isError: false,
-          );
+          final statusMessage = force
+              ? 'Took over editing — ready for your changes'
+              : observeReason == HostedObserveReason.viewOnly
+              ? 'Editing enabled — ready for your changes'
+              : (triggeredByEdit
+                    ? 'Resumed editing — ready for your changes'
+                    : 'Resumed editing');
+          _setStatus(statusMessage, isError: false);
         }
       });
       return true;
     } on Object catch (error) {
-      if (mounted) {
-        final message = error is AccountException && error.code == 'lease-held'
-            ? 'Another session or assistant is currently editing this plan. '
-                  'Staying in AI live sync — try Resume editing again shortly.'
-            : 'Could not resume editing '
-                  '(${error is AccountException ? error.message : error}). '
-                  'Still in AI live sync.';
+      if (mounted &&
+          identical(_accountSession, originatingSession) &&
+          _accountSessionChanges.value == originatingRevision &&
+          _accountClientGeneration == originatingAccountGen) {
+        if (_isAuthExpiredError(error)) {
+          _handleHostedSessionExpired();
+          return false;
+        }
+        final isLeaseHeld =
+            error is AccountException && error.code == 'lease-held';
+        if (isLeaseHeld &&
+            observeReason == HostedObserveReason.viewOnly &&
+            !force) {
+          _liveSync.markLockedElsewhere();
+        }
+        if (triggeredByEdit &&
+            observeReason != HostedObserveReason.aiLiveSync) {
+          _activateSelectTool();
+        }
+        final String message;
+        if (isLeaseHeld) {
+          message = observeReason == HostedObserveReason.aiLiveSync
+              ? 'Another session or assistant is currently editing this plan. '
+                    'Staying in AI live sync — try Resume editing again shortly.'
+              : 'Another tab or device is currently editing this plan. '
+                    'Click Take over to edit here.';
+        } else {
+          final detail = error is AccountException ? error.message : '$error';
+          message = observeReason == HostedObserveReason.aiLiveSync
+              ? 'Could not resume editing ($detail). Still in AI live sync.'
+              : 'Could not start editing ($detail). Still in view-only mode.';
+        }
         setState(() => _setStatus(message, isError: true));
       }
       return false;
@@ -7834,8 +8301,16 @@ class PlanPageState extends State<PlanPage>
       }
       return false;
     }
+    final originatingRevision = _accountSessionChanges.value;
+    final originatingAccountGen = _accountClientGeneration;
     bool canReplaceDocument() {
-      if (!mounted || _hostedPlan?.id != hosted.id) return false;
+      if (!mounted ||
+          !identical(_accountSession, accountSession) ||
+          _accountSessionChanges.value != originatingRevision ||
+          _accountClientGeneration != originatingAccountGen ||
+          _hostedPlan?.id != hosted.id) {
+        return false;
+      }
       if (!identical(_session, session) ||
           session.handle != startHandle ||
           session.generation != startGeneration) {
@@ -7916,8 +8391,8 @@ class PlanPageState extends State<PlanPage>
           updatedPlan,
           download,
           statusMessage:
-              'Reloaded latest online plan (rev $rev); switched to AI live '
-              'sync while another session holds the editing lock',
+              'Reloaded latest online plan (rev $rev); viewing read-only '
+              'while another session holds the editing lock',
         );
         if (!applied) return false;
         _activateSelectTool();
@@ -7931,6 +8406,7 @@ class PlanPageState extends State<PlanPage>
           session: accountSession,
           plan: updatedPlan,
           currentRevision: rev,
+          reason: HostedObserveReason.lockedElsewhere,
           onRemoteRevision: _handleLiveSyncRemoteRevision,
           onPollError: _handleLiveSyncPollError,
         );
@@ -7966,6 +8442,7 @@ class PlanPageState extends State<PlanPage>
     return Builder(
       builder: (context) => HostedLiveSyncPill(
         phase: _liveSync.phase,
+        reason: _liveSync.reason,
         revision: revision,
         compact: EditorCompactScope.of(context),
         hasError: _liveSync.lastError != null,
@@ -7976,6 +8453,9 @@ class PlanPageState extends State<PlanPage>
         onResumeEditing: _fileActionPending || _hostedReloadInFlight
             ? null
             : () => unawaited(_resumeFromLiveSync()),
+        onTakeOverEditing: _fileActionPending || _hostedReloadInFlight
+            ? null
+            : () => unawaited(_resumeFromLiveSync(force: true)),
       ),
     );
   }
@@ -8081,11 +8561,14 @@ class PlanPageState extends State<PlanPage>
     if (session == null || hosted == null) return false;
     if (_liveSync.isObserving) {
       final rev = _liveSync.currentRevision;
+      final modeLabel = _liveSync.reason == HostedObserveReason.aiLiveSync
+          ? 'AI live sync is active'
+          : 'View-only mode is active';
       setState(
         () => _setStatus(
           rev.isEmpty
-              ? 'AI live sync is active — plan is synced online'
-              : 'AI live sync is active (rev $rev) — plan is synced online',
+              ? '$modeLabel — plan is synced online'
+              : '$modeLabel (rev $rev) — plan is synced online',
           isError: false,
         ),
       );
@@ -8647,6 +9130,14 @@ class PlanPageState extends State<PlanPage>
 
   @override
   Widget build(BuildContext context) {
+    if (_pendingLocateRefDeferred &&
+        !_fileActionPending &&
+        !_locateRefInFlight &&
+        ModalRoute.of(context)?.isCurrent == true) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _resumeDeferredLocateRef();
+      });
+    }
     final accountClient = _accountClient;
     final error = _loadError;
     if (error != null) {
@@ -8733,10 +9224,13 @@ class PlanPageState extends State<PlanPage>
         account: accountClient == null
             ? null
             : AccountButton(
-                // A new server gets a fresh control, never the old session.
-                key: ValueKey(_accountClientGeneration),
+                // A new server or expired session gets a fresh control, never the old session.
+                key: ValueKey(
+                  '$_accountClientGeneration:$_accountResetGeneration',
+                ),
                 client: accountClient,
-                restoreOnInit: _restoreAccountOnInit,
+                restoreOnInit:
+                    _accountResetGeneration == 0 && _restoreAccountOnInit,
                 onSessionChanged: _accountSessionChanged,
                 beforeSignIn: accountClient.signInLeavesEditor
                     ? _beforeAccountSignIn
@@ -12295,6 +12789,7 @@ class PlanPageState extends State<PlanPage>
         planId: planId,
         roomId: roomId,
         roomName: roomName,
+        readOnly: !_canEditHostedAssociations,
         isContextCurrent: isCurrent,
         sessionChanges: _accountSessionChanges,
         contextChanges: _propertyContextChanges,
@@ -12309,7 +12804,11 @@ class PlanPageState extends State<PlanPage>
       _hostedPlan != null &&
       _activePlanPropertyId != null;
 
+  bool get _canEditHostedAssociations =>
+      !_isLiveSyncActive && !_hostedReloadInFlight;
+
   Future<void> _openAssetItemLinkPicker(AssetFootprint asset) async {
+    if (!_canEditHostedAssociations) return;
     final client = _propertyPlannerClient;
     final session = _accountSession;
     final planId = _hostedPlan?.id;
@@ -12328,6 +12827,7 @@ class PlanPageState extends State<PlanPage>
       planId: planId,
     );
     if (!mounted ||
+        !_canEditHostedAssociations ||
         !identical(_accountSession, session) ||
         _hostedPlan?.id != planId ||
         _accountSessionChanges.value != accountSessionRevision) {
@@ -12340,6 +12840,7 @@ class PlanPageState extends State<PlanPage>
     final currentCard = _assetItemController.cardFor(asset.id);
     bool isCurrent() =>
         mounted &&
+        _canEditHostedAssociations &&
         identical(_accountSession, session) &&
         _accountSessionChanges.value == accountSessionRevision &&
         _propertyContextChanges.value == propertyContextRevision &&
@@ -12393,13 +12894,22 @@ class PlanPageState extends State<PlanPage>
             item: item,
           );
         },
-        onLink: () => _openAssetItemLinkPicker(asset),
-        onUnlink: () => _assetItemController.unlinkAsset(
-          client: client,
-          session: session,
-          planId: planId,
-          assetInstanceId: asset.id,
-        ),
+        onLink: _canEditHostedAssociations
+            ? () => _openAssetItemLinkPicker(asset)
+            : null,
+        onUnlink: _canEditHostedAssociations
+            ? () {
+                if (!_canEditHostedAssociations) return;
+                unawaited(
+                  _assetItemController.unlinkAsset(
+                    client: client,
+                    session: session,
+                    planId: planId,
+                    assetInstanceId: asset.id,
+                  ),
+                );
+              }
+            : null,
         onRetry: () => _assetItemController.loadAssetCard(
           client: client,
           session: session,
@@ -13062,7 +13572,10 @@ class PlanPageState extends State<PlanPage>
       padding: const EdgeInsets.all(16),
       children: [
         _counter('Selected', '${_selection.ids.length}'),
-        if (!bulkWalls && _selected != null && _levelId != null && !_joins.containsKey(_selected)) ...[
+        if (!bulkWalls &&
+            _selected != null &&
+            _levelId != null &&
+            !_joins.containsKey(_selected)) ...[
           const SizedBox(height: 4),
           OutlinedButton.icon(
             key: const ValueKey('focus-selected-entity'),

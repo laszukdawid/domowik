@@ -192,6 +192,61 @@ void main() {
         );
         expect(await withBadHint.signIn(), isNull);
         expect(badSent.single.url, '$origin/api/v1/auth/sign-in');
+
+        const validRef = 'locref_0123456789abcdef0123456789abcdef';
+        final withPropertyAndRef = BrowserAccountClient(
+          server,
+          navigate: visited.add,
+          currentUri: () =>
+              Uri.parse('$origin/?property=prop-42_ok&ref=$validRef'),
+        );
+        final bothSent = answer(
+          200,
+          '{"authorizationUrl":"https://idp.example/authorize?state=s3"}',
+        );
+        expect(await withPropertyAndRef.signIn(), isNull);
+        expect(
+          bothSent.single.url,
+          '$origin/api/v1/auth/sign-in?property=prop-42_ok&ref=$validRef',
+        );
+
+        // Older server rejects `ref` with 400 invalid-sign-in; client retries
+        // cleanly without `ref` so sign-in still succeeds.
+        final fallbackSent = <String>[];
+        final originalFetch = _fetch;
+        addTearDown(() => _fetch = originalFetch);
+        var attempts = 0;
+        _fetch = ((JSString url, JSObject init) {
+          fallbackSent.add(url.toDart);
+          attempts++;
+          if (attempts == 1) {
+            return Future.value(
+              _Response(
+                '{"code":"invalid-sign-in","message":"invalid sign-in parameters"}'
+                    .toJS,
+                {'status': 400}.jsify()! as JSObject,
+              ),
+            ).toJS;
+          }
+          return Future.value(
+            _Response(
+              '{"authorizationUrl":"https://idp.example/authorize?state=s4"}'
+                  .toJS,
+              {'status': 200}.jsify()! as JSObject,
+            ),
+          ).toJS;
+        }).toJS;
+        final fallbackClient = BrowserAccountClient(
+          server,
+          navigate: visited.add,
+          currentUri: () =>
+              Uri.parse('$origin/?property=prop-42_ok&ref=$validRef'),
+        );
+        expect(await fallbackClient.signIn(), isNull);
+        expect(fallbackSent, [
+          '$origin/api/v1/auth/sign-in?property=prop-42_ok&ref=$validRef',
+          '$origin/api/v1/auth/sign-in?property=prop-42_ok',
+        ]);
       },
     );
 

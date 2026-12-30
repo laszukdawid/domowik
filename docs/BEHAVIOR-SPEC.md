@@ -4940,13 +4940,24 @@ files continue to open and save without an account or network connection; a
 hosted plan is identified with an Online badge separately from an Offline local
 file.
 
-Opening a hosted plan first acquires its single writer lease (labelled
-`browser` or `api`) and then downloads its package. The lease revision and
-download revision must match before the editor attempts to open the bytes.
+Opening a hosted plan normally acquires its single writer lease (labelled
+`browser` or `api`) and then downloads its package, requiring the lease
+revision and download revision to match before opening the bytes. Two
+read-only exceptions avoid blocking lookups and multi-tab viewing:
+1. Opening via a locate deep link (`?ref=`) downloads and opens the plan
+   directly in view-only live observation without claiming a writer lease
+   until the user clicks **Edit plan** or attempts an edit.
+2. When a normal hosted open or latest-revision reload encounters
+   `lease-held`, the editor downloads and opens the plan in read-only live
+   observation (**Editing elsewhere**) rather than blocking the view; saved
+   entity associations remain read-only while observing, accidental edit
+   attempts never force-steal the lease, and an explicit **Take over** action
+   requests forced lease acquisition (`force: true`) while hot-loading any
+   newer committed revision first.
+
 The current plan and view remain in place until the core successfully opens
 the candidate package. An opened hosted plan has no local file: its title is
-never used as a path. The editor does not take over a held lease
-automatically.
+never used as a path. The editor never takes over a held lease automatically.
 
 Save and Ctrl/Command+S update the hosted plan only while that plan is bound to
 the editor. A save encodes through the shared Rust core, sends the lease ID and

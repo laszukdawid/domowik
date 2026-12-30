@@ -782,6 +782,151 @@ void main() {
       expect(controller.phase, HostedLiveSyncPhase.observing);
       expect(client.calls, contains('release:plan-1:late-lease'));
     });
+
+    test('preserves viewOnly/lockedElsewhere reason across suspend/restore and forwards force on resume', () async {
+      final client = _FakeHostedClient()
+        ..remotePlan = _plan(revision: '2')
+        ..acquireResult = const HostedPlanLease(
+          leaseId: 'lease-2',
+          revision: '2',
+          expiresInSeconds: 90,
+        )
+        ..downloadResult = HostedPlanDownload(
+          bytes: _bytes([4, 5, 6]),
+          revision: '2',
+        );
+      final controller = HostedLiveSyncController(
+        pollInterval: const Duration(days: 1),
+      );
+      addTearDown(controller.dispose);
+
+      controller.startObservingDetached(
+        client: client,
+        session: _session,
+        plan: _plan(revision: '1'),
+        currentRevision: '1',
+        reason: HostedObserveReason.viewOnly,
+        onRemoteRevision: (_) async => true,
+      );
+      expect(controller.reason, HostedObserveReason.viewOnly);
+
+      controller.markLockedElsewhere();
+      expect(controller.reason, HostedObserveReason.lockedElsewhere);
+
+      final suspension = controller.suspend();
+      expect(suspension, isNotNull);
+      expect(suspension!.reason, HostedObserveReason.lockedElsewhere);
+      controller.restore(suspension);
+      expect(controller.reason, HostedObserveReason.lockedElsewhere);
+
+      final appliedRevisions = <String>[];
+      final outcome = await controller.resume(
+        force: true,
+        createWorkflow: (c, s) => HostedWorkflowCoordinator(
+          client: c,
+          session: s,
+          renewalInterval: const Duration(days: 1),
+        ),
+        applyLatestRevision: (update) async {
+          appliedRevisions.add(update.revision);
+          return true;
+        },
+      );
+      expect(outcome, isNotNull);
+      expect(client.calls, contains('acquire:plan-1:true'));
+      expect(appliedRevisions, ['2']);
+      expect(controller.phase, HostedLiveSyncPhase.idle);
+      await outcome!.workflow.dispose();
+    });
+
+    test(
+      'same-revision resume checks isStillCurrent before clearing observation',
+      () async {
+        final pendingAcquire = Completer<HostedPlanLease>();
+        final client = _FakeHostedClient()
+          ..onAcquire = () => pendingAcquire.future;
+        final controller = HostedLiveSyncController(
+          pollInterval: const Duration(days: 1),
+        );
+        addTearDown(controller.dispose);
+
+        controller.startObservingDetached(
+          client: client,
+          session: _session,
+          plan: _plan(revision: '1'),
+          currentRevision: '1',
+          reason: HostedObserveReason.lockedElsewhere,
+          onRemoteRevision: (_) async => true,
+        );
+
+        var stillCurrent = true;
+        final resumeFuture = controller.resume(
+          force: true,
+          isStillCurrent: () => stillCurrent,
+          createWorkflow: (c, s) => HostedWorkflowCoordinator(
+            client: c,
+            session: s,
+            renewalInterval: const Duration(days: 1),
+          ),
+          applyLatestRevision: (_) async => true,
+        );
+        expect(controller.phase, HostedLiveSyncPhase.resuming);
+
+        // Session goes stale before the same-revision acquire completes.
+        stillCurrent = false;
+        pendingAcquire.complete(
+          const HostedPlanLease(
+            leaseId: 'stale-takeover-lease',
+            revision: '1',
+            expiresInSeconds: 90,
+          ),
+        );
+        expect(await resumeFuture, isNull);
+        expect(client.calls, contains('release:plan-1:stale-takeover-lease'));
+      },
+    );
+
+    test(
+      'HTTP 401 on poll stops observation immediately instead of retrying',
+      () async {
+        final client = _FakeHostedClient()
+          ..onGetPlan = () => Future.error(
+            const AccountException(
+              'session expired',
+              statusCode: 401,
+              code: 'unauthenticated',
+            ),
+          );
+        final controller = HostedLiveSyncController(
+          pollInterval: const Duration(milliseconds: 20),
+        );
+        addTearDown(controller.dispose);
+
+        Object? seenError;
+        controller.startObservingDetached(
+          client: client,
+          session: _session,
+          plan: _plan(revision: '1'),
+          currentRevision: '1',
+          reason: HostedObserveReason.lockedElsewhere,
+          onRemoteRevision: (_) async => true,
+          onPollError: (err) => seenError = err,
+        );
+
+        expect(await controller.pollOnce(), isFalse);
+        expect(controller.phase, HostedLiveSyncPhase.idle);
+        expect(controller.isActive, isFalse);
+        expect(seenError, isA<AccountException>());
+        final callsAfter401 = client.calls
+            .where((c) => c.startsWith('getPlan:'))
+            .length;
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+        expect(
+          client.calls.where((c) => c.startsWith('getPlan:')).length,
+          callsAfter401,
+        );
+      },
+    );
   });
 
   group('HostedLiveSyncPill widget', () {
@@ -844,6 +989,64 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('ai-live-sync-resume')));
       expect(resumed, 1);
     });
+
+    testWidgets(
+      'renders view-only Edit plan and locked-elsewhere Take over controls with >= 44px targets',
+      (tester) async {
+        var resumed = 0;
+        var takenOver = 0;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: HostedLiveSyncPill(
+                phase: HostedLiveSyncPhase.observing,
+                reason: HostedObserveReason.viewOnly,
+                revision: '3',
+                onEnterLiveSync: () {},
+                onResumeEditing: () => resumed++,
+                onTakeOverEditing: () => takenOver++,
+              ),
+            ),
+          ),
+        );
+        expect(find.text('View only · rev 3'), findsOneWidget);
+        expect(find.text('Edit plan'), findsOneWidget);
+        expect(
+          tester
+              .getSize(find.byKey(const ValueKey('ai-live-sync-resume')))
+              .height,
+          greaterThanOrEqualTo(HostedLiveSyncPill.minHitTargetHeight),
+        );
+        await tester.tap(find.byKey(const ValueKey('ai-live-sync-resume')));
+        expect(resumed, 1);
+        expect(takenOver, 0);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: HostedLiveSyncPill(
+                phase: HostedLiveSyncPhase.observing,
+                reason: HostedObserveReason.lockedElsewhere,
+                revision: '3',
+                onEnterLiveSync: () {},
+                onResumeEditing: () => resumed++,
+                onTakeOverEditing: () => takenOver++,
+              ),
+            ),
+          ),
+        );
+        expect(find.text('Editing elsewhere · rev 3'), findsOneWidget);
+        expect(find.text('Take over'), findsOneWidget);
+        expect(
+          tester
+              .getSize(find.byKey(const ValueKey('ai-live-sync-takeover')))
+              .height,
+          greaterThanOrEqualTo(HostedLiveSyncPill.minHitTargetHeight),
+        );
+        await tester.tap(find.byKey(const ValueKey('ai-live-sync-takeover')));
+        expect(takenOver, 1);
+      },
+    );
 
     testWidgets(
       'preserves >= 44px Resume hit target and truncates long revision cleanly at 200% text scale',

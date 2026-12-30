@@ -22,10 +22,17 @@ class PlannerNamedId {
 }
 
 class PlannerPlanSummary {
-  const PlannerPlanSummary({required this.id, required this.title});
+  const PlannerPlanSummary({
+    required this.id,
+    required this.title,
+    this.isCurrentHome,
+  });
 
   final String id;
   final String title;
+
+  /// Null when an older server did not include `isCurrentHome` in the payload.
+  final bool? isCurrentHome;
 
   factory PlannerPlanSummary.fromJson(Object? value) {
     if (value is! Map || value['id'] is! String || value['title'] is! String) {
@@ -36,6 +43,9 @@ class PlannerPlanSummary {
     return PlannerPlanSummary(
       id: value['id'] as String,
       title: value['title'] as String,
+      isCurrentHome: value['isCurrentHome'] is bool
+          ? value['isCurrentHome'] as bool
+          : null,
     );
   }
 }
@@ -83,6 +93,153 @@ class PlannerAssetItemLink {
   }
 }
 
+class PlannerAssetLocationLink {
+  const PlannerAssetLocationLink({
+    required this.assetInstanceId,
+    required this.locationId,
+  });
+
+  final String assetInstanceId;
+  final String locationId;
+
+  factory PlannerAssetLocationLink.fromJson(Object? value) {
+    if (value is! Map ||
+        value['assetInstanceId'] is! String ||
+        value['locationId'] is! String) {
+      throw const AccountException(
+        'The server sent an unexpected asset location link',
+      );
+    }
+    return PlannerAssetLocationLink(
+      assetInstanceId: value['assetInstanceId'] as String,
+      locationId: value['locationId'] as String,
+    );
+  }
+}
+
+class PlannerCurrentHomeStatus {
+  const PlannerCurrentHomeStatus({
+    required this.planId,
+    required this.propertyId,
+    required this.isCurrentHome,
+    required this.confirmedRevision,
+  });
+
+  final String planId;
+  final String propertyId;
+  final bool isCurrentHome;
+  final String confirmedRevision;
+
+  factory PlannerCurrentHomeStatus.fromJson(Object? value) {
+    if (value is! Map ||
+        value['planId'] is! String ||
+        value['propertyId'] is! String ||
+        value['isCurrentHome'] is! bool ||
+        value['confirmedRevision'] is! String) {
+      throw const AccountException(
+        'The server sent an unexpected current-home status',
+      );
+    }
+    return PlannerCurrentHomeStatus(
+      planId: value['planId'] as String,
+      propertyId: value['propertyId'] as String,
+      isCurrentHome: value['isCurrentHome'] as bool,
+      confirmedRevision: value['confirmedRevision'] as String,
+    );
+  }
+}
+
+class PlannerAssetLocationBinding {
+  const PlannerAssetLocationBinding({
+    required this.linked,
+    required this.assetInstanceId,
+    this.locationId,
+    this.locationName,
+    this.stale = false,
+  });
+
+  final bool linked;
+  final String assetInstanceId;
+  final String? locationId;
+  final String? locationName;
+  final bool stale;
+
+  factory PlannerAssetLocationBinding.fromJson(Object? value) {
+    if (value is! Map ||
+        value['linked'] is! bool ||
+        value['assetInstanceId'] is! String) {
+      throw const AccountException(
+        'The server sent an unexpected asset location binding',
+      );
+    }
+    final rawLocationId = value['locationId'];
+    final rawLocationName = value['locationName'];
+    return PlannerAssetLocationBinding(
+      linked: value['linked'] as bool,
+      assetInstanceId: value['assetInstanceId'] as String,
+      locationId: rawLocationId is String && rawLocationId.isNotEmpty
+          ? rawLocationId
+          : null,
+      locationName: rawLocationName is String && rawLocationName.isNotEmpty
+          ? rawLocationName
+          : null,
+      stale: value['stale'] == true,
+    );
+  }
+}
+
+class PlannerLocateTarget {
+  const PlannerLocateTarget({
+    required this.planId,
+    required this.propertyId,
+    required this.levelId,
+    required this.entityKind,
+    required this.entityId,
+  });
+
+  final String planId;
+  final String propertyId;
+  final String levelId;
+
+  /// `'room'` or `'asset'`.
+  final String entityKind;
+  final String entityId;
+
+  factory PlannerLocateTarget.fromJson(Object? value) {
+    if (value is! Map ||
+        value['planId'] is! String ||
+        value['propertyId'] is! String ||
+        value['levelId'] is! String ||
+        value['entityKind'] is! String ||
+        value['entityId'] is! String) {
+      throw const AccountException(
+        'The server sent an unexpected deep-link target',
+      );
+    }
+    final planId = (value['planId'] as String).trim();
+    final propertyId = (value['propertyId'] as String).trim();
+    final levelId = (value['levelId'] as String).trim();
+    final entityKind = (value['entityKind'] as String).trim();
+    final entityId = (value['entityId'] as String).trim();
+    if (planId.isEmpty ||
+        propertyId.isEmpty ||
+        levelId.isEmpty ||
+        entityId.isEmpty ||
+        (entityKind != 'room' && entityKind != 'asset')) {
+      throw const AccountException(
+        'The server sent an unexpected deep-link target',
+      );
+    }
+    return PlannerLocateTarget(
+      planId: planId,
+      propertyId: propertyId,
+      levelId: levelId,
+      entityKind: entityKind,
+      entityId: entityId,
+    );
+  }
+}
+
 class PlannerPropertyOverview {
   const PlannerPropertyOverview({
     required this.property,
@@ -123,6 +280,7 @@ class PlannerPlanContext {
     required this.locations,
     required this.roomLinks,
     this.assetLinks = const [],
+    this.assetLocationLinks = const [],
   });
 
   final PlannerPlanSummary plan;
@@ -130,6 +288,7 @@ class PlannerPlanContext {
   final List<PlannerNamedId> locations;
   final List<PlannerRoomLink> roomLinks;
   final List<PlannerAssetItemLink> assetLinks;
+  final List<PlannerAssetLocationLink> assetLocationLinks;
 
   factory PlannerPlanContext.fromJson(Object? value) {
     if (value is! Map ||
@@ -141,6 +300,12 @@ class PlannerPlanContext {
     }
     final rawAssetLinks = value['assetLinks'];
     if (rawAssetLinks != null && rawAssetLinks is! List) {
+      throw const AccountException(
+        'The server sent an unexpected plan property context',
+      );
+    }
+    final rawAssetLocationLinks = value['assetLocationLinks'];
+    if (rawAssetLocationLinks != null && rawAssetLocationLinks is! List) {
       throw const AccountException(
         'The server sent an unexpected plan property context',
       );
@@ -159,6 +324,11 @@ class PlannerPlanContext {
       assetLinks: [
         if (rawAssetLinks is List)
           for (final row in rawAssetLinks) PlannerAssetItemLink.fromJson(row),
+      ],
+      assetLocationLinks: [
+        if (rawAssetLocationLinks is List)
+          for (final row in rawAssetLocationLinks)
+            PlannerAssetLocationLink.fromJson(row),
       ],
     );
   }
@@ -399,12 +569,52 @@ abstract interface class PropertyPlannerClient {
     String planId, {
     String? locationId,
   });
+  Future<PlannerCurrentHomeStatus> setCurrentHomePlan(
+    AccountSession session,
+    String planId, {
+    String? expectedPropertyId,
+  });
+  Future<void> clearCurrentHomePlan(
+    AccountSession session,
+    String planId, {
+    String? expectedPropertyId,
+  });
+  Future<PlannerLocateTarget> resolveLocateRef(
+    AccountSession session,
+    String locateRef,
+  );
+  Future<PlannerAssetLocationBinding> fetchAssetLocation(
+    AccountSession session,
+    String planId,
+    String assetInstanceId,
+  );
+  Future<PlannerAssetLocationBinding> linkAssetLocation(
+    AccountSession session,
+    String planId,
+    String assetInstanceId,
+    String locationId,
+  );
+  Future<void> unlinkAssetLocation(
+    AccountSession session,
+    String planId,
+    String assetInstanceId,
+  );
   Future<bool> openItemUri(Uri uri);
 }
 
 String? validatedPropertyHint(String? value) {
   if (value == null || !RegExp(r'^[A-Za-z0-9_-]{1,128}$').hasMatch(value))
     return null;
+  return value;
+}
+
+String? validatedLocateRef(String? value) {
+  if (value == null ||
+      value.length < 16 ||
+      value.length > 128 ||
+      !RegExp(r'^locref_[A-Za-z0-9_-]{9,121}$').hasMatch(value)) {
+    return null;
+  }
   return value;
 }
 
@@ -425,7 +635,9 @@ Uri? validatedHomeHeroItemUri(String value, {String? expectedItemId}) {
   } on ArgumentError {
     return null;
   }
-  if (segments.length != 2 || segments.first != 'view' || segments.last.isEmpty) {
+  if (segments.length != 2 ||
+      segments.first != 'view' ||
+      segments.last.isEmpty) {
     return null;
   }
   if (expectedItemId != null &&
@@ -812,6 +1024,57 @@ class _PropertyPlannerDialogState extends State<_PropertyPlannerDialog> {
     }
   }
 
+  Future<void> _setCurrentHome(HostedPlan plan, {required bool enable}) async {
+    final session = _session;
+    final overview = _overview;
+    if (session == null || overview == null || !_sessionIsCurrent) return;
+    final expectedPropertyId = overview.property.id;
+    final generation = ++_generation;
+    setState(() {
+      _working = true;
+      _error = null;
+    });
+    try {
+      if (enable) {
+        final status = await widget.client.setCurrentHomePlan(
+          session,
+          plan.id,
+          expectedPropertyId: expectedPropertyId,
+        );
+        if (!_requestIsCurrent(generation)) return;
+        if (status.propertyId != expectedPropertyId ||
+            status.planId != plan.id ||
+            !status.isCurrentHome) {
+          setState(() => _working = false);
+          await _refresh();
+          if (mounted && _sessionIsCurrent) {
+            setState(() {
+              _error = status.propertyId != expectedPropertyId
+                  ? 'This plan is linked to a different property. Refreshed property plans.'
+                  : 'Could not confirm Current Home update. Refreshed property plans.';
+            });
+          }
+          return;
+        }
+      } else {
+        await widget.client.clearCurrentHomePlan(
+          session,
+          plan.id,
+          expectedPropertyId: expectedPropertyId,
+        );
+      }
+      if (!_requestIsCurrent(generation)) return;
+      setState(() => _working = false);
+      await _refresh();
+    } on Object catch (error) {
+      if (!_requestIsCurrent(generation)) return;
+      setState(() {
+        _working = false;
+        _error = _plannerError(error);
+      });
+    }
+  }
+
   Future<void> _unlink(HostedPlan plan) async {
     if (await _confirmUnlink(plan) != true) return;
     final session = _session;
@@ -919,25 +1182,114 @@ class _PropertyPlannerDialogState extends State<_PropertyPlannerDialog> {
     final plan = _plans
         .where((candidate) => candidate.id == summary.id)
         .firstOrNull;
+    final isCurrentHome = summary.isCurrentHome;
+    final scheme = Theme.of(context).colorScheme;
     return Card(
-      margin: const EdgeInsets.symmetric(vertical: 4),
+      margin: const EdgeInsets.symmetric(vertical: 3),
       clipBehavior: Clip.antiAlias,
-      child: ListTile(
-        key: ValueKey('property-plan-${summary.id}'),
-        enabled: !_working && plan != null,
-        onTap: _working || plan == null ? null : () => _open(plan),
-        title: Text(summary.title),
-        subtitle: Text(
-          plan == null
-              ? 'Online plan unavailable'
-              : 'Revision ${plan.revision}',
-        ),
-        trailing: IconButton(
-          key: ValueKey('property-plan-unlink-${summary.id}'),
-          tooltip: 'Unlink plan',
-          onPressed: _working || plan == null ? null : () => _unlink(plan),
-          icon: const Icon(Icons.link_off),
-        ),
+      child: Row(
+        children: [
+          Expanded(
+            child: InkWell(
+              key: ValueKey('property-plan-${summary.id}'),
+              onTap: _working || plan == null ? null : () => _open(plan),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      summary.title,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.titleSmall,
+                    ),
+                    const SizedBox(height: 3),
+                    Row(
+                      children: [
+                        Flexible(
+                          child: Text(
+                            plan == null
+                                ? 'Online plan unavailable'
+                                : 'Revision ${plan.revision}',
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context).textTheme.bodySmall
+                                ?.copyWith(color: scheme.onSurfaceVariant),
+                          ),
+                        ),
+                        if (isCurrentHome != null) ...[
+                          const SizedBox(width: 6),
+                          Flexible(
+                            child: Container(
+                              key: ValueKey(
+                                'property-plan-badge-${summary.id}',
+                              ),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 7,
+                                vertical: 1,
+                              ),
+                              decoration: BoxDecoration(
+                                color: isCurrentHome
+                                    ? scheme.primaryContainer
+                                    : scheme.surfaceContainerHighest,
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              child: Text(
+                                isCurrentHome
+                                    ? 'Current Home'
+                                    : 'Draft / Alternative',
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context).textTheme.labelSmall
+                                    ?.copyWith(
+                                      color: isCurrentHome
+                                          ? scheme.onPrimaryContainer
+                                          : scheme.onSurfaceVariant,
+                                      fontWeight: isCurrentHome
+                                          ? FontWeight.w600
+                                          : FontWeight.w500,
+                                    ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          if (plan != null && isCurrentHome != null)
+            IconButton(
+              key: ValueKey(
+                isCurrentHome
+                    ? 'property-plan-clear-current-${summary.id}'
+                    : 'property-plan-set-current-${summary.id}',
+              ),
+              tooltip: isCurrentHome
+                  ? 'Clear Current Home'
+                  : 'Use as Current Home',
+              visualDensity: VisualDensity.compact,
+              onPressed: _working
+                  ? null
+                  : () => _setCurrentHome(plan, enable: !isCurrentHome),
+              icon: Icon(
+                isCurrentHome ? Icons.home : Icons.home_outlined,
+                size: 18,
+                color: isCurrentHome ? scheme.primary : scheme.onSurfaceVariant,
+              ),
+            ),
+          IconButton(
+            key: ValueKey('property-plan-unlink-${summary.id}'),
+            tooltip: 'Unlink plan',
+            visualDensity: VisualDensity.compact,
+            onPressed: _working || plan == null ? null : () => _unlink(plan),
+            icon: const Icon(Icons.link_off, size: 18),
+          ),
+        ],
       ),
     );
   }
@@ -993,6 +1345,7 @@ class PropertyRoomInventoryDialog extends StatefulWidget {
     required this.isContextCurrent,
     required this.sessionChanges,
     required this.contextChanges,
+    this.readOnly = false,
     super.key,
   });
 
@@ -1004,6 +1357,7 @@ class PropertyRoomInventoryDialog extends StatefulWidget {
   final bool Function() isContextCurrent;
   final Listenable sessionChanges;
   final Listenable contextChanges;
+  final bool readOnly;
 
   @override
   State<PropertyRoomInventoryDialog> createState() =>
@@ -1133,6 +1487,7 @@ class _PropertyRoomInventoryDialogState
   }
 
   Future<void> _changeLocation({required bool unlink}) async {
+    if (widget.readOnly) return;
     final locationId = _selectedLocation;
     if (!unlink && (locationId == null || locationId.isEmpty)) return;
     if (!widget.isContextCurrent()) {
@@ -1245,7 +1600,7 @@ class _PropertyRoomInventoryDialogState
                         child: Text(location.name),
                       ),
                   ],
-                  onChanged: _working
+                  onChanged: _working || widget.readOnly
                       ? null
                       : (value) => setState(() => _selectedLocation = value),
                 ),
@@ -1296,6 +1651,7 @@ class _PropertyRoomInventoryDialogState
                       key: const ValueKey('room-location-unlink'),
                       onPressed:
                           _working ||
+                              widget.readOnly ||
                               !_context!.roomLinks.any(
                                 (link) => link.roomId == widget.roomId,
                               )
@@ -1305,7 +1661,10 @@ class _PropertyRoomInventoryDialogState
                     ),
                     FilledButton(
                       key: const ValueKey('room-location-link'),
-                      onPressed: _working || _selectedLocation == null
+                      onPressed:
+                          _working ||
+                              widget.readOnly ||
+                              _selectedLocation == null
                           ? null
                           : () => _changeLocation(unlink: false),
                       child: const Text('Link location'),
