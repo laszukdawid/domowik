@@ -48,6 +48,13 @@ content="/">`, or `--dart-define=DOMOWIK_SERVER_URL=/` at build time. It must
 be the page's own origin. The server keeps the session in an HttpOnly cookie;
 the editor picks it up when the page loads.
 
+When linked to a HomeHero inventory service, item detail links default to
+`https://console.homehero.pro/view/<id>`. Deployments targeting a different
+Console origin may set `<meta name="domowik-homehero-console-url" content="...">`
+in the served page (web) or `DOMOWIK_HOMEHERO_CONSOLE_URL` as an environment
+variable or `--dart-define` (HTTPS, or plain HTTP on loopback; invalid or empty
+overrides fail closed).
+
 Degraded model instances participate in point-hit and marquee selection.
 Optional instances can be deleted and restored by undo; required degradation
 preserves inspection while refusing editing and normal saving. Declared
