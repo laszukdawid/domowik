@@ -517,6 +517,60 @@ class _PropertyHostedClient extends _HostedClient
     String assetInstanceId,
   ) async {}
 
+  PlannerPendingLocationMoves? pendingMovesResponse;
+  final List<String> pendingMovesRequests = [];
+  final List<({String planId, String requestId, int planRevision, List<PlannerReconcileMoveInput> moves})>
+  reconcileMoveRequests = [];
+  Future<PlannerReconcileLocationMovesResult> Function(
+    String planId,
+    String requestId,
+    int planRevision,
+    List<PlannerReconcileMoveInput> moves,
+  )?
+  onReconcileLocationMoves;
+
+  @override
+  Future<PlannerPendingLocationMoves> fetchPendingLocationMoves(
+    AccountSession session,
+    String planId,
+  ) async {
+    pendingMovesRequests.add(planId);
+    return pendingMovesResponse ?? const PlannerPendingLocationMoves.empty();
+  }
+
+  @override
+  Future<PlannerReconcileLocationMovesResult> reconcileLocationMoves(
+    AccountSession session,
+    String planId, {
+    required String requestId,
+    required int planRevision,
+    required List<PlannerReconcileMoveInput> moves,
+  }) async {
+    reconcileMoveRequests.add((
+      planId: planId,
+      requestId: requestId,
+      planRevision: planRevision,
+      moves: moves,
+    ));
+    final handler = onReconcileLocationMoves;
+    if (handler != null) {
+      return handler(planId, requestId, planRevision, moves);
+    }
+    return PlannerReconcileLocationMovesResult(
+      requestId: requestId,
+      planRevision: planRevision,
+      results: [
+        for (final mv in moves)
+          PlannerReconcileItemOutcome(
+            itemId: mv.itemId,
+            status: 'applied',
+            locationId: mv.toLocationId,
+            revision: mv.expectedRevision + 1,
+          ),
+      ],
+    );
+  }
+
   @override
   Future<bool> openItemUri(Uri uri) async => true;
 }
@@ -2386,6 +2440,220 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.textContaining('stale upload error'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'Stage 4 move confirmation prompts only on Current Home save, preserves Keep as draft only, retries with stable requestId, handles conflicts and lapsed Sync, and fits narrow viewports',
+    (tester) async {
+      final client = _PropertyHostedClient(seedBytes);
+      final plan = client._newPlan('Our Home', seedBytes);
+
+      PlannerPendingLocationMove makeMove({
+        String itemId = 'it-micro',
+        String itemName = 'Breville Microwave',
+        int expectedRev = 4,
+      }) => PlannerPendingLocationMove(
+        assetInstanceId: 'asset-micro',
+        assetName: 'Microwave',
+        itemId: itemId,
+        itemName: itemName,
+        fromLocationId: 'loc-kitchen',
+        fromLocationName: 'Kitchen',
+        toLocationId: 'loc-utility',
+        toLocationName: 'Utility Room',
+        expectedRevision: expectedRev,
+        expectedItemCreatedAt: '2026-12-01T10:00:00Z',
+        overlapRatio: 0.95,
+      );
+
+      // 1. Draft plan save (isCurrentHome: false) never displays the banner.
+      client.pendingMovesResponse = PlannerPendingLocationMoves(
+        isCurrentHome: false,
+        reconcileEnabled: true,
+        syncAllowed: null,
+        planRevision: 2,
+        moves: [makeMove()],
+      );
+      await start(tester, accountClient: client);
+      await openHosted(tester, plan);
+      await drawWall(tester);
+      await tap(tester, find.byKey(const ValueKey('save-action')));
+      await tester.pumpAndSettle();
+      expect(client.pendingMovesRequests, isNotEmpty);
+      expect(
+        find.byKey(const ValueKey('pending-location-moves-bar')),
+        findsNothing,
+      );
+      expect(client.reconcileMoveRequests, isEmpty);
+
+      // 2. Current Home save shows banner; "Keep as draft only" dismisses
+      //    without calling reconcileLocationMoves.
+      client.pendingMovesResponse = PlannerPendingLocationMoves(
+        isCurrentHome: true,
+        reconcileEnabled: true,
+        syncAllowed: true,
+        planRevision: 3,
+        moves: [makeMove()],
+      );
+      await drawWall(tester);
+      await tap(tester, find.byKey(const ValueKey('save-action')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('pending-location-moves-bar')),
+        findsOneWidget,
+      );
+      expect(
+        find.text('Moved Breville Microwave to Utility Room. Update HomeHero?'),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const ValueKey('pending-moves-keep-draft')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('pending-location-moves-bar')),
+        findsNothing,
+      );
+      expect(client.reconcileMoveRequests, isEmpty);
+
+      // 3. Transient reconcile failure keeps the exact same requestId on retry
+      //    and dismisses cleanly once applied.
+      var failOnce = true;
+      client.onReconcileLocationMoves =
+          (planId, requestId, planRevision, moves) async {
+            if (failOnce) {
+              failOnce = false;
+              throw const AccountException(
+                'Temporary HomeHero outage',
+                statusCode: 503,
+                code: 'reconcile-unavailable',
+              );
+            }
+            return PlannerReconcileLocationMovesResult(
+              requestId: requestId,
+              planRevision: planRevision,
+              results: [
+                for (final mv in moves)
+                  PlannerReconcileItemOutcome(
+                    itemId: mv.itemId,
+                    status: 'applied',
+                    locationId: mv.toLocationId,
+                    revision: mv.expectedRevision + 1,
+                  ),
+              ],
+            );
+          };
+      client.pendingMovesResponse = PlannerPendingLocationMoves(
+        isCurrentHome: true,
+        reconcileEnabled: true,
+        syncAllowed: true,
+        planRevision: 4,
+        moves: [makeMove()],
+      );
+      await drawWall(tester);
+      await tap(tester, find.byKey(const ValueKey('save-action')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('pending-moves-confirm')));
+      await tester.pumpAndSettle();
+      expect(client.reconcileMoveRequests, hasLength(1));
+      final firstRequestId = client.reconcileMoveRequests.first.requestId;
+      expect(
+        firstRequestId,
+        matches(
+          RegExp(
+            r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$',
+          ),
+        ),
+      );
+      expect(
+        find.byKey(const ValueKey('pending-moves-error')),
+        findsOneWidget,
+      );
+
+      // Retry reuses the exact same idempotency requestId!
+      await tester.tap(find.byKey(const ValueKey('pending-moves-confirm')));
+      await tester.pumpAndSettle();
+      expect(client.reconcileMoveRequests, hasLength(2));
+      expect(client.reconcileMoveRequests[1].requestId, firstRequestId);
+      expect(
+        find.byKey(const ValueKey('pending-location-moves-bar')),
+        findsNothing,
+      );
+
+      // 4. Conflict outcome locks Update HomeHero until Refresh is clicked.
+      client.onReconcileLocationMoves =
+          (planId, requestId, planRevision, moves) async =>
+              PlannerReconcileLocationMovesResult(
+                requestId: requestId,
+                planRevision: planRevision,
+                results: [
+                  PlannerReconcileItemOutcome(
+                    itemId: moves.single.itemId,
+                    status: 'conflict',
+                    currentLocationId: 'loc-garage',
+                    currentRevision: 9,
+                  ),
+                ],
+              );
+      client.pendingMovesResponse = PlannerPendingLocationMoves(
+        isCurrentHome: true,
+        reconcileEnabled: true,
+        syncAllowed: true,
+        planRevision: 5,
+        moves: [makeMove()],
+      );
+      await drawWall(tester);
+      await tap(tester, find.byKey(const ValueKey('save-action')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('pending-moves-confirm')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('pending-moves-refresh')),
+        findsOneWidget,
+      );
+      expect(
+        tester
+            .widget<FilledButton>(
+              find.byKey(const ValueKey('pending-moves-confirm')),
+            )
+            .onPressed,
+        isNull,
+        reason: 'conflicted batch must require Refresh before re-confirming',
+      );
+
+      // 5. Lapsed Sync disables Update HomeHero while keeping draft button active,
+      //    and renders cleanly on narrow 360px mobile viewport without overflow.
+      client.pendingMovesResponse = PlannerPendingLocationMoves(
+        isCurrentHome: true,
+        reconcileEnabled: true,
+        syncAllowed: false,
+        planRevision: 6,
+        moves: [makeMove(), makeMove(itemId: 'it-2', itemName: 'Espresso Machine')],
+      );
+      tester.view.physicalSize = const Size(360, 780);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+      await tester.tap(find.byKey(const ValueKey('pending-moves-refresh')));
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<FilledButton>(
+              find.byKey(const ValueKey('pending-moves-confirm')),
+            )
+            .onPressed,
+        isNull,
+      );
+      expect(
+        tester
+            .widget<OutlinedButton>(
+              find.byKey(const ValueKey('pending-moves-keep-draft')),
+            )
+            .onPressed,
+        isNotNull,
+      );
+      expect(tester.takeException(), isNull);
     },
   );
 }

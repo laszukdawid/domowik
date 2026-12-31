@@ -580,6 +580,25 @@ class _WebPropertyAccountClient
   ) async {}
 
   @override
+  Future<PlannerPendingLocationMoves> fetchPendingLocationMoves(
+    AccountSession session,
+    String planId,
+  ) async => const PlannerPendingLocationMoves.empty();
+
+  @override
+  Future<PlannerReconcileLocationMovesResult> reconcileLocationMoves(
+    AccountSession session,
+    String planId, {
+    required String requestId,
+    required int planRevision,
+    required List<PlannerReconcileMoveInput> moves,
+  }) async => PlannerReconcileLocationMovesResult(
+    requestId: requestId,
+    planRevision: planRevision,
+    results: const [],
+  );
+
+  @override
   Future<bool> openItemUri(Uri uri) async => true;
 }
 

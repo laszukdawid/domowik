@@ -291,6 +291,13 @@ class PlanPageState extends State<PlanPage>
   );
   ({String roomName, String levelId, String? hintDoorwayId})?
   _postPlacementScanPrompt;
+  PlannerPendingLocationMoves? _pendingLocationMoves;
+  String? _pendingMovesPlanId;
+  String? _pendingMovesRequestId;
+  bool _reconcilingLocationMoves = false;
+  bool _pendingMovesNeedsRefresh = false;
+  String? _pendingMovesError;
+  int _pendingMovesCheckGen = 0;
   bool _placeDraftInFlight = false;
   Future<void>? _propertyAutoOpenInFlight;
   int _hostedRoomDraftCount = 0;
@@ -3887,6 +3894,450 @@ class PlanPageState extends State<PlanPage>
     );
   }
 
+  void _clearPendingLocationMovesFields() {
+    _pendingMovesCheckGen++;
+    _pendingLocationMoves = null;
+    _pendingMovesPlanId = null;
+    _pendingMovesRequestId = null;
+    _reconcilingLocationMoves = false;
+    _pendingMovesNeedsRefresh = false;
+    _pendingMovesError = null;
+  }
+
+  String _generateUuidV4() {
+    math.Random rng;
+    try {
+      rng = math.Random.secure();
+    } on UnsupportedError {
+      rng = math.Random();
+    }
+    final bytes = List<int>.generate(16, (_) => rng.nextInt(256));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    String hex(int start, int end) => [
+      for (var i = start; i < end; i++) bytes[i].toRadixString(16).padLeft(2, '0'),
+    ].join();
+    return '${hex(0, 4)}-${hex(4, 6)}-${hex(6, 8)}-${hex(8, 10)}-${hex(10, 16)}';
+  }
+
+  Future<void> _checkPendingLocationMovesAfterSave(HostedPlan plan) async {
+    final client = _propertyPlannerClient;
+    final session = _accountSession;
+    if (client == null || session == null || _liveSync.isObserving) return;
+    final checkGen = ++_pendingMovesCheckGen;
+    final accountGen = _accountResetGeneration;
+    final planId = plan.id;
+    try {
+      final pending = await client.fetchPendingLocationMoves(session, planId);
+      if (!mounted ||
+          _accountResetGeneration != accountGen ||
+          _pendingMovesCheckGen != checkGen ||
+          _hostedPlan?.id != planId ||
+          !identical(_accountSession, session) ||
+          _liveSync.isObserving) {
+        return;
+      }
+      if (!pending.isCurrentHome ||
+          !pending.reconcileEnabled ||
+          pending.moves.isEmpty) {
+        if (_pendingLocationMoves != null || _pendingMovesError != null) {
+          setState(() {
+            _pendingLocationMoves = null;
+            _pendingMovesPlanId = null;
+            _pendingMovesRequestId = null;
+            _reconcilingLocationMoves = false;
+            _pendingMovesError = null;
+          });
+        }
+        return;
+      }
+      setState(() {
+        _pendingLocationMoves = pending;
+        _pendingMovesPlanId = planId;
+        _pendingMovesRequestId = _generateUuidV4();
+        _reconcilingLocationMoves = false;
+        _pendingMovesNeedsRefresh = false;
+        _pendingMovesError = null;
+      });
+    } on Object {
+      // Checking for pending cross-room moves is strictly best-effort and must
+      // never interfere with saving plan geometry.
+    }
+  }
+
+  Future<void> _confirmPendingLocationMoves() async {
+    if (_reconcilingLocationMoves) return;
+    final client = _propertyPlannerClient;
+    final session = _accountSession;
+    final pending = _pendingLocationMoves;
+    final plan = _hostedPlan;
+    if (client == null ||
+        session == null ||
+        pending == null ||
+        plan == null ||
+        plan.id != _pendingMovesPlanId ||
+        _liveSync.isObserving ||
+        _pendingMovesNeedsRefresh ||
+        pending.moves.isEmpty ||
+        pending.syncAllowed == false) {
+      return;
+    }
+
+    const maxBatchSize = 50;
+    final batch = pending.moves.take(maxBatchSize).toList(growable: false);
+    final requestId = _pendingMovesRequestId ?? _generateUuidV4();
+    final accountGen = _accountResetGeneration;
+    final planId = plan.id;
+
+    setState(() {
+      _pendingMovesRequestId = requestId;
+      _reconcilingLocationMoves = true;
+      _pendingMovesError = null;
+    });
+
+    try {
+      final result = await client.reconcileLocationMoves(
+        session,
+        planId,
+        requestId: requestId,
+        planRevision: pending.planRevision,
+        moves: [
+          for (final move in batch)
+            PlannerReconcileMoveInput(
+              itemId: move.itemId,
+              expectedLocationId: move.fromLocationId,
+              expectedRevision: move.expectedRevision,
+              expectedItemCreatedAt: move.expectedItemCreatedAt,
+              toLocationId: move.toLocationId,
+            ),
+        ],
+      );
+      if (!mounted ||
+          _accountResetGeneration != accountGen ||
+          _hostedPlan?.id != planId ||
+          !identical(_accountSession, session)) {
+        return;
+      }
+
+      final settledIds = <String>{};
+      var appliedCount = 0;
+      var conflictCount = 0;
+      var deletedCount = 0;
+      var invalidCount = 0;
+      for (final outcome in result.results) {
+        if (outcome.isSettled) {
+          settledIds.add(outcome.itemId);
+          appliedCount++;
+        } else if (outcome.status == 'conflict') {
+          conflictCount++;
+        } else if (outcome.status == 'deleted') {
+          deletedCount++;
+        } else {
+          invalidCount++;
+        }
+      }
+
+      if (appliedCount > 0) {
+        _assetItemController.invalidatePlanContext();
+        _propertyContextChanges.value++;
+      }
+
+      final remaining = pending.moves
+          .where((move) => !settledIds.contains(move.itemId))
+          .toList(growable: false);
+
+      if (remaining.isEmpty &&
+          conflictCount == 0 &&
+          deletedCount == 0 &&
+          invalidCount == 0) {
+        setState(() {
+          _clearPendingLocationMovesFields();
+          _setStatus(
+            appliedCount == 1
+                ? 'Updated 1 HomeHero item location.'
+                : 'Updated $appliedCount HomeHero item locations.',
+            isError: false,
+          );
+        });
+        return;
+      }
+
+      if (conflictCount == 0 && deletedCount == 0 && invalidCount == 0) {
+        if (appliedCount == 0) {
+          setState(() {
+            _reconcilingLocationMoves = false;
+            _pendingMovesError =
+                'HomeHero returned no update results. Try again or refresh.';
+            _setStatus(_pendingMovesError!, isError: true);
+          });
+          return;
+        }
+        // First batch of 50 succeeded; prepare next batch with a fresh requestId.
+        setState(() {
+          _pendingLocationMoves = pending.copyWith(moves: remaining);
+          _pendingMovesRequestId = _generateUuidV4();
+          _reconcilingLocationMoves = false;
+          _pendingMovesNeedsRefresh = false;
+          _pendingMovesError = null;
+          _setStatus(
+            'Updated $appliedCount HomeHero item locations (${remaining.length} remaining).',
+            isError: false,
+          );
+        });
+        return;
+      }
+
+      final issueParts = <String>[
+        if (conflictCount > 0)
+          '$conflictCount changed in HomeHero since saving',
+        if (deletedCount > 0) '$deletedCount deleted in HomeHero',
+        if (invalidCount > 0) '$invalidCount target room unavailable',
+      ];
+      final prefix = appliedCount > 0 ? 'Updated $appliedCount; ' : '';
+      setState(() {
+        _pendingLocationMoves = remaining.isEmpty
+            ? null
+            : pending.copyWith(moves: remaining);
+        if (remaining.isEmpty) {
+          _pendingMovesPlanId = null;
+        }
+        _pendingMovesRequestId = null;
+        _reconcilingLocationMoves = false;
+        _pendingMovesNeedsRefresh = remaining.isNotEmpty;
+        _pendingMovesError =
+            '$prefix${issueParts.join(', ')}. Refresh to re-check or keep as draft only.';
+        _setStatus(_pendingMovesError!, isError: true);
+      });
+    } on AccountException catch (error) {
+      if (!mounted ||
+          _accountResetGeneration != accountGen ||
+          _hostedPlan?.id != planId ||
+          !identical(_accountSession, session)) {
+        return;
+      }
+      setState(() {
+        _reconcilingLocationMoves = false;
+        switch (error.code) {
+          case 'sync-entitlement-required':
+            _pendingLocationMoves = pending.copyWith(syncAllowed: false);
+            _pendingMovesError =
+                'HomeHero Sync is required to update inventory locations.';
+          case 'revision-conflict' ||
+              'current-home-required' ||
+              'move-not-eligible' ||
+              'idempotency-conflict':
+            _pendingMovesRequestId = null;
+            _pendingMovesNeedsRefresh = true;
+            _pendingMovesError = error.message;
+          default:
+            // Keep `_pendingMovesRequestId` intact so retrying after a
+            // transient failure reuses the same idempotency key.
+            _pendingMovesError = error.message;
+        }
+        _setStatus(_pendingMovesError!, isError: true);
+      });
+    } on Object catch (error) {
+      if (!mounted ||
+          _accountResetGeneration != accountGen ||
+          _hostedPlan?.id != planId ||
+          !identical(_accountSession, session)) {
+        return;
+      }
+      setState(() {
+        _reconcilingLocationMoves = false;
+        _pendingMovesError = 'Could not update HomeHero: $error';
+        _setStatus(_pendingMovesError!, isError: true);
+      });
+    }
+  }
+
+  Widget _pendingLocationMovesBar(
+    BuildContext context,
+    PlannerPendingLocationMoves pending,
+  ) {
+    final theme = Theme.of(context);
+    final moves = pending.moves;
+    final headline = moves.length == 1
+        ? 'Moved ${moves.first.itemName} to ${moves.first.toLocationName}. Update HomeHero?'
+        : 'Moved ${moves.length} linked items to different rooms. Update HomeHero?';
+    final previewMoves = moves.take(3).toList(growable: false);
+    final extraCount = moves.length - previewMoves.length;
+    final syncBlocked = pending.syncAllowed == false;
+
+    return Positioned(
+      top: 12,
+      left: 16,
+      right: 16,
+      child: Align(
+        alignment: Alignment.topCenter,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 680),
+          child: Material(
+            key: const ValueKey('pending-location-moves-bar'),
+            elevation: 4,
+            borderRadius: BorderRadius.circular(10),
+            color: theme.colorScheme.surface.withValues(alpha: 0.97),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(
+                        Icons.swap_horiz,
+                        size: 18,
+                        color: theme.colorScheme.primary,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          headline,
+                          key: const ValueKey('pending-moves-headline'),
+                          maxLines: 3,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.labelLarge?.copyWith(
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (moves.length == 1 &&
+                      moves.first.fromLocationName != null) ...[
+                    const SizedBox(height: 2),
+                    Padding(
+                      padding: const EdgeInsets.only(left: 26),
+                      child: Text(
+                        '${moves.first.fromLocationName} to ${moves.first.toLocationName}',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                  ] else if (moves.length > 1) ...[
+                    const SizedBox(height: 4),
+                    Padding(
+                      padding: const EdgeInsets.only(left: 26),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          for (final move in previewMoves)
+                            Text(
+                              move.fromLocationName != null
+                                  ? '${move.itemName}: ${move.fromLocationName} to ${move.toLocationName}'
+                                  : '${move.itemName} to ${move.toLocationName}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: theme.colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                          if (extraCount > 0)
+                            Text(
+                              '+$extraCount more',
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: theme.colorScheme.onSurfaceVariant,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ],
+                  if (syncBlocked || _pendingMovesError != null) ...[
+                    const SizedBox(height: 6),
+                    Padding(
+                      padding: const EdgeInsets.only(left: 26),
+                      child: Text(
+                        _pendingMovesError ??
+                            'HomeHero Sync is required to update inventory locations.',
+                        key: const ValueKey('pending-moves-error'),
+                        maxLines: 3,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: theme.colorScheme.error,
+                        ),
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 8),
+                  Padding(
+                    padding: const EdgeInsets.only(left: 26),
+                    child: Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        FilledButton(
+                          key: const ValueKey('pending-moves-confirm'),
+                          onPressed:
+                              _reconcilingLocationMoves ||
+                                  syncBlocked ||
+                                  _pendingMovesNeedsRefresh
+                              ? null
+                              : _confirmPendingLocationMoves,
+                          style: FilledButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 12),
+                          ),
+                          child: _reconcilingLocationMoves
+                              ? const SizedBox(
+                                  width: 14,
+                                  height: 14,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Text('Update HomeHero'),
+                        ),
+                        OutlinedButton(
+                          key: const ValueKey('pending-moves-keep-draft'),
+                          onPressed: _reconcilingLocationMoves
+                              ? null
+                              : () => setState(() {
+                                  _clearPendingLocationMovesFields();
+                                  _setStatus(
+                                    'Kept room changes in Planner without updating HomeHero.',
+                                    isError: false,
+                                  );
+                                }),
+                          style: OutlinedButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 12),
+                          ),
+                          child: const Text('Keep as draft only'),
+                        ),
+                        if (_pendingMovesError != null &&
+                            !_reconcilingLocationMoves &&
+                            _hostedPlan != null)
+                          TextButton(
+                            key: const ValueKey('pending-moves-refresh'),
+                            onPressed: () => unawaited(
+                              _checkPendingLocationMovesAfterSave(_hostedPlan!),
+                            ),
+                            style: TextButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                            ),
+                            child: const Text('Refresh'),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   void _placeAssetIn3d(ThreeDPlacementRequest request) {
     if (_placing != 'asset' || _activePointer != null || !_acceptAssetPose()) {
       return;
@@ -6216,6 +6667,7 @@ class PlanPageState extends State<PlanPage>
       _pendingPlaceTargetLevelId = null;
       _pendingPlaceHintDoorwayId = null;
       _postPlacementScanPrompt = null;
+      _clearPendingLocationMovesFields();
       _hostedRoomDraftCount = 0;
       _hostedRoomSource = null;
       _roomDraftCountGen++;
@@ -6655,6 +7107,9 @@ class PlanPageState extends State<PlanPage>
       if (session == null) {
         _hostedRoomDraftCount = 0;
         _hostedRoomSource = null;
+      }
+      if (sessionChanged) {
+        _clearPendingLocationMovesFields();
       }
     });
     if (detachedWorkflow != null) {
@@ -8672,7 +9127,11 @@ class PlanPageState extends State<PlanPage>
         ),
       );
       _refresh();
-      return result.localDocumentClean && linkError == null;
+      final cleanSave = result.localDocumentClean && linkError == null;
+      if (cleanSave) {
+        unawaited(_checkPendingLocationMovesAfterSave(_hostedPlan!));
+      }
+      return cleanSave;
     } on Object catch (error) {
       if (mounted) {
         final reloadable =
@@ -8980,6 +9439,7 @@ class PlanPageState extends State<PlanPage>
     _pendingScanLaunchTokens.clear();
     _pendingScanLaunchContext.clear();
     _postPlacementScanPrompt = null;
+    _clearPendingLocationMovesFields();
     _totalStaircaseCount = 0;
     _totalConstructionBodyCount = 0;
     _selection.clear();
@@ -9503,9 +9963,17 @@ class PlanPageState extends State<PlanPage>
               if (_placing == 'room') _roomPlacementHud(context),
               if (_placing != 'room' &&
                   _postPlacementScanPrompt != null &&
+                  _pendingLocationMoves == null &&
                   _canScanFromPhotos &&
                   _accountSession != null)
                 _postPlacementScanBar(context, _postPlacementScanPrompt!),
+              if (_placing != 'room' &&
+                  _pendingLocationMoves != null &&
+                  _hostedPlan != null &&
+                  _hostedPlan!.id == _pendingMovesPlanId &&
+                  !_liveSync.isObserving &&
+                  _accountSession != null)
+                _pendingLocationMovesBar(context, _pendingLocationMoves!),
               if (_activeChord case final prefix?)
                 Positioned(
                   left: 16,
