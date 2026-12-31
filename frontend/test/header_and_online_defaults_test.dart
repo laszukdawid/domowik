@@ -490,10 +490,8 @@ class _WebPropertyAccountClient
     AccountSession session,
     String planId,
     String assetInstanceId,
-  ) async => PlannerAssetItemCard(
-    linked: false,
-    assetInstanceId: assetInstanceId,
-  );
+  ) async =>
+      PlannerAssetItemCard(linked: false, assetInstanceId: assetInstanceId);
 
   @override
   Future<PlannerAssetItemCard> linkAssetItem(

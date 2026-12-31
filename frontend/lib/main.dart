@@ -291,13 +291,24 @@ class PlanPageState extends State<PlanPage>
   );
   ({String roomName, String levelId, String? hintDoorwayId})?
   _postPlacementScanPrompt;
+  static const int _maxReconcileBatchSize = 50;
   PlannerPendingLocationMoves? _pendingLocationMoves;
   String? _pendingMovesPlanId;
   String? _pendingMovesRequestId;
+  ({
+    String planId,
+    int planRevision,
+    String payloadSignature,
+    String requestId,
+  })?
+  _submittedReconcileAttempt;
   bool _reconcilingLocationMoves = false;
+  bool _pendingMovesRefreshing = false;
   bool _pendingMovesNeedsRefresh = false;
   String? _pendingMovesError;
   int _pendingMovesCheckGen = 0;
+  int _reconcileOpGen = 0;
+  HostedPlan? _deferredPendingMovesCheckPlan;
   bool _placeDraftInFlight = false;
   Future<void>? _propertyAutoOpenInFlight;
   int _hostedRoomDraftCount = 0;
@@ -347,7 +358,14 @@ class PlanPageState extends State<PlanPage>
   String? _hostedLibraryActionError;
   bool _hostedSaveBlocked = false;
   bool _hostedSaveInFlight = false;
+  int _hostedSaveGen = 0;
   bool get _isLiveSyncActive => _liveSync.isActive;
+  bool get _hasIdleHostedWriter =>
+      _hostedPlan != null &&
+      _hostedWorkflow != null &&
+      _accountSession != null &&
+      !_isLiveSyncActive &&
+      !_hostedReloadInFlight;
   String? _loadError;
   int _abi = 0;
   PlanSession? _session;
@@ -3896,13 +3914,55 @@ class PlanPageState extends State<PlanPage>
 
   void _clearPendingLocationMovesFields() {
     _pendingMovesCheckGen++;
+    _reconcileOpGen++;
     _pendingLocationMoves = null;
     _pendingMovesPlanId = null;
     _pendingMovesRequestId = null;
+    _submittedReconcileAttempt = null;
     _reconcilingLocationMoves = false;
+    _pendingMovesRefreshing = false;
     _pendingMovesNeedsRefresh = false;
     _pendingMovesError = null;
+    _deferredPendingMovesCheckPlan = null;
   }
+
+  String _reconcileBatchSignature(List<PlannerPendingLocationMove> batch) {
+    final buf = StringBuffer();
+    for (final move in batch) {
+      buf
+        ..write(move.itemId)
+        ..write('\u001f')
+        ..write(move.fromLocationId ?? '')
+        ..write('\u001f')
+        ..write(move.expectedRevision)
+        ..write('\u001f')
+        ..write(move.expectedItemCreatedAt)
+        ..write('\u001f')
+        ..write(move.toLocationId)
+        ..write('\u001e');
+    }
+    return buf.toString();
+  }
+
+  bool _isIdleHostedWriterContext({
+    required String planId,
+    required AccountSession session,
+    required PropertyPlannerClient client,
+    required HostedWorkflowCoordinator workflow,
+    required int accountGen,
+    required int accountClientGen,
+    required int accountSessionRev,
+  }) =>
+      mounted &&
+      _accountResetGeneration == accountGen &&
+      _accountClientGeneration == accountClientGen &&
+      _accountSessionChanges.value == accountSessionRev &&
+      identical(_accountSession, session) &&
+      identical(_propertyPlannerClient, client) &&
+      identical(_hostedWorkflow, workflow) &&
+      _hostedPlan?.id == planId &&
+      !_isLiveSyncActive &&
+      !_hostedReloadInFlight;
 
   String _generateUuidV4() {
     math.Random rng;
@@ -3915,92 +3975,237 @@ class PlanPageState extends State<PlanPage>
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     String hex(int start, int end) => [
-      for (var i = start; i < end; i++) bytes[i].toRadixString(16).padLeft(2, '0'),
+      for (var i = start; i < end; i++)
+        bytes[i].toRadixString(16).padLeft(2, '0'),
     ].join();
     return '${hex(0, 4)}-${hex(4, 6)}-${hex(6, 8)}-${hex(8, 10)}-${hex(10, 16)}';
   }
 
-  Future<void> _checkPendingLocationMovesAfterSave(HostedPlan plan) async {
+  Future<void> _checkPendingLocationMovesAfterSave(
+    HostedPlan plan, {
+    bool explicitRefresh = false,
+  }) async {
+    if (_reconcilingLocationMoves) {
+      if (!explicitRefresh) {
+        _deferredPendingMovesCheckPlan = plan;
+      }
+      return;
+    }
+    if (explicitRefresh && _pendingMovesRefreshing) return;
     final client = _propertyPlannerClient;
     final session = _accountSession;
-    if (client == null || session == null || _liveSync.isObserving) return;
+    final workflow = _hostedWorkflow;
+    if (client == null ||
+        session == null ||
+        workflow == null ||
+        !_hasIdleHostedWriter ||
+        _hostedPlan?.id != plan.id) {
+      return;
+    }
     final checkGen = ++_pendingMovesCheckGen;
     final accountGen = _accountResetGeneration;
+    final accountClientGen = _accountClientGeneration;
+    final accountSessionRev = _accountSessionChanges.value;
     final planId = plan.id;
+    if (explicitRefresh) {
+      setState(() => _pendingMovesRefreshing = true);
+    }
     try {
       final pending = await client.fetchPendingLocationMoves(session, planId);
-      if (!mounted ||
-          _accountResetGeneration != accountGen ||
-          _pendingMovesCheckGen != checkGen ||
-          _hostedPlan?.id != planId ||
-          !identical(_accountSession, session) ||
-          _liveSync.isObserving) {
+      if (_pendingMovesCheckGen != checkGen ||
+          _reconcilingLocationMoves ||
+          !_isIdleHostedWriterContext(
+            planId: planId,
+            session: session,
+            client: client,
+            workflow: workflow,
+            accountGen: accountGen,
+            accountClientGen: accountClientGen,
+            accountSessionRev: accountSessionRev,
+          )) {
         return;
       }
       if (!pending.isCurrentHome ||
           !pending.reconcileEnabled ||
           pending.moves.isEmpty) {
-        if (_pendingLocationMoves != null || _pendingMovesError != null) {
+        final clearStatus = explicitRefresh
+            ? (!pending.isCurrentHome
+                  ? 'This plan is no longer set as Current Home.'
+                  : !pending.reconcileEnabled
+                  ? 'HomeHero location updates are currently unavailable.'
+                  : 'No pending HomeHero room moves remain.')
+            : null;
+        if (_pendingLocationMoves != null ||
+            _pendingMovesError != null ||
+            _pendingMovesRefreshing ||
+            clearStatus != null) {
           setState(() {
             _pendingLocationMoves = null;
             _pendingMovesPlanId = null;
             _pendingMovesRequestId = null;
-            _reconcilingLocationMoves = false;
+            _submittedReconcileAttempt = null;
+            _pendingMovesRefreshing = false;
+            _pendingMovesNeedsRefresh = false;
             _pendingMovesError = null;
+            if (clearStatus != null) {
+              _setStatus(clearStatus, isError: false);
+            }
           });
         }
         return;
       }
+      final nextBatch = pending.moves
+          .take(_maxReconcileBatchSize)
+          .toList(growable: false);
+      final nextSig = _reconcileBatchSignature(nextBatch);
+      final previousAttempt = _submittedReconcileAttempt;
+      final matchesPreviousAttempt =
+          previousAttempt != null &&
+          previousAttempt.planId == planId &&
+          previousAttempt.planRevision == pending.planRevision &&
+          previousAttempt.payloadSignature == nextSig;
+      final nextRequestId = matchesPreviousAttempt
+          ? previousAttempt.requestId
+          : _generateUuidV4();
       setState(() {
         _pendingLocationMoves = pending;
         _pendingMovesPlanId = planId;
-        _pendingMovesRequestId = _generateUuidV4();
-        _reconcilingLocationMoves = false;
+        _pendingMovesRequestId = nextRequestId;
+        if (!matchesPreviousAttempt) {
+          _submittedReconcileAttempt = null;
+        }
+        _pendingMovesRefreshing = false;
         _pendingMovesNeedsRefresh = false;
         _pendingMovesError = null;
+        if (explicitRefresh) {
+          _setStatus(
+            pending.syncAllowed == false
+                ? 'HomeHero Sync is still required to update inventory locations.'
+                : 'Refreshed pending HomeHero moves.',
+            isError: false,
+          );
+        }
       });
-    } on Object {
-      // Checking for pending cross-room moves is strictly best-effort and must
+    } on Object catch (error) {
+      if (_pendingMovesCheckGen != checkGen ||
+          _reconcilingLocationMoves ||
+          !_isIdleHostedWriterContext(
+            planId: planId,
+            session: session,
+            client: client,
+            workflow: workflow,
+            accountGen: accountGen,
+            accountClientGen: accountClientGen,
+            accountSessionRev: accountSessionRev,
+          )) {
+        return;
+      }
+      if (explicitRefresh) {
+        final detail = error is AccountException ? error.message : '$error';
+        setState(() {
+          _pendingMovesRefreshing = false;
+          _pendingMovesError = 'Could not refresh pending moves: $detail';
+          _setStatus(_pendingMovesError!, isError: true);
+        });
+      }
+      // Save-triggered background checks remain strictly best-effort and must
       // never interfere with saving plan geometry.
     }
   }
 
   Future<void> _confirmPendingLocationMoves() async {
-    if (_reconcilingLocationMoves) return;
+    if (_reconcilingLocationMoves || _pendingMovesRefreshing) return;
     final client = _propertyPlannerClient;
     final session = _accountSession;
+    final workflow = _hostedWorkflow;
     final pending = _pendingLocationMoves;
     final plan = _hostedPlan;
     if (client == null ||
         session == null ||
+        workflow == null ||
         pending == null ||
         plan == null ||
+        !_hasIdleHostedWriter ||
+        _fileActionPending ||
         plan.id != _pendingMovesPlanId ||
-        _liveSync.isObserving ||
         _pendingMovesNeedsRefresh ||
         pending.moves.isEmpty ||
         pending.syncAllowed == false) {
       return;
     }
 
-    const maxBatchSize = 50;
-    final batch = pending.moves.take(maxBatchSize).toList(growable: false);
-    final requestId = _pendingMovesRequestId ?? _generateUuidV4();
+    final batch = pending.moves
+        .take(_maxReconcileBatchSize)
+        .toList(growable: false);
+    final batchSig = _reconcileBatchSignature(batch);
+    final previousAttempt = _submittedReconcileAttempt;
+    final reusePrevious =
+        previousAttempt != null &&
+        previousAttempt.planId == plan.id &&
+        previousAttempt.planRevision == pending.planRevision &&
+        previousAttempt.payloadSignature == batchSig;
+    final requestId = reusePrevious
+        ? previousAttempt.requestId
+        : (_pendingMovesRequestId ?? _generateUuidV4());
+    final opGen = ++_reconcileOpGen;
+    _pendingMovesCheckGen++;
     final accountGen = _accountResetGeneration;
+    final accountClientGen = _accountClientGeneration;
+    final accountSessionRev = _accountSessionChanges.value;
     final planId = plan.id;
+    final submittedPlanRevision = pending.planRevision;
 
     setState(() {
       _pendingMovesRequestId = requestId;
+      _submittedReconcileAttempt = (
+        planId: planId,
+        planRevision: submittedPlanRevision,
+        payloadSignature: batchSig,
+        requestId: requestId,
+      );
       _reconcilingLocationMoves = true;
       _pendingMovesError = null;
     });
+
+    bool isStillCurrentOp() =>
+        _reconcileOpGen == opGen &&
+        _isIdleHostedWriterContext(
+          planId: planId,
+          session: session,
+          client: client,
+          workflow: workflow,
+          accountGen: accountGen,
+          accountClientGen: accountClientGen,
+          accountSessionRev: accountSessionRev,
+        );
+
+    bool runDeferredCheckIfQueued({
+      required bool clearSubmittedAttempt,
+      String? statusMessage,
+      bool isError = false,
+    }) {
+      final deferred = _deferredPendingMovesCheckPlan;
+      if (deferred == null) return false;
+      _deferredPendingMovesCheckPlan = null;
+      setState(() {
+        _reconcilingLocationMoves = false;
+        if (clearSubmittedAttempt) {
+          _submittedReconcileAttempt = null;
+        }
+        if (statusMessage != null) {
+          _setStatus(statusMessage, isError: isError);
+        }
+      });
+      unawaited(_checkPendingLocationMovesAfterSave(deferred));
+      return true;
+    }
 
     try {
       final result = await client.reconcileLocationMoves(
         session,
         planId,
         requestId: requestId,
-        planRevision: pending.planRevision,
+        planRevision: submittedPlanRevision,
         moves: [
           for (final move in batch)
             PlannerReconcileMoveInput(
@@ -4012,10 +4217,36 @@ class PlanPageState extends State<PlanPage>
             ),
         ],
       );
-      if (!mounted ||
-          _accountResetGeneration != accountGen ||
-          _hostedPlan?.id != planId ||
-          !identical(_accountSession, session)) {
+      if (!isStillCurrentOp() ||
+          _pendingLocationMoves?.planRevision != submittedPlanRevision) {
+        return;
+      }
+
+      final submittedIds = {for (final move in batch) move.itemId};
+      final seenResultIds = <String>{};
+      var responseValid =
+          result.requestId == requestId &&
+          result.planRevision == submittedPlanRevision &&
+          submittedIds.length == batch.length &&
+          result.results.length == batch.length;
+      if (responseValid) {
+        for (final outcome in result.results) {
+          if (!submittedIds.contains(outcome.itemId) ||
+              !seenResultIds.add(outcome.itemId)) {
+            responseValid = false;
+            break;
+          }
+        }
+      }
+      if (!responseValid) {
+        if (runDeferredCheckIfQueued(clearSubmittedAttempt: false)) {
+          return;
+        }
+        setState(() {
+          _reconcilingLocationMoves = false;
+          _pendingMovesError = 'HomeHero returned an unexpected update response. Retry or refresh before continuing.';
+          _setStatus(_pendingMovesError!, isError: true);
+        });
         return;
       }
 
@@ -4042,9 +4273,22 @@ class PlanPageState extends State<PlanPage>
         _propertyContextChanges.value++;
       }
 
-      final remaining = pending.moves
-          .where((move) => !settledIds.contains(move.itemId))
-          .toList(growable: false);
+      if (runDeferredCheckIfQueued(
+        clearSubmittedAttempt: true,
+        statusMessage: appliedCount > 0
+            ? (appliedCount == 1
+                  ? 'Updated 1 HomeHero item location; checking latest save.'
+                  : 'Updated $appliedCount HomeHero item locations; checking latest save.')
+            : null,
+      )) {
+        return;
+      }
+
+      final remaining = [
+        for (final move in batch)
+          if (!settledIds.contains(move.itemId)) move,
+        ...pending.moves.skip(batch.length),
+      ];
 
       if (remaining.isEmpty &&
           conflictCount == 0 &&
@@ -4063,19 +4307,11 @@ class PlanPageState extends State<PlanPage>
       }
 
       if (conflictCount == 0 && deletedCount == 0 && invalidCount == 0) {
-        if (appliedCount == 0) {
-          setState(() {
-            _reconcilingLocationMoves = false;
-            _pendingMovesError =
-                'HomeHero returned no update results. Try again or refresh.';
-            _setStatus(_pendingMovesError!, isError: true);
-          });
-          return;
-        }
         // First batch of 50 succeeded; prepare next batch with a fresh requestId.
         setState(() {
           _pendingLocationMoves = pending.copyWith(moves: remaining);
           _pendingMovesRequestId = _generateUuidV4();
+          _submittedReconcileAttempt = null;
           _reconcilingLocationMoves = false;
           _pendingMovesNeedsRefresh = false;
           _pendingMovesError = null;
@@ -4102,6 +4338,7 @@ class PlanPageState extends State<PlanPage>
           _pendingMovesPlanId = null;
         }
         _pendingMovesRequestId = null;
+        _submittedReconcileAttempt = null;
         _reconcilingLocationMoves = false;
         _pendingMovesNeedsRefresh = remaining.isNotEmpty;
         _pendingMovesError =
@@ -4109,16 +4346,23 @@ class PlanPageState extends State<PlanPage>
         _setStatus(_pendingMovesError!, isError: true);
       });
     } on AccountException catch (error) {
-      if (!mounted ||
-          _accountResetGeneration != accountGen ||
-          _hostedPlan?.id != planId ||
-          !identical(_accountSession, session)) {
+      if (!isStillCurrentOp()) return;
+      final definitiveRefusal = switch (error.code) {
+        'sync-entitlement-required' ||
+        'revision-conflict' ||
+        'current-home-required' ||
+        'move-not-eligible' ||
+        'idempotency-conflict' => true,
+        _ => false,
+      };
+      if (runDeferredCheckIfQueued(clearSubmittedAttempt: definitiveRefusal)) {
         return;
       }
       setState(() {
         _reconcilingLocationMoves = false;
         switch (error.code) {
           case 'sync-entitlement-required':
+            _submittedReconcileAttempt = null;
             _pendingLocationMoves = pending.copyWith(syncAllowed: false);
             _pendingMovesError =
                 'HomeHero Sync is required to update inventory locations.';
@@ -4126,21 +4370,21 @@ class PlanPageState extends State<PlanPage>
               'current-home-required' ||
               'move-not-eligible' ||
               'idempotency-conflict':
+            _submittedReconcileAttempt = null;
             _pendingMovesRequestId = null;
             _pendingMovesNeedsRefresh = true;
             _pendingMovesError = error.message;
           default:
-            // Keep `_pendingMovesRequestId` intact so retrying after a
-            // transient failure reuses the same idempotency key.
+            // Keep `_submittedReconcileAttempt` and `_pendingMovesRequestId`
+            // intact so retrying (directly or after an unchanged Refresh)
+            // reuses the same idempotency key.
             _pendingMovesError = error.message;
         }
         _setStatus(_pendingMovesError!, isError: true);
       });
     } on Object catch (error) {
-      if (!mounted ||
-          _accountResetGeneration != accountGen ||
-          _hostedPlan?.id != planId ||
-          !identical(_accountSession, session)) {
+      if (!isStillCurrentOp()) return;
+      if (runDeferredCheckIfQueued(clearSubmittedAttempt: false)) {
         return;
       }
       setState(() {
@@ -4157,12 +4401,21 @@ class PlanPageState extends State<PlanPage>
   ) {
     final theme = Theme.of(context);
     final moves = pending.moves;
+    final batchSize = math.min(moves.length, _maxReconcileBatchSize);
+    final confirmLabel = moves.length > _maxReconcileBatchSize
+        ? 'Update HomeHero ($batchSize of ${moves.length})'
+        : 'Update HomeHero';
     final headline = moves.length == 1
         ? 'Moved ${moves.first.itemName} to ${moves.first.toLocationName}. Update HomeHero?'
         : 'Moved ${moves.length} linked items to different rooms. Update HomeHero?';
-    final previewMoves = moves.take(3).toList(growable: false);
-    final extraCount = moves.length - previewMoves.length;
     final syncBlocked = pending.syncAllowed == false;
+    final busy = _reconcilingLocationMoves || _pendingMovesRefreshing;
+    final showRefreshButton =
+        !_reconcilingLocationMoves &&
+        _hostedPlan != null &&
+        (_pendingMovesError != null ||
+            _pendingMovesNeedsRefresh ||
+            syncBlocked);
 
     return Positioned(
       top: 12,
@@ -4205,13 +4458,15 @@ class PlanPageState extends State<PlanPage>
                       ),
                     ],
                   ),
-                  if (moves.length == 1 &&
-                      moves.first.fromLocationName != null) ...[
+                  if (moves.length == 1) ...[
                     const SizedBox(height: 2),
                     Padding(
                       padding: const EdgeInsets.only(left: 26),
                       child: Text(
-                        '${moves.first.fromLocationName} to ${moves.first.toLocationName}',
+                        moves.first.fromLocationName != null
+                            ? '${moves.first.fromLocationName} to ${moves.first.toLocationName}'
+                            : 'Move to ${moves.first.toLocationName}',
+                        key: const ValueKey('pending-move-destination-0'),
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                         style: theme.textTheme.bodySmall?.copyWith(
@@ -4223,30 +4478,40 @@ class PlanPageState extends State<PlanPage>
                     const SizedBox(height: 4),
                     Padding(
                       padding: const EdgeInsets.only(left: 26),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          for (final move in previewMoves)
-                            Text(
-                              move.fromLocationName != null
-                                  ? '${move.itemName}: ${move.fromLocationName} to ${move.toLocationName}'
-                                  : '${move.itemName} to ${move.toLocationName}',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.bodySmall?.copyWith(
-                                color: theme.colorScheme.onSurfaceVariant,
-                              ),
-                            ),
-                          if (extraCount > 0)
-                            Text(
-                              '+$extraCount more',
-                              style: theme.textTheme.bodySmall?.copyWith(
-                                color: theme.colorScheme.onSurfaceVariant,
-                                fontWeight: FontWeight.w500,
-                              ),
-                            ),
-                        ],
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxHeight: 132),
+                        child: SingleChildScrollView(
+                          key: const ValueKey('pending-moves-list'),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              for (var i = 0; i < moves.length; i++) ...[
+                                if (i > 0) const SizedBox(height: 4),
+                                Text(
+                                  moves[i].itemName,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    fontWeight: FontWeight.w600,
+                                    color: theme.colorScheme.onSurface,
+                                  ),
+                                ),
+                                Text(
+                                  moves[i].fromLocationName != null
+                                      ? '${moves[i].fromLocationName} to ${moves[i].toLocationName}'
+                                      : 'To ${moves[i].toLocationName}',
+                                  key: ValueKey('pending-move-destination-$i'),
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    color: theme.colorScheme.onSurfaceVariant,
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
                       ),
                     ),
                   ],
@@ -4255,8 +4520,7 @@ class PlanPageState extends State<PlanPage>
                     Padding(
                       padding: const EdgeInsets.only(left: 26),
                       child: Text(
-                        _pendingMovesError ??
-                            'HomeHero Sync is required to update inventory locations.',
+                        _pendingMovesError ?? 'HomeHero Sync is required to update inventory locations.',
                         key: const ValueKey('pending-moves-error'),
                         maxLines: 3,
                         overflow: TextOverflow.ellipsis,
@@ -4277,9 +4541,7 @@ class PlanPageState extends State<PlanPage>
                         FilledButton(
                           key: const ValueKey('pending-moves-confirm'),
                           onPressed:
-                              _reconcilingLocationMoves ||
-                                  syncBlocked ||
-                                  _pendingMovesNeedsRefresh
+                              busy || syncBlocked || _pendingMovesNeedsRefresh
                               ? null
                               : _confirmPendingLocationMoves,
                           style: FilledButton.styleFrom(
@@ -4294,11 +4556,11 @@ class PlanPageState extends State<PlanPage>
                                     strokeWidth: 2,
                                   ),
                                 )
-                              : const Text('Update HomeHero'),
+                              : Text(confirmLabel),
                         ),
                         OutlinedButton(
                           key: const ValueKey('pending-moves-keep-draft'),
-                          onPressed: _reconcilingLocationMoves
+                          onPressed: busy
                               ? null
                               : () => setState(() {
                                   _clearPendingLocationMovesFields();
@@ -4313,18 +4575,31 @@ class PlanPageState extends State<PlanPage>
                           ),
                           child: const Text('Keep as draft only'),
                         ),
-                        if (_pendingMovesError != null &&
-                            !_reconcilingLocationMoves &&
-                            _hostedPlan != null)
+                        if (showRefreshButton)
                           TextButton(
                             key: const ValueKey('pending-moves-refresh'),
-                            onPressed: () => unawaited(
-                              _checkPendingLocationMovesAfterSave(_hostedPlan!),
-                            ),
+                            onPressed: _pendingMovesRefreshing
+                                ? null
+                                : () => unawaited(
+                                    _checkPendingLocationMovesAfterSave(
+                                      _hostedPlan!,
+                                      explicitRefresh: true,
+                                    ),
+                                  ),
                             style: TextButton.styleFrom(
                               visualDensity: VisualDensity.compact,
                             ),
-                            child: const Text('Refresh'),
+                            child: _pendingMovesRefreshing
+                                ? const SizedBox(
+                                    width: 14,
+                                    height: 14,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  )
+                                : Text(
+                                    syncBlocked ? 'Recheck Sync' : 'Refresh',
+                                  ),
                           ),
                       ],
                     ),
@@ -8481,6 +8756,7 @@ class PlanPageState extends State<PlanPage>
       _hotReloadGeneration++;
       _clipboardCount = 0;
       _modelPreviewErrors = const {};
+      _clearPendingLocationMovesFields();
       _hostedPlan = HostedPlan(
         id: plan.id,
         title: plan.title,
@@ -8509,6 +8785,7 @@ class PlanPageState extends State<PlanPage>
     if (!_acceptAssetPose()) return false;
     _cancelDrag();
     _clearRoomPlacement();
+    _clearPendingLocationMovesFields();
     final workflow = _hostedWorkflow;
     final hadLostOrConflictBeforeSave =
         workflow == null ||
@@ -8785,6 +9062,7 @@ class PlanPageState extends State<PlanPage>
 
     final previous = _hostedWorkflow;
     _liveSync.stop();
+    _clearPendingLocationMovesFields();
     try {
       if (previous != null) {
         await previous.releaseWithOutcome(bestEffort: true);
@@ -9043,6 +9321,26 @@ class PlanPageState extends State<PlanPage>
         _activePlanPropertyId == null &&
         _propertyPlannerClient != null &&
         (_pendingPropertyId != null || _pendingPropertyDiscovery);
+    final originatingAccountSession = _accountSession;
+    final originatingAccountSessionRev = _accountSessionChanges.value;
+    final originatingAccountGen = _accountResetGeneration;
+    final originatingClientGen = _accountClientGeneration;
+    final originatingWorkflow = workflow;
+    final originatingPlanSession = session;
+    final originatingPropertyClient = _propertyPlannerClient;
+    final originatingPlanId = hosted.id;
+    bool isSaveContextCurrent() =>
+        mounted &&
+        _accountResetGeneration == originatingAccountGen &&
+        _accountClientGeneration == originatingClientGen &&
+        _accountSessionChanges.value == originatingAccountSessionRev &&
+        identical(_accountSession, originatingAccountSession) &&
+        identical(_hostedWorkflow, originatingWorkflow) &&
+        identical(_session, originatingPlanSession) &&
+        identical(_propertyPlannerClient, originatingPropertyClient) &&
+        _hostedPlan?.id == originatingPlanId;
+
+    final saveGen = ++_hostedSaveGen;
     _hostedSaveInFlight = true;
     try {
       if (!session.isDirty &&
@@ -9050,7 +9348,7 @@ class PlanPageState extends State<PlanPage>
           !_hostedSaveBlocked &&
           workflow.state == HostedWorkflowState.ready) {
         final linkError = await _retryPendingHostedPropertyLink(hosted);
-        if (!mounted) return false;
+        if (!isSaveContextCurrent()) return false;
         setState(
           () => _setStatus(
             linkError == null
@@ -9069,7 +9367,7 @@ class PlanPageState extends State<PlanPage>
         try {
           await workflow.recover();
         } on Object catch (error) {
-          if (mounted) {
+          if (isSaveContextCurrent()) {
             final reloadable =
                 workflow.state == HostedWorkflowState.conflict ||
                 workflow.state == HostedWorkflowState.leaseLost ||
@@ -9091,25 +9389,26 @@ class PlanPageState extends State<PlanPage>
           }
           return false;
         }
-        if (!mounted) return false;
+        if (!isSaveContextCurrent()) return false;
         _hostedSaveBlocked = false;
         _hostedLeaseReloadSuggested = false;
       }
       final result = await workflow.save(PlanSessionHostedDocument(session));
-      if (!mounted) return false;
+      if (!isSaveContextCurrent()) return false;
       _hostedSaveBlocked = false;
       _hostedLeaseReloadSuggested = false;
-      _hostedPlan = HostedPlan(
+      final savedPlan = HostedPlan(
         id: hosted.id,
-        title: hosted.title,
+        title: _hostedPlan!.title,
         revision: result.revision,
         updatedAt: DateTime.now(),
       );
+      _hostedPlan = savedPlan;
       String? linkError;
       var linkedNow = false;
       if (hasPendingPropertyRetry) {
-        linkError = await _retryPendingHostedPropertyLink(hosted);
-        if (!mounted) return false;
+        linkError = await _retryPendingHostedPropertyLink(savedPlan);
+        if (!isSaveContextCurrent()) return false;
         linkedNow = linkError == null && _activePlanPropertyId != null;
       }
       final base = linkedNow
@@ -9128,12 +9427,12 @@ class PlanPageState extends State<PlanPage>
       );
       _refresh();
       final cleanSave = result.localDocumentClean && linkError == null;
-      if (cleanSave) {
-        unawaited(_checkPendingLocationMovesAfterSave(_hostedPlan!));
+      if (cleanSave && isSaveContextCurrent() && !_isLiveSyncActive) {
+        unawaited(_checkPendingLocationMovesAfterSave(savedPlan));
       }
       return cleanSave;
     } on Object catch (error) {
-      if (mounted) {
+      if (isSaveContextCurrent()) {
         final reloadable =
             workflow.state == HostedWorkflowState.conflict ||
             workflow.state == HostedWorkflowState.leaseLost ||
@@ -9166,7 +9465,9 @@ class PlanPageState extends State<PlanPage>
       }
       return false;
     } finally {
-      _hostedSaveInFlight = false;
+      if (_hostedSaveGen == saveGen) {
+        _hostedSaveInFlight = false;
+      }
     }
   }
 
@@ -9969,10 +10270,9 @@ class PlanPageState extends State<PlanPage>
                 _postPlacementScanBar(context, _postPlacementScanPrompt!),
               if (_placing != 'room' &&
                   _pendingLocationMoves != null &&
-                  _hostedPlan != null &&
-                  _hostedPlan!.id == _pendingMovesPlanId &&
-                  !_liveSync.isObserving &&
-                  _accountSession != null)
+                  _hasIdleHostedWriter &&
+                  !_fileActionPending &&
+                  _hostedPlan!.id == _pendingMovesPlanId)
                 _pendingLocationMovesBar(context, _pendingLocationMoves!),
               if (_activeChord case final prefix?)
                 Positioned(
