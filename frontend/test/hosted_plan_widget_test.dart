@@ -517,6 +517,76 @@ class _PropertyHostedClient extends _HostedClient
     String assetInstanceId,
   ) async {}
 
+  PlannerPendingLocationMoves? pendingMovesResponse;
+  Future<PlannerPendingLocationMoves> Function(
+    AccountSession session,
+    String planId,
+  )?
+  onFetchPendingLocationMoves;
+  final List<String> pendingMovesRequests = [];
+  final List<
+    ({
+      String planId,
+      String requestId,
+      int planRevision,
+      List<PlannerReconcileMoveInput> moves,
+    })
+  >
+  reconcileMoveRequests = [];
+  Future<PlannerReconcileLocationMovesResult> Function(
+    String planId,
+    String requestId,
+    int planRevision,
+    List<PlannerReconcileMoveInput> moves,
+  )?
+  onReconcileLocationMoves;
+
+  @override
+  Future<PlannerPendingLocationMoves> fetchPendingLocationMoves(
+    AccountSession session,
+    String planId,
+  ) async {
+    pendingMovesRequests.add(planId);
+    final handler = onFetchPendingLocationMoves;
+    if (handler != null) {
+      return handler(session, planId);
+    }
+    return pendingMovesResponse ?? const PlannerPendingLocationMoves.empty();
+  }
+
+  @override
+  Future<PlannerReconcileLocationMovesResult> reconcileLocationMoves(
+    AccountSession session,
+    String planId, {
+    required String requestId,
+    required int planRevision,
+    required List<PlannerReconcileMoveInput> moves,
+  }) async {
+    reconcileMoveRequests.add((
+      planId: planId,
+      requestId: requestId,
+      planRevision: planRevision,
+      moves: moves,
+    ));
+    final handler = onReconcileLocationMoves;
+    if (handler != null) {
+      return handler(planId, requestId, planRevision, moves);
+    }
+    return PlannerReconcileLocationMovesResult(
+      requestId: requestId,
+      planRevision: planRevision,
+      results: [
+        for (final mv in moves)
+          PlannerReconcileItemOutcome(
+            itemId: mv.itemId,
+            status: 'applied',
+            locationId: mv.toLocationId,
+            revision: mv.expectedRevision + 1,
+          ),
+      ],
+    );
+  }
+
   @override
   Future<bool> openItemUri(Uri uri) async => true;
 }
@@ -2386,6 +2456,734 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.textContaining('stale upload error'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'Stage 4 move confirmation prompts only on Current Home save, preserves Keep as draft only, preserves requestId across unchanged Refresh, validates responses, supports Recheck Sync, and renders scrollable narrow-viewport batches',
+    (tester) async {
+      final client = _PropertyHostedClient(seedBytes);
+      final plan = client._newPlan('Our Home', seedBytes);
+
+      PlannerPendingLocationMove makeMove({
+        String itemId = 'it-micro',
+        String itemName = 'Breville Microwave',
+        String toLocationName = 'Utility Room',
+        int expectedRev = 4,
+      }) => PlannerPendingLocationMove(
+        assetInstanceId: 'asset-$itemId',
+        assetName: 'Microwave',
+        itemId: itemId,
+        itemName: itemName,
+        fromLocationId: 'loc-kitchen',
+        fromLocationName: 'Kitchen',
+        toLocationId: 'loc-utility',
+        toLocationName: toLocationName,
+        expectedRevision: expectedRev,
+        expectedItemCreatedAt: '2026-12-01T10:00:00Z',
+        overlapRatio: 0.95,
+      );
+
+      // 1. Draft plan save (isCurrentHome: false) never displays the banner.
+      client.pendingMovesResponse = PlannerPendingLocationMoves(
+        isCurrentHome: false,
+        reconcileEnabled: true,
+        syncAllowed: null,
+        planRevision: 2,
+        moves: [makeMove()],
+      );
+      await start(tester, accountClient: client);
+      await openHosted(tester, plan);
+      await drawWall(tester);
+      await tap(tester, find.byKey(const ValueKey('save-action')));
+      await tester.pumpAndSettle();
+      expect(client.pendingMovesRequests, isNotEmpty);
+      expect(
+        find.byKey(const ValueKey('pending-location-moves-bar')),
+        findsNothing,
+      );
+      expect(client.reconcileMoveRequests, isEmpty);
+
+      // 2. Current Home save shows banner; "Keep as draft only" dismisses
+      //    without calling reconcileLocationMoves.
+      client.pendingMovesResponse = PlannerPendingLocationMoves(
+        isCurrentHome: true,
+        reconcileEnabled: true,
+        syncAllowed: true,
+        planRevision: 3,
+        moves: [makeMove()],
+      );
+      await drawWall(tester);
+      await tap(tester, find.byKey(const ValueKey('save-action')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('pending-location-moves-bar')),
+        findsOneWidget,
+      );
+      expect(
+        find.text('Moved Breville Microwave to Utility Room. Update HomeHero?'),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const ValueKey('pending-moves-keep-draft')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('pending-location-moves-bar')),
+        findsNothing,
+      );
+      expect(client.reconcileMoveRequests, isEmpty);
+
+      // 3. Transient reconcile failure -> Refresh with unchanged payload MUST
+      //    preserve the exact same idempotency requestId on retry; malformed
+      //    responses are rejected without mutating the banner and also keep
+      //    the requestId intact until a valid outcome arrives.
+      var attempt = 0;
+      client.onReconcileLocationMoves =
+          (planId, requestId, planRevision, moves) async {
+            attempt++;
+            if (attempt == 1) {
+              throw const AccountException(
+                'Temporary HomeHero outage',
+                statusCode: 503,
+                code: 'reconcile-unavailable',
+              );
+            }
+            if (attempt == 2) {
+              // Mismatched echoed requestId must be rejected cleanly.
+              return PlannerReconcileLocationMovesResult(
+                requestId: '00000000-0000-4000-8000-000000000000',
+                planRevision: planRevision,
+                results: [
+                  for (final mv in moves)
+                    PlannerReconcileItemOutcome(
+                      itemId: mv.itemId,
+                      status: 'applied',
+                      locationId: mv.toLocationId,
+                      revision: mv.expectedRevision + 1,
+                    ),
+                ],
+              );
+            }
+            return PlannerReconcileLocationMovesResult(
+              requestId: requestId,
+              planRevision: planRevision,
+              results: [
+                for (final mv in moves)
+                  PlannerReconcileItemOutcome(
+                    itemId: mv.itemId,
+                    status: 'applied',
+                    locationId: mv.toLocationId,
+                    revision: mv.expectedRevision + 1,
+                  ),
+              ],
+            );
+          };
+      client.pendingMovesResponse = PlannerPendingLocationMoves(
+        isCurrentHome: true,
+        reconcileEnabled: true,
+        syncAllowed: true,
+        planRevision: 4,
+        moves: [makeMove()],
+      );
+      await drawWall(tester);
+      await tap(tester, find.byKey(const ValueKey('save-action')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('pending-moves-confirm')));
+      await tester.pumpAndSettle();
+      expect(client.reconcileMoveRequests, hasLength(1));
+      final firstRequestId = client.reconcileMoveRequests.first.requestId;
+      expect(
+        firstRequestId,
+        matches(
+          RegExp(
+            r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$',
+          ),
+        ),
+      );
+      expect(find.byKey(const ValueKey('pending-moves-error')), findsOneWidget);
+
+      // Tap Refresh while server returns the EXACT same revision and moves:
+      // retrying Update HomeHero must still reuse `firstRequestId`.
+      await tester.tap(find.byKey(const ValueKey('pending-moves-refresh')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('pending-moves-confirm')));
+      await tester.pumpAndSettle();
+      expect(client.reconcileMoveRequests, hasLength(2));
+      expect(
+        client.reconcileMoveRequests[1].requestId,
+        firstRequestId,
+        reason: 'unchanged Refresh after ambiguous failure must keep original requestId',
+      );
+      // Attempt 2 returned a mismatched requestId -> banner stays open with error.
+      expect(
+        find.byKey(const ValueKey('pending-location-moves-bar')),
+        findsOneWidget,
+      );
+      expect(find.textContaining('unexpected update response'), findsWidgets);
+
+      // Attempt 3 retries with the same requestId and succeeds cleanly.
+      await tester.tap(find.byKey(const ValueKey('pending-moves-confirm')));
+      await tester.pumpAndSettle();
+      expect(client.reconcileMoveRequests, hasLength(3));
+      expect(client.reconcileMoveRequests[2].requestId, firstRequestId);
+      expect(
+        find.byKey(const ValueKey('pending-location-moves-bar')),
+        findsNothing,
+      );
+
+      // 4. Conflict outcome locks Update HomeHero until Refresh; failed explicit
+      //    Refresh surfaces an error, and empty Refresh clears with status.
+      client.onReconcileLocationMoves =
+          (planId, requestId, planRevision, moves) async =>
+              PlannerReconcileLocationMovesResult(
+                requestId: requestId,
+                planRevision: planRevision,
+                results: [
+                  PlannerReconcileItemOutcome(
+                    itemId: moves.single.itemId,
+                    status: 'conflict',
+                    currentLocationId: 'loc-garage',
+                    currentRevision: 9,
+                  ),
+                ],
+              );
+      client.pendingMovesResponse = PlannerPendingLocationMoves(
+        isCurrentHome: true,
+        reconcileEnabled: true,
+        syncAllowed: true,
+        planRevision: 5,
+        moves: [makeMove()],
+      );
+      await drawWall(tester);
+      await tap(tester, find.byKey(const ValueKey('save-action')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('pending-moves-confirm')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('pending-moves-refresh')),
+        findsOneWidget,
+      );
+      expect(
+        tester
+            .widget<FilledButton>(
+              find.byKey(const ValueKey('pending-moves-confirm')),
+            )
+            .onPressed,
+        isNull,
+        reason: 'conflicted batch must require Refresh before re-confirming',
+      );
+
+      // Explicit Refresh failure updates error feedback instead of stalling.
+      client.onFetchPendingLocationMoves = (_, _) async =>
+          throw const AccountException('Refresh timed out', statusCode: 504);
+      await tester.tap(find.byKey(const ValueKey('pending-moves-refresh')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Refresh timed out'), findsWidgets);
+
+      // Refresh finding 0 eligible moves dismisses bar with explicit message.
+      client.onFetchPendingLocationMoves = null;
+      client.pendingMovesResponse = const PlannerPendingLocationMoves(
+        isCurrentHome: true,
+        reconcileEnabled: true,
+        syncAllowed: true,
+        planRevision: 5,
+        moves: [],
+      );
+      await tester.tap(find.byKey(const ValueKey('pending-moves-refresh')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('pending-location-moves-bar')),
+        findsNothing,
+      );
+      expect(
+        find.textContaining('No pending HomeHero room moves'),
+        findsOneWidget,
+      );
+
+      // 5. Initial syncAllowed: false offers Recheck Sync, and a >50 batch
+      //    shows the exact batch count and keeps destinations readable + buttons
+      //    tappable on a narrow 360px viewport even with very long item names.
+      final bigBatch = [
+        makeMove(
+          itemId: 'it-long-0',
+          itemName: 'Extraordinarily Long Stainless Countertop Convection Microwave Oven Model 9000',
+          toLocationName: 'Finished Basement Utility Room',
+        ),
+        for (var i = 1; i < 53; i++)
+          makeMove(
+            itemId: 'it-$i',
+            itemName: 'Appliance Unit $i',
+            toLocationName: 'Garage Bay $i',
+          ),
+      ];
+      client.pendingMovesResponse = PlannerPendingLocationMoves(
+        isCurrentHome: true,
+        reconcileEnabled: true,
+        syncAllowed: false,
+        planRevision: 6,
+        moves: bigBatch,
+      );
+      tester.view.physicalSize = const Size(360, 780);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+      await drawWall(tester);
+      await tap(tester, find.byKey(const ValueKey('save-action')));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Recheck Sync'), findsOneWidget);
+      expect(find.text('Update HomeHero (50 of 53)'), findsOneWidget);
+      expect(find.byKey(const ValueKey('pending-moves-list')), findsOneWidget);
+      // Destination for the long-named item is on its own dedicated line,
+      // independent of both itemName and fromLocationName length.
+      final dest0 = find.byKey(const ValueKey('pending-move-destination-0'));
+      expect(dest0, findsOneWidget);
+      expect(
+        tester.widget<Text>(dest0).data,
+        'To: Finished Basement Utility Room',
+      );
+      expect(tester.getRect(dest0).width, greaterThan(100));
+      expect(
+        tester
+            .widget<FilledButton>(
+              find.byKey(const ValueKey('pending-moves-confirm')),
+            )
+            .onPressed,
+        isNull,
+      );
+
+      // Recheck Sync re-enables confirmation once Sync becomes active.
+      client.pendingMovesResponse = PlannerPendingLocationMoves(
+        isCurrentHome: true,
+        reconcileEnabled: true,
+        syncAllowed: true,
+        planRevision: 6,
+        moves: bigBatch,
+      );
+      await tester.tap(find.byKey(const ValueKey('pending-moves-refresh')));
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<FilledButton>(
+              find.byKey(const ValueKey('pending-moves-confirm')),
+            )
+            .onPressed,
+        isNotNull,
+      );
+      expect(
+        tester
+            .widget<OutlinedButton>(
+              find.byKey(const ValueKey('pending-moves-keep-draft')),
+            )
+            .onPressed,
+        isNotNull,
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'Stage 4 move reconciliation defers save checks while POST is in flight, isolates delayed saves across account switch, and invalidates previews on observer entry',
+    (tester) async {
+      // Part 1: Save while reconcile POST is in flight must NOT release the
+      // write lock or overwrite the preview until the POST completes, then
+      // runs the deferred check cleanly.
+      final client = _PropertyHostedClient(seedBytes);
+      final plan = client._newPlan('Race Guard Home', seedBytes);
+      final initialMove = PlannerPendingLocationMove(
+        assetInstanceId: 'asset-1',
+        assetName: 'Microwave',
+        itemId: 'it-1',
+        itemName: 'Breville Microwave',
+        fromLocationId: 'loc-kitchen',
+        fromLocationName: 'Kitchen',
+        toLocationId: 'loc-utility',
+        toLocationName: 'Utility Room',
+        expectedRevision: 1,
+        expectedItemCreatedAt: '2026-12-01T10:00:00Z',
+        overlapRatio: 0.92,
+      );
+      client.pendingMovesResponse = PlannerPendingLocationMoves(
+        isCurrentHome: true,
+        reconcileEnabled: true,
+        syncAllowed: true,
+        planRevision: 2,
+        moves: [initialMove],
+      );
+      await start(tester, accountClient: client);
+      await openHosted(tester, plan);
+      await drawWall(tester, y: 150);
+      await tap(tester, find.byKey(const ValueKey('save-action')));
+      await tester.pumpAndSettle();
+
+      final inFlightPost = Completer<PlannerReconcileLocationMovesResult>();
+      client.onReconcileLocationMoves = (_, _, _, _) => inFlightPost.future;
+      final confirmFinder = find.byKey(const ValueKey('pending-moves-confirm'));
+      await tester.tap(confirmFinder);
+      await tester.pump();
+      expect(tester.widget<FilledButton>(confirmFinder).onPressed, isNull);
+
+      final checksBeforeSecondSave = client.pendingMovesRequests.length;
+      // Edit and save while POST is still unresolved.
+      await tester.tap(find.byKey(const ValueKey('wall-chain-tool')));
+      await tester.pump();
+      final canvas = find.byWidgetPredicate(
+        (widget) => widget is CustomPaint && widget.painter is PlanPainter,
+      );
+      await tester.dragFrom(
+        tester.getTopLeft(canvas) + const Offset(100, 260),
+        const Offset(250, 0),
+      );
+      await tester.pump();
+      await tester.tap(find.widgetWithText(ChoiceChip, 'Select'));
+      await tester.pump();
+
+      client.pendingMovesResponse = PlannerPendingLocationMoves(
+        isCurrentHome: true,
+        reconcileEnabled: true,
+        syncAllowed: true,
+        planRevision: 3,
+        moves: [
+          PlannerPendingLocationMove(
+            assetInstanceId: 'asset-2',
+            assetName: 'Fridge',
+            itemId: 'it-2',
+            itemName: 'Bosch Fridge',
+            fromLocationId: 'loc-kitchen',
+            fromLocationName: 'Kitchen',
+            toLocationId: 'loc-garage',
+            toLocationName: 'Garage',
+            expectedRevision: 2,
+            expectedItemCreatedAt: '2026-12-01T10:00:00Z',
+            overlapRatio: 0.90,
+          ),
+        ],
+      );
+      await tester.tap(find.byKey(const ValueKey('save-action')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      expect(
+        client.pendingMovesRequests.length,
+        checksBeforeSecondSave,
+        reason: 'save-triggered GET must be deferred while reconcile POST is in flight',
+      );
+      expect(
+        tester.widget<FilledButton>(confirmFinder).onPressed,
+        isNull,
+        reason:
+            'in-flight reconcile lock must remain held across concurrent save',
+      );
+
+      // Completing the original POST hides the stale preview immediately while
+      // the deferred GET for rev 3 is still pending, so the old preview can
+      // never be re-confirmed before the latest moves arrive.
+      final deferredGet = Completer<PlannerPendingLocationMoves>();
+      client.onFetchPendingLocationMoves = (_, _) => deferredGet.future;
+      final submitted = client.reconcileMoveRequests.single;
+      inFlightPost.complete(
+        PlannerReconcileLocationMovesResult(
+          requestId: submitted.requestId,
+          planRevision: submitted.planRevision,
+          results: [
+            PlannerReconcileItemOutcome(
+              itemId: submitted.moves.single.itemId,
+              status: 'applied',
+              locationId: submitted.moves.single.toLocationId,
+              revision: 2,
+            ),
+          ],
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(client.pendingMovesRequests.length, checksBeforeSecondSave + 1);
+      expect(
+        find.byKey(const ValueKey('pending-location-moves-bar')),
+        findsNothing,
+        reason: 'stale preview must not remain actionable while deferred GET is pending',
+      );
+      client.onFetchPendingLocationMoves = null;
+      deferredGet.complete(client.pendingMovesResponse!);
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Moved Bosch Fridge to Garage. Update HomeHero?'),
+        findsOneWidget,
+      );
+
+      // Part 2: Entering and resuming AI live sync while a reconcile POST is
+      // STILL in flight must clear the preview WITHOUT releasing the in-flight
+      // network write lock, so saving after resume defers GET until the first
+      // POST actually settles (preventing duplicate concurrent POSTs).
+      final observerInFlightPost =
+          Completer<PlannerReconcileLocationMovesResult>();
+      client.onReconcileLocationMoves = (_, _, _, _) =>
+          observerInFlightPost.future;
+      await tester.tap(find.byKey(const ValueKey('pending-moves-confirm')));
+      await tester.pump();
+      expect(client.reconcileMoveRequests, hasLength(2));
+
+      await tester.tap(find.byKey(const ValueKey('ai-live-sync-toggle')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('pending-location-moves-bar')),
+        findsNothing,
+      );
+      await tester.tap(find.byKey(const ValueKey('ai-live-sync-resume')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('pending-location-moves-bar')),
+        findsNothing,
+      );
+
+      // Save after resuming while the pre-observer POST is still unresolved:
+      // GET must stay deferred until the unresolved POST completes!
+      final checksWhileLocked = client.pendingMovesRequests.length;
+      await drawWall(tester, y: 310);
+      await tap(tester, find.byKey(const ValueKey('save-action')));
+      await tester.pump();
+      expect(
+        client.pendingMovesRequests.length,
+        checksWhileLocked,
+        reason: 'observer enter/resume must not release an in-flight reconcile lock',
+      );
+      expect(
+        find.byKey(const ValueKey('pending-location-moves-bar')),
+        findsNothing,
+      );
+
+      // Once the original POST finishes, the deferred check runs cleanly.
+      final secondReq = client.reconcileMoveRequests[1];
+      observerInFlightPost.complete(
+        PlannerReconcileLocationMovesResult(
+          requestId: secondReq.requestId,
+          planRevision: secondReq.planRevision,
+          results: [
+            PlannerReconcileItemOutcome(
+              itemId: secondReq.moves.single.itemId,
+              status: 'applied',
+              locationId: secondReq.moves.single.toLocationId,
+              revision: 3,
+            ),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(client.pendingMovesRequests.length, checksWhileLocked + 1);
+      expect(
+        find.byKey(const ValueKey('pending-location-moves-bar')),
+        findsOneWidget,
+      );
+
+      // Part 3: Explicit Refresh superseded by a save when both GETs fail must
+      // clear the Refresh spinner and re-enable the Refresh button instead of
+      // spinning indefinitely.
+      client.onReconcileLocationMoves = (_, _, _, _) async =>
+          throw const AccountException('Retry needed', statusCode: 503);
+      await tester.tap(find.byKey(const ValueKey('pending-moves-confirm')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('pending-moves-refresh')),
+        findsOneWidget,
+      );
+
+      final firstRefreshGet = Completer<PlannerPendingLocationMoves>();
+      final secondSaveGet = Completer<PlannerPendingLocationMoves>();
+      var getCall = 0;
+      client.onFetchPendingLocationMoves = (_, _) {
+        getCall++;
+        return getCall == 1 ? firstRefreshGet.future : secondSaveGet.future;
+      };
+      await tester.tap(find.byKey(const ValueKey('pending-moves-refresh')));
+      await tester.pump();
+      expect(
+        tester
+            .widget<TextButton>(
+              find.byKey(const ValueKey('pending-moves-refresh')),
+            )
+            .onPressed,
+        isNull,
+      );
+
+      // Draw & save while Refresh is pending -> supersedes Refresh GET.
+      await tester.tap(find.byKey(const ValueKey('wall-chain-tool')));
+      await tester.pump();
+      await tester.dragFrom(
+        tester.getTopLeft(canvas) + const Offset(100, 360),
+        const Offset(250, 0),
+      );
+      await tester.pump();
+      await tester.tap(find.widgetWithText(ChoiceChip, 'Select'));
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('save-action')));
+      await tester.pump();
+
+      firstRefreshGet.completeError(
+        const AccountException('first failed', statusCode: 502),
+      );
+      secondSaveGet.completeError(
+        const AccountException('second failed', statusCode: 502),
+      );
+      await tester.pumpAndSettle();
+      client.onFetchPendingLocationMoves = null;
+      expect(
+        tester
+            .widget<TextButton>(
+              find.byKey(const ValueKey('pending-moves-refresh')),
+            )
+            .onPressed,
+        isNotNull,
+        reason: 'superseded explicit Refresh must not spin indefinitely when both GETs fail',
+      );
+      expect(find.textContaining('second failed'), findsWidgets);
+
+      // Dismiss bar cleanly before testing cross-plan lock isolation and
+      // delayed-save account switch.
+      await tester.tap(find.byKey(const ValueKey('pending-moves-keep-draft')));
+      await tester.pumpAndSettle();
+
+      // Part 4: Starting a reconcile POST on Plan B must NOT erase Plan A's
+      // in-flight reconcile lock when returning to Plan A before A's POST settles.
+      final planB = client._newPlan('Second Home', seedBytes);
+      client.pendingMovesResponse = PlannerPendingLocationMoves(
+        isCurrentHome: true,
+        reconcileEnabled: true,
+        syncAllowed: true,
+        planRevision: 8,
+        moves: [initialMove],
+      );
+      await drawWall(tester, y: 380);
+      await tap(tester, find.byKey(const ValueKey('save-action')));
+      await tester.pumpAndSettle();
+
+      final planAPost = Completer<PlannerReconcileLocationMovesResult>();
+      final planBPost = Completer<PlannerReconcileLocationMovesResult>();
+      client.onReconcileLocationMoves = (pId, _, _, _) =>
+          pId == plan.id ? planAPost.future : planBPost.future;
+      final reqCountBeforeCrossPlan = client.reconcileMoveRequests.length;
+      await tester.tap(find.byKey(const ValueKey('pending-moves-confirm')));
+      await tester.pump();
+      expect(
+        client.reconcileMoveRequests,
+        hasLength(reqCountBeforeCrossPlan + 1),
+      );
+
+      Future<void> openHostedWhileBusy(HostedPlan target) async {
+        await tester.tap(find.byKey(const ValueKey('plan-file-menu')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.tap(find.byKey(const ValueKey('plan-menu-open-online')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.tap(find.byKey(ValueKey('online-open-${target.id}')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+      }
+
+      await openHostedWhileBusy(planB);
+      await drawWall(tester, y: 150);
+      await tap(tester, find.byKey(const ValueKey('save-action')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('pending-moves-confirm')));
+      await tester.pump();
+      expect(
+        client.reconcileMoveRequests,
+        hasLength(reqCountBeforeCrossPlan + 2),
+      );
+
+      // Return to Plan A while Plan A's POST is STILL unresolved: saving Plan A
+      // must keep GET deferred (preventing a second concurrent POST on Plan A).
+      await openHostedWhileBusy(plan);
+      final checksBeforeReturnSave = client.pendingMovesRequests.length;
+      await drawWall(tester, y: 410);
+      await tap(tester, find.byKey(const ValueKey('save-action')));
+      await tester.pump();
+      expect(
+        client.pendingMovesRequests.length,
+        checksBeforeReturnSave,
+        reason: 'Plan B reconcile POST must not erase Plan A in-flight lock',
+      );
+      expect(
+        find.byKey(const ValueKey('pending-location-moves-bar')),
+        findsNothing,
+      );
+
+      // Settle both POSTs cleanly.
+      final reqA = client.reconcileMoveRequests[reqCountBeforeCrossPlan];
+      final reqB = client.reconcileMoveRequests[reqCountBeforeCrossPlan + 1];
+      planBPost.complete(
+        PlannerReconcileLocationMovesResult(
+          requestId: reqB.requestId,
+          planRevision: reqB.planRevision,
+          results: [
+            PlannerReconcileItemOutcome(
+              itemId: reqB.moves.single.itemId,
+              status: 'applied',
+              locationId: reqB.moves.single.toLocationId,
+              revision: 2,
+            ),
+          ],
+        ),
+      );
+      planAPost.complete(
+        PlannerReconcileLocationMovesResult(
+          requestId: reqA.requestId,
+          planRevision: reqA.planRevision,
+          results: [
+            PlannerReconcileItemOutcome(
+              itemId: reqA.moves.single.itemId,
+              status: 'applied',
+              locationId: reqA.moves.single.toLocationId,
+              revision: 2,
+            ),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(client.pendingMovesRequests.length, checksBeforeReturnSave + 1);
+      await tester.tap(find.byKey(const ValueKey('pending-moves-keep-draft')));
+      await tester.pumpAndSettle();
+
+      // Part 5: A delayed hosted save completing after an account switch MUST
+      // NOT restore `_hostedPlan` or launch pending-move discovery under the
+      // new account.
+      await drawWall(tester, y: 440);
+      final pendingSave = Completer<HostedPlan>();
+      client.pendingSave = pendingSave;
+      final checksBeforeSwitch = client.pendingMovesRequests.length;
+      tester
+          .widget<InkWell>(find.byKey(const ValueKey('save-action')))
+          .onTap!();
+      await tester.pump();
+
+      tester
+          .widget<AccountButton>(find.byType(AccountButton))
+          .onSessionChanged!(const AccountSession(token: 'account-b-token'));
+      await tester.pump();
+      expectOfflineTitle('Race Guard Home • Unsaved');
+
+      pendingSave.complete(
+        HostedPlan(
+          id: plan.id,
+          title: plan.title,
+          revision: '99',
+          updatedAt: DateTime.utc(2026),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expectOfflineTitle('Race Guard Home • Unsaved');
+      expect(
+        client.pendingMovesRequests.length,
+        checksBeforeSwitch,
+        reason:
+            'delayed save after account switch must never query pending moves',
+      );
+      expect(
+        find.byKey(const ValueKey('pending-location-moves-bar')),
+        findsNothing,
+      );
     },
   );
 }

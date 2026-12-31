@@ -760,4 +760,125 @@ void main() {
       );
     },
   );
+
+  test('PlannerPendingLocationMoves and reconcile results handle nullable syncAllowed and validation', () {
+    final emptyUnknownSync = PlannerPendingLocationMoves.fromJson(const {
+      'isCurrentHome': true,
+      'reconcileEnabled': true,
+      'planRevision': 4,
+      'confirmedRevision': 3,
+      'moves': <Object?>[],
+    });
+    expect(emptyUnknownSync.isCurrentHome, isTrue);
+    expect(emptyUnknownSync.reconcileEnabled, isTrue);
+    expect(emptyUnknownSync.syncAllowed, isNull);
+    expect(emptyUnknownSync.planRevision, 4);
+    expect(emptyUnknownSync.confirmedRevision, 3);
+    expect(emptyUnknownSync.moves, isEmpty);
+
+    final pending = PlannerPendingLocationMoves.fromJson(const {
+      'isCurrentHome': true,
+      'reconcileEnabled': true,
+      'syncAllowed': true,
+      'planRevision': 5,
+      'moves': [
+        {
+          'assetInstanceId': 'asset-1',
+          'assetName': 'Microwave',
+          'itemId': 'it-1',
+          'itemName': 'Breville Microwave',
+          'fromLocationId': 'loc-kitchen',
+          'fromLocationName': 'Kitchen',
+          'toLocationId': 'loc-utility',
+          'toLocationName': 'Utility Room',
+          'expectedRevision': 2,
+          'expectedItemCreatedAt': '2026-12-01T10:00:00Z',
+          'overlapRatio': 0.92,
+        },
+      ],
+    });
+    expect(pending.syncAllowed, isTrue);
+    expect(pending.moves, hasLength(1));
+    expect(pending.moves.single.itemId, 'it-1');
+    expect(pending.moves.single.expectedRevision, 2);
+    expect(pending.moves.single.overlapRatio, closeTo(0.92, 1e-6));
+
+    expect(
+      () => PlannerPendingLocationMove.fromJson(const {
+        'assetInstanceId': 'asset-1',
+        'assetName': 'Microwave',
+        'itemId': 'it-1',
+        'itemName': 'Breville Microwave',
+        'toLocationId': 'loc-utility',
+        'toLocationName': 'Utility Room',
+        'expectedRevision': 0,
+        'expectedItemCreatedAt': '2026-12-01T10:00:00Z',
+        'overlapRatio': 0.92,
+      }),
+      throwsA(isA<AccountException>()),
+    );
+
+    // Fractional numeric revisions (e.g. 5.9) must never silently truncate.
+    expect(
+      () => PlannerPendingLocationMove.fromJson(const {
+        'assetInstanceId': 'asset-1',
+        'assetName': 'Microwave',
+        'itemId': 'it-1',
+        'itemName': 'Breville Microwave',
+        'toLocationId': 'loc-utility',
+        'toLocationName': 'Utility Room',
+        'expectedRevision': 2.7,
+        'expectedItemCreatedAt': '2026-12-01T10:00:00Z',
+        'overlapRatio': 0.92,
+      }),
+      throwsA(isA<AccountException>()),
+    );
+    expect(
+      () => PlannerPendingLocationMoves.fromJson(const {
+        'isCurrentHome': true,
+        'reconcileEnabled': true,
+        'planRevision': 5.9,
+        'moves': <Object?>[],
+      }),
+      throwsA(isA<AccountException>()),
+    );
+    expect(
+      () => PlannerReconcileLocationMovesResult.fromJson(const {
+        'requestId': '00000000-0000-4000-8000-000000000001',
+        'planRevision': 5.9,
+        'results': <Object?>[],
+      }),
+      throwsA(isA<AccountException>()),
+    );
+    expect(
+      () => PlannerReconcileItemOutcome.fromJson(const {
+        'itemId': 'it-1',
+        'status': 'applied',
+        'revision': 3.5,
+      }),
+      throwsA(isA<AccountException>()),
+    );
+
+    final outcome = PlannerReconcileLocationMovesResult.fromJson(const {
+      'requestId': '00000000-0000-4000-8000-000000000001',
+      'planRevision': 5,
+      'results': [
+        {
+          'itemId': 'it-1',
+          'status': 'applied',
+          'locationId': 'loc-utility',
+          'revision': 3,
+        },
+        {
+          'itemId': 'it-2',
+          'status': 'conflict',
+          'currentLocationId': 'loc-garage',
+          'currentRevision': 9,
+        },
+      ],
+    });
+    expect(outcome.results[0].isSettled, isTrue);
+    expect(outcome.results[1].isSettled, isFalse);
+    expect(outcome.results[1].currentLocationId, 'loc-garage');
+  });
 }

@@ -5045,3 +5045,12 @@ when the account, plan, room, link or dialog context changes. Fixed HomeHero
 item detail links are validated before opening. Integration-disabled,
 unlinked, deleted, stale and restricted states are shown without changing plan
 content or inventory.
+
+Saving plan geometry never mutates HomeHero inventory automatically. On the
+plan designated as the property's Current Home, saving checks for linked
+objects whose saved placement moved into a different mapped room and, when any
+are found, offers an explicit confirmation bar (**Update HomeHero** or **Keep
+as draft only**). Draft or alternative plans never propose HomeHero updates.
+Confirming sends an idempotent request keyed by a client-generated UUID and
+refreshes linked item cards when updates are applied; choosing **Keep as draft
+only** dismisses the prompt without modifying HomeHero.

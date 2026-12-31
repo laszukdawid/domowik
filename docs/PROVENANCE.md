@@ -328,10 +328,13 @@ the project's existing notices. Capture details are in [Documentation images](im
 
 ## HomeHero property and inventory integration
 
-The browser property manager and room inventory controls implement the
-owner-approved HomeHero/Planner HTTP contract and use the editor's existing
-same-origin account session. Property, location and item IDs in focused tests
-are synthetic; no personal plan, live account, external application source,
-artwork or test vector was used. No third-party dependency, distributed asset
-or notice obligation was added. External inventory is read from the hosted
-service at request time and is not included in a Domowik plan package.
+The browser property manager, room inventory controls, and post-save cross-room
+move confirmation bar implement the owner-approved HomeHero/Planner HTTP
+contract (including the editor-facing read-only pending-move discovery and
+explicitly confirmed idempotent move-reconciliation endpoints) using the
+editor's existing same-origin account session. Property, location, item and
+move-reconciliation IDs in focused tests are synthetic; no personal plan, live
+account, external application source, artwork or test vector was used. No
+third-party dependency, distributed asset or notice obligation was added.
+External inventory is fetched from the hosted service at request time and is
+not included in a Domowik plan package.

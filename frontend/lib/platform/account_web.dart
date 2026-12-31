@@ -524,6 +524,47 @@ class BrowserAccountClient extends HostedPlanProtocol
   }
 
   @override
+  Future<PlannerPendingLocationMoves> fetchPendingLocationMoves(
+    AccountSession session,
+    String planId,
+  ) async {
+    try {
+      return PlannerPendingLocationMoves.fromJson(
+        await requestJson(
+          session,
+          'GET',
+          '${HostedPlanProtocol.planPath(planId)}/homehero-moves',
+        ),
+      );
+    } on AccountException catch (error) {
+      if (error.statusCode == 404) {
+        return const PlannerPendingLocationMoves.empty();
+      }
+      rethrow;
+    }
+  }
+
+  @override
+  Future<PlannerReconcileLocationMovesResult> reconcileLocationMoves(
+    AccountSession session,
+    String planId, {
+    required String requestId,
+    required int planRevision,
+    required List<PlannerReconcileMoveInput> moves,
+  }) async => PlannerReconcileLocationMovesResult.fromJson(
+    await requestJson(
+      session,
+      'POST',
+      '${HostedPlanProtocol.planPath(planId)}/homehero-moves/reconcile',
+      json: {
+        'requestId': requestId,
+        'planRevision': planRevision,
+        'moves': [for (final mv in moves) mv.toJson()],
+      },
+    ),
+  );
+
+  @override
   Future<bool> openItemUri(Uri uri) async {
     final safe = validatedHomeHeroItemUri(uri.toString());
     if (safe == null) return false;

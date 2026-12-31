@@ -599,7 +599,285 @@ abstract interface class PropertyPlannerClient {
     String planId,
     String assetInstanceId,
   );
+  Future<PlannerPendingLocationMoves> fetchPendingLocationMoves(
+    AccountSession session,
+    String planId,
+  );
+  Future<PlannerReconcileLocationMovesResult> reconcileLocationMoves(
+    AccountSession session,
+    String planId, {
+    required String requestId,
+    required int planRevision,
+    required List<PlannerReconcileMoveInput> moves,
+  });
   Future<bool> openItemUri(Uri uri);
+}
+
+int? _strictJsonInt(Object? value) => value is int ? value : null;
+
+class PlannerPendingLocationMove {
+  const PlannerPendingLocationMove({
+    required this.assetInstanceId,
+    required this.assetName,
+    required this.itemId,
+    required this.itemName,
+    this.fromLocationId,
+    this.fromLocationName,
+    required this.toLocationId,
+    required this.toLocationName,
+    required this.expectedRevision,
+    required this.expectedItemCreatedAt,
+    required this.overlapRatio,
+  });
+
+  final String assetInstanceId;
+  final String assetName;
+  final String itemId;
+  final String itemName;
+  final String? fromLocationId;
+  final String? fromLocationName;
+  final String toLocationId;
+  final String toLocationName;
+  final int expectedRevision;
+  final String expectedItemCreatedAt;
+  final double overlapRatio;
+
+  factory PlannerPendingLocationMove.fromJson(Object? value) {
+    final expectedRevision = value is Map
+        ? _strictJsonInt(value['expectedRevision'])
+        : null;
+    if (value is! Map ||
+        value['assetInstanceId'] is! String ||
+        value['assetName'] is! String ||
+        value['itemId'] is! String ||
+        value['itemName'] is! String ||
+        value['toLocationId'] is! String ||
+        value['toLocationName'] is! String ||
+        expectedRevision == null ||
+        value['expectedItemCreatedAt'] is! String ||
+        value['overlapRatio'] is! num) {
+      throw const AccountException(
+        'The server sent an unexpected pending location move',
+      );
+    }
+    String? optionalString(String key) {
+      final raw = value[key];
+      if (raw is! String) return null;
+      final trimmed = raw.trim();
+      return trimmed.isEmpty ? null : trimmed;
+    }
+
+    final itemId = (value['itemId'] as String).trim();
+    final toLocationId = (value['toLocationId'] as String).trim();
+    final expectedItemCreatedAt = (value['expectedItemCreatedAt'] as String)
+        .trim();
+    final overlapRatio = (value['overlapRatio'] as num).toDouble();
+    if (itemId.isEmpty ||
+        toLocationId.isEmpty ||
+        expectedItemCreatedAt.isEmpty ||
+        expectedRevision < 1 ||
+        !overlapRatio.isFinite) {
+      throw const AccountException(
+        'The server sent an unexpected pending location move',
+      );
+    }
+    return PlannerPendingLocationMove(
+      assetInstanceId: (value['assetInstanceId'] as String).trim(),
+      assetName: (value['assetName'] as String).trim(),
+      itemId: itemId,
+      itemName: (value['itemName'] as String).trim(),
+      fromLocationId: optionalString('fromLocationId'),
+      fromLocationName: optionalString('fromLocationName'),
+      toLocationId: toLocationId,
+      toLocationName: (value['toLocationName'] as String).trim(),
+      expectedRevision: expectedRevision,
+      expectedItemCreatedAt: expectedItemCreatedAt,
+      overlapRatio: overlapRatio.clamp(0.0, 1.0),
+    );
+  }
+}
+
+class PlannerPendingLocationMoves {
+  const PlannerPendingLocationMoves({
+    required this.isCurrentHome,
+    required this.reconcileEnabled,
+    this.syncAllowed,
+    required this.planRevision,
+    this.confirmedRevision,
+    required this.moves,
+  });
+
+  const PlannerPendingLocationMoves.empty()
+    : isCurrentHome = false,
+      reconcileEnabled = false,
+      syncAllowed = null,
+      planRevision = 0,
+      confirmedRevision = null,
+      moves = const [];
+
+  final bool isCurrentHome;
+  final bool reconcileEnabled;
+  final bool? syncAllowed;
+  final int planRevision;
+  final int? confirmedRevision;
+  final List<PlannerPendingLocationMove> moves;
+
+  PlannerPendingLocationMoves copyWith({
+    bool? syncAllowed,
+    List<PlannerPendingLocationMove>? moves,
+  }) => PlannerPendingLocationMoves(
+    isCurrentHome: isCurrentHome,
+    reconcileEnabled: reconcileEnabled,
+    syncAllowed: syncAllowed ?? this.syncAllowed,
+    planRevision: planRevision,
+    confirmedRevision: confirmedRevision,
+    moves: moves ?? this.moves,
+  );
+
+  factory PlannerPendingLocationMoves.fromJson(Object? value) {
+    final rawSyncAllowed = value is Map ? value['syncAllowed'] : null;
+    final planRevision = value is Map
+        ? _strictJsonInt(value['planRevision'])
+        : null;
+    final rawConfirmed = value is Map ? value['confirmedRevision'] : null;
+    final confirmedRevision = rawConfirmed == null
+        ? null
+        : _strictJsonInt(rawConfirmed);
+    if (value is! Map ||
+        value['isCurrentHome'] is! bool ||
+        value['reconcileEnabled'] is! bool ||
+        (rawSyncAllowed != null && rawSyncAllowed is! bool) ||
+        planRevision == null ||
+        planRevision < 0 ||
+        (rawConfirmed != null &&
+            (confirmedRevision == null || confirmedRevision < 0)) ||
+        value['moves'] is! List) {
+      throw const AccountException(
+        'The server sent an unexpected pending moves response',
+      );
+    }
+    return PlannerPendingLocationMoves(
+      isCurrentHome: value['isCurrentHome'] as bool,
+      reconcileEnabled: value['reconcileEnabled'] as bool,
+      syncAllowed: rawSyncAllowed as bool?,
+      planRevision: planRevision,
+      confirmedRevision: confirmedRevision,
+      moves: [
+        for (final row in value['moves'] as List)
+          PlannerPendingLocationMove.fromJson(row),
+      ],
+    );
+  }
+}
+
+class PlannerReconcileMoveInput {
+  const PlannerReconcileMoveInput({
+    required this.itemId,
+    this.expectedLocationId,
+    required this.expectedRevision,
+    required this.expectedItemCreatedAt,
+    required this.toLocationId,
+  });
+
+  final String itemId;
+  final String? expectedLocationId;
+  final int expectedRevision;
+  final String expectedItemCreatedAt;
+  final String toLocationId;
+
+  Map<String, Object?> toJson() => {
+    'itemId': itemId,
+    if (expectedLocationId != null && expectedLocationId!.isNotEmpty)
+      'expectedLocationId': expectedLocationId,
+    'expectedRevision': expectedRevision,
+    'expectedItemCreatedAt': expectedItemCreatedAt,
+    'toLocationId': toLocationId,
+  };
+}
+
+class PlannerReconcileItemOutcome {
+  const PlannerReconcileItemOutcome({
+    required this.itemId,
+    required this.status,
+    this.locationId,
+    this.revision,
+    this.currentLocationId,
+    this.currentRevision,
+  });
+
+  final String itemId;
+  final String status;
+  final String? locationId;
+  final int? revision;
+  final String? currentLocationId;
+  final int? currentRevision;
+
+  bool get isSettled => status == 'applied' || status == 'alreadyApplied';
+
+  factory PlannerReconcileItemOutcome.fromJson(Object? value) {
+    final rawRev = value is Map ? value['revision'] : null;
+    final parsedRev = rawRev == null ? null : _strictJsonInt(rawRev);
+    final rawCurrentRev = value is Map ? value['currentRevision'] : null;
+    final parsedCurrentRev = rawCurrentRev == null
+        ? null
+        : _strictJsonInt(rawCurrentRev);
+    if (value is! Map ||
+        value['itemId'] is! String ||
+        value['status'] is! String ||
+        (rawRev != null && parsedRev == null) ||
+        (rawCurrentRev != null && parsedCurrentRev == null)) {
+      throw const AccountException(
+        'The server sent an unexpected move reconciliation outcome',
+      );
+    }
+    return PlannerReconcileItemOutcome(
+      itemId: (value['itemId'] as String).trim(),
+      status: (value['status'] as String).trim(),
+      locationId: value['locationId'] is String
+          ? (value['locationId'] as String).trim()
+          : null,
+      revision: parsedRev,
+      currentLocationId: value['currentLocationId'] is String
+          ? (value['currentLocationId'] as String).trim()
+          : null,
+      currentRevision: parsedCurrentRev,
+    );
+  }
+}
+
+class PlannerReconcileLocationMovesResult {
+  const PlannerReconcileLocationMovesResult({
+    required this.requestId,
+    required this.planRevision,
+    required this.results,
+  });
+
+  final String requestId;
+  final int planRevision;
+  final List<PlannerReconcileItemOutcome> results;
+
+  factory PlannerReconcileLocationMovesResult.fromJson(Object? value) {
+    final planRevision = value is Map
+        ? _strictJsonInt(value['planRevision'])
+        : null;
+    if (value is! Map ||
+        value['requestId'] is! String ||
+        planRevision == null ||
+        planRevision < 0 ||
+        value['results'] is! List) {
+      throw const AccountException(
+        'The server sent an unexpected move reconciliation response',
+      );
+    }
+    return PlannerReconcileLocationMovesResult(
+      requestId: (value['requestId'] as String).trim(),
+      planRevision: planRevision,
+      results: [
+        for (final row in value['results'] as List)
+          PlannerReconcileItemOutcome.fromJson(row),
+      ],
+    );
+  }
 }
 
 String? validatedPropertyHint(String? value) {
