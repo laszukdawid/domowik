@@ -3038,14 +3038,117 @@ void main() {
       );
       expect(find.textContaining('second failed'), findsWidgets);
 
-      // Dismiss bar cleanly before testing delayed-save account switch.
+      // Dismiss bar cleanly before testing cross-plan lock isolation and
+      // delayed-save account switch.
       await tester.tap(find.byKey(const ValueKey('pending-moves-keep-draft')));
       await tester.pumpAndSettle();
 
-      // Part 4: A delayed hosted save completing after an account switch MUST
+      // Part 4: Starting a reconcile POST on Plan B must NOT erase Plan A's
+      // in-flight reconcile lock when returning to Plan A before A's POST settles.
+      final planB = client._newPlan('Second Home', seedBytes);
+      client.pendingMovesResponse = PlannerPendingLocationMoves(
+        isCurrentHome: true,
+        reconcileEnabled: true,
+        syncAllowed: true,
+        planRevision: 8,
+        moves: [initialMove],
+      );
+      await drawWall(tester, y: 380);
+      await tap(tester, find.byKey(const ValueKey('save-action')));
+      await tester.pumpAndSettle();
+
+      final planAPost = Completer<PlannerReconcileLocationMovesResult>();
+      final planBPost = Completer<PlannerReconcileLocationMovesResult>();
+      client.onReconcileLocationMoves = (pId, _, _, _) =>
+          pId == plan.id ? planAPost.future : planBPost.future;
+      final reqCountBeforeCrossPlan = client.reconcileMoveRequests.length;
+      await tester.tap(find.byKey(const ValueKey('pending-moves-confirm')));
+      await tester.pump();
+      expect(
+        client.reconcileMoveRequests,
+        hasLength(reqCountBeforeCrossPlan + 1),
+      );
+
+      Future<void> openHostedWhileBusy(HostedPlan target) async {
+        await tester.tap(find.byKey(const ValueKey('plan-file-menu')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.tap(find.byKey(const ValueKey('plan-menu-open-online')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.tap(find.byKey(ValueKey('online-open-${target.id}')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+      }
+
+      await openHostedWhileBusy(planB);
+      await drawWall(tester, y: 150);
+      await tap(tester, find.byKey(const ValueKey('save-action')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('pending-moves-confirm')));
+      await tester.pump();
+      expect(
+        client.reconcileMoveRequests,
+        hasLength(reqCountBeforeCrossPlan + 2),
+      );
+
+      // Return to Plan A while Plan A's POST is STILL unresolved: saving Plan A
+      // must keep GET deferred (preventing a second concurrent POST on Plan A).
+      await openHostedWhileBusy(plan);
+      final checksBeforeReturnSave = client.pendingMovesRequests.length;
+      await drawWall(tester, y: 410);
+      await tap(tester, find.byKey(const ValueKey('save-action')));
+      await tester.pump();
+      expect(
+        client.pendingMovesRequests.length,
+        checksBeforeReturnSave,
+        reason: 'Plan B reconcile POST must not erase Plan A in-flight lock',
+      );
+      expect(
+        find.byKey(const ValueKey('pending-location-moves-bar')),
+        findsNothing,
+      );
+
+      // Settle both POSTs cleanly.
+      final reqA = client.reconcileMoveRequests[reqCountBeforeCrossPlan];
+      final reqB = client.reconcileMoveRequests[reqCountBeforeCrossPlan + 1];
+      planBPost.complete(
+        PlannerReconcileLocationMovesResult(
+          requestId: reqB.requestId,
+          planRevision: reqB.planRevision,
+          results: [
+            PlannerReconcileItemOutcome(
+              itemId: reqB.moves.single.itemId,
+              status: 'applied',
+              locationId: reqB.moves.single.toLocationId,
+              revision: 2,
+            ),
+          ],
+        ),
+      );
+      planAPost.complete(
+        PlannerReconcileLocationMovesResult(
+          requestId: reqA.requestId,
+          planRevision: reqA.planRevision,
+          results: [
+            PlannerReconcileItemOutcome(
+              itemId: reqA.moves.single.itemId,
+              status: 'applied',
+              locationId: reqA.moves.single.toLocationId,
+              revision: 2,
+            ),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(client.pendingMovesRequests.length, checksBeforeReturnSave + 1);
+      await tester.tap(find.byKey(const ValueKey('pending-moves-keep-draft')));
+      await tester.pumpAndSettle();
+
+      // Part 5: A delayed hosted save completing after an account switch MUST
       // NOT restore `_hostedPlan` or launch pending-move discovery under the
       // new account.
-      await drawWall(tester, y: 400);
+      await drawWall(tester, y: 440);
       final pendingSave = Completer<HostedPlan>();
       client.pendingSave = pendingSave;
       final checksBeforeSwitch = client.pendingMovesRequests.length;

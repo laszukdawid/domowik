@@ -302,8 +302,8 @@ class PlanPageState extends State<PlanPage>
     String requestId,
   })?
   _submittedReconcileAttempt;
-  ({AccountSession session, int accountClientGen, String planId})?
-  _inFlightReconcileLock;
+  final Set<({AccountSession session, int accountClientGen, String planId})>
+  _inFlightReconcileLocks = {};
   bool _reconcilingLocationMoves = false;
   bool _pendingMovesRefreshing = false;
   bool _pendingMovesNeedsRefresh = false;
@@ -369,11 +369,15 @@ class PlanPageState extends State<PlanPage>
       !_isLiveSyncActive &&
       !_hostedReloadInFlight;
   bool get _isCurrentPlanReconcileInFlight {
-    final lock = _inFlightReconcileLock;
-    return lock != null &&
-        identical(lock.session, _accountSession) &&
-        lock.accountClientGen == _accountClientGeneration &&
-        lock.planId == _hostedPlan?.id;
+    final session = _accountSession;
+    final planId = _hostedPlan?.id;
+    if (session == null || planId == null) return false;
+    return _inFlightReconcileLocks.any(
+      (lock) =>
+          identical(lock.session, session) &&
+          lock.accountClientGen == _accountClientGeneration &&
+          lock.planId == planId,
+    );
   }
 
   String? _loadError;
@@ -4176,7 +4180,7 @@ class PlanPageState extends State<PlanPage>
       accountClientGen: accountClientGen,
       planId: planId,
     );
-    _inFlightReconcileLock = lockToken;
+    _inFlightReconcileLocks.add(lockToken);
     HostedPlan? deferredToRun;
 
     setState(() {
@@ -4426,9 +4430,7 @@ class PlanPageState extends State<PlanPage>
         _setStatus(_pendingMovesError!, isError: true);
       });
     } finally {
-      if (identical(_inFlightReconcileLock, lockToken)) {
-        _inFlightReconcileLock = null;
-      }
+      _inFlightReconcileLocks.remove(lockToken);
       // If a save occurred while this lock remained held (including after an
       // observer enter/resume cycle invalidated the original preview), run the
       // deferred check now that no reconcile POST is in flight.
