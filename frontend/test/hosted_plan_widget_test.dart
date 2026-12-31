@@ -2735,12 +2735,13 @@ void main() {
       expect(find.text('Recheck Sync'), findsOneWidget);
       expect(find.text('Update HomeHero (50 of 53)'), findsOneWidget);
       expect(find.byKey(const ValueKey('pending-moves-list')), findsOneWidget);
-      // Destination for the long-named item is on its own line and readable.
+      // Destination for the long-named item is on its own dedicated line,
+      // independent of both itemName and fromLocationName length.
       final dest0 = find.byKey(const ValueKey('pending-move-destination-0'));
       expect(dest0, findsOneWidget);
       expect(
         tester.widget<Text>(dest0).data,
-        'Kitchen to Finished Basement Utility Room',
+        'To: Finished Basement Utility Room',
       );
       expect(tester.getRect(dest0).width, greaterThan(100));
       expect(
@@ -2875,7 +2876,11 @@ void main() {
             'in-flight reconcile lock must remain held across concurrent save',
       );
 
-      // Completing the original POST drains the deferred check for rev 3.
+      // Completing the original POST hides the stale preview immediately while
+      // the deferred GET for rev 3 is still pending, so the old preview can
+      // never be re-confirmed before the latest moves arrive.
+      final deferredGet = Completer<PlannerPendingLocationMoves>();
+      client.onFetchPendingLocationMoves = (_, _) => deferredGet.future;
       final submitted = client.reconcileMoveRequests.single;
       inFlightPost.complete(
         PlannerReconcileLocationMovesResult(
@@ -2891,32 +2896,156 @@ void main() {
           ],
         ),
       );
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
       expect(client.pendingMovesRequests.length, checksBeforeSecondSave + 1);
+      expect(
+        find.byKey(const ValueKey('pending-location-moves-bar')),
+        findsNothing,
+        reason: 'stale preview must not remain actionable while deferred GET is pending',
+      );
+      client.onFetchPendingLocationMoves = null;
+      deferredGet.complete(client.pendingMovesResponse!);
+      await tester.pumpAndSettle();
       expect(
         find.text('Moved Bosch Fridge to Garage. Update HomeHero?'),
         findsOneWidget,
       );
 
-      // Part 2: Entering AI live sync invalidates the banner immediately and
-      // resuming never resurrects the stale preview.
-      await tap(tester, find.byKey(const ValueKey('ai-live-sync-toggle')));
+      // Part 2: Entering and resuming AI live sync while a reconcile POST is
+      // STILL in flight must clear the preview WITHOUT releasing the in-flight
+      // network write lock, so saving after resume defers GET until the first
+      // POST actually settles (preventing duplicate concurrent POSTs).
+      final observerInFlightPost =
+          Completer<PlannerReconcileLocationMovesResult>();
+      client.onReconcileLocationMoves = (_, _, _, _) =>
+          observerInFlightPost.future;
+      await tester.tap(find.byKey(const ValueKey('pending-moves-confirm')));
+      await tester.pump();
+      expect(client.reconcileMoveRequests, hasLength(2));
+
+      await tester.tap(find.byKey(const ValueKey('ai-live-sync-toggle')));
       await tester.pumpAndSettle();
       expect(
         find.byKey(const ValueKey('pending-location-moves-bar')),
         findsNothing,
       );
-      await tap(tester, find.byKey(const ValueKey('ai-live-sync-resume')));
+      await tester.tap(find.byKey(const ValueKey('ai-live-sync-resume')));
       await tester.pumpAndSettle();
       expect(
         find.byKey(const ValueKey('pending-location-moves-bar')),
         findsNothing,
       );
 
-      // Part 3: A delayed hosted save completing after an account switch MUST
+      // Save after resuming while the pre-observer POST is still unresolved:
+      // GET must stay deferred until the unresolved POST completes!
+      final checksWhileLocked = client.pendingMovesRequests.length;
+      await drawWall(tester, y: 310);
+      await tap(tester, find.byKey(const ValueKey('save-action')));
+      await tester.pump();
+      expect(
+        client.pendingMovesRequests.length,
+        checksWhileLocked,
+        reason: 'observer enter/resume must not release an in-flight reconcile lock',
+      );
+      expect(
+        find.byKey(const ValueKey('pending-location-moves-bar')),
+        findsNothing,
+      );
+
+      // Once the original POST finishes, the deferred check runs cleanly.
+      final secondReq = client.reconcileMoveRequests[1];
+      observerInFlightPost.complete(
+        PlannerReconcileLocationMovesResult(
+          requestId: secondReq.requestId,
+          planRevision: secondReq.planRevision,
+          results: [
+            PlannerReconcileItemOutcome(
+              itemId: secondReq.moves.single.itemId,
+              status: 'applied',
+              locationId: secondReq.moves.single.toLocationId,
+              revision: 3,
+            ),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(client.pendingMovesRequests.length, checksWhileLocked + 1);
+      expect(
+        find.byKey(const ValueKey('pending-location-moves-bar')),
+        findsOneWidget,
+      );
+
+      // Part 3: Explicit Refresh superseded by a save when both GETs fail must
+      // clear the Refresh spinner and re-enable the Refresh button instead of
+      // spinning indefinitely.
+      client.onReconcileLocationMoves = (_, _, _, _) async =>
+          throw const AccountException('Retry needed', statusCode: 503);
+      await tester.tap(find.byKey(const ValueKey('pending-moves-confirm')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('pending-moves-refresh')),
+        findsOneWidget,
+      );
+
+      final firstRefreshGet = Completer<PlannerPendingLocationMoves>();
+      final secondSaveGet = Completer<PlannerPendingLocationMoves>();
+      var getCall = 0;
+      client.onFetchPendingLocationMoves = (_, _) {
+        getCall++;
+        return getCall == 1 ? firstRefreshGet.future : secondSaveGet.future;
+      };
+      await tester.tap(find.byKey(const ValueKey('pending-moves-refresh')));
+      await tester.pump();
+      expect(
+        tester
+            .widget<TextButton>(
+              find.byKey(const ValueKey('pending-moves-refresh')),
+            )
+            .onPressed,
+        isNull,
+      );
+
+      // Draw & save while Refresh is pending -> supersedes Refresh GET.
+      await tester.tap(find.byKey(const ValueKey('wall-chain-tool')));
+      await tester.pump();
+      await tester.dragFrom(
+        tester.getTopLeft(canvas) + const Offset(100, 360),
+        const Offset(250, 0),
+      );
+      await tester.pump();
+      await tester.tap(find.widgetWithText(ChoiceChip, 'Select'));
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('save-action')));
+      await tester.pump();
+
+      firstRefreshGet.completeError(
+        const AccountException('first failed', statusCode: 502),
+      );
+      secondSaveGet.completeError(
+        const AccountException('second failed', statusCode: 502),
+      );
+      await tester.pumpAndSettle();
+      client.onFetchPendingLocationMoves = null;
+      expect(
+        tester
+            .widget<TextButton>(
+              find.byKey(const ValueKey('pending-moves-refresh')),
+            )
+            .onPressed,
+        isNotNull,
+        reason: 'superseded explicit Refresh must not spin indefinitely when both GETs fail',
+      );
+      expect(find.textContaining('second failed'), findsWidgets);
+
+      // Dismiss bar cleanly before testing delayed-save account switch.
+      await tester.tap(find.byKey(const ValueKey('pending-moves-keep-draft')));
+      await tester.pumpAndSettle();
+
+      // Part 4: A delayed hosted save completing after an account switch MUST
       // NOT restore `_hostedPlan` or launch pending-move discovery under the
       // new account.
-      await drawWall(tester, y: 340);
+      await drawWall(tester, y: 400);
       final pendingSave = Completer<HostedPlan>();
       client.pendingSave = pendingSave;
       final checksBeforeSwitch = client.pendingMovesRequests.length;

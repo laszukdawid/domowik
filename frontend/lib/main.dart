@@ -302,6 +302,8 @@ class PlanPageState extends State<PlanPage>
     String requestId,
   })?
   _submittedReconcileAttempt;
+  ({AccountSession session, int accountClientGen, String planId})?
+  _inFlightReconcileLock;
   bool _reconcilingLocationMoves = false;
   bool _pendingMovesRefreshing = false;
   bool _pendingMovesNeedsRefresh = false;
@@ -366,6 +368,14 @@ class PlanPageState extends State<PlanPage>
       _accountSession != null &&
       !_isLiveSyncActive &&
       !_hostedReloadInFlight;
+  bool get _isCurrentPlanReconcileInFlight {
+    final lock = _inFlightReconcileLock;
+    return lock != null &&
+        identical(lock.session, _accountSession) &&
+        lock.accountClientGen == _accountClientGeneration &&
+        lock.planId == _hostedPlan?.id;
+  }
+
   String? _loadError;
   int _abi = 0;
   PlanSession? _session;
@@ -3985,7 +3995,7 @@ class PlanPageState extends State<PlanPage>
     HostedPlan plan, {
     bool explicitRefresh = false,
   }) async {
-    if (_reconcilingLocationMoves) {
+    if (_reconcilingLocationMoves || _isCurrentPlanReconcileInFlight) {
       if (!explicitRefresh) {
         _deferredPendingMovesCheckPlan = plan;
       }
@@ -4007,6 +4017,7 @@ class PlanPageState extends State<PlanPage>
     final accountClientGen = _accountClientGeneration;
     final accountSessionRev = _accountSessionChanges.value;
     final planId = plan.id;
+    final hadRefreshPending = explicitRefresh || _pendingMovesRefreshing;
     if (explicitRefresh) {
       setState(() => _pendingMovesRefreshing = true);
     }
@@ -4014,6 +4025,7 @@ class PlanPageState extends State<PlanPage>
       final pending = await client.fetchPendingLocationMoves(session, planId);
       if (_pendingMovesCheckGen != checkGen ||
           _reconcilingLocationMoves ||
+          _isCurrentPlanReconcileInFlight ||
           !_isIdleHostedWriterContext(
             planId: planId,
             session: session,
@@ -4028,7 +4040,7 @@ class PlanPageState extends State<PlanPage>
       if (!pending.isCurrentHome ||
           !pending.reconcileEnabled ||
           pending.moves.isEmpty) {
-        final clearStatus = explicitRefresh
+        final clearStatus = hadRefreshPending
             ? (!pending.isCurrentHome
                   ? 'This plan is no longer set as Current Home.'
                   : !pending.reconcileEnabled
@@ -4077,7 +4089,7 @@ class PlanPageState extends State<PlanPage>
         _pendingMovesRefreshing = false;
         _pendingMovesNeedsRefresh = false;
         _pendingMovesError = null;
-        if (explicitRefresh) {
+        if (hadRefreshPending) {
           _setStatus(
             pending.syncAllowed == false
                 ? 'HomeHero Sync is still required to update inventory locations.'
@@ -4089,6 +4101,7 @@ class PlanPageState extends State<PlanPage>
     } on Object catch (error) {
       if (_pendingMovesCheckGen != checkGen ||
           _reconcilingLocationMoves ||
+          _isCurrentPlanReconcileInFlight ||
           !_isIdleHostedWriterContext(
             planId: planId,
             session: session,
@@ -4100,7 +4113,7 @@ class PlanPageState extends State<PlanPage>
           )) {
         return;
       }
-      if (explicitRefresh) {
+      if (hadRefreshPending || _pendingMovesRefreshing) {
         final detail = error is AccountException ? error.message : '$error';
         setState(() {
           _pendingMovesRefreshing = false;
@@ -4114,7 +4127,11 @@ class PlanPageState extends State<PlanPage>
   }
 
   Future<void> _confirmPendingLocationMoves() async {
-    if (_reconcilingLocationMoves || _pendingMovesRefreshing) return;
+    if (_reconcilingLocationMoves ||
+        _isCurrentPlanReconcileInFlight ||
+        _pendingMovesRefreshing) {
+      return;
+    }
     final client = _propertyPlannerClient;
     final session = _accountSession;
     final workflow = _hostedWorkflow;
@@ -4154,6 +4171,13 @@ class PlanPageState extends State<PlanPage>
     final accountSessionRev = _accountSessionChanges.value;
     final planId = plan.id;
     final submittedPlanRevision = pending.planRevision;
+    final lockToken = (
+      session: session,
+      accountClientGen: accountClientGen,
+      planId: planId,
+    );
+    _inFlightReconcileLock = lockToken;
+    HostedPlan? deferredToRun;
 
     setState(() {
       _pendingMovesRequestId = requestId;
@@ -4179,7 +4203,7 @@ class PlanPageState extends State<PlanPage>
           accountSessionRev: accountSessionRev,
         );
 
-    bool runDeferredCheckIfQueued({
+    bool prepareDeferredCheckIfQueued({
       required bool clearSubmittedAttempt,
       String? statusMessage,
       bool isError = false,
@@ -4187,7 +4211,15 @@ class PlanPageState extends State<PlanPage>
       final deferred = _deferredPendingMovesCheckPlan;
       if (deferred == null) return false;
       _deferredPendingMovesCheckPlan = null;
+      deferredToRun = deferred;
       setState(() {
+        // Clear the stale revision's preview immediately so it cannot be
+        // re-confirmed before the deferred GET returns the latest moves.
+        _pendingLocationMoves = null;
+        _pendingMovesPlanId = null;
+        _pendingMovesRequestId = null;
+        _pendingMovesNeedsRefresh = false;
+        _pendingMovesError = null;
         _reconcilingLocationMoves = false;
         if (clearSubmittedAttempt) {
           _submittedReconcileAttempt = null;
@@ -4196,7 +4228,6 @@ class PlanPageState extends State<PlanPage>
           _setStatus(statusMessage, isError: isError);
         }
       });
-      unawaited(_checkPendingLocationMovesAfterSave(deferred));
       return true;
     }
 
@@ -4239,7 +4270,7 @@ class PlanPageState extends State<PlanPage>
         }
       }
       if (!responseValid) {
-        if (runDeferredCheckIfQueued(clearSubmittedAttempt: false)) {
+        if (prepareDeferredCheckIfQueued(clearSubmittedAttempt: false)) {
           return;
         }
         setState(() {
@@ -4273,7 +4304,7 @@ class PlanPageState extends State<PlanPage>
         _propertyContextChanges.value++;
       }
 
-      if (runDeferredCheckIfQueued(
+      if (prepareDeferredCheckIfQueued(
         clearSubmittedAttempt: true,
         statusMessage: appliedCount > 0
             ? (appliedCount == 1
@@ -4355,7 +4386,9 @@ class PlanPageState extends State<PlanPage>
         'idempotency-conflict' => true,
         _ => false,
       };
-      if (runDeferredCheckIfQueued(clearSubmittedAttempt: definitiveRefusal)) {
+      if (prepareDeferredCheckIfQueued(
+        clearSubmittedAttempt: definitiveRefusal,
+      )) {
         return;
       }
       setState(() {
@@ -4384,7 +4417,7 @@ class PlanPageState extends State<PlanPage>
       });
     } on Object catch (error) {
       if (!isStillCurrentOp()) return;
-      if (runDeferredCheckIfQueued(clearSubmittedAttempt: false)) {
+      if (prepareDeferredCheckIfQueued(clearSubmittedAttempt: false)) {
         return;
       }
       setState(() {
@@ -4392,6 +4425,31 @@ class PlanPageState extends State<PlanPage>
         _pendingMovesError = 'Could not update HomeHero: $error';
         _setStatus(_pendingMovesError!, isError: true);
       });
+    } finally {
+      if (identical(_inFlightReconcileLock, lockToken)) {
+        _inFlightReconcileLock = null;
+      }
+      // If a save occurred while this lock remained held (including after an
+      // observer enter/resume cycle invalidated the original preview), run the
+      // deferred check now that no reconcile POST is in flight.
+      if (deferredToRun == null &&
+          _deferredPendingMovesCheckPlan != null &&
+          mounted &&
+          _hasIdleHostedWriter &&
+          _hostedPlan?.id == _deferredPendingMovesCheckPlan!.id &&
+          !_isCurrentPlanReconcileInFlight) {
+        deferredToRun = _deferredPendingMovesCheckPlan;
+        _deferredPendingMovesCheckPlan = null;
+      }
+      if (deferredToRun != null &&
+          mounted &&
+          _hasIdleHostedWriter &&
+          _hostedPlan?.id == deferredToRun!.id &&
+          !_isCurrentPlanReconcileInFlight) {
+        unawaited(_checkPendingLocationMovesAfterSave(deferredToRun!));
+      } else if (mounted) {
+        setState(() {});
+      }
     }
   }
 
@@ -4409,9 +4467,13 @@ class PlanPageState extends State<PlanPage>
         ? 'Moved ${moves.first.itemName} to ${moves.first.toLocationName}. Update HomeHero?'
         : 'Moved ${moves.length} linked items to different rooms. Update HomeHero?';
     final syncBlocked = pending.syncAllowed == false;
-    final busy = _reconcilingLocationMoves || _pendingMovesRefreshing;
+    final busy =
+        _reconcilingLocationMoves ||
+        _isCurrentPlanReconcileInFlight ||
+        _pendingMovesRefreshing;
     final showRefreshButton =
         !_reconcilingLocationMoves &&
+        !_isCurrentPlanReconcileInFlight &&
         _hostedPlan != null &&
         (_pendingMovesError != null ||
             _pendingMovesNeedsRefresh ||
@@ -4462,16 +4524,30 @@ class PlanPageState extends State<PlanPage>
                     const SizedBox(height: 2),
                     Padding(
                       padding: const EdgeInsets.only(left: 26),
-                      child: Text(
-                        moves.first.fromLocationName != null
-                            ? '${moves.first.fromLocationName} to ${moves.first.toLocationName}'
-                            : 'Move to ${moves.first.toLocationName}',
-                        key: const ValueKey('pending-move-destination-0'),
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: theme.colorScheme.onSurfaceVariant,
-                        ),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          if (moves.first.fromLocationName != null)
+                            Text(
+                              'From: ${moves.first.fromLocationName}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: theme.colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                          Text(
+                            'To: ${moves.first.toLocationName}',
+                            key: const ValueKey('pending-move-destination-0'),
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: theme.colorScheme.onSurface,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ] else if (moves.length > 1) ...[
@@ -4497,15 +4573,23 @@ class PlanPageState extends State<PlanPage>
                                     color: theme.colorScheme.onSurface,
                                   ),
                                 ),
+                                if (moves[i].fromLocationName != null)
+                                  Text(
+                                    'From: ${moves[i].fromLocationName}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: theme.textTheme.bodySmall?.copyWith(
+                                      color: theme.colorScheme.onSurfaceVariant,
+                                    ),
+                                  ),
                                 Text(
-                                  moves[i].fromLocationName != null
-                                      ? '${moves[i].fromLocationName} to ${moves[i].toLocationName}'
-                                      : 'To ${moves[i].toLocationName}',
+                                  'To: ${moves[i].toLocationName}',
                                   key: ValueKey('pending-move-destination-$i'),
                                   maxLines: 2,
                                   overflow: TextOverflow.ellipsis,
                                   style: theme.textTheme.bodySmall?.copyWith(
-                                    color: theme.colorScheme.onSurfaceVariant,
+                                    color: theme.colorScheme.onSurface,
+                                    fontWeight: FontWeight.w500,
                                   ),
                                 ),
                               ],
