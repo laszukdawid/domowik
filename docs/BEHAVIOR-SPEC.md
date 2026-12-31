@@ -5041,7 +5041,8 @@ stable ID. Room names are labels and are never used to infer identity. A room
 with unsaved changes must be saved before it can be linked. Selecting a linked
 room fetches current read-only inventory; the service rechecks current access
 on every read. The inventory exists only in transient UI memory and is cleared
-when the account, plan, room, link or dialog context changes. Fixed HomeHero
-item detail links are validated before opening. Integration-disabled,
+when the account, plan, room, link or dialog context changes. HomeHero item
+detail links are validated against the configured Console origin (defaulting to
+`https://console.homehero.pro`) before opening. Integration-disabled,
 unlinked, deleted, stale and restricted states are shown without changing plan
 content or inventory.

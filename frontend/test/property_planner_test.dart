@@ -246,6 +246,104 @@ void main() {
     );
   });
 
+  test('validates configurable HomeHero Console origins and fails closed', () {
+    expect(
+      validatedHomeHeroConsoleOrigin('https://Console.Example.Test:8446/')
+          ?.origin,
+      'https://console.example.test:8446',
+    );
+    expect(
+      validatedHomeHeroConsoleOrigin('https://console.homehero.pro:443')
+          ?.origin,
+      'https://console.homehero.pro',
+    );
+    expect(
+      validatedHomeHeroConsoleOrigin('http://localhost:8081')?.origin,
+      'http://localhost:8081',
+    );
+    expect(
+      validatedHomeHeroConsoleOrigin('http://127.0.0.1:8081')?.origin,
+      'http://127.0.0.1:8081',
+    );
+    expect(
+      validatedHomeHeroConsoleOrigin('http://[::1]:8081')?.origin,
+      'http://[::1]:8081',
+    );
+
+    // Reject insecure non-loopback HTTP, paths, credentials, queries, fragments, empty
+    for (final bad in [
+      '',
+      '   ',
+      'http://console.homehero.pro',
+      'http://console.example:8446',
+      'javascript:alert(1)',
+      'https://console.example/subpath',
+      'https://user:pass@console.example',
+      'https://@console.example',
+      'https://console.example?next=1',
+      'https://console.example#frag',
+      'https://console.example:0',
+      'https://console.example:',
+      'https://console.example:/',
+      'https://console.example\\evil',
+    ]) {
+      expect(validatedHomeHeroConsoleOrigin(bad), isNull, reason: bad);
+      expect(
+        validatedHomeHeroItemUri(
+          'https://console.homehero.pro/view/item-1',
+          consoleOrigin: bad,
+        ),
+        isNull,
+        reason: 'must fail closed for override $bad',
+      );
+    }
+
+    // Reject empty userinfo or empty port in item URL authority
+    expect(
+      validatedHomeHeroItemUri('https://@console.homehero.pro/view/item-1'),
+      isNull,
+    );
+    expect(
+      validatedHomeHeroItemUri('https://console.homehero.pro:/view/item-1'),
+      isNull,
+    );
+
+    // Custom HTTPS origin with custom port
+    const customOrigin = 'https://console.staging.example:8446';
+    expect(
+      validatedHomeHeroItemUri(
+        'https://console.staging.example:8446/view/item-1',
+        expectedItemId: 'item-1',
+        consoleOrigin: customOrigin,
+      )?.toString(),
+      'https://console.staging.example:8446/view/item-1',
+    );
+    expect(
+      validatedHomeHeroItemUri(
+        'https://console.homehero.pro/view/item-1',
+        consoleOrigin: customOrigin,
+      ),
+      isNull,
+    );
+    expect(
+      validatedHomeHeroItemUri(
+        'https://console.staging.example:9999/view/item-1',
+        consoleOrigin: customOrigin,
+      ),
+      isNull,
+    );
+
+    // Loopback HTTP origin
+    expect(
+      validatedHomeHeroItemUri(
+        'http://localhost:8081/view/item-2',
+        expectedItemId: 'item-2',
+        consoleOrigin: 'http://localhost:8081',
+      )?.toString(),
+      'http://localhost:8081/view/item-2',
+    );
+  });
+
   testWidgets(
     'lists, links, creates, opens and unlinks property plan alternatives',
     (tester) async {

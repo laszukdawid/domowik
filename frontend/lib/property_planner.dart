@@ -1,6 +1,13 @@
 import 'package:flutter/material.dart';
 
 import 'account.dart';
+import 'platform/console_origin_host.dart';
+
+export 'platform/console_origin_host.dart' show homeHeroConsoleUrlSetting;
+
+/// Default trusted HomeHero Console origin when `DOMOWIK_HOMEHERO_CONSOLE_URL`
+/// (or `<meta name="domowik-homehero-console-url">` on Web) is unset.
+const defaultHomeHeroConsoleOrigin = 'https://console.homehero.pro';
 
 class PlannerNamedId {
   const PlannerNamedId({required this.id, required this.name});
@@ -618,12 +625,80 @@ String? validatedLocateRef(String? value) {
   return value;
 }
 
-Uri? validatedHomeHeroItemUri(String value, {String? expectedItemId}) {
+/// Validates and canonicalizes an allowed HomeHero Console origin: HTTPS (with
+/// optional port), or plain HTTP strictly on loopback (`localhost`,
+/// `127.0.0.1`, `::1`), with no credentials, path (other than `/`), query, or
+/// fragment. Returns `null` on any invalid or empty value.
+Uri? validatedHomeHeroConsoleOrigin(String raw) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty ||
+      RegExp(r'[\s\x00-\x1F\x7F]').hasMatch(trimmed) ||
+      trimmed.contains('@') ||
+      trimmed.contains('\\') ||
+      trimmed.endsWith(':') ||
+      trimmed.endsWith(':/')) {
+    return null;
+  }
+  final uri = Uri.tryParse(trimmed);
+  if (uri == null ||
+      !uri.hasAuthority ||
+      uri.host.isEmpty ||
+      uri.userInfo.isNotEmpty ||
+      !(uri.path.isEmpty || uri.path == '/') ||
+      uri.hasQuery ||
+      uri.hasFragment) {
+    return null;
+  }
+  final scheme = uri.scheme.toLowerCase();
+  final host = uri.host.toLowerCase();
+  final loopback = host == 'localhost' || host == '127.0.0.1' || host == '::1';
+  if (!(scheme == 'https' || (scheme == 'http' && loopback))) {
+    return null;
+  }
+  final port = uri.port;
+  if (port < 1 || port > 65535) return null;
+  final isDefaultPort =
+      (scheme == 'https' && port == 443) || (scheme == 'http' && port == 80);
+  return Uri(scheme: scheme, host: host, port: isDefaultPort ? null : port);
+}
+
+/// Resolves the active trusted HomeHero Console origin: explicit [override],
+/// then platform configuration (`<meta name="domowik-homehero-console-url">`,
+/// `DOMOWIK_HOMEHERO_CONSOLE_URL` environment variable, or `--dart-define`),
+/// then [defaultHomeHeroConsoleOrigin]. An explicitly set empty or invalid
+/// override fails closed (`null`).
+Uri? effectiveHomeHeroConsoleOrigin({String? override}) {
+  final raw =
+      override ??
+      configuredHomeHeroConsoleOrigin() ??
+      defaultHomeHeroConsoleOrigin;
+  return validatedHomeHeroConsoleOrigin(raw);
+}
+
+Uri? validatedHomeHeroItemUri(
+  String value, {
+  String? expectedItemId,
+  String? consoleOrigin,
+}) {
+  final allowed = effectiveHomeHeroConsoleOrigin(override: consoleOrigin);
+  if (allowed == null) return null;
+  final schemeSep = value.indexOf('://');
+  if (schemeSep < 0) return null;
+  final afterScheme = value.substring(schemeSep + 3);
+  final pathStart = afterScheme.indexOf('/');
+  if (pathStart <= 0) return null;
+  final authority = afterScheme.substring(0, pathStart);
+  if (authority.contains('@') ||
+      authority.contains('\\') ||
+      authority.endsWith(':')) {
+    return null;
+  }
   final uri = Uri.tryParse(value);
   if (uri == null ||
-      uri.scheme != 'https' ||
-      uri.host != 'console.homehero.pro' ||
-      uri.port != 443 ||
+      !uri.hasAuthority ||
+      uri.scheme.toLowerCase() != allowed.scheme ||
+      uri.host.toLowerCase() != allowed.host ||
+      uri.port != allowed.port ||
       uri.userInfo.isNotEmpty ||
       uri.hasQuery ||
       uri.hasFragment) {
