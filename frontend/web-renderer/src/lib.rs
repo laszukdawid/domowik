@@ -66,7 +66,8 @@ pub fn scene_summary(frame: &domowik_scene_wire::Frame) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use domowik_scene_wire::{decode, encode, Header, Instance};
+    use domowik_scene_wire::{decode, encode, encode_textured, Header, Instance, Texture};
+    use std::collections::BTreeMap;
 
     #[test]
     fn a_frame_maps_to_renderer_instances_and_a_summary() {
@@ -97,5 +98,83 @@ mod tests {
         assert_eq!(summary["originMm"], serde_json::json!([1000.0, 2000.0]));
         assert_eq!(summary["modelDecodes"], 2);
         assert_eq!(summary["instances"], 1);
+    }
+
+    #[test]
+    fn textured_frame_preserves_single_multi_and_untextured_meshes_in_draw_order() {
+        let tri: Vec<f32> = vec![0.0; 30];
+        let single_rgba = vec![
+            255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
+        ];
+        let multi_rgba = vec![
+            0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, // layer 0
+            0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, // layer 1
+        ];
+        let coords_l0 = [0.5, 0.5, 0.0, 0.0, 0.0].repeat(3);
+        let coords_l1 = [0.5, 0.5, 1.0, 0.0, 0.0].repeat(3);
+
+        let mut textures = BTreeMap::new();
+        textures.insert(
+            "single".to_owned(),
+            Texture {
+                width: 2,
+                height: 2,
+                layers: 1,
+                rgba: single_rgba.clone(),
+                coordinates: coords_l0.clone(),
+            },
+        );
+        textures.insert(
+            "multi".to_owned(),
+            Texture {
+                width: 2,
+                height: 2,
+                layers: 2,
+                rgba: multi_rgba.clone(),
+                coordinates: coords_l1.clone(),
+            },
+        );
+
+        let make_instance = |mesh: u32| Instance {
+            mesh,
+            transparent: false,
+            matrix: [1.0; 16],
+            normal_matrix: [1.0; 9],
+            color: [1.0; 4],
+        };
+
+        for (order_indices, expected_names) in [
+            (
+                vec![0, 1, 2, 0],
+                vec!["multi", "single", "untextured", "multi"],
+            ),
+            (vec![1, 0, 1], vec!["single", "multi", "single"]),
+        ] {
+            let wire_instances: Vec<Instance> =
+                order_indices.into_iter().map(make_instance).collect();
+            let bytes = encode_textured(
+                Header::default(),
+                [
+                    ("multi", tri.as_slice()),
+                    ("single", tri.as_slice()),
+                    ("untextured", tri.as_slice()),
+                ],
+                &wire_instances,
+                &textures,
+            )
+            .unwrap();
+            let frame = decode(&bytes).unwrap();
+            let mapped = instances(&frame);
+            let names: Vec<&str> = mapped.iter().map(|p| p.mesh.as_str()).collect();
+            assert_eq!(names, expected_names);
+            assert_eq!(frame.textures["single"].layers, 1);
+            assert_eq!(frame.textures["single"].rgba, single_rgba);
+            assert_eq!(frame.textures["multi"].layers, 2);
+            assert_eq!(frame.textures["multi"].rgba, multi_rgba);
+            assert!(!frame.textures.contains_key("untextured"));
+            let summary: serde_json::Value = serde_json::from_str(&scene_summary(&frame)).unwrap();
+            assert_eq!(summary["meshes"], 3);
+            assert_eq!(summary["instances"], expected_names.len());
+        }
     }
 }
