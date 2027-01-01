@@ -1,8 +1,9 @@
 import 'package:flutter/material.dart';
 
 import 'account.dart';
-import 'user_config.dart';
 import 'measurement_units.dart';
+import 'render_quality.dart';
+import 'user_config.dart';
 
 /// User/device preferences; persistence must succeed before closing with Save.
 class PreferencesDialog extends StatefulWidget {
@@ -44,6 +45,8 @@ class _PreferencesDialogState extends State<PreferencesDialog> {
   late bool _rememberView = widget.store.rememberedViewModes.containsKey(
     widget.documentKey,
   );
+  late RenderQualityMode _renderQuality = widget.store.renderQualityMode;
+  late bool _adaptiveRendering = widget.store.adaptiveRendering;
   late final TextEditingController _server = TextEditingController(
     text: widget.serverOverride ?? widget.store.serverUrl ?? defaultServerUrl,
   );
@@ -106,6 +109,8 @@ class _PreferencesDialogState extends State<PreferencesDialog> {
         documentKey: widget.documentKey,
         rememberedViewMode: _rememberView ? widget.currentViewMode : null,
         serverUrl: server,
+        renderQualityMode: _renderQuality,
+        adaptiveRendering: _adaptiveRendering,
       );
       if (mounted) Navigator.of(context).pop(true);
     } catch (error) {
@@ -222,6 +227,44 @@ class _PreferencesDialogState extends State<PreferencesDialog> {
                 ),
               ),
             ],
+            const SizedBox(height: 16),
+            const Divider(height: 1),
+            const SizedBox(height: 12),
+            Text('3D Graphics', style: Theme.of(context).textTheme.titleSmall),
+            const SizedBox(height: 8),
+            DropdownButtonFormField<RenderQualityMode>(
+              key: const ValueKey('render-quality-mode'),
+              initialValue: _renderQuality,
+              isExpanded: true,
+              decoration: InputDecoration(
+                labelText: 'Quality',
+                helperText: _renderQuality.description,
+                helperMaxLines: 2,
+              ),
+              items: [
+                for (final mode in RenderQualityMode.values)
+                  DropdownMenuItem(value: mode, child: Text(mode.label)),
+              ],
+              onChanged: _saving
+                  ? null
+                  : (value) => setState(() => _renderQuality = value!),
+            ),
+            const SizedBox(height: 4),
+            SwitchListTile(
+              key: const ValueKey('adaptive-rendering'),
+              contentPadding: EdgeInsets.zero,
+              title: const Text(
+                'Automatically simplify rendering while moving',
+              ),
+              subtitle: const Text(
+                'Keeps orbit and zoom smooth; restores full detail once '
+                'movement settles. Stored on this device only.',
+              ),
+              value: _adaptiveRendering,
+              onChanged: _saving
+                  ? null
+                  : (value) => setState(() => _adaptiveRendering = value),
+            ),
             if (_error != null) ...[
               const SizedBox(height: 12),
               Text(

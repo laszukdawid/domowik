@@ -22,6 +22,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import '../core/domowik_core.dart';
+import '../render_quality.dart' show maxRenderEdgePx, minRenderEdgePx;
 import '../scene_presenter.dart';
 import '../web_graphics_policy.dart';
 import 'host_web.dart' show hostGraphicsPolicy;
@@ -91,6 +92,7 @@ class _Session {
   final _Renderer renderer;
   final JSFunction onContextLost;
   int cameraUpdates = 0;
+  int canvasResizes = 0;
   bool lost = false;
 }
 
@@ -108,11 +110,7 @@ class WebScenePresenter implements ScenePresenter {
     if (session.lost) return;
     session.lost = true;
     _handler?.call(
-      MethodCall('health', {
-        'session': id,
-        'error': reason,
-        'fatal': true,
-      }),
+      MethodCall('health', {'session': id, 'error': reason, 'fatal': true}),
     );
   }
 
@@ -208,9 +206,19 @@ class WebScenePresenter implements ScenePresenter {
       case 'camera':
         final args = arguments as Map;
         final session = _session(args);
-        final width = args['width'] as int, height = args['height'] as int;
-        if (session.canvas.width != width) session.canvas.width = width;
-        if (session.canvas.height != height) session.canvas.height = height;
+        final width = (args['width'] as int).clamp(
+          minRenderEdgePx,
+          maxRenderEdgePx,
+        );
+        final height = (args['height'] as int).clamp(
+          minRenderEdgePx,
+          maxRenderEdgePx,
+        );
+        if (session.canvas.width != width || session.canvas.height != height) {
+          if (session.canvas.width != width) session.canvas.width = width;
+          if (session.canvas.height != height) session.canvas.height = height;
+          session.canvasResizes++;
+        }
         final matrix = Float32List.fromList(
           (args['matrix'] as List)
               .cast<num>()
@@ -236,6 +244,7 @@ class WebScenePresenter implements ScenePresenter {
           ...jsonDecode(session.renderer.stats().toDart)
               as Map<String, Object?>,
           'cameraUpdates': session.cameraUpdates,
+          'canvasResizes': session.canvasResizes,
           'width': session.canvas.width,
           'height': session.canvas.height,
         };
