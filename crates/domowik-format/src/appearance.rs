@@ -1,5 +1,5 @@
 //! Optional, presentation-only solid colours. No geometry or asset bytes change.
-use crate::{AssetInstance, Opening, OpeningKind, Side, Wall};
+use crate::{AssetInstance, ConstructionBody, Opening, OpeningKind, Side, Wall};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
 
@@ -147,6 +147,15 @@ pub fn door_plan_color(opening: &Opening) -> Result<Option<RgbColor>, String> {
     Ok(door_color(opening)?.or_else(|| (style == DoorStyle::Glass).then(|| style.color())))
 }
 
+/// Optional solid finish color on a construction body, carried in the flat
+/// field map. Absence retains the view's default role appearance.
+pub fn construction_body_color(body: &ConstructionBody) -> Result<Option<RgbColor>, String> {
+    body.unknown
+        .get("color")
+        .map(|v| serde_json::from_value(v.clone()).map_err(|e| e.to_string()))
+        .transpose()
+}
+
 /// Reads and bounds an instance palette. At most 256 nonempty material keys,
 /// each at most 1024 UTF-8 bytes. Absent is the unmodified source appearance.
 pub fn material_colors(asset: &AssetInstance) -> Result<MaterialColors, String> {
@@ -253,5 +262,52 @@ mod tests {
             .insert("doorStyle".into(), serde_json::json!({"future": true}));
         assert!(doc.validate().is_empty());
         assert_eq!(door_color(&doc.openings[0]).unwrap(), None);
+    }
+
+    #[test]
+    fn construction_body_color_is_optional_and_validated() {
+        let mut doc = crate::Document::with_ground_floor();
+        let body = ConstructionBody {
+            id: uuid::Uuid::now_v7(),
+            level_id: doc.levels[0].id,
+            name: "Kitchen bulkhead".into(),
+            role: crate::BodyRole::Beam,
+            footprint: crate::RectFootprint {
+                start_mm: [0.0, 0.0],
+                end_mm: [2400.0, 0.0],
+                width_mm: 600.0,
+            },
+            bottom_offsets_mm: [2140.0, 2140.0],
+            thickness_mm: 300.0,
+            unknown: Default::default(),
+        };
+        assert_eq!(construction_body_color(&body).unwrap(), None);
+        doc.construction_bodies.push(body);
+        assert!(doc.validate().is_empty());
+
+        doc.construction_bodies[0]
+            .unknown
+            .insert("color".into(), serde_json::json!("#f2f0eb"));
+        assert_eq!(
+            construction_body_color(&doc.construction_bodies[0]).unwrap(),
+            Some(RgbColor([0xF2, 0xF0, 0xEB]))
+        );
+        assert!(doc.validate().is_empty());
+
+        for bad in [
+            serde_json::json!("#FFF"),
+            serde_json::json!("white"),
+            serde_json::Value::Null,
+            serde_json::json!(123),
+        ] {
+            let mut invalid = doc.clone();
+            invalid.construction_bodies[0]
+                .unknown
+                .insert("color".into(), bad);
+            assert!(invalid
+                .validate()
+                .iter()
+                .any(|e| matches!(e, crate::ValidationError::InvalidAppearance { .. })));
+        }
     }
 }

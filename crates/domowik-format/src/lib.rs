@@ -2065,6 +2065,14 @@ impl Document {
             }
             check_style_refs(&mut errors, opening.id, "opening", &opening.style_refs);
         }
+        for body in &self.construction_bodies {
+            if let Err(message) = appearance::construction_body_color(body) {
+                errors.push(ValidationError::InvalidAppearance {
+                    id: body.id,
+                    message,
+                });
+            }
+        }
 
         // Tier B kinds: STRUCTURAL checks only. FORMAT-SPEC is explicit that
         // these carry "structural bounds only: finiteness, L19 string caps,

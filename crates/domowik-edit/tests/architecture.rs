@@ -578,3 +578,225 @@ fn rectangular_room_conversion_preserves_shared_room_and_undo_restores_everythin
     assert_eq!(c.to.position_mm, [2950.0, 1000.0]);
     assert_eq!(c.from.position_mm, [-830.0, 1000.0]);
 }
+
+#[test]
+fn bulkhead_preset_derives_ceiling_relative_beam_and_supports_override_color_and_undo() {
+    let mut d = Document::with_ground_floor();
+    d.levels[0].default_wall_height_mm = 2440.0;
+    d.levels[0].default_ceiling_height_mm = 2440.0;
+    let level_id = d.levels[0].id;
+    let mut session =
+        Session::open_snapshot(Uuid::now_v7(), d.clone(), &Default::default(), &[], vec![])
+            .unwrap();
+
+    // 1. Default ceiling height from level (2440 mm) with 300 mm drop -> bottom 2140 mm.
+    let ops = add_bulkhead_operations(
+        session.document(),
+        &BulkheadRequest {
+            level_id,
+            name: "Kitchen bulkhead".into(),
+            footprint: RectFootprint {
+                start_mm: [0.0, 3700.0],
+                end_mm: [3600.0, 3700.0],
+                width_mm: 600.0,
+            },
+            drop_mm: 300.0,
+            ceiling_height_mm: None,
+            color: None,
+        },
+    )
+    .unwrap();
+    session.commit(ops).unwrap();
+    assert!(session.document().validate_plan().is_empty());
+    let first = &session.document().construction_bodies[0];
+    assert_eq!(first.role, BodyRole::Beam);
+    assert_eq!(first.bottom_offsets_mm, [2140.0, 2140.0]);
+    assert_eq!(first.thickness_mm, 300.0);
+    assert!(first.unknown.is_empty());
+    assert_eq!(appearance::construction_body_color(first).unwrap(), None);
+
+    // 2. Explicit ceiling override + optional finish colour.
+    let drywall = appearance::RgbColor::parse("#f2f0eb").unwrap();
+    let ops = add_bulkhead_operations(
+        session.document(),
+        &BulkheadRequest {
+            level_id,
+            name: "Return bulkhead".into(),
+            footprint: RectFootprint {
+                start_mm: [300.0, 1200.0],
+                end_mm: [300.0, 3400.0],
+                width_mm: 600.0,
+            },
+            drop_mm: 350.0,
+            ceiling_height_mm: Some(2700.0),
+            color: Some(drywall),
+        },
+    )
+    .unwrap();
+    session.commit(ops).unwrap();
+    let second_id = session.document().construction_bodies[1].id;
+    let second = session.document().construction_body(second_id).unwrap();
+    assert_eq!(second.role, BodyRole::Beam);
+    assert_eq!(second.bottom_offsets_mm, [2350.0, 2350.0]);
+    assert_eq!(second.thickness_mm, 350.0);
+    assert_eq!(
+        appearance::construction_body_color(second).unwrap(),
+        Some(drywall)
+    );
+
+    // Recoloring no-op emits no ops; changing/resetting colour updates and undoes cleanly.
+    assert!(domowik_edit::appearance::construction_body(
+        session.document(),
+        second_id,
+        Some(drywall)
+    )
+    .unwrap()
+    .is_empty());
+    let repaint =
+        domowik_edit::appearance::construction_body(session.document(), second_id, None).unwrap();
+    session.commit(repaint).unwrap();
+    assert_eq!(
+        appearance::construction_body_color(
+            session.document().construction_body(second_id).unwrap()
+        )
+        .unwrap(),
+        None
+    );
+    session.undo().unwrap();
+    assert_eq!(
+        appearance::construction_body_color(
+            session.document().construction_body(second_id).unwrap()
+        )
+        .unwrap(),
+        Some(drywall)
+    );
+
+    // Undo removes the second bulkhead cleanly; redo restores it.
+    let with_two = session.document().clone();
+    session.undo().unwrap();
+    assert_eq!(session.document().construction_bodies.len(), 1);
+    session.redo().unwrap();
+    assert_eq!(session.document(), &with_two);
+
+    // Non-zero level elevation keeps offsets level-relative.
+    let mut upper = Level::new("Upper");
+    upper.elevation_mm = 2800.0;
+    upper.default_ceiling_height_mm = 2440.0;
+    let upper_id = upper.id;
+    let mut doc_upper = d.clone();
+    doc_upper.levels.push(upper);
+    let ops = add_bulkhead_operations(
+        &doc_upper,
+        &BulkheadRequest {
+            level_id: upper_id,
+            name: "Upper soffit".into(),
+            footprint: RectFootprint {
+                start_mm: [0.0, 0.0],
+                end_mm: [2000.0, 0.0],
+                width_mm: 500.0,
+            },
+            drop_mm: 300.0,
+            ceiling_height_mm: None,
+            color: None,
+        },
+    )
+    .unwrap();
+    for op in ops {
+        apply_preview(&mut doc_upper, &op);
+    }
+    assert!(doc_upper.validate_plan().is_empty());
+    assert_eq!(
+        doc_upper.construction_bodies[0].bottom_offsets_mm,
+        [2140.0, 2140.0]
+    );
+}
+
+#[test]
+fn bulkhead_preset_rejects_invalid_drops_ceilings_levels_and_footprints() {
+    let mut d = Document::with_ground_floor();
+    d.levels[0].default_ceiling_height_mm = 2440.0;
+    let level_id = d.levels[0].id;
+    let valid_fp = RectFootprint {
+        start_mm: [0.0, 0.0],
+        end_mm: [2000.0, 0.0],
+        width_mm: 600.0,
+    };
+    let make = |drop_mm, ceiling_height_mm, footprint| BulkheadRequest {
+        level_id,
+        name: "Invalid".into(),
+        footprint,
+        drop_mm,
+        ceiling_height_mm,
+        color: None,
+    };
+
+    // Invalid drops: <= 0, non-finite, == ceiling, > ceiling.
+    for bad_drop in [
+        0.0,
+        -1.0,
+        -300.0,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        2440.0,
+        2440.1,
+        3000.0,
+    ] {
+        assert!(
+            add_bulkhead_operations(&d, &make(bad_drop, None, valid_fp.clone())).is_err(),
+            "drop {bad_drop:?} should fail"
+        );
+    }
+
+    // Invalid ceiling overrides.
+    for bad_ceiling in [
+        0.0,
+        -2440.0,
+        300.0, // equals drop_mm
+        200.0, // less than drop_mm
+        f64::NAN,
+        f64::INFINITY,
+        DIMENSION_CAP_MM + 1.0,
+    ] {
+        assert!(
+            add_bulkhead_operations(&d, &make(300.0, Some(bad_ceiling), valid_fp.clone())).is_err(),
+            "ceiling {bad_ceiling:?} should fail"
+        );
+    }
+
+    // Missing level.
+    let mut missing = make(300.0, None, valid_fp.clone());
+    missing.level_id = Uuid::now_v7();
+    assert!(add_bulkhead_operations(&d, &missing).is_err());
+
+    // Invalid footprints: collapsed endpoints, non-positive width, non-finite.
+    for bad_fp in [
+        RectFootprint {
+            start_mm: [100.0, 100.0],
+            end_mm: [100.0, 100.0],
+            width_mm: 600.0,
+        },
+        RectFootprint {
+            start_mm: [0.0, 0.0],
+            end_mm: [2000.0, 0.0],
+            width_mm: 0.0,
+        },
+        RectFootprint {
+            start_mm: [0.0, 0.0],
+            end_mm: [2000.0, 0.0],
+            width_mm: -50.0,
+        },
+        RectFootprint {
+            start_mm: [f64::NAN, 0.0],
+            end_mm: [2000.0, 0.0],
+            width_mm: 600.0,
+        },
+    ] {
+        assert!(add_bulkhead_operations(&d, &make(300.0, None, bad_fp)).is_err());
+    }
+
+    // Level elevation near coordinate cap overflows top elevation.
+    let mut near_cap = d.clone();
+    near_cap.levels[0].elevation_mm = COORD_BOUND_MM - 1000.0;
+    assert!(add_bulkhead_operations(&near_cap, &make(300.0, None, valid_fp)).is_err());
+}

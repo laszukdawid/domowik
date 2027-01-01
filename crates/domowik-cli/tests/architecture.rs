@@ -294,3 +294,295 @@ fn independent_bodies_cuts_and_connections_are_authorable_and_references_guard_d
         "history remains version-gated after deletion"
     );
 }
+
+#[test]
+fn bulkhead_cli_authors_ceiling_relative_drop_passes_strict_check_roundtrips_and_renders_3d() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let temp = tempfile::tempdir().unwrap();
+    let p = temp.path().join("kitchen-bulkhead.domo");
+    ok(&p, "new", None, &[]);
+    ok(
+        &p,
+        "set-level",
+        None,
+        &[
+            "Level 1",
+            "--wall-height",
+            "2440",
+            "--ceiling-height",
+            "2440",
+        ],
+    );
+    // Build a closed kitchen room (4000 x 4000 mm) with a named room record.
+    for (x1, y1, x2, y2) in [
+        ("0", "0", "4000", "0"),
+        ("4000", "0", "4000", "4000"),
+        ("4000", "4000", "0", "4000"),
+        ("0", "4000", "0", "0"),
+    ] {
+        ok(
+            &p,
+            "add-wall",
+            None,
+            &[x1, y1, x2, y2, "--thickness", "200"],
+        );
+    }
+    ok(
+        &p,
+        "room",
+        Some("add"),
+        &["2000", "2000", "--name", "Kitchen"],
+    );
+
+    // 1. Author ceiling-relative bulkhead with 300 mm drop on a 2440 mm ceiling + finish color.
+    let created = ok(
+        &p,
+        "construction",
+        Some("add-bulkhead"),
+        &[
+            "--name",
+            "Kitchen north bulkhead",
+            "--start",
+            "100,3600",
+            "--end",
+            "3900,3600",
+            "--width",
+            "600",
+            "--drop",
+            "300",
+            "--color",
+            "#f2f0eb",
+        ],
+    );
+    assert!(created.contains("bottom 2140.0 mm"));
+    assert!(created.contains("drop 300.0 mm"));
+
+    let report = info(&p);
+    assert_eq!(report["formatVersion"], "0.2");
+    assert_eq!(report["valid"], true);
+    let body0 = &report["levels"][0]["constructionBodies"][0];
+    assert_eq!(body0["name"], "Kitchen north bulkhead");
+    assert_eq!(body0["role"], "beam");
+    assert_eq!(
+        body0["bottomOffsetsMm"],
+        serde_json::json!([2140.0, 2140.0])
+    );
+    assert_eq!(body0["thicknessMm"], 300.0);
+    assert_eq!(body0["color"], "#F2F0EB");
+
+    // Passes validate, check --strict, and check --strict --clearance with 0 warnings.
+    ok(&p, "validate", None, &[]);
+    let check_json: Value =
+        serde_json::from_str(&ok(&p, "check", None, &["--strict", "--json"])).unwrap();
+    assert_eq!(check_json["warnings"], 0);
+    let check_clearance: Value = serde_json::from_str(&ok(
+        &p,
+        "check",
+        None,
+        &["--strict", "--clearance", "--json"],
+    ))
+    .unwrap();
+    assert_eq!(check_clearance["warnings"], 0);
+
+    // Round-trips cleanly through .domo save/load and compaction, and builds valid 3D scene.
+    let reopened = domowik_container::Plan::open(&p).unwrap();
+    assert!(reopened.document().validate_plan().is_empty());
+    assert_eq!(reopened.document().construction_bodies.len(), 1);
+    let body = &reopened.document().construction_bodies[0];
+    assert_eq!(body.role, domowik_format::BodyRole::Beam);
+    assert_eq!(body.bottom_offsets_mm, [2140.0, 2140.0]);
+    assert_eq!(body.thickness_mm, 300.0);
+    assert_eq!(
+        domowik_format::appearance::construction_body_color(body).unwrap(),
+        Some(domowik_format::appearance::RgbColor([0xF2, 0xF0, 0xEB]))
+    );
+    let compacted = domowik_container::read_package(&p)
+        .unwrap()
+        .compacted()
+        .unwrap();
+    assert_eq!(compacted.snapshot.construction_bodies[0], *body);
+
+    let level_id = reopened.document().levels[0].id;
+    let scene = domowik_scene::build(
+        reopened.document(),
+        &[level_id],
+        &BTreeSet::new(),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    let mesh = &scene.meshes[&format!("geometry:body:{}:0", body.id)];
+    assert!(mesh.iter().all(|v| v.is_finite()));
+    let min_y = mesh
+        .as_chunks::<10>()
+        .0
+        .iter()
+        .map(|v| v[1])
+        .fold(f32::INFINITY, f32::min);
+    let max_y = mesh
+        .as_chunks::<10>()
+        .0
+        .iter()
+        .map(|v| v[1])
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!((min_y - 2.14).abs() < 1e-5, "min_y={min_y}");
+    assert!((max_y - 2.44).abs() < 1e-5, "max_y={max_y}");
+    let node = scene
+        .nodes
+        .iter()
+        .find(|n| n.id == format!("body:{}:0", body.id))
+        .unwrap();
+    let [r, g, b] = domowik_format::appearance::RgbColor([0xF2, 0xF0, 0xEB]).rgb();
+    assert_eq!(node.color, [r, g, b, 1.0]);
+
+    // 2. Add a second adjacent leg to form an L-shaped kitchen bulkhead (using --drop-mm / --ceiling-height-mm aliases).
+    ok(
+        &p,
+        "construction",
+        Some("add-bulkhead"),
+        &[
+            "--name",
+            "Kitchen west bulkhead",
+            "--level",
+            "Level 1",
+            "--start",
+            "400,1200",
+            "--end",
+            "400,3300",
+            "--width",
+            "600",
+            "--drop-mm",
+            "300",
+            "--ceiling-height-mm",
+            "2440",
+            "--color",
+            "#F2F0EB",
+        ],
+    );
+    let report = info(&p);
+    let bodies = report["levels"][0]["constructionBodies"]
+        .as_array()
+        .unwrap();
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(
+        bodies[1]["bottomOffsetsMm"],
+        serde_json::json!([2140.0, 2140.0])
+    );
+    assert_eq!(bodies[1]["thicknessMm"], 300.0);
+
+    // L-shaped joined bulkheads pass check --strict and check --strict --clearance with 0 warnings.
+    let l_check: Value =
+        serde_json::from_str(&ok(&p, "check", None, &["--strict", "--json"])).unwrap();
+    assert_eq!(l_check["warnings"], 0);
+    ok(&p, "check", None, &["--strict", "--clearance"]);
+
+    // 3. Invalid inputs fail without mutating the .domo file.
+    let before = std::fs::read(&p).unwrap();
+    for bad_args in [
+        vec![
+            "--name",
+            "Zero drop",
+            "--start",
+            "0,0",
+            "--end",
+            "1000,0",
+            "--width",
+            "500",
+            "--drop",
+            "0",
+        ],
+        vec![
+            "--name", "Neg drop", "--start", "0,0", "--end", "1000,0", "--width", "500", "--drop",
+            "-100",
+        ],
+        vec![
+            "--name",
+            "Equal ceiling",
+            "--start",
+            "0,0",
+            "--end",
+            "1000,0",
+            "--width",
+            "500",
+            "--drop",
+            "2440",
+        ],
+        vec![
+            "--name",
+            "Exceeds ceiling",
+            "--start",
+            "0,0",
+            "--end",
+            "1000,0",
+            "--width",
+            "500",
+            "--drop",
+            "2600",
+        ],
+        vec![
+            "--name",
+            "Zero width",
+            "--start",
+            "0,0",
+            "--end",
+            "1000,0",
+            "--width",
+            "0",
+            "--drop",
+            "300",
+        ],
+        vec![
+            "--name",
+            "Zero length",
+            "--start",
+            "500,500",
+            "--end",
+            "500,500",
+            "--width",
+            "500",
+            "--drop",
+            "300",
+        ],
+        vec![
+            "--name",
+            "Bad color",
+            "--start",
+            "0,0",
+            "--end",
+            "1000,0",
+            "--width",
+            "500",
+            "--drop",
+            "300",
+            "--color",
+            "white",
+        ],
+    ] {
+        let out = run(&p, "construction", Some("add-bulkhead"), &bad_args);
+        assert!(
+            !out.status.success(),
+            "expected failure for args {bad_args:?}"
+        );
+        assert_eq!(std::fs::read(&p).unwrap(), before);
+    }
+
+    // 4. Undo and remove work cleanly.
+    ok(&p, "undo", None, &[]);
+    assert_eq!(
+        info(&p)["levels"][0]["constructionBodies"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    ok(
+        &p,
+        "construction",
+        Some("remove"),
+        &["Kitchen north bulkhead"],
+    );
+    assert!(info(&p)["levels"][0]["constructionBodies"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}

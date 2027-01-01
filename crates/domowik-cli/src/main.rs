@@ -958,6 +958,38 @@ enum ConstructionCommand {
         bottom: f64,
         #[arg(long, allow_hyphen_values = true)]
         end_bottom: Option<f64>,
+        /// Optional finish colour as `#RRGGBB`.
+        #[arg(long)]
+        color: Option<String>,
+    },
+    /// Ceiling-relative bulkhead / soffit preset built on a Beam construction body.
+    ///
+    /// Computes level-relative `bottomOffsetsMm = [ceiling - drop, ceiling - drop]`
+    /// and `thicknessMm = drop`, using the level's default ceiling height unless
+    /// `--ceiling-height` is supplied.
+    #[command(allow_negative_numbers = true)]
+    AddBulkhead {
+        path: PathBuf,
+        #[arg(long)]
+        name: String,
+        /// Target level name or UUID (defaults to the first level).
+        #[arg(long)]
+        level: Option<String>,
+        #[arg(long, value_parser = parse_point, allow_hyphen_values = true)]
+        start: (f64, f64),
+        #[arg(long, value_parser = parse_point, allow_hyphen_values = true)]
+        end: (f64, f64),
+        #[arg(long, allow_hyphen_values = true)]
+        width: f64,
+        /// Vertical drop downward from the ceiling, in millimetres.
+        #[arg(long, alias = "drop-mm", allow_hyphen_values = true)]
+        drop: f64,
+        /// Override ceiling height above level elevation in mm (defaults to level ceiling height).
+        #[arg(long, alias = "ceiling-height-mm", allow_hyphen_values = true)]
+        ceiling_height: Option<f64>,
+        /// Optional finish colour as `#RRGGBB`.
+        #[arg(long)]
+        color: Option<String>,
     },
     /// A through-cut in a construction body or a level's derived floor surfaces.
     AddOpening {
@@ -1292,6 +1324,7 @@ fn main() -> ExitCode {
                     thickness,
                     bottom,
                     end_bottom,
+                    color,
                 } => {
                     let role = match role.as_str() {
                         "slab" => BodyRole::Slab,
@@ -1313,8 +1346,32 @@ fn main() -> ExitCode {
                         },
                         [*bottom, end_bottom.unwrap_or(*bottom)],
                         *thickness,
+                        color.as_deref(),
                     )
                 }
+                ConstructionCommand::AddBulkhead {
+                    path,
+                    name,
+                    level,
+                    start,
+                    end,
+                    width,
+                    drop,
+                    ceiling_height,
+                    color,
+                } => domowik_cli::architecture::add_bulkhead(
+                    path,
+                    level.as_deref(),
+                    name,
+                    RectFootprint {
+                        start_mm: [start.0, start.1],
+                        end_mm: [end.0, end.1],
+                        width_mm: *width,
+                    },
+                    *drop,
+                    *ceiling_height,
+                    color.as_deref(),
+                ),
                 ConstructionCommand::AddOpening {
                     path,
                     name,

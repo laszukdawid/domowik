@@ -180,3 +180,20 @@ pub fn door(
         vec![Operation::set_fields(id, fields)]
     })
 }
+
+/// Sets or resets a construction body's optional solid finish colour. `None`
+/// resets to the view's default role colour. Unchanged requests emit no
+/// operations; unknown targets refuse without operations.
+pub fn construction_body(
+    doc: &Document,
+    id: Uuid,
+    color: Option<RgbColor>,
+) -> Result<Vec<Operation>, String> {
+    let body = doc
+        .construction_body(id)
+        .ok_or("unknown construction body")?;
+    if appearance::construction_body_color(body)? == color {
+        return Ok(vec![]);
+    }
+    Ok(change(id, "color", body.unknown.get("color"), json!(color)))
+}
