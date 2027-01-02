@@ -1623,6 +1623,112 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets(
+    'Linux mesh bridge forwards sibling materials Uint8List for PBR models and omits when absent',
+    (tester) async {
+      final meshCalls = <Map<Object?, Object?>>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        ThreeDViewState.channel,
+        (call) async {
+          if (call.method == 'create') return {'textureId': 88, 'session': 3};
+          if (call.method == 'mesh') {
+            meshCalls.add(call.arguments as Map<Object?, Object?>);
+          }
+          return null;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          ThreeDViewState.channel,
+          null,
+        ),
+      );
+      final chromeBytes = <int>[
+        245,
+        33,
+        0,
+        1,
+        51,
+        102,
+        153,
+        0,
+        245,
+        33,
+        0,
+        1,
+        51,
+        102,
+        153,
+        0,
+        245,
+        33,
+        0,
+        1,
+        51,
+        102,
+        153,
+        0,
+      ];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ThreeDView(
+              core: _MaterialMeshCore(chromeBytes),
+              handle: 1,
+              revision: 1,
+              levelIds: const ['level'],
+              ghostedIds: const [],
+              floorElevationMm: 0,
+              active: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(meshCalls, hasLength(2));
+      final pbrCall = meshCalls.firstWhere((c) => c['id'] == 'pbr_chrome');
+      expect(pbrCall.containsKey('texture'), isFalse);
+      expect(pbrCall['materials'], isA<Uint8List>());
+      expect(pbrCall['materials'], Uint8List.fromList(chromeBytes));
+
+      final plainCall = meshCalls.firstWhere((c) => c['id'] == 'legacy_plain');
+      expect(plainCall.containsKey('materials'), isFalse);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    },
+  );
+}
+
+class _MaterialMeshCore extends _UnusedCore {
+  const _MaterialMeshCore(this.materialBytes);
+  final List<int> materialBytes;
+  @override
+  Future<Object?> assetsInBackground(
+    int handle,
+    Map<String, Object?> request,
+  ) async {
+    if (request['kind'] == 'mesh') {
+      if (request['digest'] == 'pbr_chrome') {
+        return {
+          'vertices': List<double>.filled(30, 0),
+          'materialBytes': materialBytes,
+        };
+      }
+      return {'vertices': List<double>.filled(30, 0)};
+    }
+    return {
+      'originMm': [0, 0],
+      'center': [0, 0, 0],
+      'radius': 1,
+      'meshes': <String, Object?>{},
+      'requiredModels': ['pbr_chrome', 'legacy_plain'],
+      'nodes': <Object?>[],
+      'diagnostics': <String>[],
+    };
+  }
 }
 
 /// Records whether each scene request asked for a warm, transform-only update.

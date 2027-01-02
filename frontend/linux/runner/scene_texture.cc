@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -20,6 +21,7 @@ struct Mesh {
   // render thread, so shared snapshots can compare payloads without its lock.
   std::vector<float> vertices; GLuint buffer=0;
   std::vector<float> coordinates; std::vector<uint8_t> rgba;
+  std::vector<uint8_t> materials;
   int width=1,height=1,layers=1; GLuint uv_buffer=0,image=0;
   Mesh(std::vector<float> v={},GLuint b=0):vertices(std::move(v)),buffer(b){}
 };
@@ -65,11 +67,57 @@ GLuint shader(GLenum kind,const std::string& text,std::string& error) {
   return shader;
 }
 
+// Derives camera world position (perspective: w=1) or unit world view
+// direction toward the viewer (orthographic: w=0) from a column-major clip
+// matrix, matching frontend/renderer/src/lib.rs camera_world_pos.
+std::array<float,4> camera_world_pos(const std::array<float,16>& camera) {
+  double a[4][5]{};
+  for(int r=0;r<4;++r){
+    for(int c=0;c<4;++c)a[r][c]=static_cast<double>(camera[c*4+r]);
+    a[r][4]=(r==2)?1.0:0.0;
+  }
+  for(int col=0;col<4;++col){
+    int pivot=col;double best=std::abs(a[col][col]);
+    for(int r=col+1;r<4;++r){const double v=std::abs(a[r][col]);if(v>best){best=v;pivot=r;}}
+    if(!std::isfinite(best)||best<=1e-18)return {0.f,0.f,1.f,0.f};
+    if(pivot!=col){for(int c=col;c<5;++c)std::swap(a[col][c],a[pivot][c]);}
+    const double diag=a[col][col];
+    for(int r=col+1;r<4;++r){
+      const double factor=a[r][col]/diag;a[r][col]=0.0;
+      for(int c=col+1;c<5;++c)a[r][c]-=factor*a[col][c];
+    }
+  }
+  double x[4]{};
+  for(int r=3;r>=0;--r){
+    double sum=a[r][4];
+    for(int c=r+1;c<4;++c)sum-=a[r][c]*x[c];
+    x[r]=sum/a[r][r];
+    if(!std::isfinite(x[r]))return {0.f,0.f,1.f,0.f};
+  }
+  const double max_xyz=std::max({std::abs(x[0]),std::abs(x[1]),std::abs(x[2])});
+  if(std::abs(x[3])>1e-6*std::max(max_xyz,1.0)){
+    const float px=static_cast<float>(x[0]/x[3]);
+    const float py=static_cast<float>(x[1]/x[3]);
+    const float pz=static_cast<float>(x[2]/x[3]);
+    if(std::isfinite(px)&&std::isfinite(py)&&std::isfinite(pz))return {px,py,pz,1.f};
+  } else {
+    const double dx=-x[0],dy=-x[1],dz=-x[2];
+    const double len=std::sqrt(dx*dx+dy*dy+dz*dz);
+    if(std::isfinite(len)&&len>1e-12){
+      return {static_cast<float>(dx/len),static_cast<float>(dy/len),static_cast<float>(dz/len),0.f};
+    }
+  }
+  return {0.f,0.f,1.f,0.f};
+}
+
 bool initialize(Renderer* r) {
   const std::string prelude=epoxy_is_desktop_gl()?"#version 150\n":"#version 300 es\nprecision highp float;\n";
   GLuint vertex=shader(GL_VERTEX_SHADER,prelude+R"(
 in vec3 aPosition; in vec3 aNormal; in vec4 aColor;
-in vec3 aUvLayer; in vec2 aWrap; out vec2 vUv; flat out int vLayer; flat out vec2 vWrap;
+in vec3 aUvLayer; in vec2 aWrap;
+in vec4 aMatPbr; in vec4 aMatEmissive;
+out vec2 vUv; flat out int vLayer; flat out vec2 vWrap;
+out vec2 vMatPbr; out vec3 vMatEmissive; flat out int vMatFlags;
 in vec4 iM0; in vec4 iM1; in vec4 iM2; in vec4 iM3;
 in vec3 iN0; in vec3 iN1; in vec3 iN2; in vec4 iColor;
 uniform mat4 uCamera; out vec3 vNormal; out vec4 vColor; out vec3 vWorldPos;
@@ -77,19 +125,76 @@ uniform mat4 uCamera; out vec3 vNormal; out vec4 vColor; out vec3 vWorldPos;
 // texture with top-origin presentation. Reflect clip Y, not world/camera data.
 void main(){mat4 m=mat4(iM0,iM1,iM2,iM3);vec4 world=m*vec4(aPosition,1.0);
 gl_Position=uCamera*world;gl_Position.y=-gl_Position.y;
-vNormal=mat3(iN0,iN1,iN2)*aNormal;vColor=aColor*iColor;vUv=aUvLayer.xy;vLayer=int(aUvLayer.z);vWrap=aWrap;vWorldPos=world.xyz;}
+vNormal=mat3(iN0,iN1,iN2)*aNormal;vColor=aColor*iColor;
+vUv=aUvLayer.xy;vLayer=int(aUvLayer.z);vWrap=aWrap;vWorldPos=world.xyz;
+vMatPbr=aMatPbr.xy;vMatEmissive=aMatEmissive.rgb;vMatFlags=int(floor(aMatPbr.w*255.0+0.5));}
 )",r->error);
   GLuint fragment=shader(GL_FRAGMENT_SHADER,prelude+R"(
+const float PI=3.14159265;
 in vec3 vNormal; in vec4 vColor; in vec3 vWorldPos; out vec4 color;
 in vec2 vUv; flat in int vLayer; flat in vec2 vWrap;
+in vec2 vMatPbr; in vec3 vMatEmissive; flat in int vMatFlags;
 uniform highp sampler2DArray uBaseColor;
+uniform vec4 uCameraWorldPos;
+vec3 fresnelSchlick(float cosTheta,vec3 f0){
+float oneMinus=clamp(1.0-cosTheta,0.0,1.0);
+float m2=oneMinus*oneMinus;
+float m5=m2*m2*oneMinus;
+return f0+(vec3(1.0)-f0)*m5;
+}
+vec3 fresnelSchlickRoughness(float cosTheta,vec3 f0,float roughness){
+float oneMinus=clamp(1.0-cosTheta,0.0,1.0);
+float m2=oneMinus*oneMinus;
+float m5=m2*m2*oneMinus;
+vec3 fMax=max(vec3(1.0-roughness),f0);
+return f0+(fMax-f0)*m5;
+}
+vec3 evalDirectGgx(vec3 n,vec3 v,vec3 l,vec3 radiance,vec3 albedo,vec3 f0,float metallic,float a2,float ndotv){
+float ndotl=max(dot(n,l),0.0);
+vec3 hRaw=v+l;
+float hLen=length(hRaw);
+if(ndotl<=0.0||hLen<=1e-6)return vec3(0.0);
+vec3 h=hRaw/hLen;
+float ndoth=max(dot(n,h),0.0);
+float vdoth=max(dot(v,h),0.0);
+float denomD=ndoth*ndoth*(a2-1.0)+1.0;
+float ndf=a2/(PI*denomD*denomD);
+float visV=ndotl*sqrt(ndotv*ndotv*(1.0-a2)+a2);
+float visL=ndotv*sqrt(ndotl*ndotl*(1.0-a2)+a2);
+float vis=0.5/max(visV+visL,1e-6);
+vec3 f=fresnelSchlick(vdoth,f0);
+vec3 kd=(vec3(1.0)-f)*(1.0-metallic);
+vec3 diffuse=kd*albedo*(1.0/PI);
+vec3 specular=f*(ndf*vis);
+return (diffuse+specular)*radiance*ndotl;
+}
+vec3 envSpecularRadiance(vec3 r,vec3 n,float roughness,vec3 keyDir,vec3 fillDir){
+vec3 mixed=mix(r,n,roughness*roughness*0.65);
+float mLen=length(mixed);
+vec3 dir=mLen>1e-6?(mixed/mLen):n;
+float up=clamp(dir.y,-1.0,1.0);
+float sharpT=smoothstep(-0.35-0.55*roughness,0.45+0.45*roughness,up);
+vec3 ground=vec3(0.28,0.25,0.21);
+vec3 sky=vec3(0.54,0.60,0.69);
+vec3 env=mix(ground,sky,sharpT);
+float horizonBand=exp(-abs(up)*mix(5.5,1.4,roughness))*(1.0-0.55*roughness);
+env+=vec3(0.26,0.24,0.21)*horizonBand;
+float kd=dot(dir,keyDir);
+if(kd>0.0)env+=vec3(0.42,0.40,0.36)*pow(kd,mix(18.0,2.0,roughness))*(1.0-0.65*roughness);
+float fd=dot(dir,fillDir);
+if(fd>0.0)env+=vec3(0.18,0.20,0.24)*pow(fd,mix(10.0,2.0,roughness))*(1.0-0.65*roughness);
+return env;
+}
 void main(){vec2 uv=vUv;vec2 halfTexel=0.5/vec2(textureSize(uBaseColor,0).xy);
 for(int i=0;i<2;i++){if(vWrap[i]==1.0)uv[i]=clamp(uv[i],halfTexel[i],1.0-halfTexel[i]);if(vWrap[i]==2.0)uv[i]=clamp(1.0-abs(mod(uv[i],2.0)-1.0),halfTexel[i],1.0-halfTexel[i]);}
 vec4 texel=texture(uBaseColor,vec3(uv,float(max(vLayer,0))));vec4 base=vColor;
 // Decode display colours once; sRGB texture sampling already returns linear RGB.
 vec3 linear=mix(pow((base.rgb+0.055)/1.055,vec3(2.4)),base.rgb/12.92,lessThanEqual(base.rgb,vec3(0.04045)));
 if(vLayer>=0){linear*=texel.rgb;base.a*=texel.a;}
-if(base.a<0.01)discard;vec3 n=normalize(vNormal);if(!gl_FrontFacing)n=-n;
+if(base.a<0.01)discard;
+float nLen=length(vNormal);
+vec3 n=nLen>1e-6?(vNormal/nLen):vec3(0.0,1.0,0.0);
+if(!gl_FrontFacing)n=-n;
 // Procedural floor finish shading on upward floor slab surfaces (vLayer == -2),
 // matching scene.wgsl across WebGPU/Metal and Linux OpenGL.
 if(vLayer==-2&&n.y>0.95){
@@ -126,22 +231,46 @@ linear*=tileFactor;
 if(vLayer==-3&&n.y>0.95){
 linear=mix(linear,vec3(0.96,0.95,0.93),0.24)*1.08;
 }
-// Architectural miniature lighting in linear RGB (+Y up), matching scene.wgsl.
+// Shared architectural lighting rig in linear RGB (+Y up), matching scene.wgsl.
 vec3 keyDir=normalize(vec3(0.58,0.72,0.38));
 vec3 fillDir=normalize(vec3(-0.32,0.34,-0.88));
 float hemiT=n.y*0.5+0.5;
 vec3 hemi=mix(vec3(0.24,0.21,0.18),vec3(0.37,0.41,0.47),hemiT);
-vec3 key=vec3(1.0,0.95,0.86)*(0.68*max(dot(n,keyDir),0.0));
-vec3 fill=vec3(0.84,0.91,1.0)*(0.18*max(dot(n,fillDir),0.0));
 float groundProx=1.0-smoothstep(0.0,0.55,abs(vWorldPos.y));
 float groundAo=1.0-0.14*groundProx*(1.0-max(n.y,0.0));
+if((vMatFlags&1)!=0){
+float metallic=clamp(vMatPbr.x,0.0,1.0);
+float roughness=clamp(vMatPbr.y,0.04,1.0);
+float alpha=roughness*roughness;
+float a2=alpha*alpha;
+vec3 f0=mix(vec3(0.04),linear,metallic);
+vec3 viewVec=uCameraWorldPos.w>0.5?(uCameraWorldPos.xyz-vWorldPos):uCameraWorldPos.xyz;
+float vLen=length(viewVec);
+vec3 v=vLen>1e-6?(viewVec/vLen):vec3(0.0,0.0,1.0);
+float ndotv=max(dot(n,v),1e-4);
+vec3 keyRadiance=vec3(1.0,0.95,0.86)*(0.68*PI);
+vec3 fillRadiance=vec3(0.84,0.91,1.0)*(0.18*PI);
+vec3 directKey=evalDirectGgx(n,v,keyDir,keyRadiance,linear,f0,metallic,a2,ndotv);
+vec3 directFill=evalDirectGgx(n,v,fillDir,fillRadiance,linear,f0,metallic,a2,ndotv);
+vec3 fEnv=fresnelSchlickRoughness(ndotv,f0,roughness);
+vec3 kdEnv=(vec3(1.0)-fEnv)*(1.0-metallic);
+vec3 ambientDiff=kdEnv*linear*hemi;
+vec3 refl=reflect(-v,n);
+vec3 envSpec=envSpecularRadiance(refl,n,roughness,keyDir,fillDir);
+vec3 ambientSpec=fEnv*envSpec*mix(1.0,0.72,roughness*roughness);
+vec3 lit=directKey+directFill+(ambientDiff+ambientSpec)*groundAo+vMatEmissive;
+linear=clamp(lit,vec3(0.0),vec3(1.0));
+}else{
+vec3 key=vec3(1.0,0.95,0.86)*(0.68*max(dot(n,keyDir),0.0));
+vec3 fill=vec3(0.84,0.91,1.0)*(0.18*max(dot(n,fillDir),0.0));
 linear=clamp(linear*((hemi+key+fill)*groundAo),vec3(0.0),vec3(1.0));
+}
 color=vec4(mix(1.055*pow(linear,vec3(1.0/2.4))-0.055,linear*12.92,lessThanEqual(linear,vec3(0.0031308))),base.a);}
 )",r->error);
   if(!vertex||!fragment){if(vertex)glDeleteShader(vertex);if(fragment)glDeleteShader(fragment);return false;}
   r->program=glCreateProgram();glAttachShader(r->program,vertex);glAttachShader(r->program,fragment);
-  const char* attrs[]={"aPosition","aNormal","aColor","iM0","iM1","iM2","iM3","iN0","iN1","iN2","iColor","aUvLayer","aWrap"};
-  for(GLuint i=0;i<13;i++)glBindAttribLocation(r->program,i,attrs[i]);
+  const char* attrs[]={"aPosition","aNormal","aColor","iM0","iM1","iM2","iM3","iN0","iN1","iN2","iColor","aUvLayer","aWrap","aMatPbr","aMatEmissive"};
+  for(GLuint i=0;i<15;i++)glBindAttribLocation(r->program,i,attrs[i]);
   glLinkProgram(r->program);glDeleteShader(vertex);glDeleteShader(fragment);
   GLint good=0;glGetProgramiv(r->program,GL_LINK_STATUS,&good);
   if(!good){char log[4096];GLsizei length=0;glGetProgramInfoLog(r->program,sizeof(log),&length,log);r->error.assign(log,length);glDeleteProgram(r->program);r->program=0;return false;}
@@ -153,10 +282,19 @@ void upload(Renderer* r) {
   glActiveTexture(GL_TEXTURE0);
   glBindBuffer(GL_PIXEL_UNPACK_BUFFER,0);glPixelStorei(GL_UNPACK_ALIGNMENT,1);glPixelStorei(GL_UNPACK_ROW_LENGTH,0);glPixelStorei(GL_UNPACK_IMAGE_HEIGHT,0);glPixelStorei(GL_UNPACK_SKIP_PIXELS,0);glPixelStorei(GL_UNPACK_SKIP_ROWS,0);glPixelStorei(GL_UNPACK_SKIP_IMAGES,0);
   for(auto& [key,mesh]:r->meshes) {auto& m=*mesh;if(m.buffer==0){glGenBuffers(1,&m.buffer);glBindBuffer(GL_ARRAY_BUFFER,m.buffer);glBufferData(GL_ARRAY_BUFFER,m.vertices.size()*sizeof(float),m.vertices.data(),GL_STATIC_DRAW);r->mesh_uploads++;
+    const size_t vertex_count=m.vertices.size()/10;
     const float surface_layer=key.rfind("geometry:floor:",0)==0?-2.f:(key=="builtin:wall"||key.rfind("geometry:join:",0)==0?-3.f:-1.f);
-    std::vector<float> fallback;if(m.coordinates.empty()){for(size_t i=0;i<m.vertices.size()/10;i++)fallback.insert(fallback.end(),{0.f,0.f,surface_layer,0.f,0.f});}
-    const auto& coords=m.coordinates.empty()?fallback:m.coordinates;
-    glGenBuffers(1,&m.uv_buffer);glBindBuffer(GL_ARRAY_BUFFER,m.uv_buffer);glBufferData(GL_ARRAY_BUFFER,coords.size()*sizeof(float),coords.data(),GL_STATIC_DRAW);
+    const uint8_t default_mat[8]={0,217,0,0,0,0,0,0};
+    std::vector<uint8_t> aux(vertex_count*28);
+    for(size_t i=0;i<vertex_count;++i){
+      float coord[5];
+      if(!m.coordinates.empty()){std::copy_n(&m.coordinates[i*5],5,coord);}
+      else{coord[0]=0.f;coord[1]=0.f;coord[2]=surface_layer;coord[3]=0.f;coord[4]=0.f;}
+      std::memcpy(&aux[i*28],coord,20);
+      const uint8_t* mat=!m.materials.empty()?&m.materials[i*8]:default_mat;
+      std::memcpy(&aux[i*28+20],mat,8);
+    }
+    glGenBuffers(1,&m.uv_buffer);glBindBuffer(GL_ARRAY_BUFFER,m.uv_buffer);glBufferData(GL_ARRAY_BUFFER,aux.size(),aux.data(),GL_STATIC_DRAW);
     const uint8_t white[]={255,255,255,255};glGenTextures(1,&m.image);glBindTexture(GL_TEXTURE_2D_ARRAY,m.image);glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_MIN_FILTER,GL_LINEAR);glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_MAG_FILTER,GL_LINEAR);glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_WRAP_S,GL_REPEAT);glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_WRAP_T,GL_REPEAT);glTexImage3D(GL_TEXTURE_2D_ARRAY,0,GL_SRGB8_ALPHA8,m.width,m.height,m.layers,0,GL_RGBA,GL_UNSIGNED_BYTE,m.rgba.empty()?white:m.rgba.data());
   }}
   if(!r->scene_dirty)return;
@@ -166,7 +304,11 @@ void upload(Renderer* r) {
     auto mesh=r->meshes.find(g.mesh);if(mesh==r->meshes.end())continue;
     glBindBuffer(GL_ARRAY_BUFFER,mesh->second->buffer);
     for(GLuint i=0;i<3;i++){glEnableVertexAttribArray(i);glVertexAttribPointer(i,i==2?4:3,GL_FLOAT,GL_FALSE,10*sizeof(float),reinterpret_cast<void*>((i==0?0:i==1?3:6)*sizeof(float)));}
-    glBindBuffer(GL_ARRAY_BUFFER,mesh->second->uv_buffer);glEnableVertexAttribArray(11);glVertexAttribPointer(11,3,GL_FLOAT,GL_FALSE,5*sizeof(float),nullptr);glEnableVertexAttribArray(12);glVertexAttribPointer(12,2,GL_FLOAT,GL_FALSE,5*sizeof(float),reinterpret_cast<void*>(3*sizeof(float)));
+    glBindBuffer(GL_ARRAY_BUFFER,mesh->second->uv_buffer);
+    glEnableVertexAttribArray(11);glVertexAttribPointer(11,3,GL_FLOAT,GL_FALSE,28,nullptr);
+    glEnableVertexAttribArray(12);glVertexAttribPointer(12,2,GL_FLOAT,GL_FALSE,28,reinterpret_cast<void*>(12));
+    glEnableVertexAttribArray(13);glVertexAttribPointer(13,4,GL_UNSIGNED_BYTE,GL_TRUE,28,reinterpret_cast<void*>(20));
+    glEnableVertexAttribArray(14);glVertexAttribPointer(14,4,GL_UNSIGNED_BYTE,GL_TRUE,28,reinterpret_cast<void*>(24));
     glGenBuffers(1,&g.buffer);glBindBuffer(GL_ARRAY_BUFFER,g.buffer);glBufferData(GL_ARRAY_BUFFER,g.instances.size()*sizeof(float),g.instances.data(),GL_STATIC_DRAW);
     for(GLuint i=3;i<11;i++){const int offset=i<7?(i-3)*4:i<10?16+(i-7)*3:25;glEnableVertexAttribArray(i);glVertexAttribPointer(i,i<7||i==10?4:3,GL_FLOAT,GL_FALSE,29*sizeof(float),reinterpret_cast<void*>(offset*sizeof(float)));glVertexAttribDivisor(i,1);}
     r->instance_uploads++;
@@ -221,7 +363,8 @@ static gboolean populate(FlTextureGL* base,uint32_t* target,uint32_t* name,uint3
     r->allocated_width=r->width;r->allocated_height=r->height;
   }
   glBindFramebuffer(GL_FRAMEBUFFER,r->framebuffer);glViewport(0,0,r->width,r->height);glDisable(GL_SCISSOR_TEST);glDisable(GL_STENCIL_TEST);glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);glDisable(GL_CULL_FACE);glEnable(GL_DEPTH_TEST);glDepthFunc(GL_LEQUAL);glDepthMask(GL_TRUE);glClearDepthf(1.f);glDepthRangef(0.f,1.f);glDisable(GL_BLEND);glClearColor(234.f/255.f,229.f/255.f,220.f/255.f,1.f);glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
-  upload(r);glUseProgram(r->program);glUniformMatrix4fv(glGetUniformLocation(r->program,"uCamera"),1,GL_FALSE,camera.data());glUniform1i(glGetUniformLocation(r->program,"uBaseColor"),0);
+  const auto cam_pos=camera_world_pos(camera);
+  upload(r);glUseProgram(r->program);glUniformMatrix4fv(glGetUniformLocation(r->program,"uCamera"),1,GL_FALSE,camera.data());glUniform4fv(glGetUniformLocation(r->program,"uCameraWorldPos"),1,cam_pos.data());glUniform1i(glGetUniformLocation(r->program,"uBaseColor"),0);
   r->draw_calls=0;r->triangles=0;
   for(bool transparent:{false,true}) {
     if(transparent){glEnable(GL_BLEND);glBlendFuncSeparate(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,GL_ONE,GL_ONE_MINUS_SRC_ALPHA);glDepthMask(GL_FALSE);}
@@ -253,16 +396,24 @@ bool floats(FlValue* value,size_t expected,std::vector<float>& out){
 }
 bool decode_mesh(FlValue* args,Mesh& incoming){
   if(!floats(field(args,"vertices"),0,incoming.vertices)||incoming.vertices.size()%30)return false;
+  const size_t vertex_count=incoming.vertices.size()/10;
+  FlValue* mat=field(args,"materials");
+  if(mat&&fl_value_get_type(mat)!=FL_VALUE_TYPE_NULL){
+    const size_t expected_mat=vertex_count*8;
+    if(fl_value_get_type(mat)!=FL_VALUE_TYPE_UINT8_LIST||expected_mat>64*1024*1024||fl_value_get_length(mat)!=expected_mat)return false;
+    const auto* mat_bytes=fl_value_get_uint8_list(mat);
+    incoming.materials.assign(mat_bytes,mat_bytes+expected_mat);
+  }
   FlValue* t=field(args,"texture");
   if(!t)return true;
   auto dimension=[&](const char* key,int max){FlValue* v=field(t,key);return v&&fl_value_get_type(v)==FL_VALUE_TYPE_INT&&fl_value_get_int(v)>0&&fl_value_get_int(v)<=max?static_cast<int>(fl_value_get_int(v)):0;};
   incoming.width=dimension("width",2048);incoming.height=dimension("height",2048);incoming.layers=dimension("layers",16);
   const uint64_t size=uint64_t(incoming.width)*incoming.height*incoming.layers*4;FlValue* rgba=field(t,"rgba");
-  if(!incoming.width||!incoming.height||!incoming.layers||size>64*1024*1024||!rgba||fl_value_get_type(rgba)!=FL_VALUE_TYPE_UINT8_LIST||fl_value_get_length(rgba)!=size||!floats(field(t,"coordinates"),incoming.vertices.size()/10*5,incoming.coordinates)||incoming.coordinates.size()!=incoming.vertices.size()/10*5)return false;
+  if(!incoming.width||!incoming.height||!incoming.layers||size>64*1024*1024||!rgba||fl_value_get_type(rgba)!=FL_VALUE_TYPE_UINT8_LIST||fl_value_get_length(rgba)!=size||!floats(field(t,"coordinates"),vertex_count*5,incoming.coordinates)||incoming.coordinates.size()!=vertex_count*5)return false;
   for(size_t i=0;i<incoming.coordinates.size();i+=5){const float* uv=&incoming.coordinates[i];if(std::abs(uv[0])>1e6f||std::abs(uv[1])>1e6f||uv[2]<-1||uv[2]>=incoming.layers||std::floor(uv[2])!=uv[2]||uv[3]<0||uv[3]>2||std::floor(uv[3])!=uv[3]||uv[4]<0||uv[4]>2||std::floor(uv[4])!=uv[4])return false;}
   const auto* bytes=fl_value_get_uint8_list(rgba);incoming.rgba.assign(bytes,bytes+size);return true;
 }
-bool same_mesh(const Mesh& a,const Mesh& b){return a.vertices==b.vertices&&a.coordinates==b.coordinates&&a.rgba==b.rgba&&a.width==b.width&&a.height==b.height&&a.layers==b.layers;}
+bool same_mesh(const Mesh& a,const Mesh& b){return a.vertices==b.vertices&&a.coordinates==b.coordinates&&a.rgba==b.rgba&&a.materials==b.materials&&a.width==b.width&&a.height==b.height&&a.layers==b.layers;}
 struct MeshSnapshot {
   uint64_t revision;
   std::map<std::string,std::shared_ptr<Mesh>> meshes;
@@ -300,8 +451,11 @@ bool prepare_scene(FlValue* args,const MeshSnapshot& snapshot,PreparedScene& out
       out.meshes.emplace(fl_value_get_string(key),std::move(mesh));
     }
   }
-  uint64_t bytes=0;for(const auto& [key,m]:snapshot.meshes)if(!out.meshes.count(key))bytes+=m->rgba.size();for(const auto& [_,m]:out.meshes)bytes+=m->rgba.size();
+  uint64_t bytes=0,mat_bytes=0;
+  for(const auto& [key,m]:snapshot.meshes)if(!out.meshes.count(key)){bytes+=m->rgba.size();mat_bytes+=m->materials.size();}
+  for(const auto& [_,m]:out.meshes){bytes+=m->rgba.size();mat_bytes+=m->materials.size();}
   if(bytes>128*1024*1024)return fail("Scene textures exceed 128 MiB");
+  if(mat_bytes>64*1024*1024)return fail("Scene materials exceed 64 MiB");
   FlValue* w=field(args,"width");FlValue* h=field(args,"height");
   const bool has_camera=field(args,"matrix")!=nullptr;
   if(incoming&&!has_camera)return fail("Scene meshes require a matching camera");
@@ -392,7 +546,10 @@ void method(FlMethodChannel*,FlMethodCall* call,gpointer data){
     // Counts every resident mesh, including palettes the next scene commit
     // will retire. Only near the budget (many large textured palettes at
     // once) can this refuse an upload the incoming scene alone would fit.
-    uint64_t total=incoming->rgba.size();for(const auto& [k,m]:snapshot.meshes)if(k!=key)total+=m->rgba.size();if(total>128*1024*1024){reject(call,"Scene textures exceed 128 MiB");return;}
+    uint64_t total=incoming->rgba.size(),total_mat=incoming->materials.size();
+    for(const auto& [k,m]:snapshot.meshes)if(k!=key){total+=m->rgba.size();total_mat+=m->materials.size();}
+    if(total>128*1024*1024){reject(call,"Scene textures exceed 128 MiB");return;}
+    if(total_mat>64*1024*1024){reject(call,"Scene materials exceed 64 MiB");return;}
     auto existing=snapshot.meshes.find(key);const bool changed=existing==snapshot.meshes.end()||!same_mesh(*existing->second,*incoming);
     auto* old=new Renderer();
     {

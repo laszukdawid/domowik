@@ -193,6 +193,7 @@ struct Look {
     rgba: [u8; 4],
     layer: i32,
     wrap: [u8; 2],
+    pbr: Option<[u8; 8]>,
 }
 
 fn linear(v: f64) -> f64 {
@@ -239,10 +240,14 @@ impl Writer {
             {
                 continue;
             }
-            let (vertices, texture) = match scene.meshes.get(&node.mesh) {
-                Some(v) => (v.as_slice(), None),
+            let (vertices, texture, material_bytes) = match scene.meshes.get(&node.mesh) {
+                Some(v) => (v.as_slice(), None, None),
                 None => match models.get(&node.mesh) {
-                    Some(m) => (m.vertices.as_slice(), m.texture.as_ref()),
+                    Some(m) => (
+                        m.vertices.as_slice(),
+                        m.texture.as_ref(),
+                        m.material_bytes.as_deref(),
+                    ),
                     None => continue,
                 },
             };
@@ -255,7 +260,14 @@ impl Writer {
                 Some(&p) => p,
                 None => {
                     self.prototypes.insert((node.mesh.clone(), tint), next);
-                    self.prototype(next, &node.mesh, vertices, texture, node.color);
+                    self.prototype(
+                        next,
+                        &node.mesh,
+                        vertices,
+                        texture,
+                        material_bytes,
+                        node.color,
+                    );
                     next
                 }
             };
@@ -317,6 +329,7 @@ impl Writer {
         key: &str,
         vertices: &[f32],
         texture: Option<&domowik_models::ModelTexture>,
+        material_bytes: Option<&[u8]>,
         tint: [f32; 4],
     ) {
         let count = vertices.len() / VERTEX_FLOATS;
@@ -331,8 +344,19 @@ impl Writer {
                 Some(c) if c[2] >= 0. => (c[2] as i32, [c[3] as u8, c[4] as u8]),
                 _ => (-1, [0, 0]),
             };
+            let pbr = material_bytes
+                .and_then(|m| m.get(t * 24..t * 24 + 8))
+                .and_then(|slice| {
+                    let bytes: [u8; 8] = slice.try_into().ok()?;
+                    (bytes[3] & domowik_models::appearance::MATERIAL_FLAG_PBR != 0).then_some(bytes)
+                });
             groups
-                .entry(Look { rgba, layer, wrap })
+                .entry(Look {
+                    rgba,
+                    layer,
+                    wrap,
+                    pbr,
+                })
                 .or_default()
                 .push(t);
         }
@@ -415,11 +439,33 @@ impl Writer {
                 Some(_) => format!("float inputs:opacity.connect = <{material}/Texture.outputs:a>"),
                 None => format!("float inputs:opacity = {a:.6}"),
             };
-            let _ = write!(
-                out,
-                "                    {opacity}\n                    float inputs:roughness = 0.8\n                    \
-                 token outputs:surface\n                }}\n"
-            );
+            if let Some(pbr) = look.pbr {
+                let metallic = f64::from(pbr[0]) / 255.0;
+                let roughness = f64::from(pbr[1]) / 255.0;
+                let _ = write!(
+                    out,
+                    "                    {opacity}\n                    float inputs:metallic = {metallic:.6}\n                    float inputs:roughness = {roughness:.6}\n"
+                );
+                if pbr[4] != 0 || pbr[5] != 0 || pbr[6] != 0 {
+                    let _ = writeln!(
+                        out,
+                        "                    color3f inputs:emissiveColor = ({:.6}, {:.6}, {:.6})",
+                        f64::from(pbr[4]) / 255.0,
+                        f64::from(pbr[5]) / 255.0,
+                        f64::from(pbr[6]) / 255.0,
+                    );
+                }
+                let _ = write!(
+                    out,
+                    "                    token outputs:surface\n                }}\n"
+                );
+            } else {
+                let _ = write!(
+                    out,
+                    "                    {opacity}\n                    float inputs:roughness = 0.8\n                    \
+                     token outputs:surface\n                }}\n"
+                );
+            }
             if let Some(file) = file {
                 let wrap = |w: u8| match w {
                     1 => "clamp",

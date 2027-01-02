@@ -41,6 +41,14 @@ pub mod metal;
 pub const VERTEX_FLOATS: usize = 10;
 /// Floats per instance: model matrix (16), normal matrix (9), tint (4).
 pub const INSTANCE_FLOATS: usize = 29;
+/// Packed PBR material bytes per vertex (`2 × Unorm8x4`).
+pub const MATERIAL_BYTES_PER_VERTEX: usize = 8;
+/// Stride in bytes of the auxiliary per-vertex GPU buffer:
+/// `uv_layer` (12 B) + `wrap` (8 B) + `mat_pbr` (4 B) + `mat_emissive` (4 B).
+pub const AUX_VERTEX_BYTES: usize = 28;
+/// Legacy/architectural matte dielectric default bytes (`metallic=0`,
+/// `roughness=217 (~0.85)`, `reserved=0`, `flags=0`, `emissive=(0,0,0,0)`).
+pub const DEFAULT_MATERIAL_BYTES: [u8; MATERIAL_BYTES_PER_VERTEX] = [0, 217, 0, 0, 0, 0, 0, 0];
 /// The colour target format every presenter must supply.
 pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -90,6 +98,7 @@ struct Mesh {
     coordinates: wgpu::Buffer,
     texture: wgpu::BindGroup,
     texture_bytes: usize,
+    material_bytes: usize,
     #[cfg(test)]
     texture_plan: TextureArrayPlan,
     vertices: u32,
@@ -132,6 +141,7 @@ pub struct TextureData<'a> {
 }
 
 const MAX_SCENE_TEXTURE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_SCENE_MATERIAL_BYTES: usize = 64 * 1024 * 1024;
 const WHITE_FALLBACK_RGBA: [u8; 4] = [255, 255, 255, 255];
 
 /// Returns the physical `depth_or_array_layers` required so `wgpu`'s
@@ -230,9 +240,14 @@ impl TextureArrayPlan {
     }
 }
 
-fn mesh_digest(vertices: &[f32], texture: Option<&TextureData<'_>>) -> u64 {
+fn mesh_digest(
+    vertices: &[f32],
+    texture: Option<&TextureData<'_>>,
+    materials: Option<&[u8]>,
+) -> u64 {
     let mut h = DefaultHasher::new();
     h.write_u64(digest(vertices));
+    h.write_u8(u8::from(texture.is_some()));
     if let Some(t) = texture {
         h.write_u32(t.width);
         h.write_u32(t.height);
@@ -240,7 +255,46 @@ fn mesh_digest(vertices: &[f32], texture: Option<&TextureData<'_>>) -> u64 {
         h.write(t.rgba);
         h.write(bytes(t.coordinates));
     }
+    h.write_u8(u8::from(materials.is_some()));
+    if let Some(m) = materials {
+        h.write(m);
+    }
     h.finish()
+}
+
+fn validate_materials(materials: &[u8], vertex_floats: usize) -> Result<(), String> {
+    let expected = (vertex_floats / VERTEX_FLOATS)
+        .checked_mul(MATERIAL_BYTES_PER_VERTEX)
+        .ok_or("Material payload size overflow")?;
+    if materials.len() != expected || materials.len() > MAX_SCENE_MATERIAL_BYTES {
+        return Err("Invalid per-vertex material payload".into());
+    }
+    Ok(())
+}
+
+fn pack_aux_vertex_buffer(
+    vertex_count: usize,
+    surface_layer: f32,
+    coordinates: Option<&[f32]>,
+    materials: Option<&[u8]>,
+) -> Vec<u8> {
+    let mut aux = Vec::with_capacity(vertex_count * AUX_VERTEX_BYTES);
+    let default_coord = [0.0f32, 0.0, surface_layer, 0.0, 0.0];
+    for v in 0..vertex_count {
+        let coord = match coordinates {
+            Some(c) => &c[v * 5..v * 5 + 5],
+            None => &default_coord,
+        };
+        for &f in coord {
+            aux.extend_from_slice(&f.to_le_bytes());
+        }
+        let mat = match materials {
+            Some(m) => &m[v * MATERIAL_BYTES_PER_VERTEX..(v + 1) * MATERIAL_BYTES_PER_VERTEX],
+            None => &DEFAULT_MATERIAL_BYTES,
+        };
+        aux.extend_from_slice(mat);
+    }
+    aux
 }
 
 fn compute_resident_texture_bytes<'a>(
@@ -300,6 +354,75 @@ fn validate_texture(t: &TextureData<'_>, vertices: usize) -> Result<(), String> 
 struct DeviceErrors {
     pending: Option<String>,
     last: String,
+}
+
+/// Derives the camera world position (perspective: `w = 1.0`) or unit world
+/// view direction toward the viewer (orthographic: `w = 0.0`) from a column-major
+/// clip-from-world matrix where smaller clip Z is nearer. Works identically for
+/// GL (`[-1, 1]`) and WebGPU (`[0, 1]`) depth conventions without changing ABIs.
+pub fn camera_world_pos(camera: &[f32; 16]) -> [f32; 4] {
+    let mut a = [[0.0f64; 5]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            a[r][c] = f64::from(camera[c * 4 + r]);
+        }
+        a[r][4] = if r == 2 { 1.0 } else { 0.0 };
+    }
+    for col in 0..4 {
+        let mut pivot = col;
+        let mut best = a[col][col].abs();
+        for (r, row) in a.iter().enumerate().skip(col + 1) {
+            let v = row[col].abs();
+            if v > best {
+                best = v;
+                pivot = r;
+            }
+        }
+        if !best.is_finite() || best <= 1e-18 {
+            return [0.0, 0.0, 1.0, 0.0];
+        }
+        if pivot != col {
+            a.swap(col, pivot);
+        }
+        let diag = a[col][col];
+        for r in (col + 1)..4 {
+            let factor = a[r][col] / diag;
+            a[r][col] = 0.0;
+            for c in (col + 1)..5 {
+                a[r][c] -= factor * a[col][c];
+            }
+        }
+    }
+    let mut x = [0.0f64; 4];
+    for r in (0..4).rev() {
+        let mut sum = a[r][4];
+        for c in (r + 1)..4 {
+            sum -= a[r][c] * x[c];
+        }
+        x[r] = sum / a[r][r];
+    }
+    if !x.iter().all(|v| v.is_finite()) {
+        return [0.0, 0.0, 1.0, 0.0];
+    }
+    let max_xyz = x[0].abs().max(x[1].abs()).max(x[2].abs());
+    if x[3].abs() > 1e-6 * max_xyz.max(1.0) {
+        let pos = [x[0] / x[3], x[1] / x[3], x[2] / x[3]];
+        if pos.iter().all(|v| v.is_finite() && (*v as f32).is_finite()) {
+            return [pos[0] as f32, pos[1] as f32, pos[2] as f32, 1.0];
+        }
+    } else {
+        let dir = [-x[0], -x[1], -x[2]];
+        let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+        if len.is_finite() && len > 1e-12 {
+            return [
+                (dir[0] / len) as f32,
+                (dir[1] / len) as f32,
+                (dir[2] / len) as f32,
+                0.0,
+            ];
+        }
+    }
+    [0.0, 0.0, 1.0, 0.0]
 }
 
 /// Converts a GL clip matrix (depth `[-1, 1]`) to WebGPU's `[0, 1]`:
@@ -419,7 +542,7 @@ impl Renderer {
             label: Some("camera"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -430,7 +553,7 @@ impl Renderer {
         });
         let camera = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("camera"),
-            size: 64,
+            size: 80,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -475,7 +598,12 @@ impl Renderer {
             3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4,
             7 => Float32x3, 8 => Float32x3, 9 => Float32x3, 10 => Float32x4
         ];
-        let texture_attributes = wgpu::vertex_attr_array![11 => Float32x3, 12 => Float32x2];
+        let texture_attributes = wgpu::vertex_attr_array![
+            11 => Float32x3,
+            12 => Float32x2,
+            13 => Unorm8x4,
+            14 => Unorm8x4
+        ];
         let buffers = [
             Some(wgpu::VertexBufferLayout {
                 array_stride: (VERTEX_FLOATS * 4) as u64,
@@ -488,7 +616,7 @@ impl Renderer {
                 attributes: &instance_attributes,
             }),
             Some(wgpu::VertexBufferLayout {
-                array_stride: 20,
+                array_stride: AUX_VERTEX_BYTES as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &texture_attributes,
             }),
@@ -603,7 +731,7 @@ impl Renderer {
         meshes: impl IntoIterator<Item = (&'a str, &'a [f32])>,
         instances: &[Instance],
     ) -> Result<(), String> {
-        self.set_scene_textured(meshes, instances, [])
+        self.set_scene_with_materials(meshes, instances, [], [])
     }
 
     /// Like [`Self::set_scene`], including embedded texture arrays. A complete
@@ -616,7 +744,23 @@ impl Renderer {
         instances: &[Instance],
         textures: impl IntoIterator<Item = (&'a str, TextureData<'a>)>,
     ) -> Result<(), String> {
+        self.set_scene_with_materials(meshes, instances, textures, [])
+    }
+
+    /// Like [`Self::set_scene_textured`], including optional per-vertex packed
+    /// scalar PBR material bytes (`8 * vertex_count` per mesh). Material bytes
+    /// are interleaved into the existing auxiliary per-vertex GPU buffer
+    /// (`28 B/vert`, attributes `13..14`), adding zero extra draw calls or bind
+    /// groups. Meshes without material bytes receive legacy matte defaults.
+    pub fn set_scene_with_materials<'a>(
+        &mut self,
+        meshes: impl IntoIterator<Item = (&'a str, &'a [f32])>,
+        instances: &[Instance],
+        textures: impl IntoIterator<Item = (&'a str, TextureData<'a>)>,
+        materials: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+    ) -> Result<(), String> {
         let textures: HashMap<_, _> = textures.into_iter().collect();
+        let materials: HashMap<_, _> = materials.into_iter().collect();
         if instances.len() > MAX_INSTANCES {
             return Err(format!(
                 "{} instances exceed {MAX_INSTANCES}",
@@ -635,13 +779,28 @@ impl Renderer {
             if let Some(t) = texture {
                 validate_texture(t, vertices.len())?;
             }
-            incoming.insert(key, (vertices, mesh_digest(vertices, texture)));
+            let mat_bytes = materials.get(key).copied();
+            if let Some(m) = mat_bytes {
+                validate_materials(m, vertices.len())?;
+            }
+            incoming.insert(key, (vertices, mesh_digest(vertices, texture, mat_bytes)));
         }
         if textures.keys().any(|k| !incoming.contains_key(k)) {
             return Err("Texture references missing incoming mesh".into());
         }
+        if materials.keys().any(|k| !incoming.contains_key(k)) {
+            return Err("Material references missing incoming mesh".into());
+        }
         if textures.values().map(|t| t.rgba.len()).sum::<usize>() > MAX_SCENE_TEXTURE_BYTES {
             return Err("Scene textures exceed 128 MiB".into());
+        }
+        if materials
+            .values()
+            .map(|m| m.len())
+            .fold(0usize, usize::saturating_add)
+            > MAX_SCENE_MATERIAL_BYTES
+        {
+            return Err("Scene materials exceed 64 MiB".into());
         }
         for i in instances {
             if !incoming.contains_key(i.mesh.as_str()) && !self.meshes.contains_key(&i.mesh) {
@@ -665,6 +824,19 @@ impl Renderer {
         if resident_bytes > MAX_SCENE_TEXTURE_BYTES {
             return Err("Resident scene textures exceed 128 MiB".into());
         }
+        let resident_material_bytes: usize = used
+            .iter()
+            .map(|key| {
+                if incoming.contains_key(key) {
+                    materials.get(key).map_or(0, |m| m.len())
+                } else {
+                    self.meshes.get(*key).map_or(0, |m| m.material_bytes)
+                }
+            })
+            .fold(0usize, usize::saturating_add);
+        if resident_material_bytes > MAX_SCENE_MATERIAL_BYTES {
+            return Err("Resident scene materials exceed 64 MiB".into());
+        }
         for (key, (vertices, hash)) in incoming {
             if self.meshes.get(key).is_some_and(|m| m.hash == hash) {
                 continue;
@@ -678,30 +850,30 @@ impl Renderer {
             if !vertices.is_empty() {
                 self.queue.write_buffer(&buffer, 0, bytes(vertices));
             }
+            let vertex_count = vertices.len() / VERTEX_FLOATS;
             let surface_layer = untextured_surface_layer(key);
-            let defaults: Vec<f32> = if textures.contains_key(key) {
-                Vec::new()
-            } else {
-                (0..vertices.len() / VERTEX_FLOATS)
-                    .flat_map(|_| [0., 0., surface_layer, 0., 0.])
-                    .collect()
-            };
-            let (plan, rgba, coord_slice) = match textures.get(key) {
-                Some(t) => (TextureArrayPlan::for_texture(t), t.rgba, t.coordinates),
+            let (plan, rgba, coord_opt) = match textures.get(key) {
+                Some(t) => (
+                    TextureArrayPlan::for_texture(t),
+                    t.rgba,
+                    Some(t.coordinates),
+                ),
                 None => (
                     TextureArrayPlan::fallback(),
                     WHITE_FALLBACK_RGBA.as_slice(),
-                    defaults.as_slice(),
+                    None,
                 ),
             };
+            let mat_opt = materials.get(key).copied();
+            let aux = pack_aux_vertex_buffer(vertex_count, surface_layer, coord_opt, mat_opt);
             let coordinates = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("texture coordinates"),
-                size: (coord_slice.len() * 4).max(4) as u64,
+                label: Some("vertex aux (uv + material)"),
+                size: aux.len().max(4) as u64,
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            if !coord_slice.is_empty() {
-                self.queue.write_buffer(&coordinates, 0, bytes(coord_slice));
+            if !aux.is_empty() {
+                self.queue.write_buffer(&coordinates, 0, &aux);
             }
             let image = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("base-colour array"),
@@ -774,9 +946,10 @@ impl Renderer {
                     coordinates,
                     texture,
                     texture_bytes: plan.resident_bytes,
+                    material_bytes: mat_opt.map_or(0, <[u8]>::len),
                     #[cfg(test)]
                     texture_plan: plan,
-                    vertices: (vertices.len() / VERTEX_FLOATS) as u32,
+                    vertices: vertex_count as u32,
                     hash,
                 },
             );
@@ -873,7 +1046,11 @@ impl Renderer {
             self.depth = Some((width, height, texture.create_view(&Default::default())));
         }
         let depth = &self.depth.as_ref().expect("depth target allocated above").2;
-        self.queue.write_buffer(&self.camera, 0, bytes(camera));
+        let mut camera_uniform = [0.0f32; 20];
+        camera_uniform[..16].copy_from_slice(camera);
+        camera_uniform[16..20].copy_from_slice(&camera_world_pos(camera));
+        self.queue
+            .write_buffer(&self.camera, 0, bytes(&camera_uniform));
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1115,6 +1292,137 @@ pub fn architectural_irradiance(normal: [f32; 3], world_y: f32) -> [f32; 3] {
         let key = key_color[i] * (0.68 * key_ndotl);
         let fill = fill_color[i] * (0.18 * fill_ndotl);
         (hemi + key + fill) * ground_ao
+    })
+}
+
+/// Reference CPU evaluation of the clean-room GGX metallic-roughness PBR path
+/// shared by `scene.wgsl` and Linux GLSL (`scene_texture.cc`), in linear RGB.
+#[allow(clippy::too_many_arguments)]
+pub fn pbr_shaded_linear(
+    base_linear: [f32; 3],
+    normal: [f32; 3],
+    view: [f32; 3],
+    world_y: f32,
+    metallic: f32,
+    roughness: f32,
+    emissive: [f32; 3],
+) -> [f32; 3] {
+    use std::f32::consts::PI;
+    let norm = |v: [f32; 3], fallback: [f32; 3]| -> [f32; 3] {
+        let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        if len > 1e-6 {
+            [v[0] / len, v[1] / len, v[2] / len]
+        } else {
+            fallback
+        }
+    };
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let mix3 = |a: [f32; 3], b: [f32; 3], t: f32| std::array::from_fn(|i| mix(a[i], b[i], t));
+    let smoothstep = |e0: f32, e1: f32, x: f32| {
+        let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let fresnel_schlick = |cos_theta: f32, f0: [f32; 3]| -> [f32; 3] {
+        let om = (1.0 - cos_theta).clamp(0.0, 1.0);
+        let m5 = om * om * om * om * om;
+        std::array::from_fn(|i| f0[i] + (1.0 - f0[i]) * m5)
+    };
+    let fresnel_roughness = |cos_theta: f32, f0: [f32; 3], r: f32| -> [f32; 3] {
+        let om = (1.0 - cos_theta).clamp(0.0, 1.0);
+        let m5 = om * om * om * om * om;
+        std::array::from_fn(|i| {
+            let f_max = (1.0 - r).max(f0[i]);
+            f0[i] + (f_max - f0[i]) * m5
+        })
+    };
+
+    let n = norm(normal, [0.0, 1.0, 0.0]);
+    let v = norm(view, [0.0, 0.0, 1.0]);
+    let key_dir = norm([0.58, 0.72, 0.38], [0.0, 1.0, 0.0]);
+    let fill_dir = norm([-0.32, 0.34, -0.88], [0.0, 1.0, 0.0]);
+    let hemi_t = n[1] * 0.5 + 0.5;
+    let hemi = mix3([0.24, 0.21, 0.18], [0.37, 0.41, 0.47], hemi_t);
+    let ground_prox = 1.0 - smoothstep(0.0, 0.55, world_y.abs());
+    let ground_ao = 1.0 - 0.14 * ground_prox * (1.0 - n[1].max(0.0));
+
+    let metallic = metallic.clamp(0.0, 1.0);
+    let roughness = roughness.clamp(0.04, 1.0);
+    let alpha = roughness * roughness;
+    let a2 = alpha * alpha;
+    let f0 = mix3([0.04, 0.04, 0.04], base_linear, metallic);
+    let ndotv = dot(n, v).max(1e-4);
+
+    let eval_direct = |l: [f32; 3], radiance: [f32; 3]| -> [f32; 3] {
+        let ndotl = dot(n, l).max(0.0);
+        let h_raw = [v[0] + l[0], v[1] + l[1], v[2] + l[2]];
+        let h_len = (h_raw[0] * h_raw[0] + h_raw[1] * h_raw[1] + h_raw[2] * h_raw[2]).sqrt();
+        if ndotl <= 0.0 || h_len <= 1e-6 {
+            return [0.0; 3];
+        }
+        let h = [h_raw[0] / h_len, h_raw[1] / h_len, h_raw[2] / h_len];
+        let ndoth = dot(n, h).max(0.0);
+        let vdoth = dot(v, h).max(0.0);
+        let denom_d = ndoth * ndoth * (a2 - 1.0) + 1.0;
+        let ndf = a2 / (PI * denom_d * denom_d);
+        let vis_v = ndotl * (ndotv * ndotv * (1.0 - a2) + a2).sqrt();
+        let vis_l = ndotv * (ndotl * ndotl * (1.0 - a2) + a2).sqrt();
+        let vis = 0.5 / (vis_v + vis_l).max(1e-6);
+        let f = fresnel_schlick(vdoth, f0);
+        std::array::from_fn(|i| {
+            let kd = (1.0 - f[i]) * (1.0 - metallic);
+            let diffuse = kd * base_linear[i] / PI;
+            let specular = f[i] * (ndf * vis);
+            (diffuse + specular) * radiance[i] * ndotl
+        })
+    };
+
+    let key_radiance = [1.0 * 0.68 * PI, 0.95 * 0.68 * PI, 0.86 * 0.68 * PI];
+    let fill_radiance = [0.84 * 0.18 * PI, 0.91 * 0.18 * PI, 1.0 * 0.18 * PI];
+    let direct_key = eval_direct(key_dir, key_radiance);
+    let direct_fill = eval_direct(fill_dir, fill_radiance);
+
+    let f_env = fresnel_roughness(ndotv, f0, roughness);
+    let ambient_diff: [f32; 3] =
+        std::array::from_fn(|i| (1.0 - f_env[i]) * (1.0 - metallic) * base_linear[i] * hemi[i]);
+    let ndotv_raw = dot(n, v);
+    let refl = [
+        2.0 * ndotv_raw * n[0] - v[0],
+        2.0 * ndotv_raw * n[1] - v[1],
+        2.0 * ndotv_raw * n[2] - v[2],
+    ];
+    let mixed = mix3(refl, n, roughness * roughness * 0.65);
+    let dir = norm(mixed, n);
+    let up = dir[1].clamp(-1.0, 1.0);
+    let sharp_t = smoothstep(-0.35 - 0.55 * roughness, 0.45 + 0.45 * roughness, up);
+    let mut env = mix3([0.28, 0.25, 0.21], [0.54, 0.60, 0.69], sharp_t);
+    let horizon_band = (-up.abs() * mix(5.5, 1.4, roughness)).exp() * (1.0 - 0.55 * roughness);
+    for (c, w) in env.iter_mut().zip([0.26, 0.24, 0.21]) {
+        *c += w * horizon_band;
+    }
+    let kd = dot(dir, key_dir);
+    if kd > 0.0 {
+        let s = kd.powf(mix(18.0, 2.0, roughness)) * (1.0 - 0.65 * roughness);
+        for (c, w) in env.iter_mut().zip([0.42, 0.40, 0.36]) {
+            *c += w * s;
+        }
+    }
+    let fd = dot(dir, fill_dir);
+    if fd > 0.0 {
+        let s = fd.powf(mix(10.0, 2.0, roughness)) * (1.0 - 0.65 * roughness);
+        for (c, w) in env.iter_mut().zip([0.18, 0.20, 0.24]) {
+            *c += w * s;
+        }
+    }
+    let rough_att = mix(1.0, 0.72, roughness * roughness);
+    let ambient_spec: [f32; 3] = std::array::from_fn(|i| f_env[i] * env[i] * rough_att);
+
+    std::array::from_fn(|i| {
+        (direct_key[i]
+            + direct_fill[i]
+            + (ambient_diff[i] + ambient_spec[i]) * ground_ao
+            + emissive[i])
+            .clamp(0.0, 1.0)
     })
 }
 
@@ -1848,7 +2156,7 @@ mod tests {
         let green_1 = [0, 255, 0, 255];
         let red_2 = [255, 0, 0, 255, 255, 0, 0, 255];
 
-        let plain = mesh_digest(&verts, None);
+        let plain = mesh_digest(&verts, None, None);
         let single_red = mesh_digest(
             &verts,
             Some(&TextureData {
@@ -1858,6 +2166,7 @@ mod tests {
                 rgba: &red_1,
                 coordinates: &coords,
             }),
+            None,
         );
         let single_green = mesh_digest(
             &verts,
@@ -1868,6 +2177,7 @@ mod tests {
                 rgba: &green_1,
                 coordinates: &coords,
             }),
+            None,
         );
         let double_red = mesh_digest(
             &verts,
@@ -1878,11 +2188,312 @@ mod tests {
                 rgba: &red_2,
                 coordinates: &coords,
             }),
+            None,
         );
 
         assert_ne!(plain, single_red);
         assert_ne!(single_red, single_green);
         assert_ne!(single_red, double_red);
+    }
+
+    #[test]
+    fn mesh_digest_invalidates_on_material_only_changes() {
+        let verts = [0.0f32; 30];
+        let legacy = DEFAULT_MATERIAL_BYTES.repeat(3);
+        let chrome = [245u8, 33, 0, 1, 0, 0, 0, 0].repeat(3);
+        let matte = [0u8, 217, 0, 1, 0, 0, 0, 0].repeat(3);
+        let emissive = [0u8, 217, 0, 1, 255, 128, 0, 0].repeat(3);
+
+        let d_none = mesh_digest(&verts, None, None);
+        let d_legacy = mesh_digest(&verts, None, Some(&legacy));
+        let d_chrome = mesh_digest(&verts, None, Some(&chrome));
+        let d_matte = mesh_digest(&verts, None, Some(&matte));
+        let d_emissive = mesh_digest(&verts, None, Some(&emissive));
+
+        let digests = [d_none, d_legacy, d_chrome, d_matte, d_emissive];
+        for i in 0..digests.len() {
+            for j in (i + 1)..digests.len() {
+                assert_ne!(digests[i], digests[j], "collision between {i} and {j}");
+            }
+        }
+    }
+
+    #[test]
+    fn aux_buffer_packing_and_material_validation_enforce_28_byte_stride() {
+        let chrome = [245u8, 33, 0, 1, 10, 20, 30, 0];
+        let mat_3 = chrome.repeat(3);
+        assert!(validate_materials(&mat_3, 30).is_ok());
+        assert!(validate_materials(&mat_3[..16], 30).is_err());
+
+        let packed_default = pack_aux_vertex_buffer(3, -2.0, None, None);
+        assert_eq!(packed_default.len(), 3 * AUX_VERTEX_BYTES);
+        for v in 0..3 {
+            let off = v * AUX_VERTEX_BYTES;
+            let layer = f32::from_le_bytes(packed_default[off + 8..off + 12].try_into().unwrap());
+            assert_eq!(layer, -2.0);
+            assert_eq!(&packed_default[off + 20..off + 28], &DEFAULT_MATERIAL_BYTES);
+        }
+
+        let coords = [0.25f32, 0.75, 0.0, 1.0, 2.0].repeat(3);
+        let packed_pbr = pack_aux_vertex_buffer(3, -1.0, Some(&coords), Some(&mat_3));
+        assert_eq!(packed_pbr.len(), 3 * AUX_VERTEX_BYTES);
+        for v in 0..3 {
+            let off = v * AUX_VERTEX_BYTES;
+            let u = f32::from_le_bytes(packed_pbr[off..off + 4].try_into().unwrap());
+            assert_eq!(u, 0.25);
+            assert_eq!(&packed_pbr[off + 20..off + 28], &chrome);
+        }
+    }
+
+    #[test]
+    fn camera_world_pos_recovers_perspective_eye_and_orthographic_view_direction() {
+        // Identity camera: depth increases along +Z, so viewer is toward -Z.
+        let id_pos = camera_world_pos(&IDENTITY);
+        assert_eq!(id_pos[3], 0.0);
+        assert!((id_pos[2] + 1.0).abs() < 1e-5, "{id_pos:?}");
+
+        // Right-handed GL orthographic projection looking along -Z (viewer at +Z).
+        let (near, far) = (0.1f32, 50.0f32);
+        let mut gl_ortho = IDENTITY;
+        gl_ortho[10] = -2.0 / (far - near);
+        gl_ortho[14] = -(far + near) / (far - near);
+        for cam in [gl_ortho, gl_to_webgpu_depth(gl_ortho)] {
+            let pos = camera_world_pos(&cam);
+            assert_eq!(pos[3], 0.0);
+            assert!((pos[2] - 1.0).abs() < 1e-5, "{pos:?}");
+        }
+
+        // Perspective look-at camera matching Camera3D.matrix.
+        let eye = [4.25f32, 3.1, -6.5];
+        let target = [0.5f32, 0.8, 1.2];
+        let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        let cross = |a: [f32; 3], b: [f32; 3]| {
+            [
+                a[1] * b[2] - a[2] * b[1],
+                a[2] * b[0] - a[0] * b[2],
+                a[0] * b[1] - a[1] * b[0],
+            ]
+        };
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let norm = |v: [f32; 3]| {
+            let l = dot(v, v).sqrt();
+            [v[0] / l, v[1] / l, v[2] / l]
+        };
+        let z = norm(sub(eye, target));
+        let x = norm(cross([0.0, 1.0, 0.0], z));
+        let y = cross(z, x);
+        let view = [
+            x[0],
+            y[0],
+            z[0],
+            0.0,
+            x[1],
+            y[1],
+            z[1],
+            0.0,
+            x[2],
+            y[2],
+            z[2],
+            0.0,
+            -dot(x, eye),
+            -dot(y, eye),
+            -dot(z, eye),
+            1.0,
+        ];
+        let f = 1.0 / (std::f32::consts::FRAC_PI_6).tan();
+        let aspect = 16.0 / 9.0;
+        let (n, far) = (0.025f32, 200.0f32);
+        let proj = [
+            f / aspect,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            f,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            (far + n) / (n - far),
+            -1.0,
+            0.0,
+            0.0,
+            2.0 * far * n / (n - far),
+            0.0,
+        ];
+        let mut vp = [0.0f32; 16];
+        for col in 0..4 {
+            for row in 0..4 {
+                vp[col * 4 + row] = (0..4).map(|k| proj[k * 4 + row] * view[col * 4 + k]).sum();
+            }
+        }
+        for cam in [vp, gl_to_webgpu_depth(vp)] {
+            let recovered = camera_world_pos(&cam);
+            assert_eq!(recovered[3], 1.0);
+            for k in 0..3 {
+                assert!(
+                    (recovered[k] - eye[k]).abs() < 1e-3,
+                    "axis {k}: got {:?}, expected {eye:?}",
+                    recovered
+                );
+            }
+        }
+
+        // Singular matrix returns finite fallback.
+        let fallback = camera_world_pos(&[0.0; 16]);
+        assert!(fallback.iter().all(|v| v.is_finite()));
+        assert_eq!(fallback, [0.0, 0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn pbr_ggx_model_renders_bright_chrome_harmonized_matte_and_emissive_without_nans() {
+        let luma = |rgb: [f32; 3]| 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+        // Polished chrome (metallic=0.96, roughness=0.13) facing away from key light
+        // reflects the studio hemisphere instead of collapsing to black:
+        // - downward-angled reflection samples warm studio floor bounce (linear > 0.22, sRGB > 0.50)
+        // - horizontal reflection samples the bright studio horizon band (linear > 0.45)
+        // - upward reflection samples the cool daylight sky dome (B > R)
+        let chrome_floor_refl = pbr_shaded_linear(
+            [0.85, 0.85, 0.88],
+            [-1.0, 0.0, 0.0],
+            [-0.7, 0.3, 0.65],
+            1.0,
+            0.96,
+            0.13,
+            [0.0; 3],
+        );
+        assert!(
+            luma(chrome_floor_refl) > 0.22 && chrome_floor_refl[0] > chrome_floor_refl[2],
+            "chrome reflecting studio floor should stay warm mid-silver: {chrome_floor_refl:?}"
+        );
+        let chrome_horizon_refl = pbr_shaded_linear(
+            [0.85, 0.85, 0.88],
+            [-1.0, 0.0, 0.0],
+            [-0.7, 0.0, 0.7],
+            1.0,
+            0.96,
+            0.13,
+            [0.0; 3],
+        );
+        assert!(
+            luma(chrome_horizon_refl) > 0.45,
+            "chrome reflecting studio horizon should be bright silver: {chrome_horizon_refl:?}"
+        );
+        let chrome_sky_refl = pbr_shaded_linear(
+            [0.85, 0.85, 0.88],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.6, 0.8],
+            1.0,
+            0.96,
+            0.13,
+            [0.0; 3],
+        );
+        assert!(
+            luma(chrome_sky_refl) > 0.40 && chrome_sky_refl[2] > chrome_sky_refl[0],
+            "chrome reflecting sky dome should be cool bright silver: {chrome_sky_refl:?}"
+        );
+
+        // Specular highlight peak on polished chrome when half-vector aligns with normal.
+        let chrome_peak = pbr_shaded_linear(
+            [0.85, 0.85, 0.88],
+            [0.58, 0.72, 0.38],
+            [0.58, 0.72, 0.38],
+            1.0,
+            0.96,
+            0.13,
+            [0.0; 3],
+        );
+        assert!(
+            luma(chrome_peak) > 0.90,
+            "chrome specular peak should shine brightly: {chrome_peak:?}"
+        );
+
+        // Matte dielectric (metallic=0.0, roughness=0.85) matches architectural lighting exposure.
+        let albedo = [0.65, 0.58, 0.48];
+        let matte_pbr = pbr_shaded_linear(
+            albedo,
+            [0.0, 1.0, 0.0],
+            [0.0, 0.6, 0.8],
+            1.0,
+            0.0,
+            0.85,
+            [0.0; 3],
+        );
+        let legacy_irr = architectural_irradiance([0.0, 1.0, 0.0], 1.0);
+        let matte_legacy = std::array::from_fn(|i| (albedo[i] * legacy_irr[i]).clamp(0.0, 1.0));
+        assert!(
+            (luma(matte_pbr) - luma(matte_legacy)).abs() < 0.08,
+            "matte PBR ({matte_pbr:?}) diverged from architectural exposure ({matte_legacy:?})"
+        );
+
+        // Emissive contribution shines even on a shadow-facing black surface.
+        let lamp = pbr_shaded_linear(
+            [0.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            1.0,
+            0.0,
+            0.5,
+            [1.0, 0.7, 0.2],
+        );
+        assert!(
+            lamp[0] >= 0.99 && lamp[1] >= 0.69 && lamp[2] >= 0.19,
+            "{lamp:?}"
+        );
+
+        // Grazing / roughness=0 / opposite-view edge cases produce finite values.
+        for (n, v, r, m) in [
+            ([0.0, 1.0, 0.0], [1.0, 0.0, 0.0], 0.0, 1.0),
+            ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0.0, 0.0),
+            ([0.58, 0.72, 0.38], [-0.58, -0.72, -0.38], 0.04, 0.96),
+        ] {
+            let out = pbr_shaded_linear([0.8, 0.8, 0.8], n, v, 0.0, m, r, [0.0; 3]);
+            assert!(out.iter().all(|c| c.is_finite() && (0.0..=1.0).contains(c)));
+        }
+    }
+
+    #[test]
+    fn wgsl_shader_includes_pbr_ggx_and_camera_world_pos_tokens() {
+        let wgsl = include_str!("scene.wgsl");
+        for token in [
+            "camera_world_pos",
+            "@location(13) mat_pbr",
+            "@location(14) mat_emissive",
+            "mat_flags",
+            "fresnel_schlick",
+            "eval_direct_ggx",
+            "env_specular_radiance",
+        ] {
+            assert!(wgsl.contains(token), "missing {token} in scene.wgsl");
+        }
+    }
+
+    #[test]
+    fn wgsl_shader_parses_and_validates_cleanly_under_naga_webgl2_capabilities() {
+        let wgsl = include_str!("scene.wgsl");
+        let module = wgpu::naga::front::wgsl::parse_str(wgsl)
+            .unwrap_or_else(|e| panic!("WGSL parse failed:\n{}", e.emit_to_string(wgsl)));
+        let info = wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("WGSL validation failed:\n{}", e.emit_to_string(wgsl)));
+        assert_eq!(module.entry_points.len(), 2);
+        assert_eq!(module.entry_points[0].name, "vs_main");
+        assert_eq!(module.entry_points[1].name, "fs_main");
+        // Verify both entry points validate cleanly and Camera uniform is 80 bytes.
+        let camera_type = module
+            .types
+            .iter()
+            .find_map(|(_, ty)| (ty.name.as_deref() == Some("Camera")).then_some(ty))
+            .expect("Camera struct in scene.wgsl");
+        if let wgpu::naga::TypeInner::Struct { span, .. } = camera_type.inner {
+            assert_eq!(span, 80, "Camera uniform must be 80 bytes (mat4 + vec4)");
+        } else {
+            panic!("Camera must be a struct");
+        }
+        let _ = info;
     }
 
     fn unit_quad(x_half: f32, y_min: f32, y_max: f32) -> Vec<f32> {
@@ -2311,5 +2922,79 @@ mod tests {
         r.reset();
         assert!(r.meshes.is_empty());
         assert_eq!(resident_total(&r), 0);
+    }
+
+    #[test]
+    fn pbr_materials_render_with_zero_extra_draw_calls_and_invalidate_on_material_only_change() {
+        let Some(mut r) = renderer() else { return };
+        let quad = unit_quad(0.25, -0.8, 0.8);
+        let chrome = [245u8, 33, 0, 1, 0, 0, 0, 0].repeat(6);
+        let emissive_red = [0u8, 128, 0, 1, 255, 0, 0, 0].repeat(6);
+        let emissive_green = [0u8, 128, 0, 1, 0, 255, 0, 0].repeat(6);
+
+        let instances = vec![
+            translated_instance("chrome", -0.6),
+            translated_instance("emissive", 0.0),
+            translated_instance("legacy", 0.6),
+        ];
+        r.set_scene_with_materials(
+            [
+                ("chrome", quad.as_slice()),
+                ("emissive", quad.as_slice()),
+                ("legacy", quad.as_slice()),
+            ],
+            &instances,
+            [],
+            [
+                ("chrome", chrome.as_slice()),
+                ("emissive", emissive_red.as_slice()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(r.stats().mesh_uploads, 3);
+
+        let target = r.offscreen(96, 32);
+        let view = target.create_view(&Default::default());
+        let frame = r.render(&view, 96, 32, &IDENTITY).unwrap();
+        r.wait(frame).unwrap();
+        assert_eq!(r.stats().draw_calls, 3, "zero extra draw calls for PBR");
+        assert_eq!(r.stats().error, "");
+        let px = r.read_pixels(&target).unwrap();
+        let chrome_px = pixel_at(&px, 96, 16, 16);
+        assert!(
+            chrome_px[0] > 80 && chrome_px[1] > 80 && chrome_px[2] > 80,
+            "chrome quad should reflect bright studio environment: {chrome_px:?}"
+        );
+        assert_red(pixel_at(&px, 96, 48, 16), "emissive red quad");
+
+        // Re-submitting identical material bytes uploads nothing.
+        r.set_scene_with_materials(
+            [("emissive", quad.as_slice())],
+            &instances,
+            [],
+            [("emissive", emissive_red.as_slice())],
+        )
+        .unwrap();
+        assert_eq!(r.stats().mesh_uploads, 3);
+
+        // Material-only change invalidates cache and re-uploads.
+        r.set_scene_with_materials(
+            [("emissive", quad.as_slice())],
+            &instances,
+            [],
+            [("emissive", emissive_green.as_slice())],
+        )
+        .unwrap();
+        assert_eq!(
+            r.stats().mesh_uploads,
+            4,
+            "material-only change must invalidate cached mesh"
+        );
+        let frame = r.render(&view, 96, 32, &IDENTITY).unwrap();
+        r.wait(frame).unwrap();
+        assert_eq!(r.stats().draw_calls, 3);
+        let px = r.read_pixels(&target).unwrap();
+        assert_green(pixel_at(&px, 96, 48, 16), "updated emissive green quad");
+        assert_eq!(r.stats().error, "");
     }
 }

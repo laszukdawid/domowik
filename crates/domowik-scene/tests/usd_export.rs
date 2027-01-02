@@ -265,3 +265,81 @@ fn undecodable_models_are_named_and_aggregate_budget_is_enforced() {
     let error = domowik_scene::usd::usdz(&doc, &assets).err().unwrap();
     assert!(error.contains("export budget"), "{error}");
 }
+
+#[test]
+fn gltf_pbr_factors_export_to_usd_preview_surface() {
+    // Minimal GLB with explicit metallic, roughness, and emissive factors.
+    let positions: Vec<u8> = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let indices: Vec<u8> = [0u32, 1, 2]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let mut bin = Vec::new();
+    bin.extend_from_slice(&positions);
+    let idx_offset = bin.len();
+    bin.extend_from_slice(&indices);
+    bin.resize(bin.len().next_multiple_of(4), 0);
+    let json_doc = serde_json::json!({
+        "asset": {"version": "2.0"},
+        "buffers": [{"byteLength": bin.len()}],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": positions.len()},
+            {"buffer": 0, "byteOffset": idx_offset, "byteLength": indices.len()}
+        ],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "type": "VEC3", "count": 3},
+            {"bufferView": 1, "componentType": 5125, "type": "SCALAR", "count": 3}
+        ],
+        "materials": [{
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.8, 0.8, 0.85, 1.0],
+                "metallicFactor": 0.96,
+                "roughnessFactor": 0.13
+            },
+            "emissiveFactor": [0.2, 0.4, 0.6]
+        }],
+        "meshes": [{"primitives": [{"material": 0, "attributes": {"POSITION": 0}, "indices": 1}]}],
+        "nodes": [{"mesh": 0}],
+        "scenes": [{"nodes": [0]}],
+        "scene": 0
+    });
+    let mut json_bytes = serde_json::to_vec(&json_doc).unwrap();
+    while !json_bytes.len().is_multiple_of(4) {
+        json_bytes.push(b' ');
+    }
+    let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+    let mut glb = Vec::with_capacity(total);
+    glb.extend_from_slice(b"glTF");
+    glb.extend_from_slice(&2u32.to_le_bytes());
+    glb.extend_from_slice(&(total as u32).to_le_bytes());
+    glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x4e4f534au32.to_le_bytes());
+    glb.extend_from_slice(&json_bytes);
+    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x004e4942u32.to_le_bytes());
+    glb.extend_from_slice(&bin);
+
+    let mut doc = Document::with_ground_floor();
+    let level = doc.levels[0].id;
+    let digest = "sha256:".to_owned() + &"ef".repeat(32);
+    doc.asset_instances.push(instance(level, &digest, 0., None));
+    let export = domowik_scene::usd::usdz(&doc, &BTreeMap::from([(digest, glb)])).unwrap();
+    let mut layer = Vec::new();
+    std::io::Read::read_to_end(
+        &mut zip::ZipArchive::new(std::io::Cursor::new(&export.bytes))
+            .unwrap()
+            .by_name("plan.usdc")
+            .unwrap(),
+        &mut layer,
+    )
+    .unwrap();
+    let text = openusd::sdf::Layer::from_bytes("plan.usdc", layer)
+        .unwrap()
+        .export_to_string()
+        .unwrap();
+    assert!(text.contains("inputs:metallic = "), "{text}");
+    assert!(text.contains("inputs:emissiveColor = "), "{text}");
+}
