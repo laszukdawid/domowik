@@ -22,6 +22,10 @@ export 'furnish_catalog.dart'
         bookcaseSpec,
         chairPresets,
         chairSpec,
+        cornerCabinetPresets,
+        cornerCabinetSpec,
+        countertopPresets,
+        countertopSpec,
         cubeShelfPresets,
         cubeShelfSpec,
         curtainPresets,
@@ -30,6 +34,10 @@ export 'furnish_catalog.dart'
         deskSpec,
         dresserPresets,
         dresserSpec,
+        kitchenCabinetPresets,
+        kitchenCabinetSpec,
+        kitchenSinkPresets,
+        kitchenSinkSpec,
         lightSwitchPresets,
         lightSwitchSpec,
         nightstandPresets,
@@ -88,6 +96,12 @@ const List<ParametricFinishSwatch> parametricFinishSwatches = [
       'rug': '#C9B79C',
       'fabric': '#DDD2C2',
       'handles': '#423E3B',
+      'default': '#B88D5C',
+      'front': '#C9A172',
+      'worktop': '#DCD5CA',
+      'handle': '#423E3B',
+      'basin': '#C5C9CE',
+      'faucet': '#52565C',
       'plate': '#DDD0BC',
       'switch': '#D4C5AE',
       'outlet': '#D4C5AE',
@@ -110,6 +124,12 @@ const List<ParametricFinishSwatch> parametricFinishSwatches = [
       'rug': '#7B6757',
       'fabric': '#9A8778',
       'handles': '#B69358',
+      'default': '#5D402C',
+      'front': '#704E36',
+      'worktop': '#D9D3C8',
+      'handle': '#B69358',
+      'basin': '#B9BEC4',
+      'faucet': '#B69358',
       'plate': '#5B4638',
       'switch': '#4C3A2E',
       'outlet': '#4C3A2E',
@@ -132,6 +152,12 @@ const List<ParametricFinishSwatch> parametricFinishSwatches = [
       'rug': '#EAE6DF',
       'fabric': '#F5F3EE',
       'handles': '#565A60',
+      'default': '#EFECE6',
+      'front': '#F5F3EE',
+      'worktop': '#E2DFD9',
+      'handle': '#565A60',
+      'basin': '#C8CCD1',
+      'faucet': '#6E737A',
       'plate': '#F5F4F0',
       'switch': '#EEEDE8',
       'outlet': '#EEEDE8',
@@ -154,6 +180,12 @@ const List<ParametricFinishSwatch> parametricFinishSwatches = [
       'rug': '#A6A29B',
       'fabric': '#C2BEB7',
       'handles': '#3F4247',
+      'default': '#A8A298',
+      'front': '#BDB8AE',
+      'worktop': '#D8D5CF',
+      'handle': '#3F4247',
+      'basin': '#C2C6CB',
+      'faucet': '#4A4E54',
       'plate': '#BEB9B0',
       'switch': '#B2ADA4',
       'outlet': '#B2ADA4',
@@ -176,6 +208,12 @@ const List<ParametricFinishSwatch> parametricFinishSwatches = [
       'rug': '#4B5058',
       'fabric': '#5B616A',
       'handles': '#C4A267',
+      'default': '#35383E',
+      'front': '#43474E',
+      'worktop': '#CBC9C4',
+      'handle': '#C4A267',
+      'basin': '#5A5E64',
+      'faucet': '#C4A267',
       'plate': '#383C42',
       'switch': '#2E3136',
       'outlet': '#2E3136',
@@ -280,8 +318,11 @@ class _ParametricInspectorPanelState extends State<ParametricInspectorPanel> {
   (double, double, double, double, double, double) _effectiveBounds() {
     final meta = _meta;
     var minW = meta.minWidthMm;
+    var maxW = meta.maxWidthMm;
     var minD = meta.minDepthMm;
+    var maxD = meta.maxDepthMm;
     var minH = meta.minHeightMm;
+    var maxH = meta.maxHeightMm;
     switch (_archetype) {
       case 'wardrobe':
         if (_spec['doorMechanism'] == 'sliding') {
@@ -327,15 +368,56 @@ class _ParametricInspectorPanelState extends State<ParametricInspectorPanel> {
           final depW = g.toInt() * 40.0;
           if (depW > minW) minW = depW;
         }
+      case 'kitchen-cabinet':
+        switch (_spec['variant']) {
+          case 'upper':
+            minW = 250;
+            maxW = 2400;
+            minD = 250;
+            maxD = 600;
+            minH = 350;
+            maxH = 1300;
+          case 'tall':
+            minW = 300;
+            maxW = 1800;
+            minD = 400;
+            maxD = 900;
+            minH = 1400;
+            maxH = 2600;
+          case 'sinkBase':
+            minW = 450;
+            maxW = 2000;
+            minD = 450;
+            maxD = 900;
+            minH = 650;
+            maxH = 1100;
+          case 'island':
+            minW = 800;
+            maxW = 3600;
+            minD = 600;
+            maxD = 1400;
+            minH = 700;
+            maxH = 1150;
+          default:
+            minW = 250;
+            maxW = 2400;
+            minD = 400;
+            maxD = 900;
+            minH = 600;
+            maxH = 1100;
+        }
+      case 'kitchen-sink':
+        final doubleBowl = _spec['bowls'] == 'double';
+        final drainboard = (_spec['drainboard'] as bool?) == true;
+        if (doubleBowl && drainboard) {
+          minW = 850;
+        } else if (doubleBowl) {
+          minW = 650;
+        } else if (drainboard) {
+          minW = 600;
+        }
     }
-    return (
-      minW,
-      meta.maxWidthMm,
-      minD,
-      meta.maxDepthMm,
-      minH,
-      meta.maxHeightMm,
-    );
+    return (minW, maxW, minD, maxD, minH, maxH);
   }
 
   void _commitDimensions() {
@@ -546,6 +628,52 @@ class _ParametricInspectorPanelState extends State<ParametricInspectorPanel> {
           _ => 'Standard (NA)',
         };
         return [style, if (gangs > 1) '$gangs-gang'].join(' · ');
+      case 'kitchen-cabinet':
+        final variantLabel = switch (_spec['variant']) {
+          'upper' => 'Upper',
+          'tall' => 'Tall pantry',
+          'sinkBase' => 'Sink base',
+          'island' => 'Island',
+          _ => 'Base',
+        };
+        final doors = _summaryInt('resolvedDoorCount', 1);
+        final drawers = _summaryInt('resolvedDrawerCount', 0);
+        return [
+          variantLabel,
+          if (doors > 0) '$doors ${doors == 1 ? 'door' : 'doors'}',
+          if (drawers > 0) '$drawers ${drawers == 1 ? 'drawer' : 'drawers'}',
+        ].join(' · ');
+      case 'corner-cabinet':
+        final styleLabel = _spec['style'] == 'diagonal'
+            ? 'Diagonal'
+            : 'L-corner';
+        final handLabel = _spec['handing'] == 'right' ? 'Right' : 'Left';
+        final mountLabel = _spec['mount'] == 'upper' ? 'Upper' : 'Base';
+        return '$mountLabel $styleLabel · $handLabel';
+      case 'countertop':
+        final edgeLabel = switch (_spec['edgeProfile']) {
+          'beveled' => 'Beveled edge',
+          'bullnose' => 'Bullnose edge',
+          _ => 'Square edge',
+        };
+        final cuts = _summaryInt(
+          'cutoutCount',
+          (_spec['cutouts'] as List?)?.length ?? 0,
+        );
+        return [
+          edgeLabel,
+          if (cuts > 0) '$cuts ${cuts == 1 ? 'cutout' : 'cutouts'}',
+        ].join(' · ');
+      case 'kitchen-sink':
+        final bowlLabel = _spec['bowls'] == 'double'
+            ? 'Double bowl'
+            : 'Single bowl';
+        final mountLabel = switch (_spec['mountStyle']) {
+          'undermount' => 'Undermount',
+          'apronFront' => 'Farmhouse',
+          _ => 'Top mount',
+        };
+        return '$bowlLabel · $mountLabel';
       default:
         return _meta.name;
     }
@@ -1396,6 +1524,242 @@ class _ParametricInspectorPanelState extends State<ParametricInspectorPanel> {
               }
               _patchSpec(patch);
             },
+          ),
+          const SizedBox(height: 6),
+          detailDropdown(),
+        ];
+      case 'kitchen-cabinet':
+        final variant = (_spec['variant'] as String?) ?? 'base';
+        final kFront = (_spec['frontStyle'] as String?) ?? 'shaker';
+        final kHandle = (_spec['handleStyle'] as String?) ?? 'bar';
+        final doorsRaw = _spec['doorCount'] ?? 'auto';
+        final Object doorsVal = doorsRaw is num
+            ? doorsRaw.toInt().clamp(0, 6)
+            : 'auto';
+        final resolvedDoors = _summaryInt('resolvedDoorCount', 1);
+        return [
+          _dropdownRow<String>(
+            label: 'Front style',
+            value: kFront,
+            disabled: widget.disabled,
+            items: const [
+              DropdownMenuItem(value: 'shaker', child: Text('Shaker')),
+              DropdownMenuItem(value: 'flat', child: Text('Flat')),
+            ],
+            onChanged: (v) {
+              if (v != null) _patchSpec({'frontStyle': v});
+            },
+          ),
+          const SizedBox(height: 6),
+          _dropdownRow<String>(
+            label: 'Handles',
+            value: kHandle,
+            disabled: widget.disabled,
+            items: const [
+              DropdownMenuItem(value: 'bar', child: Text('Bar')),
+              DropdownMenuItem(value: 'knob', child: Text('Knob')),
+              DropdownMenuItem(value: 'none', child: Text('None')),
+            ],
+            onChanged: (v) {
+              if (v != null) _patchSpec({'handleStyle': v});
+            },
+          ),
+          const SizedBox(height: 6),
+          _dropdownRow<Object>(
+            label: 'Doors',
+            value: doorsVal,
+            disabled: widget.disabled,
+            items: [
+              DropdownMenuItem<Object>(
+                value: 'auto',
+                child: Text('Auto ($resolvedDoors)'),
+              ),
+              for (var n = variant == 'sinkBase' ? 1 : 0; n <= 6; n++)
+                DropdownMenuItem<Object>(
+                  value: n,
+                  child: Text('$n ${n == 1 ? 'door' : 'doors'}'),
+                ),
+            ],
+            onChanged: (v) {
+              if (v != null) _patchSpec({'doorCount': v});
+            },
+          ),
+          if (variant == 'sinkBase') ...[
+            const SizedBox(height: 6),
+            _dropdownRow<String>(
+              label: 'Integrated sink',
+              value: (_spec['sinkBowls'] as String?) ?? 'none',
+              disabled: widget.disabled,
+              items: const [
+                DropdownMenuItem(value: 'none', child: Text('Open cutout')),
+                DropdownMenuItem(value: 'single', child: Text('Single bowl')),
+                DropdownMenuItem(value: 'double', child: Text('Double bowl')),
+              ],
+              onChanged: (v) {
+                if (v == null) return;
+                final next = _spec;
+                next.remove('preset');
+                if (v == 'none') {
+                  next.remove('sinkBowls');
+                } else {
+                  next['sinkBowls'] = v;
+                }
+                widget.onUpdateSpec(next);
+                setState(() => _dropdownRevision++);
+              },
+            ),
+          ],
+          const SizedBox(height: 6),
+          detailDropdown(),
+        ];
+      case 'corner-cabinet':
+        final cStyle = (_spec['style'] as String?) ?? 'lCorner';
+        final cHanding = (_spec['handing'] as String?) ?? 'left';
+        final cFront = (_spec['frontStyle'] as String?) ?? 'shaker';
+        final cHandle = (_spec['handleStyle'] as String?) ?? 'bar';
+        return [
+          _dropdownRow<String>(
+            label: 'Style',
+            value: cStyle,
+            disabled: widget.disabled,
+            items: const [
+              DropdownMenuItem(value: 'lCorner', child: Text('L-corner')),
+              DropdownMenuItem(value: 'diagonal', child: Text('Diagonal')),
+            ],
+            onChanged: (v) {
+              if (v != null) _patchSpec({'style': v});
+            },
+          ),
+          const SizedBox(height: 6),
+          _dropdownRow<String>(
+            label: 'Handing',
+            value: cHanding,
+            disabled: widget.disabled,
+            items: const [
+              DropdownMenuItem(value: 'left', child: Text('Left')),
+              DropdownMenuItem(value: 'right', child: Text('Right')),
+            ],
+            onChanged: (v) {
+              if (v != null) _patchSpec({'handing': v});
+            },
+          ),
+          const SizedBox(height: 6),
+          _dropdownRow<String>(
+            label: 'Front style',
+            value: cFront,
+            disabled: widget.disabled,
+            items: const [
+              DropdownMenuItem(value: 'shaker', child: Text('Shaker')),
+              DropdownMenuItem(value: 'flat', child: Text('Flat')),
+            ],
+            onChanged: (v) {
+              if (v != null) _patchSpec({'frontStyle': v});
+            },
+          ),
+          const SizedBox(height: 6),
+          _dropdownRow<String>(
+            label: 'Handles',
+            value: cHandle,
+            disabled: widget.disabled,
+            items: const [
+              DropdownMenuItem(value: 'bar', child: Text('Bar')),
+              DropdownMenuItem(value: 'knob', child: Text('Knob')),
+              DropdownMenuItem(value: 'none', child: Text('None')),
+            ],
+            onChanged: (v) {
+              if (v != null) _patchSpec({'handleStyle': v});
+            },
+          ),
+          const SizedBox(height: 6),
+          detailDropdown(),
+        ];
+      case 'countertop':
+        final edgeProfile = (_spec['edgeProfile'] as String?) ?? 'square';
+        return [
+          _dropdownRow<String>(
+            label: 'Edge profile',
+            value: edgeProfile,
+            disabled: widget.disabled,
+            items: const [
+              DropdownMenuItem(value: 'square', child: Text('Square')),
+              DropdownMenuItem(value: 'beveled', child: Text('Beveled')),
+              DropdownMenuItem(value: 'bullnose', child: Text('Bullnose')),
+            ],
+            onChanged: (v) {
+              if (v != null) _patchSpec({'edgeProfile': v});
+            },
+          ),
+          const SizedBox(height: 6),
+          detailDropdown(),
+        ];
+      case 'kitchen-sink':
+        final bowls = (_spec['bowls'] as String?) ?? 'single';
+        final mountStyle = (_spec['mountStyle'] as String?) ?? 'topMount';
+        final faucetStyle = (_spec['faucetStyle'] as String?) ?? 'gooseneck';
+        final drainboard = (_spec['drainboard'] as bool?) ?? false;
+        return [
+          _dropdownRow<String>(
+            label: 'Bowls',
+            value: bowls,
+            disabled: widget.disabled,
+            items: const [
+              DropdownMenuItem(value: 'single', child: Text('Single bowl')),
+              DropdownMenuItem(value: 'double', child: Text('Double bowl')),
+            ],
+            onChanged: (v) {
+              if (v == null) return;
+              final patch = <String, Object?>{'bowls': v};
+              if (v == 'double' && _numField('widthMm', 600) < 650) {
+                patch['widthMm'] = 860.0;
+              }
+              _patchSpec(patch);
+            },
+          ),
+          const SizedBox(height: 6),
+          _dropdownRow<String>(
+            label: 'Mount',
+            value: mountStyle,
+            disabled: widget.disabled,
+            items: const [
+              DropdownMenuItem(value: 'topMount', child: Text('Top mount')),
+              DropdownMenuItem(value: 'undermount', child: Text('Undermount')),
+              DropdownMenuItem(value: 'apronFront', child: Text('Farmhouse')),
+            ],
+            onChanged: (v) {
+              if (v != null) _patchSpec({'mountStyle': v});
+            },
+          ),
+          const SizedBox(height: 6),
+          _dropdownRow<String>(
+            label: 'Faucet',
+            value: faucetStyle,
+            disabled: widget.disabled,
+            items: const [
+              DropdownMenuItem(value: 'gooseneck', child: Text('Gooseneck')),
+              DropdownMenuItem(value: 'lowArc', child: Text('Low arc')),
+              DropdownMenuItem(value: 'none', child: Text('None')),
+            ],
+            onChanged: (v) {
+              if (v != null) _patchSpec({'faucetStyle': v});
+            },
+          ),
+          SwitchListTile.adaptive(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Drainboard', style: TextStyle(fontSize: 12)),
+            value: drainboard,
+            onChanged: widget.disabled
+                ? null
+                : (v) {
+                    final patch = <String, Object?>{'drainboard': v};
+                    if (v) {
+                      final minW = bowls == 'double' ? 850.0 : 600.0;
+                      if (_numField('widthMm', 600) < minW) {
+                        patch['widthMm'] = minW;
+                      }
+                    }
+                    _patchSpec(patch);
+                  },
           ),
           const SizedBox(height: 6),
           detailDropdown(),

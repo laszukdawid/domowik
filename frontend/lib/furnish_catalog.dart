@@ -7,7 +7,7 @@ import 'user_config.dart' show SavedParametricPreset;
 const String firstPartyCatalogId = 'domowik-common-furniture-v1';
 const int firstPartyCatalogVersion = 1;
 
-/// Exact mapping of the 94 first-party `catalog/v1` static model IDs to their
+/// Exact mapping of the 99 first-party `catalog/v1` static model IDs to their
 /// superseding parametric archetype IDs.
 const Map<String, String> legacyCatalogIdToArchetype = {
   // Storage (20)
@@ -112,6 +112,12 @@ const Map<String, String> legacyCatalogIdToArchetype = {
   'us-duplex-receptacle': 'receptacle',
   'gfci-receptacle': 'receptacle',
   'eu-wall-receptacle': 'receptacle',
+  // Kitchen cabinetry (5)
+  'kitchen-base-cabinet': 'kitchen-cabinet',
+  'kitchen-wall-cabinet': 'kitchen-cabinet',
+  'pantry-cabinet': 'kitchen-cabinet',
+  'sink-cabinet': 'kitchen-cabinet',
+  'kitchen-island': 'kitchen-cabinet',
 };
 
 /// Returns true iff a v2 `RoomFragment` item JSON entry will be converted to
@@ -161,8 +167,11 @@ bool isRoomFragmentItemConvertibleToParametric(Map<Object?, Object?> item) {
   }
 
   var minW = meta.minWidthMm;
+  var maxW = meta.maxWidthMm;
   var minD = meta.minDepthMm;
+  var maxD = meta.maxDepthMm;
   var minH = meta.minHeightMm;
+  var maxH = meta.maxHeightMm;
   if (catalogId == 'left-corner-desk' || catalogId == 'right-corner-desk') {
     minW = 1100;
     minD = 900;
@@ -171,21 +180,56 @@ bool isRoomFragmentItemConvertibleToParametric(Map<Object?, Object?> item) {
     minD = 1200;
   } else if (catalogId == 'bunk-bed') {
     minH = 1400;
+  } else if (catalogId == 'kitchen-base-cabinet') {
+    minW = 250;
+    maxW = 2400;
+    minD = 400;
+    maxD = 900;
+    minH = 600;
+    maxH = 1100;
+  } else if (catalogId == 'kitchen-wall-cabinet') {
+    minW = 250;
+    maxW = 2400;
+    minD = 250;
+    maxD = 600;
+    minH = 350;
+    maxH = 1300;
+  } else if (catalogId == 'pantry-cabinet') {
+    minW = 300;
+    maxW = 1800;
+    minD = 400;
+    maxD = 900;
+    minH = 1400;
+    maxH = 2600;
+  } else if (catalogId == 'sink-cabinet') {
+    minW = 450;
+    maxW = 2000;
+    minD = 450;
+    maxD = 900;
+    minH = 650;
+    maxH = 1100;
+  } else if (catalogId == 'kitchen-island') {
+    minW = 800;
+    maxW = 3600;
+    minD = 600;
+    maxD = 1400;
+    minH = 700;
+    maxH = 1150;
   }
 
   return w >= minW &&
-      w <= meta.maxWidthMm &&
+      w <= maxW &&
       d >= minD &&
-      d <= meta.maxDepthMm &&
+      d <= maxD &&
       h >= minH &&
-      h <= meta.maxHeightMm;
+      h <= maxH;
 }
 
-/// Exact 94 first-party catalog/v1 static model IDs superseded by parametric
+/// Exact 99 first-party catalog/v1 static model IDs superseded by parametric
 /// archetypes across Storage (20), Tables (16), Office Desks (6), Beds (9),
-/// Sofas & Sectionals (10), Seating (21), Textiles & Decor (6), and Electrical
-/// switches & receptacles (6).
-/// All 128 catalog/v1 entries remain intact in the catalog manifest and Plan
+/// Sofas & Sectionals (10), Seating (21), Textiles & Decor (6), Electrical
+/// switches & receptacles (6), and Kitchen cabinetry (5).
+/// All catalog/v1 entries remain intact in the catalog manifest and Plan
 /// Asset Library; only the default Furnish list hides these duplicates unless
 /// the user enables "Show classic models".
 const Set<String> hiddenFirstPartyCatalogAliasIds = {
@@ -291,6 +335,12 @@ const Set<String> hiddenFirstPartyCatalogAliasIds = {
   'us-duplex-receptacle',
   'gfci-receptacle',
   'eu-wall-receptacle',
+  // Kitchen cabinetry (5)
+  'kitchen-base-cabinet',
+  'kitchen-wall-cabinet',
+  'pantry-cabinet',
+  'sink-cabinet',
+  'kitchen-island',
 };
 
 /// Named preset definition for a parametric furniture archetype.
@@ -763,6 +813,120 @@ Map<String, Object?> receptacleSpec({
   'heightMm': heightMm,
   'style': style,
   'gangs': gangs,
+  'detail': detail,
+};
+
+Map<String, Object?> kitchenCabinetSpec({
+  String? preset,
+  double widthMm = 600,
+  double depthMm = 600,
+  double heightMm = 900,
+  String variant = 'base',
+  String frontStyle = 'shaker',
+  Object doorCount = 'auto',
+  Object drawerCount = 'auto',
+  double toeKickHeightMm = 100,
+  double toeKickInsetMm = 70,
+  String handleStyle = 'bar',
+  bool? hasWorktop,
+  String? sinkBowls,
+  String detail = 'standard',
+}) => {
+  'revision': 1,
+  if (preset != null) 'preset': preset,
+  'archetype': 'kitchen-cabinet',
+  'widthMm': widthMm,
+  'depthMm': depthMm,
+  'heightMm': heightMm,
+  'variant': variant,
+  'frontStyle': frontStyle,
+  'doorCount': doorCount,
+  'drawerCount': drawerCount,
+  'toeKickHeightMm': toeKickHeightMm,
+  'toeKickInsetMm': toeKickInsetMm,
+  'handleStyle': handleStyle,
+  if (hasWorktop != null) 'hasWorktop': hasWorktop,
+  if (sinkBowls != null) 'sinkBowls': sinkBowls,
+  'detail': detail,
+};
+
+Map<String, Object?> cornerCabinetSpec({
+  String? preset,
+  double widthMm = 900,
+  double depthMm = 900,
+  double heightMm = 900,
+  String style = 'lCorner',
+  String mount = 'base',
+  String handing = 'left',
+  double? runDepthMm,
+  String frontStyle = 'shaker',
+  String handleStyle = 'bar',
+  double toeKickHeightMm = 100,
+  double toeKickInsetMm = 70,
+  bool? hasWorktop,
+  String detail = 'standard',
+}) => {
+  'revision': 1,
+  if (preset != null) 'preset': preset,
+  'archetype': 'corner-cabinet',
+  'widthMm': widthMm,
+  'depthMm': depthMm,
+  'heightMm': heightMm,
+  'style': style,
+  'mount': mount,
+  'handing': handing,
+  if (runDepthMm != null) 'runDepthMm': runDepthMm,
+  'frontStyle': frontStyle,
+  'handleStyle': handleStyle,
+  'toeKickHeightMm': toeKickHeightMm,
+  'toeKickInsetMm': toeKickInsetMm,
+  if (hasWorktop != null) 'hasWorktop': hasWorktop,
+  'detail': detail,
+};
+
+Map<String, Object?> countertopSpec({
+  String? preset,
+  double widthMm = 1800,
+  double depthMm = 620,
+  double heightMm = 40,
+  List<List<double>>? outlineMm,
+  String edgeProfile = 'square',
+  List<Map<String, Object?>> cutouts = const [],
+  String detail = 'standard',
+}) => {
+  'revision': 1,
+  if (preset != null) 'preset': preset,
+  'archetype': 'countertop',
+  'widthMm': widthMm,
+  'depthMm': depthMm,
+  'heightMm': heightMm,
+  if (outlineMm != null) 'outlineMm': outlineMm,
+  'edgeProfile': edgeProfile,
+  if (cutouts.isNotEmpty) 'cutouts': cutouts,
+  'detail': detail,
+};
+
+Map<String, Object?> kitchenSinkSpec({
+  String? preset,
+  double widthMm = 600,
+  double depthMm = 500,
+  double heightMm = 420,
+  String bowls = 'single',
+  String mountStyle = 'topMount',
+  String faucetStyle = 'gooseneck',
+  bool drainboard = false,
+  String detail = 'standard',
+}) => {
+  'revision': 1,
+  if (preset != null) 'preset': preset,
+  'archetype': 'kitchen-sink',
+  'widthMm': widthMm,
+  'depthMm': depthMm,
+  'heightMm': heightMm,
+  'bowls': bowls,
+  'mountStyle': mountStyle,
+  'faucetStyle': faucetStyle,
+  'drainboard': drainboard,
   'detail': detail,
 };
 
@@ -1756,6 +1920,246 @@ final List<ParametricPresetOption> receptaclePresets = [
   ),
 ];
 
+final List<ParametricPresetOption> kitchenCabinetPresets = [
+  ParametricPresetOption(
+    id: 'kitchen-base-cabinet',
+    label: 'Base',
+    spec: kitchenCabinetSpec(
+      preset: 'kitchen-base-cabinet',
+      widthMm: 600,
+      depthMm: 600,
+      heightMm: 900,
+      variant: 'base',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'kitchen-wall-cabinet',
+    label: 'Upper',
+    spec: kitchenCabinetSpec(
+      preset: 'kitchen-wall-cabinet',
+      widthMm: 800,
+      depthMm: 350,
+      heightMm: 700,
+      variant: 'upper',
+      toeKickHeightMm: 0,
+      toeKickInsetMm: 0,
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'pantry-cabinet',
+    label: 'Tall Pantry',
+    spec: kitchenCabinetSpec(
+      preset: 'pantry-cabinet',
+      widthMm: 600,
+      depthMm: 600,
+      heightMm: 2100,
+      variant: 'tall',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'sink-cabinet',
+    label: 'Sink Base',
+    spec: kitchenCabinetSpec(
+      preset: 'sink-cabinet',
+      widthMm: 900,
+      depthMm: 600,
+      heightMm: 900,
+      variant: 'sinkBase',
+      sinkBowls: 'single',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'kitchen-island',
+    label: 'Island',
+    spec: kitchenCabinetSpec(
+      preset: 'kitchen-island',
+      widthMm: 1600,
+      depthMm: 800,
+      heightMm: 900,
+      variant: 'island',
+    ),
+  ),
+];
+
+final List<ParametricPresetOption> cornerCabinetPresets = [
+  ParametricPresetOption(
+    id: 'l-corner-cabinet',
+    label: 'L-Corner (L)',
+    spec: cornerCabinetSpec(
+      preset: 'l-corner-cabinet',
+      widthMm: 900,
+      depthMm: 900,
+      heightMm: 900,
+      style: 'lCorner',
+      mount: 'base',
+      handing: 'left',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'l-corner-cabinet-right',
+    label: 'L-Corner (R)',
+    spec: cornerCabinetSpec(
+      preset: 'l-corner-cabinet-right',
+      widthMm: 900,
+      depthMm: 900,
+      heightMm: 900,
+      style: 'lCorner',
+      mount: 'base',
+      handing: 'right',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'diagonal-corner-cabinet',
+    label: 'Diagonal',
+    spec: cornerCabinetSpec(
+      preset: 'diagonal-corner-cabinet',
+      widthMm: 900,
+      depthMm: 900,
+      heightMm: 900,
+      style: 'diagonal',
+      mount: 'base',
+      handing: 'left',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'upper-corner-cabinet',
+    label: 'Upper Corner',
+    spec: cornerCabinetSpec(
+      preset: 'upper-corner-cabinet',
+      widthMm: 600,
+      depthMm: 600,
+      heightMm: 700,
+      style: 'diagonal',
+      mount: 'upper',
+      handing: 'left',
+      toeKickHeightMm: 0,
+      toeKickInsetMm: 0,
+    ),
+  ),
+];
+
+final List<ParametricPresetOption> countertopPresets = [
+  ParametricPresetOption(
+    id: 'straight-countertop',
+    label: 'Straight',
+    spec: countertopSpec(
+      preset: 'straight-countertop',
+      widthMm: 1800,
+      depthMm: 620,
+      heightMm: 40,
+      edgeProfile: 'square',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'sink-cutout-countertop',
+    label: 'Sink Cutout',
+    spec: countertopSpec(
+      preset: 'sink-cutout-countertop',
+      widthMm: 1800,
+      depthMm: 620,
+      heightMm: 40,
+      edgeProfile: 'beveled',
+      cutouts: const [
+        {
+          'kind': 'sink',
+          'centerXMm': 0.0,
+          'centerYMm': 0.0,
+          'widthMm': 760.0,
+          'depthMm': 450.0,
+          'cornerRadiusMm': 30.0,
+        },
+      ],
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'cooktop-cutout-countertop',
+    label: 'Cooktop Cutout',
+    spec: countertopSpec(
+      preset: 'cooktop-cutout-countertop',
+      widthMm: 1800,
+      depthMm: 620,
+      heightMm: 40,
+      edgeProfile: 'square',
+      cutouts: const [
+        {
+          'kind': 'cooktop',
+          'centerXMm': 0.0,
+          'centerYMm': 0.0,
+          'widthMm': 560.0,
+          'depthMm': 490.0,
+          'cornerRadiusMm': 0.0,
+        },
+      ],
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'island-countertop',
+    label: 'Island Top',
+    spec: countertopSpec(
+      preset: 'island-countertop',
+      widthMm: 1600,
+      depthMm: 900,
+      heightMm: 40,
+      edgeProfile: 'bullnose',
+    ),
+  ),
+];
+
+final List<ParametricPresetOption> kitchenSinkPresets = [
+  ParametricPresetOption(
+    id: 'single-bowl-sink',
+    label: 'Single Bowl',
+    spec: kitchenSinkSpec(
+      preset: 'single-bowl-sink',
+      widthMm: 600,
+      depthMm: 500,
+      heightMm: 420,
+      bowls: 'single',
+      mountStyle: 'topMount',
+      faucetStyle: 'gooseneck',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'double-bowl-sink',
+    label: 'Double Bowl',
+    spec: kitchenSinkSpec(
+      preset: 'double-bowl-sink',
+      widthMm: 860,
+      depthMm: 500,
+      heightMm: 450,
+      bowls: 'double',
+      mountStyle: 'topMount',
+      faucetStyle: 'gooseneck',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'undermount-sink',
+    label: 'Undermount',
+    spec: kitchenSinkSpec(
+      preset: 'undermount-sink',
+      widthMm: 760,
+      depthMm: 480,
+      heightMm: 420,
+      bowls: 'single',
+      mountStyle: 'undermount',
+      faucetStyle: 'gooseneck',
+    ),
+  ),
+  ParametricPresetOption(
+    id: 'farmhouse-sink',
+    label: 'Farmhouse',
+    spec: kitchenSinkSpec(
+      preset: 'farmhouse-sink',
+      widthMm: 840,
+      depthMm: 520,
+      heightMm: 450,
+      bowls: 'single',
+      mountStyle: 'apronFront',
+      faucetStyle: 'gooseneck',
+    ),
+  ),
+];
+
 final Map<String, ParametricArchetypeUiMeta> parametricArchetypeMeta = {
   'wardrobe': ParametricArchetypeUiMeta(
     id: 'wardrobe',
@@ -2003,6 +2407,58 @@ final Map<String, ParametricArchetypeUiMeta> parametricArchetypeMeta = {
     maxHeightMm: 160,
     defaultSpec: receptacleSpec(preset: 'us-duplex-receptacle'),
     presets: receptaclePresets,
+  ),
+  'kitchen-cabinet': ParametricArchetypeUiMeta(
+    id: 'kitchen-cabinet',
+    name: 'Kitchen cabinet',
+    category: 'Kitchen and bathroom',
+    minWidthMm: 250,
+    maxWidthMm: 3600,
+    minDepthMm: 250,
+    maxDepthMm: 1400,
+    minHeightMm: 350,
+    maxHeightMm: 2600,
+    defaultSpec: kitchenCabinetSpec(preset: 'kitchen-base-cabinet'),
+    presets: kitchenCabinetPresets,
+  ),
+  'corner-cabinet': ParametricArchetypeUiMeta(
+    id: 'corner-cabinet',
+    name: 'Corner cabinet',
+    category: 'Kitchen and bathroom',
+    minWidthMm: 550,
+    maxWidthMm: 1500,
+    minDepthMm: 550,
+    maxDepthMm: 1500,
+    minHeightMm: 350,
+    maxHeightMm: 2600,
+    defaultSpec: cornerCabinetSpec(preset: 'l-corner-cabinet'),
+    presets: cornerCabinetPresets,
+  ),
+  'countertop': ParametricArchetypeUiMeta(
+    id: 'countertop',
+    name: 'Countertop',
+    category: 'Kitchen and bathroom',
+    minWidthMm: 300,
+    maxWidthMm: 6000,
+    minDepthMm: 300,
+    maxDepthMm: 2400,
+    minHeightMm: 15,
+    maxHeightMm: 120,
+    defaultSpec: countertopSpec(preset: 'straight-countertop'),
+    presets: countertopPresets,
+  ),
+  'kitchen-sink': ParametricArchetypeUiMeta(
+    id: 'kitchen-sink',
+    name: 'Kitchen sink',
+    category: 'Kitchen and bathroom',
+    minWidthMm: 350,
+    maxWidthMm: 1500,
+    minDepthMm: 350,
+    maxDepthMm: 750,
+    minHeightMm: 150,
+    maxHeightMm: 700,
+    defaultSpec: kitchenSinkSpec(preset: 'single-bowl-sink'),
+    presets: kitchenSinkPresets,
   ),
 };
 
@@ -2425,6 +2881,101 @@ List<LibraryModel> parametricCatalogModels() => [
       '2-gang',
       'electrical',
       'lighting',
+      'parametric',
+    ],
+  ),
+  LibraryModel(
+    name: 'Kitchen cabinet',
+    sourceDescription:
+        'Parametric · Base, upper wall, tall pantry, sink base & island',
+    parametricArchetype: 'kitchen-cabinet',
+    parametricPreset: 'kitchen-base-cabinet',
+    parametricSpec: kitchenCabinetSpec(preset: 'kitchen-base-cabinet'),
+    parametricDimensionsMm: const [600, 600, 900],
+    parametricCategory: 'Kitchen and bathroom',
+    searchTerms: const [
+      'kitchen cabinet',
+      'base cabinet',
+      'kitchen base cabinet',
+      'wall cabinet',
+      'upper cabinet',
+      'kitchen wall cabinet',
+      'pantry',
+      'pantry cabinet',
+      'tall cabinet',
+      'sink cabinet',
+      'sink base',
+      'kitchen island',
+      'island',
+      'cabinetry',
+      'kitchen',
+      'parametric',
+    ],
+  ),
+  LibraryModel(
+    name: 'Corner cabinet',
+    sourceDescription:
+        'Parametric · Left/right L-corner & diagonal base or upper units',
+    parametricArchetype: 'corner-cabinet',
+    parametricPreset: 'l-corner-cabinet',
+    parametricSpec: cornerCabinetSpec(preset: 'l-corner-cabinet'),
+    parametricDimensionsMm: const [900, 900, 900],
+    parametricCategory: 'Kitchen and bathroom',
+    searchTerms: const [
+      'corner cabinet',
+      'kitchen corner cabinet',
+      'l corner cabinet',
+      'lazy susan',
+      'diagonal corner cabinet',
+      'upper corner cabinet',
+      'kitchen',
+      'parametric',
+    ],
+  ),
+  LibraryModel(
+    name: 'Countertop',
+    sourceDescription:
+        'Parametric · Slab with edge profiles & sink or cooktop cutouts',
+    parametricArchetype: 'countertop',
+    parametricPreset: 'straight-countertop',
+    parametricSpec: countertopSpec(preset: 'straight-countertop'),
+    parametricDimensionsMm: const [1800, 620, 40],
+    parametricCategory: 'Kitchen and bathroom',
+    searchTerms: const [
+      'countertop',
+      'worktop',
+      'kitchen counter',
+      'counter slab',
+      'sink cutout',
+      'cooktop cutout',
+      'island top',
+      'butcher block',
+      'quartz',
+      'granite',
+      'kitchen',
+      'parametric',
+    ],
+  ),
+  LibraryModel(
+    name: 'Kitchen sink',
+    sourceDescription:
+        'Parametric · Single or double recessed bowl, rim & gooseneck faucet',
+    parametricArchetype: 'kitchen-sink',
+    parametricPreset: 'single-bowl-sink',
+    parametricSpec: kitchenSinkSpec(preset: 'single-bowl-sink'),
+    parametricDimensionsMm: const [600, 500, 420],
+    parametricCategory: 'Kitchen and bathroom',
+    searchTerms: const [
+      'kitchen sink',
+      'sink',
+      'basin',
+      'single bowl sink',
+      'double bowl sink',
+      'undermount sink',
+      'farmhouse sink',
+      'apron sink',
+      'faucet',
+      'kitchen',
       'parametric',
     ],
   ),

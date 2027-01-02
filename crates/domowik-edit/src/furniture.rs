@@ -581,6 +581,42 @@ fn relax_spec_for_edge_resize(spec: &mut ParametricAsset, is_width: bool) -> boo
                 adjusted = true;
             }
         }
+        ParametricKind::KitchenCabinet(k) => {
+            if is_width && !matches!(k.door_count, AutoCount::Auto) {
+                k.door_count = AutoCount::Auto;
+                adjusted = true;
+            }
+            if !is_width && k.toe_kick_inset_mm > k.depth_mm * 0.35 {
+                k.toe_kick_inset_mm = (k.depth_mm * 0.35).floor();
+                adjusted = true;
+            }
+            if matches!(k.sink_bowls, Some(domowik_format::SinkBowlConfig::Double))
+                && k.width_mm < 700.0
+            {
+                k.sink_bowls = Some(domowik_format::SinkBowlConfig::Single);
+                adjusted = true;
+            }
+        }
+        ParametricKind::CornerCabinet(c) => {
+            if let Some(rd) = c.run_depth_mm {
+                let max_rd = (c.width_mm.min(c.depth_mm)
+                    - domowik_format::CornerCabinetParams::MIN_INNER_CLEARANCE_MM)
+                    .max(domowik_format::CornerCabinetParams::MIN_RUN_DEPTH_MM);
+                let clamped = rd.clamp(
+                    domowik_format::CornerCabinetParams::MIN_RUN_DEPTH_MM,
+                    max_rd,
+                );
+                if (clamped - rd).abs() > 1e-6 {
+                    c.run_depth_mm = Some(clamped);
+                    adjusted = true;
+                }
+            }
+            let run_d = c.resolved_run_depth_mm();
+            if c.toe_kick_inset_mm > run_d * 0.35 {
+                c.toe_kick_inset_mm = (run_d * 0.35).floor();
+                adjusted = true;
+            }
+        }
         ParametricKind::Nightstand(_)
         | ParametricKind::Table(_)
         | ParametricKind::Bed(_)
@@ -590,7 +626,9 @@ fn relax_spec_for_edge_resize(spec: &mut ParametricAsset, is_width: bool) -> boo
         | ParametricKind::Ottoman(_)
         | ParametricKind::Rug(_)
         | ParametricKind::Curtain(_)
-        | ParametricKind::WallDecor(_) => {}
+        | ParametricKind::WallDecor(_)
+        | ParametricKind::Countertop(_)
+        | ParametricKind::KitchenSink(_) => {}
     }
     adjusted
 }

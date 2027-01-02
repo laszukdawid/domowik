@@ -205,10 +205,11 @@ void main() {
     },
   );
 
-  test('Furnish presentation exposes all 19 parametric cards (6 Storage, 2 Lighting & power), hides only first-party v1 aliases, and supports synonym search', () {
+  test('Furnish presentation exposes all 23 parametric cards (6 Storage, 4 Kitchen, 2 Lighting & power), hides only first-party v1 aliases, and supports synonym search', () {
     final paramModels = parametricCatalogModels();
-    expect(paramModels.length, 19);
-    expect(hiddenFirstPartyCatalogAliasIds.length, 94);
+    expect(paramModels.length, 23);
+    expect(hiddenFirstPartyCatalogAliasIds.length, 99);
+    expect(legacyCatalogIdToArchetype.length, 99);
     expect(
       paramModels
           .where((m) => m.parametricCategory == 'Storage')
@@ -222,6 +223,13 @@ void main() {
         'bookcase',
         'cube-shelf',
       ],
+    );
+    expect(
+      paramModels
+          .where((m) => m.parametricCategory == 'Kitchen and bathroom')
+          .map((m) => m.parametricArchetype)
+          .toList(),
+      const ['kitchen-cabinet', 'corner-cabinet', 'countertop', 'kitchen-sink'],
     );
 
     CatalogModel fakeCatalogEntry({
@@ -1120,6 +1128,249 @@ void main() {
         frag.modelDigestsExcluding(isRoomFragmentItemConvertibleToParametric),
         isEmpty,
       );
+    },
+  );
+
+  testWidgets(
+    'Kitchen parametric cards, RoomFragment v2 parity bounds, and inspector controls stay in sync with Rust',
+    (tester) async {
+      final paramModels = parametricCatalogModels();
+      final kitchenView = buildFurnishPresentation(
+        embedded: const [],
+        catalogModels: paramModels,
+        bucket: furnishBucketById('appliances'),
+        rawQuery: '',
+        recentKeys: const [],
+        showClassicModels: false,
+      );
+      expect(
+        kitchenView.filteredModels.map((m) => m.parametricArchetype).toList(),
+        equals(const [
+          'kitchen-cabinet',
+          'corner-cabinet',
+          'countertop',
+          'kitchen-sink',
+        ]),
+      );
+
+      // Exact 5 kitchen legacy catalog IDs map to kitchen-cabinet; wrong/static slugs do not.
+      for (final slug in const [
+        'kitchen-base-cabinet',
+        'kitchen-wall-cabinet',
+        'pantry-cabinet',
+        'sink-cabinet',
+        'kitchen-island',
+      ]) {
+        expect(legacyCatalogIdToArchetype[slug], 'kitchen-cabinet');
+        expect(hiddenFirstPartyCatalogAliasIds.contains(slug), isTrue);
+      }
+      for (final nonParam in const [
+        'kitchen-upper-cabinet',
+        'refrigerator',
+        'oven',
+        'washing-machine',
+        'bathroom-vanity',
+      ]) {
+        expect(legacyCatalogIdToArchetype.containsKey(nonParam), isFalse);
+        expect(hiddenFirstPartyCatalogAliasIds.contains(nonParam), isFalse);
+      }
+
+      // Per-variant RoomFragment v2 conversion parity with Rust.
+      const baseDigest =
+          'sha256:1010101010101010101010101010101010101010101010101010101010101010';
+      const wallDigest =
+          'sha256:2020202020202020202020202020202020202020202020202020202020202020';
+      const pantryDigest =
+          'sha256:3030303030303030303030303030303030303030303030303030303030303030';
+      const sinkDigest =
+          'sha256:4040404040404040404040404040404040404040404040404040404040404040';
+      const islandDigest =
+          'sha256:5050505050505050505050505050505050505050505050505050505050505050';
+      const ambiguousPrivateDigest =
+          'sha256:6060606060606060606060606060606060606060606060606060606060606060';
+      const deepWallDigest =
+          'sha256:7070707070707070707070707070707070707070707070707070707070707070';
+      const shortPantryDigest =
+          'sha256:8080808080808080808080808080808080808080808080808080808080808080';
+      const narrowSinkDigest =
+          'sha256:9090909090909090909090909090909090909090909090909090909090909090';
+      const tinyIslandDigest =
+          'sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1';
+      const tallBaseDigest =
+          'sha256:b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2';
+
+      final kitchenFrag = RoomFragmentSource(
+        fileName: 'kitchen.domo-room.json',
+        name: 'Kitchen',
+        vertexCount: 4,
+        openingCount: 1,
+        itemCount: 11,
+        json: {
+          'schemaVersion': 2,
+          'items': [
+            // All 5 valid exact kitchen catalog items -> SKIP GLB fetch
+            {
+              'catalogId': 'kitchen-base-cabinet',
+              'digest': baseDigest,
+              'dimensionsMm': [620, 610, 905],
+              'placement': {'kind': 'floor'},
+            },
+            {
+              'catalogId': 'kitchen-wall-cabinet',
+              'digest': wallDigest,
+              'dimensionsMm': [840, 360, 720],
+              'placement': {'kind': 'wall'},
+            },
+            {
+              'catalogId': 'pantry-cabinet',
+              'digest': pantryDigest,
+              'dimensionsMm': [650, 600, 2150],
+              'placement': {'kind': 'floor'},
+            },
+            {
+              'catalogId': 'sink-cabinet',
+              'digest': sinkDigest,
+              'dimensionsMm': [920, 610, 900],
+              'placement': {'kind': 'floor'},
+            },
+            {
+              'catalogId': 'kitchen-island',
+              'digest': islandDigest,
+              'dimensionsMm': [1800, 900, 910],
+              'placement': {'kind': 'floor'},
+            },
+            // Ambiguous catalogId + private digest -> KEEP
+            {
+              'catalogId': 'kitchen-upper-cabinet',
+              'digest': ambiguousPrivateDigest,
+              'dimensionsMm': [800, 350, 700],
+              'placement': {'kind': 'wall'},
+            },
+            // Out-of-bounds per-variant dimensions -> KEEP (no silent clamping!)
+            {
+              'catalogId': 'kitchen-wall-cabinet',
+              'digest': deepWallDigest,
+              'dimensionsMm': [800, 700, 700], // depth > 600 max for Upper
+              'placement': {'kind': 'wall'},
+            },
+            {
+              'catalogId': 'pantry-cabinet',
+              'digest': shortPantryDigest,
+              'dimensionsMm': [600, 600, 900], // height < 1400 min for Tall
+              'placement': {'kind': 'floor'},
+            },
+            {
+              'catalogId': 'sink-cabinet',
+              'digest': narrowSinkDigest,
+              'dimensionsMm': [380, 600, 900], // width < 450 min for SinkBase
+              'placement': {'kind': 'floor'},
+            },
+            {
+              'catalogId': 'kitchen-island',
+              'digest': tinyIslandDigest,
+              'dimensionsMm': [700, 800, 900], // width < 800 min for Island
+              'placement': {'kind': 'floor'},
+            },
+            {
+              'catalogId': 'kitchen-base-cabinet',
+              'digest': tallBaseDigest,
+              'dimensionsMm': [600, 600, 1800], // height > 1100 max for Base
+              'placement': {'kind': 'floor'},
+            },
+          ],
+        },
+      );
+
+      expect(
+        kitchenFrag.modelDigestsExcluding(
+          isRoomFragmentItemConvertibleToParametric,
+        ),
+        equals([
+          ambiguousPrivateDigest,
+          deepWallDigest,
+          shortPantryDigest,
+          narrowSinkDigest,
+          tinyIslandDigest,
+          tallBaseDigest,
+        ]),
+      );
+
+      // Inspector enforces per-variant bounds on Upper kitchen wall cabinet (max depth 600 mm).
+      Map<String, Object?>? lastSpec;
+      final upperCab = AssetFootprint.fromJson({
+        'id': '01950000-0000-7000-8000-000000000041',
+        'levelId': '01950000-0000-7000-8000-000000000002',
+        'digest': null,
+        'sourceKind': 'parametric',
+        'renderKey': 'parametric:v1:kitchen-cabinet:800:350:700',
+        'parametric': kitchenCabinetSpec(
+          preset: 'kitchen-wall-cabinet',
+          widthMm: 800,
+          depthMm: 350,
+          heightMm: 700,
+          variant: 'upper',
+          toeKickHeightMm: 0,
+          toeKickInsetMm: 0,
+        ),
+        'parametricSummary': const {
+          'resolvedDoorCount': 2,
+          'resolvedDrawerCount': 0,
+        },
+        'planSymbol': {'lines': []},
+        'materialColors': const <String, String>{},
+        'name': 'Kitchen Wall Cabinet',
+        'positionMm': [1200.0, 400.0],
+        'dimensionsMm': [800.0, 350.0],
+        'scaleUniform': 1.0,
+        'heightMm': 700.0,
+        'rotationDeg': 0.0,
+        'pose3d': [0.0, 0.0, 0.0],
+        'cornersMm': [
+          [800.0, 225.0],
+          [1600.0, 225.0],
+          [1600.0, 575.0],
+          [800.0, 575.0],
+        ],
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: SizedBox(
+                width: 320,
+                child: ParametricInspectorPanel(
+                  asset: upperCab,
+                  units: UnitSystem.metric,
+                  disabled: false,
+                  onUpdateSpec: (spec) => lastSpec = spec,
+                  onApplyFinish: (_) {},
+                  onEditCustomColors: () {},
+                  onReplaceModel: () {},
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      expect(find.textContaining('Upper · 2 doors'), findsOneWidget);
+      await tester.enterText(
+        find.byKey(const ValueKey('parametric-depth')),
+        '700',
+      );
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pump();
+      expect(lastSpec, isNull);
+      expect(find.textContaining('D 250–600'), findsOneWidget);
+
+      await tester.tap(
+        find.byKey(const ValueKey('parametric-preset-sink-cabinet')),
+      );
+      await tester.pump();
+      expect(lastSpec, isNotNull);
+      expect(lastSpec!['preset'], 'sink-cabinet');
+      expect(lastSpec!['variant'], 'sinkBase');
     },
   );
 }

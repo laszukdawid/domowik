@@ -2342,8 +2342,9 @@ class PlanPageState extends State<PlanPage>
     final catalog = choice.model.catalog;
     final archetype = choice.model.parametricArchetype;
     String? defaultAttachment = catalog?.defaultAttachment;
-    final double? defaultElevationMm = catalog?.defaultElevationMm?.toDouble();
-    if (defaultAttachment == null && choice.model.parametricSpec != null) {
+    double? defaultElevationMm = catalog?.defaultElevationMm?.toDouble();
+    final pSpec = choice.model.parametricSpec;
+    if (defaultAttachment == null && pSpec != null) {
       if (archetype == 'rug') {
         defaultAttachment = 'floorSurface';
       } else if (archetype == 'curtain' ||
@@ -2351,6 +2352,11 @@ class PlanPageState extends State<PlanPage>
           archetype == 'light-switch' ||
           archetype == 'receptacle') {
         defaultAttachment = 'wall';
+      } else if ((archetype == 'kitchen-cabinet' &&
+              pSpec['variant'] == 'upper') ||
+          (archetype == 'corner-cabinet' && pSpec['mount'] == 'upper')) {
+        defaultAttachment = 'wall';
+        defaultElevationMm ??= 1450.0;
       }
     }
     final parametricDims = choice.model.parametricDimensionsMm;
