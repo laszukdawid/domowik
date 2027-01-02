@@ -90,6 +90,8 @@ struct Mesh {
     coordinates: wgpu::Buffer,
     texture: wgpu::BindGroup,
     texture_bytes: usize,
+    #[cfg(test)]
+    texture_plan: TextureArrayPlan,
     vertices: u32,
     hash: u64,
 }
@@ -127,6 +129,137 @@ pub struct TextureData<'a> {
     pub layers: u32,
     pub rgba: &'a [u8],
     pub coordinates: &'a [f32],
+}
+
+const MAX_SCENE_TEXTURE_BYTES: usize = 128 * 1024 * 1024;
+const WHITE_FALLBACK_RGBA: [u8; 4] = [255, 255, 255, 255];
+
+/// Returns the physical `depth_or_array_layers` required so `wgpu`'s
+/// WebGL2/GLES backend always allocates `GL_TEXTURE_2D_ARRAY`.
+///
+/// `wgpu-hal`'s GLES backend selects the GL texture target at creation time
+/// from `(width, height, depth_or_array_layers)` alone: `1` layer becomes
+/// `GL_TEXTURE_2D`, and square multiples of `6` (`6`, `12`, ...) become
+/// `GL_TEXTURE_CUBE_MAP` / `GL_TEXTURE_CUBE_MAP_ARRAY`. Neither binds to the
+/// `GL_TEXTURE_2D_ARRAY` target that `scene.wgsl`'s `texture_2d_array<f32>`
+/// samples, which otherwise leaves a previous mesh's array texture bound.
+fn allocated_array_layers(width: u32, height: u32, logical_layers: u32) -> u32 {
+    let layers = logical_layers.max(2);
+    if width == height && layers.is_multiple_of(6) {
+        layers + 1
+    } else {
+        layers
+    }
+}
+
+/// Physical GPU allocation and upload plan for a base-colour `D2Array` texture.
+///
+/// Keeps `logical_layers` (validated against vertex layer indices and matching
+/// the caller's tightly packed RGBA payload) distinct from `allocated_layers`
+/// (the physical GPU array depth required for WebGL2/GLES target parity).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TextureArrayPlan {
+    width: u32,
+    height: u32,
+    logical_layers: u32,
+    allocated_layers: u32,
+    /// Resident logical texture budget contribution (`0` for the synthetic
+    /// white fallback used by untextured meshes).
+    resident_bytes: usize,
+}
+
+impl TextureArrayPlan {
+    fn for_texture(t: &TextureData<'_>) -> Self {
+        Self {
+            width: t.width,
+            height: t.height,
+            logical_layers: t.layers,
+            allocated_layers: allocated_array_layers(t.width, t.height, t.layers),
+            resident_bytes: t.rgba.len(),
+        }
+    }
+
+    fn fallback() -> Self {
+        Self {
+            width: 1,
+            height: 1,
+            logical_layers: 1,
+            allocated_layers: allocated_array_layers(1, 1, 1),
+            resident_bytes: 0,
+        }
+    }
+
+    fn texture_size(self) -> wgpu::Extent3d {
+        wgpu::Extent3d {
+            width: self.width,
+            height: self.height,
+            depth_or_array_layers: self.allocated_layers,
+        }
+    }
+
+    fn upload_extent(self) -> wgpu::Extent3d {
+        wgpu::Extent3d {
+            width: self.width,
+            height: self.height,
+            depth_or_array_layers: self.logical_layers,
+        }
+    }
+
+    fn padding_extent(self) -> wgpu::Extent3d {
+        wgpu::Extent3d {
+            width: self.width,
+            height: self.height,
+            depth_or_array_layers: 1,
+        }
+    }
+
+    fn layer_bytes(self) -> usize {
+        self.width as usize * self.height as usize * 4
+    }
+
+    fn padding_layers(self) -> std::ops::Range<u32> {
+        self.logical_layers..self.allocated_layers
+    }
+
+    fn copy_layout(self) -> wgpu::TexelCopyBufferLayout {
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(self.width * 4),
+            rows_per_image: Some(self.height),
+        }
+    }
+}
+
+fn mesh_digest(vertices: &[f32], texture: Option<&TextureData<'_>>) -> u64 {
+    let mut h = DefaultHasher::new();
+    h.write_u64(digest(vertices));
+    if let Some(t) = texture {
+        h.write_u32(t.width);
+        h.write_u32(t.height);
+        h.write_u32(t.layers);
+        h.write(t.rgba);
+        h.write(bytes(t.coordinates));
+    }
+    h.finish()
+}
+
+fn compute_resident_texture_bytes<'a>(
+    used: &std::collections::HashSet<&'a str>,
+    incoming: &HashMap<&'a str, (&'a [f32], u64)>,
+    textures: &HashMap<&'a str, TextureData<'a>>,
+    resident_bytes_for_mesh: impl Fn(&str) -> usize,
+) -> usize {
+    used.iter()
+        .map(|key| {
+            if incoming.contains_key(key) {
+                textures
+                    .get(key)
+                    .map_or(0, |t| TextureArrayPlan::for_texture(t).resident_bytes)
+            } else {
+                resident_bytes_for_mesh(key)
+            }
+        })
+        .sum()
 }
 
 fn validate_texture(t: &TextureData<'_>, vertices: usize) -> Result<(), String> {
@@ -498,22 +631,16 @@ impl Renderer {
             if !vertices.iter().all(|v| v.is_finite()) {
                 return Err(format!("mesh {key}: non-finite vertex value"));
             }
-            let mut h = DefaultHasher::new();
-            h.write_u64(digest(vertices));
-            if let Some(t) = textures.get(key) {
+            let texture = textures.get(key);
+            if let Some(t) = texture {
                 validate_texture(t, vertices.len())?;
-                h.write_u32(t.width);
-                h.write_u32(t.height);
-                h.write_u32(t.layers);
-                h.write(t.rgba);
-                h.write(bytes(t.coordinates));
             }
-            incoming.insert(key, (vertices, h.finish()));
+            incoming.insert(key, (vertices, mesh_digest(vertices, texture)));
         }
         if textures.keys().any(|k| !incoming.contains_key(k)) {
             return Err("Texture references missing incoming mesh".into());
         }
-        if textures.values().map(|t| t.rgba.len()).sum::<usize>() > 128 * 1024 * 1024 {
+        if textures.values().map(|t| t.rgba.len()).sum::<usize>() > MAX_SCENE_TEXTURE_BYTES {
             return Err("Scene textures exceed 128 MiB".into());
         }
         for i in instances {
@@ -532,17 +659,10 @@ impl Renderer {
         }
         let used: std::collections::HashSet<_> =
             instances.iter().map(|i| i.mesh.as_str()).collect();
-        let resident_bytes: usize = used
-            .iter()
-            .map(|key| {
-                if incoming.contains_key(key) {
-                    textures.get(key).map_or(0, |t| t.rgba.len())
-                } else {
-                    self.meshes.get(*key).map_or(0, |m| m.texture_bytes)
-                }
-            })
-            .sum();
-        if resident_bytes > 128 * 1024 * 1024 {
+        let resident_bytes = compute_resident_texture_bytes(&used, &incoming, &textures, |key| {
+            self.meshes.get(key).map_or(0, |m| m.texture_bytes)
+        });
+        if resident_bytes > MAX_SCENE_TEXTURE_BYTES {
             return Err("Resident scene textures exceed 128 MiB".into());
         }
         for (key, (vertices, hash)) in incoming {
@@ -566,31 +686,26 @@ impl Renderer {
                     .flat_map(|_| [0., 0., surface_layer, 0., 0.])
                     .collect()
             };
-            let fallback = TextureData {
-                width: 1,
-                height: 1,
-                layers: 1,
-                rgba: &[255; 4],
-                coordinates: &defaults,
+            let (plan, rgba, coord_slice) = match textures.get(key) {
+                Some(t) => (TextureArrayPlan::for_texture(t), t.rgba, t.coordinates),
+                None => (
+                    TextureArrayPlan::fallback(),
+                    WHITE_FALLBACK_RGBA.as_slice(),
+                    defaults.as_slice(),
+                ),
             };
-            let t = textures.get(key).unwrap_or(&fallback);
             let coordinates = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("texture coordinates"),
-                size: (t.coordinates.len() * 4).max(4) as u64,
+                size: (coord_slice.len() * 4).max(4) as u64,
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            if !t.coordinates.is_empty() {
-                self.queue
-                    .write_buffer(&coordinates, 0, bytes(t.coordinates));
+            if !coord_slice.is_empty() {
+                self.queue.write_buffer(&coordinates, 0, bytes(coord_slice));
             }
             let image = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("base-colour array"),
-                size: wgpu::Extent3d {
-                    width: t.width,
-                    height: t.height,
-                    depth_or_array_layers: t.layers,
-                },
+                size: plan.texture_size(),
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -598,16 +713,35 @@ impl Renderer {
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             });
+            let copy_layout = plan.copy_layout();
             self.queue.write_texture(
                 image.as_image_copy(),
-                t.rgba,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(t.width * 4),
-                    rows_per_image: Some(t.height),
-                },
-                image.size(),
+                rgba,
+                copy_layout,
+                plan.upload_extent(),
             );
+            // Initialize any physical padding layers (layer 1 for 1-layer
+            // textures and the white fallback, or the extra layer avoiding
+            // square cube-map multiples of 6) by duplicating layer 0 so no
+            // uninitialized GPU memory exists without extra CPU allocations.
+            let layer0 = &rgba[..plan.layer_bytes()];
+            for pad_layer in plan.padding_layers() {
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &image,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: pad_layer,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    layer0,
+                    copy_layout,
+                    plan.padding_extent(),
+                );
+            }
             let view = image.create_view(&wgpu::TextureViewDescriptor {
                 dimension: Some(wgpu::TextureViewDimension::D2Array),
                 ..Default::default()
@@ -639,7 +773,9 @@ impl Renderer {
                     buffer,
                     coordinates,
                     texture,
-                    texture_bytes: t.rgba.len(),
+                    texture_bytes: plan.resident_bytes,
+                    #[cfg(test)]
+                    texture_plan: plan,
                     vertices: (vertices.len() / VERTEX_FLOATS) as u32,
                     hash,
                 },
@@ -1435,5 +1571,745 @@ mod tests {
                 ("builtin:window_pane", true),
             ]
         );
+    }
+
+    #[test]
+    fn single_layer_and_fallback_texture_plans_allocate_at_least_two_layers_with_logical_upload_extent(
+    ) {
+        let coords = [0.5, 0.5, 0., 0., 0.].repeat(3);
+        let single_rgba = vec![255u8; 4 * 2 * 4];
+        let single = TextureData {
+            width: 4,
+            height: 2,
+            layers: 1,
+            rgba: &single_rgba,
+            coordinates: &coords,
+        };
+        let single_plan = TextureArrayPlan::for_texture(&single);
+        assert_eq!(single_plan.logical_layers, 1);
+        assert_eq!(single_plan.allocated_layers, 2);
+        assert!(single_plan.allocated_layers >= 2);
+        assert_eq!(
+            single_plan.texture_size(),
+            wgpu::Extent3d {
+                width: 4,
+                height: 2,
+                depth_or_array_layers: 2,
+            }
+        );
+        assert_eq!(
+            single_plan.upload_extent(),
+            wgpu::Extent3d {
+                width: 4,
+                height: 2,
+                depth_or_array_layers: 1,
+            }
+        );
+        assert_eq!(single_plan.padding_layers(), 1..2);
+        assert_eq!(
+            single_plan.padding_extent(),
+            wgpu::Extent3d {
+                width: 4,
+                height: 2,
+                depth_or_array_layers: 1,
+            }
+        );
+        assert_eq!(single_plan.layer_bytes(), 32);
+        assert_eq!(single_plan.resident_bytes, 32);
+        let layout = single_plan.copy_layout();
+        assert_eq!(layout.offset, 0);
+        assert_eq!(layout.bytes_per_row, Some(16));
+        assert_eq!(layout.rows_per_image, Some(2));
+
+        let fallback = TextureArrayPlan::fallback();
+        assert_eq!(fallback.width, 1);
+        assert_eq!(fallback.height, 1);
+        assert_eq!(fallback.logical_layers, 1);
+        assert!(fallback.allocated_layers >= 2);
+        assert_eq!(
+            fallback.texture_size(),
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 2,
+            }
+        );
+        assert_eq!(
+            fallback.upload_extent(),
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            }
+        );
+        assert_eq!(fallback.padding_layers(), 1..2);
+        assert_eq!(fallback.layer_bytes(), WHITE_FALLBACK_RGBA.len());
+        assert_eq!(fallback.resident_bytes, 0);
+
+        // Multi-layer textures keep their exact logical depth unless a square
+        // multiple of 6 would trigger wgpu-hal's GLES cube-map heuristic.
+        for (w, h, layers, expected_allocated) in [
+            (4, 4, 2, 2),
+            (4, 4, 3, 3),
+            (4, 4, 5, 5),
+            (4, 4, 6, 7),
+            (4, 2, 6, 6),
+            (4, 4, 12, 13),
+            (4, 2, 12, 12),
+            (4, 4, 16, 16),
+        ] {
+            let rgba = vec![128u8; (w * h * layers * 4) as usize];
+            let plan = TextureArrayPlan::for_texture(&TextureData {
+                width: w,
+                height: h,
+                layers,
+                rgba: &rgba,
+                coordinates: &coords,
+            });
+            assert_eq!(plan.logical_layers, layers);
+            assert_eq!(plan.allocated_layers, expected_allocated);
+            assert_eq!(plan.upload_extent().depth_or_array_layers, layers);
+            assert_eq!(
+                plan.texture_size().depth_or_array_layers,
+                expected_allocated
+            );
+            assert_eq!(plan.padding_layers(), layers..expected_allocated);
+            assert_eq!(plan.resident_bytes, rgba.len());
+        }
+
+        // Exhaustive check across all valid layer counts: every allocated
+        // texture avoids both GL_TEXTURE_2D (1) and GL_TEXTURE_CUBE_MAP*
+        // (square multiples of 6).
+        for layers in 1..=16 {
+            for (w, h) in [(8, 8), (8, 4)] {
+                let allocated = allocated_array_layers(w, h, layers);
+                assert!(allocated >= 2 && allocated >= layers);
+                assert!(
+                    !(w == h && allocated.is_multiple_of(6)),
+                    "square {w}x{h}x{layers} allocated cube-compatible depth {allocated}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn texture_validation_enforces_logical_layers_not_allocated_layers() {
+        let valid_single = [0.5, 0.5, 0., 0., 0.].repeat(3);
+        let untextured_vert = [0.5, 0.5, -1., 0., 0.].repeat(3);
+        let oob_single = [0.5, 0.5, 1., 0., 0.].repeat(3);
+        for (coords, ok) in [
+            (valid_single.as_slice(), true),
+            (untextured_vert.as_slice(), true),
+            (oob_single.as_slice(), false),
+        ] {
+            let t = TextureData {
+                width: 1,
+                height: 1,
+                layers: 1,
+                rgba: &[255; 4],
+                coordinates: coords,
+            };
+            assert_eq!(validate_texture(&t, 30).is_ok(), ok, "layer={}", coords[2]);
+        }
+
+        // Passing 2 layers of RGBA for a 1-layer descriptor must still fail.
+        let padded_payload = TextureData {
+            width: 1,
+            height: 1,
+            layers: 1,
+            rgba: &[255; 8],
+            coordinates: &valid_single,
+        };
+        assert!(validate_texture(&padded_payload, 30).is_err());
+
+        // Square 6-layer texture allocates 7 physical layers, but layer index 6
+        // must still be refused.
+        let six_rgba = vec![255u8; 2 * 2 * 6 * 4];
+        let layer5 = [0.5, 0.5, 5., 0., 0.].repeat(3);
+        let layer6 = [0.5, 0.5, 6., 0., 0.].repeat(3);
+        assert!(validate_texture(
+            &TextureData {
+                width: 2,
+                height: 2,
+                layers: 6,
+                rgba: &six_rgba,
+                coordinates: &layer5,
+            },
+            30
+        )
+        .is_ok());
+        assert!(validate_texture(
+            &TextureData {
+                width: 2,
+                height: 2,
+                layers: 6,
+                rgba: &six_rgba,
+                coordinates: &layer6,
+            },
+            30
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn resident_texture_bytes_matches_logical_bytes_for_single_layer_and_fallback_meshes() {
+        let verts = [0.0f32; 30];
+        let coords = [0.5, 0.5, 0., 0., 0.].repeat(3);
+        let single_rgba = vec![255u8; 64];
+        let multi_rgba = vec![128u8; 128];
+
+        let mut incoming: HashMap<&str, (&[f32], u64)> = HashMap::new();
+        incoming.insert("single", (&verts, 1));
+        incoming.insert("multi", (&verts, 2));
+        incoming.insert("plain", (&verts, 3));
+
+        let mut textures: HashMap<&str, TextureData<'_>> = HashMap::new();
+        textures.insert(
+            "single",
+            TextureData {
+                width: 4,
+                height: 4,
+                layers: 1,
+                rgba: &single_rgba,
+                coordinates: &coords,
+            },
+        );
+        textures.insert(
+            "multi",
+            TextureData {
+                width: 4,
+                height: 4,
+                layers: 2,
+                rgba: &multi_rgba,
+                coordinates: &coords,
+            },
+        );
+
+        let used_all: std::collections::HashSet<&str> =
+            ["single", "multi", "plain"].into_iter().collect();
+        let initial_bytes = compute_resident_texture_bytes(&used_all, &incoming, &textures, |_| 0);
+        assert_eq!(initial_bytes, 64 + 128);
+
+        // Resident table stores plan.resident_bytes: 0 for fallback, logical
+        // bytes for textured meshes, matching warm pose updates identically.
+        let mut resident: HashMap<&str, usize> = HashMap::new();
+        resident.insert(
+            "single",
+            TextureArrayPlan::for_texture(&textures["single"]).resident_bytes,
+        );
+        resident.insert(
+            "multi",
+            TextureArrayPlan::for_texture(&textures["multi"]).resident_bytes,
+        );
+        resident.insert("plain", TextureArrayPlan::fallback().resident_bytes);
+        assert_eq!(resident["plain"], 0);
+        assert_eq!(resident["single"], 64);
+
+        let empty_incoming = HashMap::new();
+        let empty_textures = HashMap::new();
+        let warm_bytes =
+            compute_resident_texture_bytes(&used_all, &empty_incoming, &empty_textures, |k| {
+                resident.get(k).copied().unwrap_or(0)
+            });
+        assert_eq!(warm_bytes, initial_bytes);
+
+        // Evicting the 1-layer mesh drops residency by its exact logical size.
+        let used_after_evict: std::collections::HashSet<&str> =
+            ["multi", "plain"].into_iter().collect();
+        let evicted_bytes = compute_resident_texture_bytes(
+            &used_after_evict,
+            &empty_incoming,
+            &empty_textures,
+            |k| resident.get(k).copied().unwrap_or(0),
+        );
+        assert_eq!(evicted_bytes, 128);
+
+        // Eight 16 MiB 1-layer textures + an untextured mesh sit exactly on
+        // the 128 MiB logical limit on both initial upload and warm pose update.
+        let sixteen_mib = 16 * 1024 * 1024;
+        let full_names = ["m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7", "wall"];
+        let used_full: std::collections::HashSet<&str> = full_names.into_iter().collect();
+        let warm_full =
+            compute_resident_texture_bytes(&used_full, &empty_incoming, &empty_textures, |k| {
+                if k == "wall" {
+                    0
+                } else {
+                    sixteen_mib
+                }
+            });
+        assert_eq!(warm_full, MAX_SCENE_TEXTURE_BYTES);
+    }
+
+    #[test]
+    fn mesh_digest_distinguishes_logical_layers_and_texture_presence() {
+        let verts = [0.0f32; 30];
+        let coords = [0.5, 0.5, 0., 0., 0.].repeat(3);
+        let red_1 = [255, 0, 0, 255];
+        let green_1 = [0, 255, 0, 255];
+        let red_2 = [255, 0, 0, 255, 255, 0, 0, 255];
+
+        let plain = mesh_digest(&verts, None);
+        let single_red = mesh_digest(
+            &verts,
+            Some(&TextureData {
+                width: 1,
+                height: 1,
+                layers: 1,
+                rgba: &red_1,
+                coordinates: &coords,
+            }),
+        );
+        let single_green = mesh_digest(
+            &verts,
+            Some(&TextureData {
+                width: 1,
+                height: 1,
+                layers: 1,
+                rgba: &green_1,
+                coordinates: &coords,
+            }),
+        );
+        let double_red = mesh_digest(
+            &verts,
+            Some(&TextureData {
+                width: 1,
+                height: 1,
+                layers: 2,
+                rgba: &red_2,
+                coordinates: &coords,
+            }),
+        );
+
+        assert_ne!(plain, single_red);
+        assert_ne!(single_red, single_green);
+        assert_ne!(single_red, double_red);
+    }
+
+    fn unit_quad(x_half: f32, y_min: f32, y_max: f32) -> Vec<f32> {
+        let mut vertices = Vec::with_capacity(6 * VERTEX_FLOATS);
+        for p in [
+            [-x_half, y_min, 0.],
+            [x_half, y_min, 0.],
+            [x_half, y_max, 0.],
+            [-x_half, y_min, 0.],
+            [x_half, y_max, 0.],
+            [-x_half, y_max, 0.],
+        ] {
+            vertices.extend_from_slice(&p);
+            vertices.extend_from_slice(&[0., 0., 1., 1., 1., 1., 1.]);
+        }
+        vertices
+    }
+
+    fn translated_instance(mesh: &str, tx: f32) -> Instance {
+        Instance {
+            mesh: mesh.into(),
+            matrix: [
+                1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., tx, 0., 0.5, 1.,
+            ],
+            normal_matrix: [1., 0., 0., 0., 1., 0., 0., 0., 1.],
+            color: [1., 1., 1., 1.],
+            transparent: false,
+        }
+    }
+
+    fn solid_layer_rgba(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
+        color
+            .into_iter()
+            .cycle()
+            .take((width * height * 4) as usize)
+            .collect()
+    }
+
+    fn pixel_at(bgra: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+        let idx = ((y * width + x) * 4) as usize;
+        [bgra[idx], bgra[idx + 1], bgra[idx + 2], bgra[idx + 3]]
+    }
+
+    fn assert_red(px: [u8; 4], context: &str) {
+        assert!(
+            px[2] > 100 && px[1] < 20 && px[0] < 20,
+            "{context}: expected red BGRA, got {px:?}"
+        );
+    }
+
+    fn assert_green(px: [u8; 4], context: &str) {
+        assert!(
+            px[1] > 100 && px[2] < 20 && px[0] < 20,
+            "{context}: expected green BGRA, got {px:?}"
+        );
+    }
+
+    fn assert_blue(px: [u8; 4], context: &str) {
+        assert!(
+            px[0] > 100 && px[2] < 20 && px[1] < 20,
+            "{context}: expected blue BGRA, got {px:?}"
+        );
+    }
+
+    fn assert_yellow(px: [u8; 4], context: &str) {
+        assert!(
+            px[2] > 100 && px[1] > 100 && px[0] < 20,
+            "{context}: expected yellow BGRA, got {px:?}"
+        );
+    }
+
+    fn assert_neutral_white(px: [u8; 4], context: &str) {
+        assert!(
+            px[0] > 120
+                && px[1] > 120
+                && px[2] > 120
+                && px[0].abs_diff(px[2]) < 20
+                && non_background_pixels(&px) == 1,
+            "{context}: expected non-background neutral lit white BGRA, got {px:?}"
+        );
+    }
+
+    #[test]
+    fn single_multi_and_untextured_meshes_render_distinct_colors_in_every_draw_order() {
+        let Some(mut r) = renderer() else { return };
+
+        let single_mesh = unit_quad(0.20, -0.8, 0.8);
+        let single_coords = [0.5, 0.5, 0., 0., 0.].repeat(6);
+        let single_red_rgba = solid_layer_rgba(2, 2, [255, 0, 0, 255]);
+        let single_yellow_rgba = solid_layer_rgba(2, 2, [255, 255, 0, 255]);
+
+        // Multi-layer mesh: top quad samples layer 0 (blue), bottom quad
+        // samples layer 1 (green).
+        let mut multi_mesh = unit_quad(0.20, 0.05, 0.8);
+        multi_mesh.extend_from_slice(&unit_quad(0.20, -0.8, -0.05));
+        let mut multi_coords = [0.5, 0.5, 0., 0., 0.].repeat(6);
+        multi_coords.extend_from_slice(&[0.5, 0.5, 1., 0., 0.].repeat(6));
+        let mut multi_rgba = solid_layer_rgba(2, 2, [0, 0, 255, 255]);
+        multi_rgba.extend_from_slice(&solid_layer_rgba(2, 2, [0, 255, 0, 255]));
+
+        // Square 6-layer mesh sampling layer 5 (yellow) to prove the cube-map
+        // heuristic workaround also renders cleanly.
+        let six_coords = [0.5, 0.5, 5., 0., 0.].repeat(6);
+        let mut six_rgba = Vec::new();
+        for layer in 0..6u8 {
+            let c = if layer == 5 {
+                [255, 255, 0, 255]
+            } else {
+                [0, 0, 255, 255]
+            };
+            six_rgba.extend_from_slice(&solid_layer_rgba(2, 2, c));
+        }
+
+        // Order 1: multi -> single -> untextured -> multi (4 distinct draw calls).
+        let order1_instances = vec![
+            translated_instance("multi_a", -0.75),
+            translated_instance("single", -0.25),
+            translated_instance("untextured", 0.25),
+            translated_instance("multi_b", 0.75),
+        ];
+        r.set_scene_textured(
+            [
+                ("multi_a", multi_mesh.as_slice()),
+                ("single", single_mesh.as_slice()),
+                ("untextured", single_mesh.as_slice()),
+                ("multi_b", multi_mesh.as_slice()),
+            ],
+            &order1_instances,
+            [
+                (
+                    "multi_a",
+                    TextureData {
+                        width: 2,
+                        height: 2,
+                        layers: 2,
+                        rgba: &multi_rgba,
+                        coordinates: &multi_coords,
+                    },
+                ),
+                (
+                    "single",
+                    TextureData {
+                        width: 2,
+                        height: 2,
+                        layers: 1,
+                        rgba: &single_red_rgba,
+                        coordinates: &single_coords,
+                    },
+                ),
+                (
+                    "multi_b",
+                    TextureData {
+                        width: 2,
+                        height: 2,
+                        layers: 2,
+                        rgba: &multi_rgba,
+                        coordinates: &multi_coords,
+                    },
+                ),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(r.meshes["single"].texture_plan.allocated_layers, 2);
+        assert_eq!(
+            r.meshes["single"]
+                .texture_plan
+                .upload_extent()
+                .depth_or_array_layers,
+            1
+        );
+        assert_eq!(r.meshes["untextured"].texture_plan.allocated_layers, 2);
+        assert_eq!(r.meshes["untextured"].texture_bytes, 0);
+        assert_eq!(r.meshes["multi_a"].texture_plan.allocated_layers, 2);
+
+        let target1 = r.offscreen(128, 32);
+        let frame1 = r
+            .render(
+                &target1.create_view(&Default::default()),
+                128,
+                32,
+                &IDENTITY,
+            )
+            .unwrap();
+        r.wait(frame1).unwrap();
+        assert_eq!(r.stats().draw_calls, 4);
+        assert_eq!(r.stats().error, "");
+
+        let px1 = r.read_pixels(&target1).unwrap();
+        assert_blue(pixel_at(&px1, 128, 16, 8), "order1 multi_a layer 0");
+        assert_green(pixel_at(&px1, 128, 16, 24), "order1 multi_a layer 1");
+        assert_red(pixel_at(&px1, 128, 48, 16), "order1 single after multi_a");
+        assert_neutral_white(
+            pixel_at(&px1, 128, 80, 16),
+            "order1 untextured after single",
+        );
+        assert_blue(
+            pixel_at(&px1, 128, 112, 8),
+            "order1 multi_b layer 0 after untextured",
+        );
+        assert_green(
+            pixel_at(&px1, 128, 112, 24),
+            "order1 multi_b layer 1 after untextured",
+        );
+
+        // Order 2: single -> multi -> single (3 distinct draw calls) plus a
+        // square 6-layer mesh in a 4th column.
+        let order2_instances = vec![
+            translated_instance("single_a", -0.75),
+            translated_instance("multi", -0.25),
+            translated_instance("single_b", 0.25),
+            translated_instance("square_six", 0.75),
+        ];
+        r.set_scene_textured(
+            [
+                ("single_a", single_mesh.as_slice()),
+                ("multi", multi_mesh.as_slice()),
+                ("single_b", single_mesh.as_slice()),
+                ("square_six", single_mesh.as_slice()),
+            ],
+            &order2_instances,
+            [
+                (
+                    "single_a",
+                    TextureData {
+                        width: 2,
+                        height: 2,
+                        layers: 1,
+                        rgba: &single_red_rgba,
+                        coordinates: &single_coords,
+                    },
+                ),
+                (
+                    "multi",
+                    TextureData {
+                        width: 2,
+                        height: 2,
+                        layers: 2,
+                        rgba: &multi_rgba,
+                        coordinates: &multi_coords,
+                    },
+                ),
+                (
+                    "single_b",
+                    TextureData {
+                        width: 2,
+                        height: 2,
+                        layers: 1,
+                        rgba: &single_yellow_rgba,
+                        coordinates: &single_coords,
+                    },
+                ),
+                (
+                    "square_six",
+                    TextureData {
+                        width: 2,
+                        height: 2,
+                        layers: 6,
+                        rgba: &six_rgba,
+                        coordinates: &six_coords,
+                    },
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(r.meshes["square_six"].texture_plan.allocated_layers, 7);
+        assert_eq!(
+            r.meshes["square_six"]
+                .texture_plan
+                .upload_extent()
+                .depth_or_array_layers,
+            6
+        );
+
+        let target2 = r.offscreen(128, 32);
+        let frame2 = r
+            .render(
+                &target2.create_view(&Default::default()),
+                128,
+                32,
+                &IDENTITY,
+            )
+            .unwrap();
+        r.wait(frame2).unwrap();
+        assert_eq!(r.stats().draw_calls, 4);
+        assert_eq!(r.stats().error, "");
+
+        let px2 = r.read_pixels(&target2).unwrap();
+        assert_red(pixel_at(&px2, 128, 16, 16), "order2 single_a");
+        assert_blue(pixel_at(&px2, 128, 48, 8), "order2 multi layer 0");
+        assert_green(pixel_at(&px2, 128, 48, 24), "order2 multi layer 1");
+        assert_yellow(pixel_at(&px2, 128, 80, 16), "order2 single_b after multi");
+        assert_yellow(
+            pixel_at(&px2, 128, 112, 16),
+            "order2 square_six layer 5 after single_b",
+        );
+    }
+
+    #[test]
+    fn single_layer_mesh_reload_and_cache_eviction_preserve_correct_pixels_and_residency() {
+        let Some(mut r) = renderer() else { return };
+
+        let quad = unit_quad(0.25, -0.8, 0.8);
+        let coords = [0.5, 0.5, 0., 0., 0.].repeat(6);
+        let red_rgba = solid_layer_rgba(2, 2, [255, 0, 0, 255]);
+        let green_rgba = solid_layer_rgba(2, 2, [0, 255, 0, 255]);
+        let yellow_rgba = solid_layer_rgba(2, 2, [255, 255, 0, 255]);
+        let mut multi_rgba = solid_layer_rgba(2, 2, [0, 0, 255, 255]);
+        multi_rgba.extend_from_slice(&solid_layer_rgba(2, 2, [0, 255, 0, 255]));
+
+        let all_instances = vec![
+            translated_instance("multi", -0.6),
+            translated_instance("single", 0.0),
+            translated_instance("plain", 0.6),
+        ];
+        r.set_scene_textured(
+            [
+                ("multi", quad.as_slice()),
+                ("single", quad.as_slice()),
+                ("plain", quad.as_slice()),
+            ],
+            &all_instances,
+            [
+                (
+                    "multi",
+                    TextureData {
+                        width: 2,
+                        height: 2,
+                        layers: 2,
+                        rgba: &multi_rgba,
+                        coordinates: &coords,
+                    },
+                ),
+                (
+                    "single",
+                    TextureData {
+                        width: 2,
+                        height: 2,
+                        layers: 1,
+                        rgba: &red_rgba,
+                        coordinates: &coords,
+                    },
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(r.stats().mesh_uploads, 3);
+        let resident_total =
+            |r: &Renderer| r.meshes.values().map(|m| m.texture_bytes).sum::<usize>();
+        assert_eq!(resident_total(&r), red_rgba.len() + multi_rgba.len());
+        assert_eq!(r.meshes["plain"].texture_bytes, 0);
+
+        let target = r.offscreen(96, 32);
+        let view = target.create_view(&Default::default());
+        let frame = r.render(&view, 96, 32, &IDENTITY).unwrap();
+        r.wait(frame).unwrap();
+        let px = r.read_pixels(&target).unwrap();
+        assert_red(pixel_at(&px, 96, 48, 16), "initial single-layer red");
+
+        // Warm pose update reuses cached 1-layer and fallback resources.
+        r.set_scene([], &all_instances).unwrap();
+        assert_eq!(r.stats().mesh_uploads, 3);
+        assert_eq!(resident_total(&r), red_rgba.len() + multi_rgba.len());
+
+        // Reload 1-layer mesh with updated pixel bytes.
+        r.set_scene_textured(
+            [("single", quad.as_slice())],
+            &all_instances,
+            [(
+                "single",
+                TextureData {
+                    width: 2,
+                    height: 2,
+                    layers: 1,
+                    rgba: &green_rgba,
+                    coordinates: &coords,
+                },
+            )],
+        )
+        .unwrap();
+        assert_eq!(r.stats().mesh_uploads, 4);
+        assert_eq!(r.meshes["single"].texture_plan.allocated_layers, 2);
+        let frame = r.render(&view, 96, 32, &IDENTITY).unwrap();
+        r.wait(frame).unwrap();
+        let px = r.read_pixels(&target).unwrap();
+        assert_green(pixel_at(&px, 96, 48, 16), "reloaded single-layer green");
+
+        // Evict 1-layer mesh by omitting it from instances.
+        let without_single = vec![
+            translated_instance("multi", -0.6),
+            translated_instance("plain", 0.6),
+        ];
+        r.set_scene([], &without_single).unwrap();
+        assert!(!r.meshes.contains_key("single"));
+        assert_eq!(resident_total(&r), multi_rgba.len());
+        assert!(r.set_scene([], &all_instances).is_err());
+
+        // Re-upload 1-layer mesh after eviction.
+        r.set_scene_textured(
+            [("single", quad.as_slice())],
+            &all_instances,
+            [(
+                "single",
+                TextureData {
+                    width: 2,
+                    height: 2,
+                    layers: 1,
+                    rgba: &yellow_rgba,
+                    coordinates: &coords,
+                },
+            )],
+        )
+        .unwrap();
+        assert_eq!(r.stats().mesh_uploads, 5);
+        assert_eq!(r.meshes["single"].texture_plan.allocated_layers, 2);
+        assert_eq!(resident_total(&r), yellow_rgba.len() + multi_rgba.len());
+        let frame = r.render(&view, 96, 32, &IDENTITY).unwrap();
+        r.wait(frame).unwrap();
+        let px = r.read_pixels(&target).unwrap();
+        assert_yellow(
+            pixel_at(&px, 96, 48, 16),
+            "re-uploaded single-layer yellow after eviction",
+        );
+        assert_eq!(r.stats().error, "");
+
+        r.reset();
+        assert!(r.meshes.is_empty());
+        assert_eq!(resident_total(&r), 0);
     }
 }
