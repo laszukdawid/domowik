@@ -12,8 +12,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 pub mod asset_pose;
+pub mod change_set;
 pub mod pick;
 pub mod usd;
+
+pub use change_set::{
+    classify_document_diff, classify_document_diff_with_origin, origin_within_envelope,
+    SceneChangeSet, ORIGIN_REBASE_THRESHOLD_MM,
+};
 
 /// `f32`s per mesh vertex: position xyz, normal xyz, rgba.
 pub const VERTEX_FLOATS: usize = 10;
@@ -288,10 +294,142 @@ pub fn contact_shadow_matrices(
     )
 }
 
+/// Computed model/normal matrices and world-space AABB for one asset node.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AssetNodeTransform {
+    pub matrix: [f32; 16],
+    pub normal_matrix: [f32; 9],
+    pub bounds_low: [f64; 3],
+    pub bounds_high: [f64; 3],
+}
+
+/// Computes an asset node's model/normal matrices and world-space AABB in scene
+/// metres, shared by full scene builds and incremental pose updates so both
+/// paths produce bit-for-bit identical output.
+///
+/// Returns `None` if any scale component is non-finite or `<= 0.0`.
+pub fn compute_asset_node_transform(
+    pose: &asset_pose::Placement,
+    height_ratio: f64,
+) -> Option<AssetNodeTransform> {
+    let pos = pose.position_m;
+    let scale = pose.scale_m;
+    let angles = pose.angles_deg;
+    if scale.iter().any(|v| !v.is_finite() || *v <= 0.) {
+        return None;
+    }
+    if angles[0] == 0. && angles[1] == 0. {
+        let (matrix, normal_matrix) = matrix(pos, scale, angles[2]);
+        let (bounds_low, bounds_high) = if height_ratio > 0. {
+            let (s, c) = angles[2].to_radians().sin_cos();
+            let rx = (c.abs() * scale[0] + s.abs() * scale[2]) / 2.;
+            let rz = (s.abs() * scale[0] + c.abs() * scale[2]) / 2.;
+            (
+                [pos[0] - rx, pos[1], pos[2] - rz],
+                [pos[0] + rx, pos[1] + scale[1] * height_ratio, pos[2] + rz],
+            )
+        } else {
+            ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3])
+        };
+        return Some(AssetNodeTransform {
+            matrix,
+            normal_matrix,
+            bounds_low,
+            bounds_high,
+        });
+    }
+    let (matrix, normal_matrix) = asset_pose::matrices(pos, scale, angles, height_ratio);
+    let mut bounds_low = [f64::INFINITY; 3];
+    let mut bounds_high = [f64::NEG_INFINITY; 3];
+    for x in [-0.5, 0.5] {
+        for y in [0., height_ratio] {
+            for z in [-0.5, 0.5] {
+                for row in 0..3 {
+                    let v = f64::from(matrix[12 + row])
+                        + x * f64::from(matrix[row])
+                        + y * f64::from(matrix[4 + row])
+                        + z * f64::from(matrix[8 + row]);
+                    bounds_low[row] = bounds_low[row].min(v);
+                    bounds_high[row] = bounds_high[row].max(v);
+                }
+            }
+        }
+    }
+    Some(AssetNodeTransform {
+        matrix,
+        normal_matrix,
+        bounds_low,
+        bounds_high,
+    })
+}
+
+/// Computes `(center, radius)` in scene metres from the union of static
+/// structural bounds and per-asset world AABBs, matching [`build`] bit-for-bit.
+pub fn compute_scene_framing(
+    static_bounds: Option<([f64; 3], [f64; 3])>,
+    asset_bounds: impl IntoIterator<Item = ([f64; 3], [f64; 3])>,
+) -> ([f32; 3], f32) {
+    let mut low = [f64::INFINITY; 3];
+    let mut high = [f64::NEG_INFINITY; 3];
+    if let Some((sl, sh)) = static_bounds {
+        for k in 0..3 {
+            low[k] = low[k].min(sl[k]);
+            high[k] = high[k].max(sh[k]);
+        }
+    }
+    for (al, ah) in asset_bounds {
+        for k in 0..3 {
+            low[k] = low[k].min(al[k]);
+            high[k] = high[k].max(ah[k]);
+        }
+    }
+    if low[0].is_finite() {
+        let center = std::array::from_fn(|k| ((low[k] + high[k]) / 2.) as f32);
+        let radius = ((high[0] - low[0])
+            .hypot(high[1] - low[1])
+            .hypot(high[2] - low[2])
+            / 2.)
+            .max(1.) as f32;
+        (center, radius)
+    } else {
+        ([0.; 3], 5.)
+    }
+}
+
+/// Slot metadata indexing one placed [`domowik_format::AssetInstance`] inside
+/// a [`Scene`]'s node vector, enabling O(1) incremental pose, shadow, and
+/// world-bounds updates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AssetSceneSlot {
+    /// Index of the asset's primary mesh node in [`Scene::nodes`].
+    pub node_index: usize,
+    /// Optional index of the asset's `shadow:<id>` node in [`Scene::nodes`].
+    pub shadow_node_index: Option<usize>,
+    /// Positive normalized mesh height ratio used when building the node.
+    pub height_ratio: f64,
+    /// World-space AABB `(low, high)` in scene metres contributed by this asset.
+    pub world_bounds: ([f64; 3], [f64; 3]),
+}
+
+/// Incremental-update index produced alongside a [`Scene`] by [`build_indexed`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneIncrementalIndex {
+    /// World-space AABB `(low, high)` in scene metres of all non-asset
+    /// structural geometry (floors, ceilings, walls, openings, joins,
+    /// construction bodies, staircases), or `None` when none exist.
+    pub static_bounds: Option<([f64; 3], [f64; 3])>,
+    /// Direct mapping from `AssetInstance::id` to its node slot(s) and cached
+    /// world-space bounds.
+    pub asset_slots: BTreeMap<Uuid, AssetSceneSlot>,
+}
+
 struct Builder {
     scene: Scene,
     low: [f64; 3],
     high: [f64; 3],
+    static_low: [f64; 3],
+    static_high: [f64; 3],
+    asset_slots: BTreeMap<Uuid, AssetSceneSlot>,
 }
 impl Builder {
     /// Render a reusable rectangular/sloped prism, with only its own cuts.
@@ -356,8 +494,11 @@ impl Builder {
                         v[k + 3] = (n[k] / length) as f32;
                     }
                     for (k, value) in v.iter().take(3).enumerate() {
-                        self.low[k] = self.low[k].min(f64::from(*value));
-                        self.high[k] = self.high[k].max(f64::from(*value));
+                        let val = f64::from(*value);
+                        self.low[k] = self.low[k].min(val);
+                        self.high[k] = self.high[k].max(val);
+                        self.static_low[k] = self.static_low[k].min(val);
+                        self.static_high[k] = self.static_high[k].max(val);
                     }
                 }
             }
@@ -367,42 +508,40 @@ impl Builder {
     #[allow(clippy::too_many_arguments)]
     fn asset_node(
         &mut self,
+        asset_id: Uuid,
         id: String,
         mesh: String,
-        pos: [f64; 3],
-        scale: [f64; 3],
-        angles: [f64; 3],
+        pose: &asset_pose::Placement,
         color: [f32; 4],
         height_ratio: f64,
     ) {
-        if scale.iter().any(|v| !v.is_finite() || *v <= 0.) {
+        let Some(tx) = compute_asset_node_transform(pose, height_ratio) else {
             return;
-        }
-        if angles[0] == 0. && angles[1] == 0. {
-            self.node(id, mesh, pos, scale, angles[2], color, height_ratio);
-            return;
-        }
-        let (matrix, normal_matrix) = asset_pose::matrices(pos, scale, angles, height_ratio);
-        for x in [-0.5, 0.5] {
-            for y in [0., height_ratio] {
-                for z in [-0.5, 0.5] {
-                    self.see(std::array::from_fn(|row| {
-                        f64::from(matrix[12 + row])
-                            + x * f64::from(matrix[row])
-                            + y * f64::from(matrix[4 + row])
-                            + z * f64::from(matrix[8 + row])
-                    }));
-                }
+        };
+        if tx.bounds_low[0].is_finite() {
+            for k in 0..3 {
+                self.low[k] = self.low[k].min(tx.bounds_low[k]);
+                self.high[k] = self.high[k].max(tx.bounds_high[k]);
             }
         }
+        let node_index = self.scene.nodes.len();
         self.scene.nodes.push(Node {
             id,
             mesh,
-            matrix,
-            normal_matrix,
+            matrix: tx.matrix,
+            normal_matrix: tx.normal_matrix,
             color,
             transparent: color[3] < 0.99,
         });
+        self.asset_slots.insert(
+            asset_id,
+            AssetSceneSlot {
+                node_index,
+                shadow_node_index: None,
+                height_ratio,
+                world_bounds: (tx.bounds_low, tx.bounds_high),
+            },
+        );
     }
     fn point(&self, p: Point, height: f64) -> [f64; 3] {
         [
@@ -415,6 +554,8 @@ impl Builder {
         for (k, value) in p.into_iter().enumerate() {
             self.low[k] = self.low[k].min(value);
             self.high[k] = self.high[k].max(value);
+            self.static_low[k] = self.static_low[k].min(value);
+            self.static_high[k] = self.static_high[k].max(value);
         }
     }
     #[allow(clippy::too_many_arguments)] // Named primitive dimensions keep units explicit.
@@ -720,23 +861,22 @@ pub fn build_with_floors_and_options(
     )
 }
 
-/// [`build_with_floors_and_options`] with optional per-instance mesh key
-/// overrides (for example recolored appearance variants), keeping the document's
-/// authoritative `AssetSource` untouched.
-pub fn build_with_floors_options_and_overrides(
-    doc: &Document,
-    levels: &[Uuid],
-    ghosted: &BTreeSet<Uuid>,
-    models: &BTreeMap<String, f64>,
-    floors: &BTreeMap<Uuid, Vec<Polygon>>,
-    options: BuildOptions,
-    instance_mesh_overrides: &BTreeMap<Uuid, String>,
-) -> Result<Scene, String> {
+/// Computes the default bounding-box centre origin (in plan millimetres) for
+/// the visible `levels` of `doc`.
+pub fn compute_origin_mm(doc: &Document, levels: &[Uuid]) -> [f64; 2] {
     let ids: BTreeSet<_> = levels.iter().copied().collect();
+    compute_origin_mm_for_set(doc, Some(&ids))
+}
+
+pub(crate) fn compute_origin_mm_for_set(doc: &Document, ids: Option<&BTreeSet<Uuid>>) -> [f64; 2] {
+    let in_scope = |level_id: Uuid| match ids {
+        Some(set) => set.contains(&level_id),
+        None => true,
+    };
     let mut low = [f64::INFINITY; 2];
     let mut high = [f64::NEG_INFINITY; 2];
     for w in &doc.walls {
-        if ids.contains(&w.level_id) {
+        if in_scope(w.level_id) {
             for p in [w.start(), w.end()] {
                 for (k, v) in [p.x, p.y].into_iter().enumerate() {
                     low[k] = low[k].min(v);
@@ -746,7 +886,7 @@ pub fn build_with_floors_options_and_overrides(
         }
     }
     for a in &doc.asset_instances {
-        if ids.contains(&a.level_id) {
+        if in_scope(a.level_id) {
             for (k, v) in a.transform.translation_mm.into_iter().enumerate() {
                 low[k] = low[k].min(v);
                 high[k] = high[k].max(v);
@@ -756,11 +896,11 @@ pub fn build_with_floors_options_and_overrides(
     for f in doc
         .construction_bodies
         .iter()
-        .filter(|b| ids.contains(&b.level_id))
+        .filter(|b| in_scope(b.level_id))
         .map(|b| b.footprint.clone())
         .chain(doc.staircases.iter().filter_map(|s| {
             let c = doc.connection(s.connection_id)?;
-            (ids.contains(&c.from.level_id) || ids.contains(&c.to.level_id)).then_some(
+            (in_scope(c.from.level_id) || in_scope(c.to.level_id)).then_some(
                 domowik_format::RectFootprint {
                     start_mm: c.from.position_mm,
                     end_mm: c.to.position_mm,
@@ -776,13 +916,123 @@ pub fn build_with_floors_options_and_overrides(
             }
         }
     }
-    let origin_mm = std::array::from_fn(|k| {
+    std::array::from_fn(|k| {
         if low[k].is_finite() {
             (low[k] + high[k]) / 2.
         } else {
             0.
         }
-    });
+    })
+}
+
+/// [`build`] with an optional explicit `origin_override` (in plan millimetres)
+/// so incremental updates and full-versus-incremental comparisons can preserve
+/// a stable scene origin instead of recentering on every edit.
+///
+/// Fails with an error if `origin_override` contains non-finite coordinates.
+pub fn build_with_origin(
+    doc: &Document,
+    levels: &[Uuid],
+    ghosted: &BTreeSet<Uuid>,
+    models: &BTreeMap<String, f64>,
+    origin_override: Option<[f64; 2]>,
+) -> Result<Scene, String> {
+    let ids: BTreeSet<_> = levels.iter().copied().collect();
+    let floors = doc
+        .levels
+        .iter()
+        .filter(|level| ids.contains(&level.id))
+        .map(|level| {
+            let solids = walls::level_solids(doc, level.id);
+            (level.id, walls::plan(&solids.walls, &solids.joins).1)
+        })
+        .collect();
+    build_with_floors_options_overrides_and_origin(
+        doc,
+        levels,
+        ghosted,
+        models,
+        &floors,
+        BuildOptions::default(),
+        &BTreeMap::new(),
+        origin_override,
+    )
+}
+
+/// [`build_with_floors_and_options`] with optional per-instance mesh key
+/// overrides (for example recolored appearance variants), keeping the document's
+/// authoritative `AssetSource` untouched.
+pub fn build_with_floors_options_and_overrides(
+    doc: &Document,
+    levels: &[Uuid],
+    ghosted: &BTreeSet<Uuid>,
+    models: &BTreeMap<String, f64>,
+    floors: &BTreeMap<Uuid, Vec<Polygon>>,
+    options: BuildOptions,
+    instance_mesh_overrides: &BTreeMap<Uuid, String>,
+) -> Result<Scene, String> {
+    build_with_floors_options_overrides_and_origin(
+        doc,
+        levels,
+        ghosted,
+        models,
+        floors,
+        options,
+        instance_mesh_overrides,
+        None,
+    )
+}
+
+/// [`build_with_floors_options_and_overrides`] with an optional stable
+/// `origin_override` in plan millimetres.
+#[allow(clippy::too_many_arguments)]
+pub fn build_with_floors_options_overrides_and_origin(
+    doc: &Document,
+    levels: &[Uuid],
+    ghosted: &BTreeSet<Uuid>,
+    models: &BTreeMap<String, f64>,
+    floors: &BTreeMap<Uuid, Vec<Polygon>>,
+    options: BuildOptions,
+    instance_mesh_overrides: &BTreeMap<Uuid, String>,
+    origin_override: Option<[f64; 2]>,
+) -> Result<Scene, String> {
+    build_indexed(
+        doc,
+        levels,
+        ghosted,
+        models,
+        floors,
+        options,
+        instance_mesh_overrides,
+        origin_override,
+    )
+    .map(|(scene, _)| scene)
+}
+
+/// Builds a [`Scene`] together with its [`SceneIncrementalIndex`], recording
+/// direct node/shadow slot indices and static/per-asset bounds for subsequent
+/// O(1) incremental pose commits via [`apply_incremental_poses`].
+#[allow(clippy::too_many_arguments)]
+pub fn build_indexed(
+    doc: &Document,
+    levels: &[Uuid],
+    ghosted: &BTreeSet<Uuid>,
+    models: &BTreeMap<String, f64>,
+    floors: &BTreeMap<Uuid, Vec<Polygon>>,
+    options: BuildOptions,
+    instance_mesh_overrides: &BTreeMap<Uuid, String>,
+    origin_override: Option<[f64; 2]>,
+) -> Result<(Scene, SceneIncrementalIndex), String> {
+    let ids: BTreeSet<_> = levels.iter().copied().collect();
+    let origin_mm = match origin_override {
+        Some(origin) => {
+            if !origin[0].is_finite() || !origin[1].is_finite() {
+                return Err("Scene origin override must be finite".into());
+            }
+            origin
+        }
+        None => compute_origin_mm_for_set(doc, Some(&ids)),
+    };
     let mut b = Builder {
         scene: Scene {
             instance_only: false,
@@ -798,6 +1048,9 @@ pub fn build_with_floors_options_and_overrides(
         },
         low: [f64::INFINITY; 3],
         high: [f64::NEG_INFINITY; 3],
+        static_low: [f64::INFINITY; 3],
+        static_high: [f64::NEG_INFINITY; 3],
+        asset_slots: BTreeMap::new(),
     };
     let mut required = BTreeSet::new();
     for level in &doc.levels {
@@ -1119,7 +1372,7 @@ pub fn build_with_floors_options_and_overrides(
                 }
             }
         }
-        let mut pending_shadows: Vec<Node> = Vec::new();
+        let mut pending_shadows: Vec<(Uuid, Node)> = Vec::new();
         for a in doc.asset_instances_on_level(level.id) {
             let is_placeholder = a.is_placeholder();
             let mesh_key = instance_mesh_overrides
@@ -1172,11 +1425,10 @@ pub fn build_with_floors_options_and_overrides(
                 height_ratio,
             );
             b.asset_node(
+                a.id,
                 a.id.to_string(),
                 key,
-                pose.position_m,
-                pose.scale_m,
-                pose.angles_deg,
+                &pose,
                 // Only the level fade marks a model transparent. Source material
                 // opacity (USD glass, say) is kept in vertex alpha but drawn in
                 // the opaque pass, so it shows solid. Splitting models into
@@ -1186,14 +1438,17 @@ pub fn build_with_floors_options_and_overrides(
             );
             if should_emit_contact_shadow(a, &pose, level.elevation_mm) {
                 let (matrix, normal_matrix) = contact_shadow_matrices(&pose, level.elevation_mm);
-                pending_shadows.push(Node {
-                    id: format!("shadow:{}", a.id),
-                    mesh: CONTACT_SHADOW_MESH.into(),
-                    matrix,
-                    normal_matrix,
-                    color: [1.0, 1.0, 1.0, CONTACT_SHADOW_ALPHA * alpha],
-                    transparent: true,
-                });
+                pending_shadows.push((
+                    a.id,
+                    Node {
+                        id: format!("shadow:{}", a.id),
+                        mesh: CONTACT_SHADOW_MESH.into(),
+                        matrix,
+                        normal_matrix,
+                        color: [1.0, 1.0, 1.0, CONTACT_SHADOW_ALPHA * alpha],
+                        transparent: true,
+                    },
+                ));
             }
         }
         if !pending_shadows.is_empty() {
@@ -1201,7 +1456,13 @@ pub fn build_with_floors_options_and_overrides(
                 .meshes
                 .entry(CONTACT_SHADOW_MESH.into())
                 .or_insert_with(contact_shadow);
-            b.scene.nodes.extend(pending_shadows);
+            for (asset_id, shadow_node) in pending_shadows {
+                let shadow_index = b.scene.nodes.len();
+                b.scene.nodes.push(shadow_node);
+                if let Some(slot) = b.asset_slots.get_mut(&asset_id) {
+                    slot.shadow_node_index = Some(shadow_index);
+                }
+            }
         }
     }
     for s in &doc.staircases {
@@ -1255,5 +1516,164 @@ pub fn build_with_floors_options_and_overrides(
     {
         return Err("Scene exceeds interactive geometry budget".into());
     }
-    Ok(b.scene)
+    let static_bounds = b.static_low[0]
+        .is_finite()
+        .then_some((b.static_low, b.static_high));
+    Ok((
+        b.scene,
+        SceneIncrementalIndex {
+            static_bounds,
+            asset_slots: b.asset_slots,
+        },
+    ))
+}
+
+/// Reason an incremental pose update declined to patch a cached scene in place
+/// and requested a conservative fallback to a full scene rebuild.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IncrementalFallback {
+    FullRebuildRequired,
+    NonFiniteOrigin,
+    MissingAssetOrLevel,
+    MissingSlot,
+    InvalidTransform,
+    ShadowTopologyChanged,
+}
+
+/// Applies a pose-only [`SceneChangeSet`] in place to a cached [`Scene`] and
+/// its [`SceneIncrementalIndex`], preserving `scene.origin_mm`.
+///
+/// Updates ONLY the affected asset nodes, their contact shadows, and scene
+/// framing (`center`/`radius`) in place. Returns `Ok(updated_visible_assets)`
+/// on success, or `Err(reason)` without mutating `scene` or `index` if any
+/// conservative precondition fails so the caller can fall back atomically to a
+/// full rebuild.
+pub fn apply_incremental_poses(
+    doc: &Document,
+    levels: &[Uuid],
+    change_set: &SceneChangeSet,
+    scene: &mut Scene,
+    index: &mut SceneIncrementalIndex,
+) -> Result<usize, IncrementalFallback> {
+    apply_incremental_poses_to_nodes(
+        doc,
+        levels,
+        change_set,
+        scene.origin_mm,
+        &mut scene.center,
+        &mut scene.radius,
+        &mut scene.nodes,
+        index,
+    )
+}
+
+/// Node-slice form of [`apply_incremental_poses`] for callers that store
+/// committed scene nodes separately from a serialized [`Scene`].
+#[allow(clippy::too_many_arguments)]
+pub fn apply_incremental_poses_to_nodes(
+    doc: &Document,
+    levels: &[Uuid],
+    change_set: &SceneChangeSet,
+    origin_mm: [f64; 2],
+    center: &mut [f32; 3],
+    radius: &mut f32,
+    nodes: &mut [Node],
+    index: &mut SceneIncrementalIndex,
+) -> Result<usize, IncrementalFallback> {
+    if change_set.full_rebuild_required
+        || !change_set.changed_materials.is_empty()
+        || !change_set.changed_geometry.is_empty()
+        || !change_set.removed_entities.is_empty()
+    {
+        return Err(IncrementalFallback::FullRebuildRequired);
+    }
+    if !origin_mm[0].is_finite() || !origin_mm[1].is_finite() {
+        return Err(IncrementalFallback::NonFiniteOrigin);
+    }
+    if change_set.changed_poses.is_empty() {
+        return Ok(0);
+    }
+
+    struct PendingAssetUpdate {
+        id: Uuid,
+        node_index: usize,
+        tx: AssetNodeTransform,
+        shadow: Option<(usize, [f32; 16], [f32; 9])>,
+    }
+
+    // Validate and compute every changed visible asset before mutating any state.
+    let mut updates = Vec::with_capacity(change_set.changed_poses.len());
+    for &id in &change_set.changed_poses {
+        let asset = doc
+            .asset_instance(id)
+            .ok_or(IncrementalFallback::MissingAssetOrLevel)?;
+        if !levels.contains(&asset.level_id) {
+            continue;
+        }
+        let level = doc
+            .level(asset.level_id)
+            .ok_or(IncrementalFallback::MissingAssetOrLevel)?;
+        let slot = index
+            .asset_slots
+            .get(&id)
+            .copied()
+            .ok_or(IncrementalFallback::MissingSlot)?;
+        if slot.node_index >= nodes.len() {
+            return Err(IncrementalFallback::MissingSlot);
+        }
+        let pose = asset_pose::placement_in_doc(
+            doc,
+            asset,
+            origin_mm,
+            level.elevation_mm,
+            slot.height_ratio,
+        );
+        let tx = compute_asset_node_transform(&pose, slot.height_ratio)
+            .ok_or(IncrementalFallback::InvalidTransform)?;
+        let wants_shadow = should_emit_contact_shadow(asset, &pose, level.elevation_mm);
+        let shadow = match (slot.shadow_node_index, wants_shadow) {
+            (Some(shadow_idx), true) => {
+                if shadow_idx >= nodes.len() {
+                    return Err(IncrementalFallback::MissingSlot);
+                }
+                let (m, nm) = contact_shadow_matrices(&pose, level.elevation_mm);
+                Some((shadow_idx, m, nm))
+            }
+            (None, false) => None,
+            // Contact shadow added or removed: conservatively require full rebuild.
+            _ => return Err(IncrementalFallback::ShadowTopologyChanged),
+        };
+        updates.push(PendingAssetUpdate {
+            id,
+            node_index: slot.node_index,
+            tx,
+            shadow,
+        });
+    }
+
+    let updated_count = updates.len();
+    for update in updates {
+        let node = &mut nodes[update.node_index];
+        node.matrix = update.tx.matrix;
+        node.normal_matrix = update.tx.normal_matrix;
+        if let Some((shadow_idx, m, nm)) = update.shadow {
+            let shadow_node = &mut nodes[shadow_idx];
+            shadow_node.matrix = m;
+            shadow_node.normal_matrix = nm;
+        }
+        if let Some(slot) = index.asset_slots.get_mut(&update.id) {
+            slot.world_bounds = (update.tx.bounds_low, update.tx.bounds_high);
+        }
+    }
+
+    if updated_count > 0 {
+        let (next_center, next_radius) = compute_scene_framing(
+            index.static_bounds,
+            index.asset_slots.values().map(|slot| slot.world_bounds),
+        );
+        *center = next_center;
+        *radius = next_radius;
+    }
+
+    Ok(updated_count)
 }

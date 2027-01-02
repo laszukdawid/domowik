@@ -332,9 +332,17 @@ struct Plan {
     /// operation log, never restored by undo, and discarded when the plan
     /// handle is closed.
     asset_clipboard: Option<asset_library::AssetClipboard>,
-    /// Geometry-free baseline for transform-only presenter updates.
+    /// Geometry-free baseline for transform-only presenter updates and
+    /// incremental committed scene patching.
     view_scene: Option<asset_library::CachedScene>,
+    /// Monotonic baseline token issued to committed scenes (both full rebuilds
+    /// and incremental committed updates), keeping `pick3d`/`bounds3d`
+    /// staleness exact without conflating incremental commits with full rebuilds.
+    next_scene_token: u64,
+    /// Full scene geometry rebuild counter (walls, floors, openings, joins).
     scene_builds: u64,
+    /// Incremental committed transform updates applied without a full rebuild.
+    incremental_commits: u64,
     pose_scene_updates: u64,
     /// The file-backed plan, once this plan has one.
     ///
@@ -520,6 +528,27 @@ impl Plan {
             Some(f) => f.session_ref(),
             None => &self.session,
         }
+    }
+
+    /// Disjoint borrow of the authoritative document and cached 3D view scene
+    /// so incremental committed updates can diff and patch without cloning the
+    /// whole document.
+    fn doc_and_view_scene_mut(&mut self) -> (&Document, &mut Option<asset_library::CachedScene>) {
+        let doc = match &self.file {
+            Some(f) => f.session_ref().document(),
+            None => self.session.document(),
+        };
+        (doc, &mut self.view_scene)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn full_scene_rebuilds(&self) -> u64 {
+        self.scene_builds
+    }
+
+    #[cfg(test)]
+    pub(crate) fn incremental_commits(&self) -> u64 {
+        self.incremental_commits
     }
 
     /// Resolution is local and revision-cached: no network or external cache is
@@ -1490,7 +1519,9 @@ unsafe fn register_plan(
             pose_version: 0,
             asset_clipboard: None,
             view_scene: None,
+            next_scene_token: 0,
             scene_builds: 0,
+            incremental_commits: 0,
             pose_scene_updates: 0,
             file,
             session,

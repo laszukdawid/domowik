@@ -50,6 +50,16 @@ pub(super) struct CachedScene {
     center: [f32; 3],
     radius: f32,
     diagnostics: Vec<String>,
+    /// Authoritative committed document snapshot matching `revision` and
+    /// `nodes`, patched in place for changed assets on incremental commits so
+    /// ordinary edits never clone the full document.
+    doc: Document,
+    /// Direct `AssetInstance::id -> index into doc.asset_instances` for O(1)
+    /// in-place baseline patching on incremental commits.
+    asset_doc_index: HashMap<Uuid, usize>,
+    /// Structural/per-asset bounds and O(1) node/shadow slot index from
+    /// `domowik_scene::build_indexed`.
+    incremental_index: domowik_scene::SceneIncrementalIndex,
     nodes: Vec<domowik_scene::Node>,
     meshes: BTreeMap<String, Vec<f32>>,
     mesh_bounds: HashMap<String, domowik_scene::pick::Bounds>,
@@ -59,52 +69,43 @@ pub(super) struct CachedScene {
     resident_meshes: HashSet<String>,
 }
 
-fn update_pose_node(
-    plan: &Plan,
+fn update_pose_node_with_ratio(
+    doc: &Document,
     asset: &AssetInstance,
     origin: [f64; 2],
+    height_ratio: f64,
     node: &mut domowik_scene::Node,
-) {
-    let Some(level) = plan.session().document().level(asset.level_id) else {
-        return;
-    };
-    let ratio = plan
-        .scene_models
-        .get(&node.mesh)
-        .map(|m| m.height_ratio)
-        .map(|h| if h > 0. { h } else { 0.001 })
-        .unwrap_or(1.);
+) -> Option<domowik_scene::AssetNodeTransform> {
+    let level = doc.level(asset.level_id)?;
     let p = domowik_scene::asset_pose::placement_in_doc(
-        plan.session().document(),
+        doc,
         asset,
         origin,
         level.elevation_mm,
-        ratio,
+        height_ratio,
     );
-    (node.matrix, node.normal_matrix) =
-        domowik_scene::asset_pose::matrices(p.position_m, p.scale_m, p.angles_deg, ratio);
+    let tx = domowik_scene::compute_asset_node_transform(&p, height_ratio)?;
+    node.matrix = tx.matrix;
+    node.normal_matrix = tx.normal_matrix;
+    Some(tx)
 }
 
-fn update_shadow_node(
-    plan: &Plan,
+fn update_shadow_node_with_ratio(
+    doc: &Document,
     asset: &AssetInstance,
     origin: [f64; 2],
+    height_ratio: f64,
     node: &mut domowik_scene::Node,
 ) {
-    let Some(level) = plan.session().document().level(asset.level_id) else {
+    let Some(level) = doc.level(asset.level_id) else {
         return;
     };
-    let ratio = domowik_scene::asset_base_mesh_key(asset)
-        .and_then(|key| plan.scene_models.get(&key))
-        .map(|m| m.height_ratio)
-        .map(|h| if h > 0. { h } else { 0.001 })
-        .unwrap_or(1.);
     let p = domowik_scene::asset_pose::placement_in_doc(
-        plan.session().document(),
+        doc,
         asset,
         origin,
         level.elevation_mm,
-        ratio,
+        height_ratio,
     );
     (node.matrix, node.normal_matrix) =
         domowik_scene::contact_shadow_matrices(&p, level.elevation_mm);
@@ -234,6 +235,167 @@ fn cached_pose_scene(
     })
 }
 
+/// Attempts to satisfy a committed document revision by updating only the
+/// changed asset poses, contact shadows, and framing bounds in place using the
+/// cached baseline's stable origin and direct entity-slot index.
+///
+/// Conservatively returns `None` (leaving the cached baseline untouched) on
+/// any structural, material, geometry, removal, shadow-topology, asset-blob,
+/// visibility, resident-mesh, or origin-envelope change so `derive_scene`
+/// falls back cleanly to a full rebuild.
+fn try_incremental_committed_scene(
+    plan: &mut Plan,
+    levels: &[Uuid],
+    ghosted: &[Uuid],
+    token: Option<u64>,
+) -> Option<domowik_scene::Scene> {
+    let req_token = token?;
+    let rev = plan.content_revision();
+    if plan.parametric_resize_override().is_some() {
+        return None;
+    }
+    let ghost = plan
+        .active_placement_ghost()
+        .filter(|g| levels.contains(&g.level_id))
+        .cloned();
+    if let Some(ref g) = ghost {
+        if let Some(key) = g.mesh_key() {
+            if !plan.scene_models.contains_key(&key)
+                && !plan.scene_model_errors.contains_key(&key)
+                && !plan.scene_preview_over_budget.contains(&key)
+            {
+                return None;
+            }
+        }
+    }
+
+    // Validate preconditions and classify the document diff on read-only borrows
+    // before mutating the cached baseline.
+    let (change_set, ghost_node) = {
+        let cache = plan.view_scene.as_ref()?;
+        if cache.token != req_token
+            || cache.levels != levels
+            || cache.ghosted != ghosted
+            || cache.revision.0 == rev.0
+            || cache.revision.1 != rev.1
+        {
+            return None;
+        }
+        let current_doc = plan.session().document();
+        let change_set = domowik_scene::classify_document_diff_with_origin(
+            &cache.doc,
+            current_doc,
+            Some(levels),
+            Some(cache.origin),
+        );
+        if change_set.full_rebuild_required
+            || !change_set.changed_materials.is_empty()
+            || !change_set.changed_geometry.is_empty()
+            || !change_set.removed_entities.is_empty()
+        {
+            return None;
+        }
+        for id in &change_set.changed_poses {
+            if !cache.asset_doc_index.contains_key(id) {
+                return None;
+            }
+        }
+        let ghost_node = ghost.as_ref().and_then(|g| {
+            placement_ghost_node(current_doc, g, cache.origin, &plan.scene_models).map(|(n, _)| n)
+        });
+        if let Some(ref g_node) = ghost_node {
+            if !cache.resident_meshes.contains(&g_node.mesh) {
+                return None;
+            }
+        }
+        if !cache
+            .nodes
+            .iter()
+            .all(|n| cache.resident_meshes.contains(&n.mesh))
+        {
+            return None;
+        }
+        (change_set, ghost_node)
+    };
+
+    // Transactional in-place patch of only the affected asset nodes/shadows/bounds
+    // and their entries in `cache.doc` (zero full-document cloning).
+    {
+        let (current_doc, view_scene) = plan.doc_and_view_scene_mut();
+        let cache = view_scene.as_mut()?;
+        domowik_scene::apply_incremental_poses_to_nodes(
+            current_doc,
+            levels,
+            &change_set,
+            cache.origin,
+            &mut cache.center,
+            &mut cache.radius,
+            &mut cache.nodes,
+            &mut cache.incremental_index,
+        )
+        .ok()?;
+        for id in &change_set.changed_poses {
+            if let (Some(&doc_idx), Some(updated)) = (
+                cache.asset_doc_index.get(id),
+                current_doc.asset_instance(*id),
+            ) {
+                if let Some(slot) = cache.doc.asset_instances.get_mut(doc_idx) {
+                    if slot.id == *id {
+                        *slot = updated.clone();
+                    }
+                }
+            }
+        }
+        if change_set.changed_poses.is_empty() {
+            if cache.doc.labels != current_doc.labels {
+                cache.doc.labels = current_doc.labels.clone();
+            }
+            if cache.doc.dimensions != current_doc.dimensions {
+                cache.doc.dimensions = current_doc.dimensions.clone();
+            }
+        }
+        cache.revision = rev;
+    }
+
+    plan.next_scene_token += 1;
+    let next_token = plan.next_scene_token;
+    plan.incremental_commits += 1;
+    if let Some(cache) = plan.view_scene.as_mut() {
+        cache.token = next_token;
+    }
+
+    let (nodes, origin, center, radius, diagnostics) = {
+        let cache = plan.view_scene.as_ref()?;
+        let mut nodes = presented_nodes(plan, cache).into_owned();
+        if let Some(g_node) = ghost_node {
+            nodes.push(g_node);
+        }
+        (
+            nodes,
+            cache.origin,
+            cache.center,
+            cache.radius,
+            cache.diagnostics.clone(),
+        )
+    };
+    if let Some(cache) = plan.view_scene.as_mut() {
+        cache.resident_meshes = nodes.iter().map(|n| n.mesh.clone()).collect();
+    }
+    let meshes = nodes.iter().map(|n| (n.mesh.clone(), Vec::new())).collect();
+    Some(domowik_scene::Scene {
+        instance_only: true,
+        scene_token: next_token,
+        pose_version: plan.pose_version,
+        origin_mm: origin,
+        center,
+        radius,
+        diagnostics,
+        nodes,
+        meshes,
+        required_models: vec![],
+    })
+}
+
 /// Plan entity ids among editor selection ids. Selection is a display hint:
 /// ids that are not entities are ignored rather than refusing the request.
 fn entity_set(ids: &[String]) -> HashSet<Uuid> {
@@ -270,20 +432,25 @@ fn presented_nodes<'a>(
     let Some(previews) = plan.pose_previews().filter(|p| !p.is_empty()) else {
         return std::borrow::Cow::Borrowed(&cache.nodes);
     };
+    let doc = plan.session().document();
     let mut nodes = cache.nodes.clone();
-    for node in &mut nodes {
-        if let Some(preview) = Uuid::parse_str(&node.id)
-            .ok()
-            .and_then(|id| previews.get(&id))
-        {
-            update_pose_node(plan, preview, cache.origin, node);
-        } else if let Some(preview) = node
-            .id
-            .strip_prefix("shadow:")
-            .and_then(|id| Uuid::parse_str(id).ok())
-            .and_then(|id| previews.get(&id))
-        {
-            update_shadow_node(plan, preview, cache.origin, node);
+    for (id, preview) in previews {
+        let Some(slot) = cache.incremental_index.asset_slots.get(id) else {
+            continue;
+        };
+        if let Some(node) = nodes.get_mut(slot.node_index) {
+            update_pose_node_with_ratio(doc, preview, cache.origin, slot.height_ratio, node);
+        }
+        if let Some(shadow_idx) = slot.shadow_node_index {
+            if let Some(shadow_node) = nodes.get_mut(shadow_idx) {
+                update_shadow_node_with_ratio(
+                    doc,
+                    preview,
+                    cache.origin,
+                    slot.height_ratio,
+                    shadow_node,
+                );
+            }
         }
     }
     std::borrow::Cow::Owned(nodes)
@@ -4195,17 +4362,25 @@ pub(crate) fn derive_scene(
         return Err("Too many visible 3D levels".into());
     }
     let selected = entity_set(selected_ids);
-    if pose_only {
+    if pose_only || scene_token.is_some() {
         let mut locked = plan.lock().unwrap_or_else(|e| e.into_inner());
         let active_ghost_key = locked
             .active_placement_ghost()
             .filter(|g| level_ids.contains(&g.level_id))
             .and_then(PlacementGhost::mesh_key);
         evict_unused_preview_models(&mut locked, active_ghost_key.as_deref(), true);
+        if pose_only {
+            if let Some(mut scene) =
+                cached_pose_scene(&mut locked, level_ids, &ghosted_ids, scene_token)
+            {
+                locked.pose_scene_updates += 1;
+                domowik_scene::pick::highlight(&mut scene.nodes, &selected);
+                return Ok((scene, SceneModels::new()));
+            }
+        }
         if let Some(mut scene) =
-            cached_pose_scene(&mut locked, level_ids, &ghosted_ids, scene_token)
+            try_incremental_committed_scene(&mut locked, level_ids, &ghosted_ids, scene_token)
         {
-            locked.pose_scene_updates += 1;
             domowik_scene::pick::highlight(&mut scene.nodes, &selected);
             return Ok((scene, SceneModels::new()));
         }
@@ -4227,7 +4402,7 @@ pub(crate) fn derive_scene(
     // One lock acquisition captures the document, its retained per-level
     // floors and the model cache together, so all describe one revision.
     let (
-        doc,
+        mut doc,
         floors,
         mut models,
         missing_models,
@@ -4688,7 +4863,7 @@ pub(crate) fn derive_scene(
         .iter()
         .map(|(d, m)| (d.clone(), m.height_ratio))
         .collect();
-    let mut scene = domowik_scene::build_with_floors_options_and_overrides(
+    let (mut scene, mut incremental_index) = domowik_scene::build_indexed(
         &doc,
         level_ids,
         &ghosted_ids.iter().copied().collect(),
@@ -4696,6 +4871,7 @@ pub(crate) fn derive_scene(
         &floors,
         domowik_scene::BuildOptions::default(),
         &mesh_overrides,
+        None,
     )?;
     // Slabs, join patches and the cube are small; bound them once per build,
     // plus any frame-local bounds not retained in `scene_model_bounds`.
@@ -4724,23 +4900,62 @@ pub(crate) fn derive_scene(
                 locked.view_scene.as_ref().unwrap().token
             } else {
                 locked.scene_builds += 1;
-                locked.scene_builds
+                locked.next_scene_token += 1;
+                locked.next_scene_token
             };
             scene.scene_token = token;
             scene.pose_version = pose_version;
             let mut nodes = scene.nodes.clone();
-            // The cache keeps committed poses; pose-only reads re-apply the overlay.
-            for id in preview_ids {
-                let text_id = id.to_string();
-                let shadow_id = format!("shadow:{text_id}");
-                if let Some(asset) = locked.session().document().asset_instance(id) {
-                    if let Some(node) = nodes.iter_mut().find(|n| n.id == text_id) {
-                        update_pose_node(&locked, asset, scene.origin_mm, node);
-                    }
-                    if let Some(shadow_node) = nodes.iter_mut().find(|n| n.id == shadow_id) {
-                        update_shadow_node(&locked, asset, scene.origin_mm, shadow_node);
+            let mut cache_center = scene.center;
+            let mut cache_radius = scene.radius;
+            let asset_doc_index: HashMap<Uuid, usize> = doc
+                .asset_instances
+                .iter()
+                .enumerate()
+                .map(|(i, a)| (a.id, i))
+                .collect();
+            // The cache keeps committed poses and the committed document;
+            // pose-only reads re-apply any active overlay on top.
+            if !preview_ids.is_empty() {
+                let committed_doc = locked.session().document();
+                for id in preview_ids {
+                    if let Some(asset) = committed_doc.asset_instance(id) {
+                        if let Some(&doc_idx) = asset_doc_index.get(&id) {
+                            doc.asset_instances[doc_idx] = asset.clone();
+                        }
+                        if let Some(slot) = incremental_index.asset_slots.get_mut(&id) {
+                            if let Some(node) = nodes.get_mut(slot.node_index) {
+                                if let Some(tx) = update_pose_node_with_ratio(
+                                    committed_doc,
+                                    asset,
+                                    scene.origin_mm,
+                                    slot.height_ratio,
+                                    node,
+                                ) {
+                                    slot.world_bounds = (tx.bounds_low, tx.bounds_high);
+                                }
+                            }
+                            if let Some(shadow_idx) = slot.shadow_node_index {
+                                if let Some(shadow_node) = nodes.get_mut(shadow_idx) {
+                                    update_shadow_node_with_ratio(
+                                        committed_doc,
+                                        asset,
+                                        scene.origin_mm,
+                                        slot.height_ratio,
+                                        shadow_node,
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
+                (cache_center, cache_radius) = domowik_scene::compute_scene_framing(
+                    incremental_index.static_bounds,
+                    incremental_index
+                        .asset_slots
+                        .values()
+                        .map(|slot| slot.world_bounds),
+                );
             }
             let mut resident_meshes: HashSet<String> =
                 scene.nodes.iter().map(|n| n.mesh.clone()).collect();
@@ -4753,9 +4968,12 @@ pub(crate) fn derive_scene(
                 levels: level_ids.to_vec(),
                 ghosted: ghosted_ids,
                 origin: scene.origin_mm,
-                center: scene.center,
-                radius: scene.radius,
+                center: cache_center,
+                radius: cache_radius,
                 diagnostics: scene.diagnostics.clone(),
+                doc,
+                asset_doc_index,
+                incremental_index,
                 nodes,
                 meshes: scene.meshes.clone(),
                 mesh_bounds,
@@ -10124,6 +10342,391 @@ def Mesh "Lamp" {
             colored["instances"][0]["materialColors"],
             json!({ "default": "#D4AF6A" })
         );
+        assert_eq!(domowik_plan_close(h), status::OK);
+    }
+
+    #[test]
+    fn committed_asset_move_and_rotate_uses_incremental_path_without_rebuilding_scene() {
+        let (h, level) = create();
+        // Build a closed 4-wall room with a door opening.
+        let w0 = Uuid::now_v7();
+        let w1 = Uuid::now_v7();
+        let w2 = Uuid::now_v7();
+        let w3 = Uuid::now_v7();
+        let door = Uuid::now_v7();
+        execute(
+            h,
+            json!({"operations":[
+                {"kind":"createEntity","operationId":Uuid::now_v7(),"entityId":w0,
+                 "entity":{"type":"wall","id":w0,"levelId":level,
+                 "startMm":[0,0],"endMm":[6000,0],"thicknessMm":200,"heightMm":2600}},
+                {"kind":"createEntity","operationId":Uuid::now_v7(),"entityId":w1,
+                 "entity":{"type":"wall","id":w1,"levelId":level,
+                 "startMm":[6000,0],"endMm":[6000,5000],"thicknessMm":200,"heightMm":2600}},
+                {"kind":"createEntity","operationId":Uuid::now_v7(),"entityId":w2,
+                 "entity":{"type":"wall","id":w2,"levelId":level,
+                 "startMm":[6000,5000],"endMm":[0,5000],"thicknessMm":200,"heightMm":2600}},
+                {"kind":"createEntity","operationId":Uuid::now_v7(),"entityId":w3,
+                 "entity":{"type":"wall","id":w3,"levelId":level,
+                 "startMm":[0,5000],"endMm":[0,0],"thicknessMm":200,"heightMm":2600}},
+                {"kind":"createEntity","operationId":Uuid::now_v7(),"entityId":door,
+                 "entity":{"type":"opening","id":door,"kind":"door","hostWallId":w0,
+                 "u":0.5,"widthMm":900,"heightMm":2100,"sillMm":0,"depthMm":200,
+                 "side":"Left","hinge":"nearStart","opensToward":"Left","swingDeg":90}}
+            ]}),
+        )
+        .unwrap();
+
+        let glb = test_box_glb(1.0, 0.8, 0.9);
+        let imported = import(h, "chair.glb", &glb).unwrap();
+        let placed = request(
+            h,
+            json!({
+                "kind": "place",
+                "digest": imported["digest"],
+                "levelId": level,
+                "positionMm": [1500.0, 1500.0],
+            }),
+        )
+        .unwrap();
+        let asset_id = placed["instanceId"].as_str().unwrap().to_owned();
+        request(
+            h,
+            json!({
+                "kind": "set",
+                "instanceId": asset_id,
+                "positionMm": [1500.0, 1500.0],
+                "dimensionsMm": [1000.0, 800.0],
+                "heightMm": 900.0,
+                "rotationDeg": 0.0,
+            }),
+        )
+        .unwrap();
+
+        // Also place a parametric wardrobe in the same room.
+        request(
+            h,
+            json!({
+                "kind": "placeParametric",
+                "archetype": "wardrobe",
+                "preset": "double-wardrobe",
+                "levelId": level,
+                "positionMm": [4500.0, 3500.0],
+                "rotationDeg": 0.0,
+            }),
+        )
+        .unwrap();
+
+        // Initial cold baseline scene build.
+        let base = request(h, json!({"kind": "scene", "levelIds": [level]})).unwrap();
+        assert_eq!(base["instanceOnly"], false);
+        let base_origin = base["originMm"].clone();
+        let tok0 = base["sceneToken"].as_u64().unwrap();
+        let decodes0 = base["modelDecodes"].as_u64().unwrap();
+        assert_eq!(decodes0, 1);
+
+        let (plan, lease) = resolve(h).unwrap();
+        assert_eq!(plan.lock().unwrap().full_scene_rebuilds(), 1);
+        assert_eq!(plan.lock().unwrap().incremental_commits(), 0);
+        let parametric_keys_0 = plan.lock().unwrap().scene_parametric_keys.len();
+
+        // 1. Commit a single-asset translation (matching a drag release commit).
+        //    Request a scene with `poseOnly: false` and the resident `sceneToken`,
+        //    just like `ThreeDView` sends when `revision` increments.
+        request(
+            h,
+            json!({
+                "kind": "set",
+                "instanceId": asset_id,
+                "positionMm": [3500.0, 2500.0],
+                "dimensionsMm": [1000.0, 800.0],
+                "heightMm": 900.0,
+                "rotationDeg": 0.0,
+            }),
+        )
+        .unwrap();
+        let moved = request(
+            h,
+            json!({
+                "kind": "scene",
+                "levelIds": [level],
+                "poseOnly": false,
+                "sceneToken": tok0,
+            }),
+        )
+        .unwrap();
+        assert_eq!(moved["instanceOnly"], true);
+        assert_eq!(moved["originMm"], base_origin);
+        assert_eq!(moved["modelDecodes"], decodes0);
+        assert!(moved["requiredModels"].as_array().unwrap().is_empty());
+        assert!(moved["meshes"]
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|v| v.as_array().unwrap().is_empty()));
+        let tok1 = moved["sceneToken"].as_u64().unwrap();
+        assert_ne!(
+            tok1, tok0,
+            "committed incremental update advances sceneToken so stale picks are refused"
+        );
+        {
+            let locked = plan.lock().unwrap();
+            assert_eq!(locked.full_scene_rebuilds(), 1);
+            assert_eq!(locked.incremental_commits(), 1);
+            assert_eq!(locked.scene_parametric_keys.len(), parametric_keys_0);
+        }
+
+        // Old token is stale; new token picks the asset at its new committed position.
+        let ox = base_origin[0].as_f64().unwrap();
+        let oy = base_origin[1].as_f64().unwrap();
+        let old_wx = (1500.0 - ox) / 1000.0;
+        let old_wz = -(1500.0 - oy) / 1000.0;
+        let new_wx = (3500.0 - ox) / 1000.0;
+        let new_wz = -(2500.0 - oy) / 1000.0;
+        let pv1 = moved["poseVersion"].as_u64().unwrap();
+        assert_eq!(
+            request(
+                h,
+                json!({
+                    "kind": "pick3d",
+                    "levelIds": [level],
+                    "sceneToken": tok0,
+                    "poseVersion": pv1,
+                    "originM": [new_wx, 5.0, new_wz],
+                    "direction": [0.0, -1.0, 0.0],
+                }),
+            )
+            .unwrap(),
+            json!({"stale": true})
+        );
+        let hit_new = request(
+            h,
+            json!({
+                "kind": "pick3d",
+                "levelIds": [level],
+                "sceneToken": tok1,
+                "poseVersion": pv1,
+                "originM": [new_wx, 5.0, new_wz],
+                "direction": [0.0, -1.0, 0.0],
+            }),
+        )
+        .unwrap();
+        assert_eq!(hit_new["hit"]["entityId"], asset_id);
+        let hit_old = request(
+            h,
+            json!({
+                "kind": "pick3d",
+                "levelIds": [level],
+                "sceneToken": tok1,
+                "poseVersion": pv1,
+                "originM": [old_wx, 5.0, old_wz],
+                "direction": [0.0, -1.0, 0.0],
+            }),
+        )
+        .unwrap();
+        assert_ne!(hit_old["hit"]["entityId"], asset_id);
+
+        // Verify incremental committed matrices, contact shadow, center, and radius
+        // match a pure full rebuild using the same stable origin bit-for-bit.
+        {
+            let locked = plan.lock().unwrap();
+            let heights: BTreeMap<String, f64> = locked
+                .scene_models
+                .iter()
+                .map(|(k, m)| (k.clone(), m.height_ratio))
+                .collect();
+            let full_ref = domowik_scene::build_with_origin(
+                locked.session().document(),
+                &[level],
+                &std::collections::BTreeSet::new(),
+                &heights,
+                Some([ox, oy]),
+            )
+            .unwrap();
+            let full_val = serde_json::to_value(full_ref).unwrap();
+            assert_eq!(moved["center"], full_val["center"]);
+            assert_eq!(moved["radius"], full_val["radius"]);
+            assert_eq!(moved["nodes"], full_val["nodes"]);
+        }
+
+        // 2. Commit a single-asset rotation and fetch via binary `scene_frame` (WASM/Web path).
+        request(
+            h,
+            json!({
+                "kind": "pose",
+                "instanceId": asset_id,
+                "positionMm": [3500.0, 2500.0, 0.0],
+                "rotationDeg": [0.0, 0.0, 45.0],
+            }),
+        )
+        .unwrap();
+        let rotated_frame = scene_frame_of(
+            h,
+            json!({
+                "levelIds": [level],
+                "poseOnly": false,
+                "sceneToken": tok1,
+            }),
+        )
+        .unwrap();
+        assert_eq!(rotated_frame.header.extra["instanceOnly"], true);
+        assert_eq!(rotated_frame.header.extra["modelDecodes"], decodes0);
+        assert!(rotated_frame.meshes.iter().all(|(_, v)| v.is_empty()));
+        let tok2 = rotated_frame.header.extra["sceneToken"].as_u64().unwrap();
+        assert_ne!(tok2, tok1);
+        {
+            let locked = plan.lock().unwrap();
+            assert_eq!(locked.full_scene_rebuilds(), 1);
+            assert_eq!(locked.incremental_commits(), 2);
+        }
+
+        // 3. Undoing the rotation also takes the incremental committed path.
+        undo(h).unwrap();
+        let undone = request(
+            h,
+            json!({
+                "kind": "scene",
+                "levelIds": [level],
+                "poseOnly": false,
+                "sceneToken": tok2,
+            }),
+        )
+        .unwrap();
+        assert_eq!(undone["instanceOnly"], true);
+        assert_eq!(undone["nodes"], moved["nodes"]);
+        let tok3 = undone["sceneToken"].as_u64().unwrap();
+        {
+            let locked = plan.lock().unwrap();
+            assert_eq!(locked.full_scene_rebuilds(), 1);
+            assert_eq!(locked.incremental_commits(), 3);
+        }
+
+        // 4. Moving the asset outside the room bounds (still within ±100 m of
+        //    `base_origin`) stays on the incremental path, preserves `base_origin`
+        //    without recentering, and still matches a stable-origin full rebuild.
+        request(
+            h,
+            json!({
+                "kind": "set",
+                "instanceId": asset_id,
+                "positionMm": [15_000.0, 2500.0],
+                "dimensionsMm": [1000.0, 800.0],
+                "heightMm": 900.0,
+                "rotationDeg": 0.0,
+            }),
+        )
+        .unwrap();
+        let extended = request(
+            h,
+            json!({
+                "kind": "scene",
+                "levelIds": [level],
+                "poseOnly": false,
+                "sceneToken": tok3,
+            }),
+        )
+        .unwrap();
+        assert_eq!(extended["instanceOnly"], true);
+        assert_eq!(
+            extended["originMm"], base_origin,
+            "ordinary pose commits must preserve the stable scene origin"
+        );
+        let tok4 = extended["sceneToken"].as_u64().unwrap();
+        {
+            let locked = plan.lock().unwrap();
+            assert_eq!(locked.full_scene_rebuilds(), 1);
+            assert_eq!(locked.incremental_commits(), 4);
+            let heights: BTreeMap<String, f64> = locked
+                .scene_models
+                .iter()
+                .map(|(k, m)| (k.clone(), m.height_ratio))
+                .collect();
+            let full_ref = domowik_scene::build_with_origin(
+                locked.session().document(),
+                &[level],
+                &std::collections::BTreeSet::new(),
+                &heights,
+                Some([ox, oy]),
+            )
+            .unwrap();
+            let full_val = serde_json::to_value(full_ref).unwrap();
+            assert_eq!(extended["center"], full_val["center"]);
+            assert_eq!(extended["radius"], full_val["radius"]);
+            assert_eq!(extended["nodes"], full_val["nodes"]);
+        }
+
+        // 5. A structural wall edit conservatively triggers a full rebuild.
+        let wall_edit = serde_json::to_vec(&json!({
+            "kind": "setWall",
+            "wallId": w0,
+            "heightMm": 2800.0,
+            "thicknessMm": 250.0,
+        }))
+        .unwrap();
+        let mut wall_out = DomowikBuf {
+            data: std::ptr::null_mut(),
+            len: 0,
+            token: 0,
+        };
+        assert_eq!(
+            unsafe {
+                domowik_plan_edit(h, wall_edit.as_ptr(), wall_edit.len() as u64, &mut wall_out)
+            },
+            status::OK
+        );
+        assert_eq!(domowik_buffer_free(wall_out.token), status::OK);
+        let after_wall = request(
+            h,
+            json!({
+                "kind": "scene",
+                "levelIds": [level],
+                "poseOnly": false,
+                "sceneToken": tok4,
+            }),
+        )
+        .unwrap();
+        assert_eq!(after_wall["instanceOnly"], false);
+        let tok5 = after_wall["sceneToken"].as_u64().unwrap();
+        let wall_origin = after_wall["originMm"].clone();
+        {
+            let locked = plan.lock().unwrap();
+            assert_eq!(locked.full_scene_rebuilds(), 2);
+            assert_eq!(locked.incremental_commits(), 4);
+        }
+
+        // 6. Moving an asset past the ±100 m origin envelope forces a full rebuild
+        //    with a freshly rebased origin.
+        request(
+            h,
+            json!({
+                "kind": "set",
+                "instanceId": asset_id,
+                "positionMm": [150_000.0, 2500.0],
+                "dimensionsMm": [1000.0, 800.0],
+                "heightMm": 900.0,
+                "rotationDeg": 0.0,
+            }),
+        )
+        .unwrap();
+        let rebased = request(
+            h,
+            json!({
+                "kind": "scene",
+                "levelIds": [level],
+                "poseOnly": false,
+                "sceneToken": tok5,
+            }),
+        )
+        .unwrap();
+        assert_eq!(rebased["instanceOnly"], false);
+        assert_ne!(rebased["originMm"], wall_origin);
+        {
+            let locked = plan.lock().unwrap();
+            assert_eq!(locked.full_scene_rebuilds(), 3);
+            assert_eq!(locked.incremental_commits(), 4);
+        }
+
+        drop(lease);
         assert_eq!(domowik_plan_close(h), status::OK);
     }
 }
