@@ -36,6 +36,7 @@ use uuid::Uuid;
 
 pub mod appearance;
 pub mod architecture;
+pub mod finishes;
 pub mod furniture;
 pub mod layout;
 pub mod level_align;
@@ -739,12 +740,16 @@ pub fn split_operations(doc: &Document, wall_id: Uuid, points: &[Point]) -> Resu
     // carried here rather than recomputed from the child walls afterwards —
     // the child's own length is subject to its own rounding.
     let mut children: Vec<(Uuid, f64, f64)> = Vec::with_capacity(cuts.len() + 1);
+    let mut child_spans: Vec<(Uuid, f64, f64, f64)> = Vec::with_capacity(cuts.len() + 1);
+    let mut created_children: Vec<Wall> = Vec::with_capacity(cuts.len());
 
     // The original id keeps the segment containing the original START
     // (R3.1.3), so the parent is SHORTENED rather than deleted — which is
     // also what keeps its start-role joins, its position in the collection,
     // and its identity for anything already referring to it.
-    children.push((wall_id, 0.0, param_along(start, end, first_cut) * length));
+    let first_end = param_along(start, end, first_cut) * length;
+    children.push((wall_id, 0.0, first_end));
+    child_spans.push((wall_id, 0.0, first_end, start.distance_to(first_cut)));
 
     // Every child clones the PARENT struct rather than rebuilding it field by
     // field: `Wall::new` only knows the fields this version interprets, and a
@@ -758,12 +763,11 @@ pub fn split_operations(doc: &Document, wall_id: Uuid, points: &[Point]) -> Resu
         child.id = Uuid::now_v7();
         child.start_mm = previous.into();
         child.end_mm = (*cut).into();
-        children.push((
-            child.id,
-            param_along(start, end, previous) * length,
-            param_along(start, end, *cut) * length,
-        ));
-        ops.push(Operation::create(Entity::Wall(child)));
+        let seg_start = param_along(start, end, previous) * length;
+        let seg_end = param_along(start, end, *cut) * length;
+        children.push((child.id, seg_start, seg_end));
+        child_spans.push((child.id, seg_start, seg_end, child.length_mm()));
+        created_children.push(child);
         previous = *cut;
     }
     let mut last = wall.clone();
@@ -771,8 +775,29 @@ pub fn split_operations(doc: &Document, wall_id: Uuid, points: &[Point]) -> Resu
     last.start_mm = previous.into();
     last.end_mm = end.into();
     let last_id = last.id;
-    children.push((last_id, param_along(start, end, previous) * length, length));
-    ops.push(Operation::create(Entity::Wall(last)));
+    let last_start = param_along(start, end, previous) * length;
+    children.push((last_id, last_start, length));
+    child_spans.push((last_id, last_start, length, last.length_mm()));
+    created_children.push(last);
+
+    let split_finishes = finishes::split_wall_finish_regions(wall, &child_spans);
+    if let Some(ref partitioned) = split_finishes {
+        for (child, (_, regions)) in created_children.iter_mut().zip(partitioned.iter().skip(1)) {
+            if regions.is_empty() {
+                child
+                    .unknown
+                    .remove(domowik_format::finishes::WALL_FINISH_REGIONS_FIELD);
+            } else {
+                child.unknown.insert(
+                    domowik_format::finishes::WALL_FINISH_REGIONS_FIELD.to_owned(),
+                    serde_json::to_value(regions).expect("wallFinishRegions serialise"),
+                );
+            }
+        }
+    }
+    for child in created_children {
+        ops.push(Operation::create(Entity::Wall(child)));
+    }
 
     // Shorten the parent to its first segment.
     ops.push(set_field(
@@ -780,6 +805,19 @@ pub fn split_operations(doc: &Document, wall_id: Uuid, points: &[Point]) -> Resu
         "endMm",
         serde_json::json!([first_cut.x, first_cut.y]),
     ));
+    if let Some(ref partitioned) = split_finishes {
+        let parent_regions = &partitioned[0].1;
+        let value = if parent_regions.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::to_value(parent_regions).expect("wallFinishRegions serialise")
+        };
+        ops.push(set_field(
+            wall_id,
+            domowik_format::finishes::WALL_FINISH_REGIONS_FIELD,
+            value,
+        ));
+    }
 
     // R3.1.4: a membership on the original End role follows the original end
     // endpoint into the FINAL child's End.
@@ -1654,6 +1692,28 @@ pub fn set_wall_operations(
         _ => true,
     });
 
+    // Clip hosted wall finish regions cleanly whenever a wall's length or
+    // height shrinks, inside the same atomic batch so single undo restores
+    // exact original extents.
+    let mut resize_targets = affected.clone();
+    if height_mm.is_some() {
+        resize_targets.push(wall_id);
+        resize_targets.sort();
+        resize_targets.dedup();
+    }
+    for id in resize_targets {
+        if let (Some(before), Some(after)) = (doc.wall(id), projected.wall(id)) {
+            if let Some(clip_op) = finishes::clip_wall_finish_regions_for_resize(
+                before,
+                after.length_mm(),
+                after.height_mm,
+            ) {
+                apply_preview(&mut projected, &clip_op);
+                edit.operations.push(clip_op);
+            }
+        }
+    }
+
     resolve_contacts(doc, level_id, &mut projected, &mut edit, &affected)?;
 
     let moved_hosts = support::moved_wall_hosted_support_roots(doc, &projected);
@@ -1705,6 +1765,13 @@ pub fn set_walls_operations(
         ] {
             if let Some(value) = value.filter(|v| *v != current) {
                 operations.push(set_field(id, name, serde_json::json!(value)));
+                if name == "heightMm" {
+                    if let Some(clip_op) =
+                        finishes::clip_wall_finish_regions_for_resize(wall, wall.length_mm(), value)
+                    {
+                        operations.push(clip_op);
+                    }
+                }
             }
         }
     }
@@ -1820,6 +1887,18 @@ pub fn translate_selection_operations(
         for op in &edit.operations {
             apply_preview(&mut projected, op);
         }
+        for &id in &affected {
+            if let (Some(before), Some(after)) = (doc.wall(id), projected.wall(id)) {
+                if let Some(clip_op) = finishes::clip_wall_finish_regions_for_resize(
+                    before,
+                    after.length_mm(),
+                    after.height_mm,
+                ) {
+                    apply_preview(&mut projected, &clip_op);
+                    edit.operations.push(clip_op);
+                }
+            }
+        }
         resolve_contacts(doc, level, &mut projected, &mut edit, &affected)
             .map_err(|error| error.to_string())?;
 
@@ -1907,6 +1986,12 @@ pub fn reverse_wall_operations(doc: &Document, wall_id: Uuid) -> WallEdit {
                 ("colorRight".to_owned(), left.unwrap_or(&null).clone()),
             ]),
         ));
+    }
+    // Wall finish regions name an oriented side and along-axis interval, so
+    // reversal flips `Left <-> Right` and mirrors `[start, end]` into
+    // `[len - end, len - start]` to preserve physical location and face.
+    if let Some(op) = finishes::reverse_wall_finish_regions(wall) {
+        edit.operations.push(op);
     }
 
     // R3.3.6: a membership names an axis END, so reversing the wall swaps

@@ -326,6 +326,12 @@ impl FloorFinish {
             pattern: FloorPattern::Solid,
         })
     }
+
+    /// Converts this resolved floor finish preset or custom hex colour into an
+    /// explicit procedural [`crate::finishes::SurfaceFinishSpec`].
+    pub fn to_surface_finish(self) -> crate::finishes::SurfaceFinishSpec {
+        crate::finishes::SurfaceFinishSpec::from_floor_finish(self)
+    }
 }
 
 fn coordinate(v: f64) -> bool {

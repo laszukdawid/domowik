@@ -19,6 +19,11 @@ use uuid::Uuid;
 mod architecture;
 pub use architecture::*;
 pub mod appearance;
+pub mod finishes;
+pub use finishes::{
+    FinishPolygon, FloorFinishPartition, FloorFinishZone, SurfaceFinishPattern, SurfaceFinishSpec,
+    WallFinishRegion, WallSide, WallSurfaceRect,
+};
 pub mod layout;
 pub use layout::*;
 pub mod parametric;
@@ -1404,6 +1409,9 @@ pub enum ValidationError {
     /// A recognized optional presentation field is malformed.
     #[error("invalid-appearance: entity {id}: {message}")]
     InvalidAppearance { id: Uuid, message: String },
+    /// A recognized optional surface-finish zone or region is malformed or violates bounds/overlap rules.
+    #[error("invalid-finish: entity {id}: {message}")]
+    InvalidFinish { id: Uuid, message: String },
     #[error("architecture {id}: {reason}")]
     Architecture { id: Uuid, reason: String },
     #[error("layout {id}: {reason}")]
@@ -2044,6 +2052,12 @@ impl Document {
                     message,
                 });
             }
+            if let Err(message) = finishes::validate_wall_finish_regions(wall) {
+                errors.push(ValidationError::InvalidFinish {
+                    id: wall.id,
+                    message,
+                });
+            }
             check_style_refs(&mut errors, wall.id, "wall", &wall.style_refs);
         }
         for asset in &self.asset_instances {
@@ -2232,6 +2246,12 @@ impl Document {
                 errors.push(ValidationError::RoomDanglingLevelRef {
                     room_id: record.id,
                     level_id: record.level_id,
+                });
+            }
+            if let Err(message) = finishes::validate_room_floor_finish_zones(record) {
+                errors.push(ValidationError::InvalidFinish {
+                    id: record.id,
+                    message,
                 });
             }
         }

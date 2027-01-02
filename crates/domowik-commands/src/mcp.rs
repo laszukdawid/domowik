@@ -6,13 +6,17 @@
 //! Keeps zero external dependencies beyond `serde` and `serde_json`.
 
 use crate::clearance::{self, ClearanceReport};
-use crate::edit::{self, NewOpening, NewRoom, OpeningChanges, Orientation, Placement, RoomChanges};
+use crate::edit::{
+    self, NewOpening, NewRoom, OpeningChanges, Orientation, Placement, RoomChanges,
+    WallFinishRegionChanges,
+};
 use crate::{levels, refs, CommandError, Result};
 use domowik_container::Plan;
 use domowik_edit::architecture::{self as arch_edit, StairFields, StairRequest, UpperEdge};
 use domowik_edit::level_align::{AlignLevelCorrespondence, AlignLevelRequest};
 use domowik_edit::{FieldEdit, LevelFields};
 use domowik_format::appearance::{self as fmt_appearance, DoorStyle, RgbColor};
+use domowik_format::finishes::{SurfaceFinishSpec, WallFinishRegion};
 use domowik_format::layout::AssetRole;
 use domowik_format::{
     ConnectionEndpoint, Document, Hinge, OpeningKind, OpeningMechanism, Point, Side, WindowSill,
@@ -405,6 +409,14 @@ the plan untouched.\n\
 - `color.door`: `{ \"type\": \"color.door\", \"door\": \"...\", \"color\"?: \"#F2F0E8\"|\"original\", \"style\"?: \"solid\"|\"glass\", \"reset\"?: false }`\n\
 - `color.asset`: `{ \"type\": \"color.asset\", \"asset\": \"...\", \"materials\"?: [\"gltf:0=#F2F0E8\"], \"reset\"?: false }` (local CLI MCP)\n\
 \n\
+## Native Floor & Wall Finishes\n\
+- `floor_finish_zone.add`: `{ \"type\": \"floor_finish_zone.add\", \"room\": \"Kitchen\", \"id\"?: \"<uuid>\", \"verticesMm\": [[0,0],[2400,0],[2400,3000],[0,3000]], \"finish\": { \"pattern\": \"ceramic-tile\", \"baseColor\": \"#DCD8CE\", \"moduleMm\"?: [600,600], \"groutMm\"?: 3, \"groutColor\"?: \"#B8B4AA\", \"rotationDeg\"?: 0, \"roughness\"?: 0.32, \"seed\"?: 0, \"palette\"?: [] } }`\n\
+- `floor_finish_zone.update`: `{ \"type\": \"floor_finish_zone.update\", \"room\": \"Kitchen\", \"zone\": \"<shortId|uuid>\", \"verticesMm\"?, \"finish\"? }`\n\
+- `floor_finish_zone.remove`: `{ \"type\": \"floor_finish_zone.remove\", \"room\": \"Kitchen\", \"zone\": \"<shortId|uuid>\" }`\n\
+- `wall_finish_region.add`: `{ \"type\": \"wall_finish_region.add\", \"wall\": \"2000,0\", \"id\"?: \"<uuid>\", \"side\": \"left\"|\"right\", \"startMm\": 300, \"endMm\": 2850, \"bottomMm\": 915, \"topMm\": 1450, \"finish\": { \"pattern\": \"mosaic-linear\", \"baseColor\": \"#D9CFC1\", ... } }`\n\
+- `wall_finish_region.update`: `{ \"type\": \"wall_finish_region.update\", \"wall\": \"2000,0\", \"region\": \"<shortId|uuid>\", \"side\"?, \"startMm\"?, \"endMm\"?, \"bottomMm\"?, \"topMm\"?, \"finish\"? }`\n\
+- `wall_finish_region.remove`: `{ \"type\": \"wall_finish_region.remove\", \"wall\": \"2000,0\", \"region\": \"<shortId|uuid>\" }`\n\
+\n\
 ## Within-Batch History\n\
 - `undo` / `redo`: `{ \"type\": \"undo\" }` / `{ \"type\": \"redo\" }` (session-local to earlier steps in the same `plan_edit` call; use `plan_undo` to undo the last persisted batch).\n"
 }
@@ -750,6 +762,46 @@ pub enum BatchCommand {
     },
     #[serde(rename = "asset.detach_support")]
     AssetDetachSupport { child: String },
+    #[serde(rename = "floor_finish_zone.add")]
+    FloorFinishZoneAdd {
+        room: String,
+        id: Option<Uuid>,
+        vertices_mm: Vec<[f64; 2]>,
+        finish: SurfaceFinishSpec,
+    },
+    #[serde(rename = "floor_finish_zone.update")]
+    FloorFinishZoneUpdate {
+        room: String,
+        zone: String,
+        vertices_mm: Option<Vec<[f64; 2]>>,
+        finish: Option<SurfaceFinishSpec>,
+    },
+    #[serde(rename = "floor_finish_zone.remove")]
+    FloorFinishZoneRemove { room: String, zone: String },
+    #[serde(rename = "wall_finish_region.add")]
+    WallFinishRegionAdd {
+        wall: String,
+        id: Option<Uuid>,
+        side: String,
+        start_mm: f64,
+        end_mm: f64,
+        bottom_mm: f64,
+        top_mm: f64,
+        finish: SurfaceFinishSpec,
+    },
+    #[serde(rename = "wall_finish_region.update")]
+    WallFinishRegionUpdate {
+        wall: String,
+        region: String,
+        side: Option<String>,
+        start_mm: Option<f64>,
+        end_mm: Option<f64>,
+        bottom_mm: Option<f64>,
+        top_mm: Option<f64>,
+        finish: Option<SurfaceFinishSpec>,
+    },
+    #[serde(rename = "wall_finish_region.remove")]
+    WallFinishRegionRemove { wall: String, region: String },
     #[serde(rename = "undo")]
     Undo {},
     #[serde(rename = "redo")]
@@ -907,6 +959,56 @@ impl BatchCommand {
             Self::AssetDetachSupport { child } => {
                 strings.push(child);
             }
+            Self::FloorFinishZoneAdd { room, finish, .. } => {
+                strings.push(room);
+                strings.push(&finish.base_color);
+                strings.extend(finish.grout_color.as_deref());
+                strings.extend(finish.palette.iter().map(String::as_str));
+            }
+            Self::FloorFinishZoneUpdate {
+                room, zone, finish, ..
+            } => {
+                strings.push(room);
+                strings.push(zone);
+                if let Some(f) = finish {
+                    strings.push(&f.base_color);
+                    strings.extend(f.grout_color.as_deref());
+                    strings.extend(f.palette.iter().map(String::as_str));
+                }
+            }
+            Self::FloorFinishZoneRemove { room, zone } => {
+                strings.push(room);
+                strings.push(zone);
+            }
+            Self::WallFinishRegionAdd {
+                wall, side, finish, ..
+            } => {
+                strings.push(wall);
+                strings.push(side);
+                strings.push(&finish.base_color);
+                strings.extend(finish.grout_color.as_deref());
+                strings.extend(finish.palette.iter().map(String::as_str));
+            }
+            Self::WallFinishRegionUpdate {
+                wall,
+                region,
+                side,
+                finish,
+                ..
+            } => {
+                strings.push(wall);
+                strings.push(region);
+                strings.extend(side.as_deref());
+                if let Some(f) = finish {
+                    strings.push(&f.base_color);
+                    strings.extend(f.grout_color.as_deref());
+                    strings.extend(f.palette.iter().map(String::as_str));
+                }
+            }
+            Self::WallFinishRegionRemove { wall, region } => {
+                strings.push(wall);
+                strings.push(region);
+            }
             Self::Undo {} | Self::Redo {} => {}
         }
         if let Some(too_long) = strings.into_iter().find(|s| s.len() > MAX_STRING_BYTES) {
@@ -947,6 +1049,12 @@ impl BatchCommand {
             Self::ColorDoor { .. } => "color.door",
             Self::AssetAttachSupport { .. } => "asset.attach_support",
             Self::AssetDetachSupport { .. } => "asset.detach_support",
+            Self::FloorFinishZoneAdd { .. } => "floor_finish_zone.add",
+            Self::FloorFinishZoneUpdate { .. } => "floor_finish_zone.update",
+            Self::FloorFinishZoneRemove { .. } => "floor_finish_zone.remove",
+            Self::WallFinishRegionAdd { .. } => "wall_finish_region.add",
+            Self::WallFinishRegionUpdate { .. } => "wall_finish_region.update",
+            Self::WallFinishRegionRemove { .. } => "wall_finish_region.remove",
             Self::Undo {} => "undo",
             Self::Redo {} => "redo",
         }
@@ -1560,6 +1668,86 @@ pub fn execute_batch_command(
         BatchCommand::AssetDetachSupport { child } => {
             serde_json::to_value(edit::detach_supported_asset(plan, &child, plan_label)?)
         }
+        BatchCommand::FloorFinishZoneAdd {
+            room,
+            id,
+            vertices_mm,
+            finish,
+        } => serde_json::to_value(edit::add_floor_finish_zone(
+            plan,
+            &room,
+            vertices_mm,
+            finish,
+            id,
+        )?),
+        BatchCommand::FloorFinishZoneUpdate {
+            room,
+            zone,
+            vertices_mm,
+            finish,
+        } => serde_json::to_value(edit::update_floor_finish_zone(
+            plan,
+            &room,
+            &zone,
+            vertices_mm,
+            finish,
+        )?),
+        BatchCommand::FloorFinishZoneRemove { room, zone } => {
+            serde_json::to_value(edit::remove_floor_finish_zone(plan, &room, &zone)?)
+        }
+        BatchCommand::WallFinishRegionAdd {
+            wall,
+            id,
+            side,
+            start_mm,
+            end_mm,
+            bottom_mm,
+            top_mm,
+            finish,
+        } => {
+            let parsed_side = parse_side(&side)?;
+            let region = WallFinishRegion {
+                id: id.unwrap_or_else(Uuid::now_v7),
+                side: parsed_side,
+                start_mm,
+                end_mm,
+                bottom_mm,
+                top_mm,
+                finish,
+            };
+            serde_json::to_value(edit::add_wall_finish_region(
+                plan, &wall, region, plan_label,
+            )?)
+        }
+        BatchCommand::WallFinishRegionUpdate {
+            wall,
+            region,
+            side,
+            start_mm,
+            end_mm,
+            bottom_mm,
+            top_mm,
+            finish,
+        } => {
+            let parsed_side = side.as_deref().map(parse_side).transpose()?;
+            serde_json::to_value(edit::update_wall_finish_region(
+                plan,
+                &wall,
+                &region,
+                WallFinishRegionChanges {
+                    side: parsed_side,
+                    start_mm,
+                    end_mm,
+                    bottom_mm,
+                    top_mm,
+                    finish,
+                },
+                plan_label,
+            )?)
+        }
+        BatchCommand::WallFinishRegionRemove { wall, region } => serde_json::to_value(
+            edit::remove_wall_finish_region(plan, &wall, &region, plan_label)?,
+        ),
         BatchCommand::Undo {} => serde_json::to_value(edit::undo(plan)?),
         BatchCommand::Redo {} => serde_json::to_value(edit::redo(plan)?),
     };
@@ -2104,5 +2292,233 @@ mod tests {
             assert!(execute_batch_command(&mut plan, cmd, "bulkhead.domo").is_err());
         }
         assert_eq!(plan.document().construction_bodies.len(), 1);
+    }
+
+    #[test]
+    fn batch_commands_floor_finish_zones_and_wall_finish_regions_round_trip_domo_archive() {
+        use domowik_format::finishes::{
+            partition_room_floor_finishes, room_floor_finish_zones,
+            wall_finish_region_rectangles_on_wall, wall_finish_regions, FinishPolygon,
+            SurfaceFinishPattern, WallSide,
+        };
+        use domowik_geometry::rooms::project_level;
+
+        let doc = Document::with_ground_floor();
+        let level_id = doc.levels[0].id;
+        let session = domowik_document::session::Session::open_snapshot(
+            Uuid::now_v7(),
+            doc,
+            &Default::default(),
+            &[],
+            vec![],
+        )
+        .unwrap();
+        let mut plan = Plan::unsaved(session);
+
+        // Build one continuous 30.62 m² open-plan room (6124 mm × 5000 mm interior, 200 mm walls).
+        let setup_cmds = [
+            json!({"type": "wall.add", "startMm": [-100.0, -100.0], "endMm": [6224.0, -100.0], "thicknessMm": 200.0, "heightMm": 2600.0}),
+            json!({"type": "wall.add", "startMm": [6224.0, -100.0], "endMm": [6224.0, 5100.0], "thicknessMm": 200.0, "heightMm": 2600.0}),
+            json!({"type": "wall.add", "startMm": [6224.0, 5100.0], "endMm": [-100.0, 5100.0], "thicknessMm": 200.0, "heightMm": 2600.0}),
+            json!({"type": "wall.add", "startMm": [-100.0, 5100.0], "endMm": [-100.0, -100.0], "thicknessMm": 200.0, "heightMm": 2600.0}),
+            json!({"type": "room.add", "seedMm": [3000.0, 2500.0], "name": "Open Plan", "floorStyle": "wood-walnut"}),
+            // Kitchen window on south wall centred at x=1900 (2000 mm from wall start (-100,-100)).
+            json!({"type": "opening.add", "wall": "3000,-100", "kind": "window", "offsetMm": 2000.0, "widthMm": 1000.0, "heightMm": 1200.0, "sillMm": 1100.0}),
+        ];
+        for raw in setup_cmds {
+            let cmd: BatchCommand = serde_json::from_value(raw).unwrap();
+            execute_batch_command(&mut plan, cmd, "open-plan.domo").unwrap();
+        }
+
+        // Add ceramic-tile kitchen zone inside the single open-plan walnut room.
+        let add_zone_cmd: BatchCommand = serde_json::from_value(json!({
+            "type": "floor_finish_zone.add",
+            "room": "Open Plan",
+            "verticesMm": [[0.0, 0.0], [2500.0, 0.0], [2500.0, 3200.0], [0.0, 3200.0]],
+            "finish": {
+                "pattern": "ceramic-tile",
+                "baseColor": "#dcd8ce",
+                "moduleMm": [600.0, 600.0],
+                "groutMm": 3.0,
+                "groutColor": "#b8b4aa",
+                "roughness": 0.32
+            }
+        }))
+        .unwrap();
+        assert_eq!(add_zone_cmd.command_type(), "floor_finish_zone.add");
+        let zone_res = execute_batch_command(&mut plan, add_zone_cmd, "open-plan.domo").unwrap();
+        let zone_short = zone_res["shortId"].as_str().unwrap().to_owned();
+
+        // Add kitchen backsplash on the south wall's interior (Left) face and an independent
+        // finish on its exterior (Right) face.
+        let add_bs_cmd: BatchCommand = serde_json::from_value(json!({
+            "type": "wall_finish_region.add",
+            "wall": "3000,-100",
+            "side": "left",
+            "startMm": 300.0,
+            "endMm": 2850.0,
+            "bottomMm": 915.0,
+            "topMm": 1450.0,
+            "finish": {
+                "pattern": "mosaic-linear",
+                "baseColor": "#d9cfc1",
+                "moduleMm": [25.0, 100.0],
+                "groutMm": 2.0,
+                "groutColor": "#8c867c",
+                "roughness": 0.35,
+                "seed": 5,
+                "palette": ["#c7bca9", "#e5ddd1"]
+            }
+        }))
+        .unwrap();
+        assert_eq!(add_bs_cmd.command_type(), "wall_finish_region.add");
+        let bs_res = execute_batch_command(&mut plan, add_bs_cmd, "open-plan.domo").unwrap();
+        let bs_short = bs_res["shortId"].as_str().unwrap().to_owned();
+
+        let add_ext_cmd: BatchCommand = serde_json::from_value(json!({
+            "type": "wall_finish_region.add",
+            "wall": "3000,-100",
+            "side": "right",
+            "startMm": 300.0,
+            "endMm": 2850.0,
+            "bottomMm": 0.0,
+            "topMm": 1200.0,
+            "finish": {
+                "pattern": "granite-speckled",
+                "baseColor": "#80848a",
+                "roughness": 0.72,
+                "palette": ["#6e7278", "#969aa0"]
+            }
+        }))
+        .unwrap();
+        execute_batch_command(&mut plan, add_ext_cmd, "open-plan.domo").unwrap();
+
+        // Save and reopen through the .domo archive container!
+        let archive_bytes = plan.encode().unwrap();
+        let reopened = Plan::open_bytes("open-plan.domo", &archive_bytes).unwrap();
+        assert_eq!(reopened.document(), plan.document());
+        assert!(reopened.document().validate().is_empty());
+
+        // Single room count and exact 30.62 m² area preserved after archive round-trip.
+        let rooms = project_level(reopened.document(), level_id);
+        assert_eq!(rooms.faces.len(), 1);
+        assert!((rooms.faces[0].area_mm2() - 30_620_000.0).abs() < 1.0);
+        let room_rec = &reopened.document().room_records[0];
+        assert_eq!(room_rec.floor_style_ref.as_deref(), Some("wood-walnut"));
+        let zones = room_floor_finish_zones(room_rec).unwrap();
+        assert_eq!(zones.len(), 1);
+        assert_eq!(zones[0].finish.pattern, SurfaceFinishPattern::CeramicTile);
+        assert_eq!(zones[0].finish.base_color, "#DCD8CE");
+
+        let room_poly = FinishPolygon {
+            outer: rooms.faces[0].outer.iter().map(|p| [p.x, p.y]).collect(),
+            holes: rooms.faces[0]
+                .holes
+                .iter()
+                .map(|h| h.iter().map(|p| [p.x, p.y]).collect())
+                .collect(),
+        };
+        let parts = partition_room_floor_finishes(&room_poly, &[], &zones);
+        assert_eq!(parts.len(), 2);
+        assert!((parts[0].area_mm2() - 8_000_000.0).abs() < 1.0);
+        assert!((parts[1].area_mm2() - 22_620_000.0).abs() < 1.0);
+
+        // Verify backsplash window subtraction on reopened archive.
+        let south_wall = &reopened.document().walls[0];
+        let regions = wall_finish_regions(south_wall).unwrap();
+        assert_eq!(regions.len(), 2);
+        assert_eq!(regions[0].side, WallSide::Left);
+        assert_eq!(regions[1].side, WallSide::Right);
+        let bs_rects = wall_finish_region_rectangles_on_wall(
+            &regions[0],
+            south_wall,
+            &reopened.document().openings,
+        );
+        assert_eq!(bs_rects.len(), 3);
+
+        // Reject invalid overlapping / bad-hex / bad-roughness / out-of-bounds commands.
+        for bad in [
+            json!({
+                "type": "floor_finish_zone.add",
+                "room": "Open Plan",
+                "verticesMm": [[2000.0, 0.0], [4000.0, 0.0], [4000.0, 2000.0], [2000.0, 2000.0]],
+                "finish": {"pattern": "solid", "baseColor": "#FFFFFF"}
+            }),
+            json!({
+                "type": "floor_finish_zone.add",
+                "room": "Open Plan",
+                "verticesMm": [[3000.0, 0.0], [4000.0, 1000.0], [4000.0, 0.0], [3000.0, 1000.0]],
+                "finish": {"pattern": "solid", "baseColor": "#FFFFFF"}
+            }),
+            json!({
+                "type": "wall_finish_region.add",
+                "wall": "3000,-100",
+                "side": "left",
+                "startMm": 2000.0,
+                "endMm": 3500.0,
+                "bottomMm": 900.0,
+                "topMm": 1400.0,
+                "finish": {"pattern": "solid", "baseColor": "#FFFFFF"}
+            }),
+            json!({
+                "type": "wall_finish_region.add",
+                "wall": "3000,-100",
+                "side": "left",
+                "startMm": 3000.0,
+                "endMm": 7000.0,
+                "bottomMm": 900.0,
+                "topMm": 1400.0,
+                "finish": {"pattern": "solid", "baseColor": "#FFFFFF"}
+            }),
+            json!({
+                "type": "wall_finish_region.add",
+                "wall": "3000,-100",
+                "side": "left",
+                "startMm": 3000.0,
+                "endMm": 4000.0,
+                "bottomMm": 900.0,
+                "topMm": 1400.0,
+                "finish": {"pattern": "solid", "baseColor": "#FFF"}
+            }),
+            json!({
+                "type": "wall_finish_region.add",
+                "wall": "3000,-100",
+                "side": "left",
+                "startMm": 3000.0,
+                "endMm": 4000.0,
+                "bottomMm": 900.0,
+                "topMm": 1400.0,
+                "finish": {"pattern": "solid", "baseColor": "#FFFFFF", "roughness": 1.2}
+            }),
+        ] {
+            let cmd: BatchCommand = serde_json::from_value(bad).unwrap();
+            assert!(execute_batch_command(&mut plan, cmd, "open-plan.domo").is_err());
+        }
+
+        // Remove zone and backsplash via short IDs, then undo both cleanly.
+        let rm_zone: BatchCommand = serde_json::from_value(json!({
+            "type": "floor_finish_zone.remove",
+            "room": "Open Plan",
+            "zone": zone_short
+        }))
+        .unwrap();
+        execute_batch_command(&mut plan, rm_zone, "open-plan.domo").unwrap();
+        assert!(room_floor_finish_zones(&plan.document().room_records[0])
+            .unwrap()
+            .is_empty());
+
+        let rm_bs: BatchCommand = serde_json::from_value(json!({
+            "type": "wall_finish_region.remove",
+            "wall": "3000,-100",
+            "region": bs_short
+        }))
+        .unwrap();
+        execute_batch_command(&mut plan, rm_bs, "open-plan.domo").unwrap();
+        assert_eq!(
+            wall_finish_regions(&plan.document().walls[0])
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }
