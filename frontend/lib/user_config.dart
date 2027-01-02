@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'account.dart' show ServerEndpoint;
 import 'measurement_units.dart';
 import 'platform/config_storage.dart';
+import 'render_quality.dart';
 
 export 'platform/config_storage.dart' show ConfigStorage;
 
@@ -144,6 +145,19 @@ class UserConfigStore {
       ? AssetLibraryView.grid
       : AssetLibraryView.list;
   String get defaultViewMode => _data['defaultViewMode'] as String? ?? '2d';
+
+  /// User-selected 3D graphics quality tier; defaults to
+  /// [RenderQualityMode.standard] on unknown or missing keys. Stored per device
+  /// only (never in `.domo`).
+  RenderQualityMode get renderQualityMode =>
+      RenderQualityMode.fromNameOrDefault(_data['renderQualityMode']);
+
+  /// Whether 3D rendering automatically simplifies while moving; defaults to
+  /// `true` when missing or non-boolean. Stored per device only (never in
+  /// `.domo`).
+  bool get adaptiveRendering => _data['adaptiveRendering'] is bool
+      ? _data['adaptiveRendering'] as bool
+      : true;
 
   /// The desktop Server preference: null when never set (the default
   /// server), empty when turned off, otherwise a server origin.
@@ -312,6 +326,12 @@ class UserConfigStore {
   Future<void> saveAssetLibraryView(AssetLibraryView view) =>
       _save(() => {..._data, 'assetLibraryView': view.name});
 
+  Future<void> saveRenderQualityMode(RenderQualityMode mode) =>
+      _save(() => {..._data, 'renderQualityMode': mode.name});
+
+  Future<void> saveAdaptiveRendering(bool enabled) =>
+      _save(() => {..._data, 'adaptiveRendering': enabled});
+
   /// Save the dialog's choices atomically; failed persistence applies none.
   /// Omitting [documentKey] preserves layout overrides. Providing a key sets
   /// its [rememberedViewMode], or clears its override when the mode is null.
@@ -324,6 +344,8 @@ class UserConfigStore {
     String? documentKey,
     String? rememberedViewMode,
     String? serverUrl,
+    RenderQualityMode? renderQualityMode,
+    bool? adaptiveRendering,
   }) => _save(() {
     if (defaultViewMode != null &&
         !planViewModes.containsKey(defaultViewMode)) {
@@ -337,6 +359,9 @@ class UserConfigStore {
       if (defaultViewMode != null) 'defaultViewMode': defaultViewMode,
       if (server != null)
         'serverUrl': server.isEmpty ? '' : ServerEndpoint(server).canonical,
+      if (renderQualityMode != null)
+        'renderQualityMode': renderQualityMode.name,
+      if (adaptiveRendering != null) 'adaptiveRendering': adaptiveRendering,
     };
     return documentKey == null || documentKey.isEmpty
         ? data

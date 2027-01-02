@@ -15,6 +15,7 @@ import 'editor_workflows.dart';
 import 'measurement_units.dart';
 import 'planner_theme.dart';
 import 'platform/scene_presenter_host.dart';
+import 'render_quality.dart';
 import 'scene_presenter.dart';
 import 'scene_packet.dart';
 
@@ -169,6 +170,10 @@ class ThreeDView extends StatefulWidget {
     this.floatingOverlay,
     this.placement,
     this.units = UnitSystem.metric,
+    this.renderQualityMode = RenderQualityMode.standard,
+    this.adaptiveRendering = true,
+    this.qualityController,
+    this.onRenderQualityModeChanged,
     this.onPick,
     this.onPlace,
     this.onCancelPlacement,
@@ -208,6 +213,18 @@ class ThreeDView extends StatefulWidget {
 
   /// Display unit system for surface elevation badges during 3D placement.
   final UnitSystem units;
+
+  /// User-selected 3D graphics quality tier (device preference, never `.domo`).
+  final RenderQualityMode renderQualityMode;
+
+  /// Whether 3D rendering automatically simplifies during camera motion.
+  final bool adaptiveRendering;
+
+  /// Optional externally owned quality controller (used in tests/benchmarks).
+  final RenderQualityController? qualityController;
+
+  /// Called when the user switches 3D quality from the viewport quick-switch.
+  final ValueChanged<RenderQualityMode>? onRenderQualityModeChanged;
 
   final ValueChanged<ScenePick>? onPick;
   final ValueChanged<ThreeDPlacementRequest>? onPlace;
@@ -296,6 +313,16 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
   Map<String, Object?>? _pendingCamera;
   int sceneRequests = 0, meshRequests = 0;
 
+  RenderQualityController? _ownedQualityController;
+  late RenderQualityController _qualityController;
+  RenderSurfaceSize? _lastSentRenderSize;
+  RenderQualityMode? _lastRequestedMode;
+  RenderQualityMode? _lastEffectiveMode;
+  int _pendingCameraSubmitMicros = 0;
+
+  /// Active 3D graphics quality and interaction-adaptation controller.
+  RenderQualityController get qualityController => _qualityController;
+
   // Live 3D placement hover state (frame-coalesced, never mutates the plan).
   // `_lastHoverAt` tracks the latest cursor position independently of query
   // staleness so `_finishScene` retries it once a new scene installs.
@@ -330,10 +357,78 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
   @override
   void initState() {
     super.initState();
+    _qualityController =
+        widget.qualityController ??
+        (_ownedQualityController = RenderQualityController(
+          requestedMode: widget.renderQualityMode,
+          adaptiveRendering: widget.adaptiveRendering,
+        ));
+    _lastRequestedMode = _qualityController.requestedMode;
+    _lastEffectiveMode = _qualityController.effectiveMode;
+    _qualityController.addListener(_onQualityChanged);
+    SchedulerBinding.instance.addTimingsCallback(_onFrameTimings);
     _ticker = createTicker(_tick);
     _flight = createTicker(_fly);
     _presenter.setMethodCallHandler(_fromPresenter);
     if (widget.active) _ensureSurface();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_lastSentRenderSize != null &&
+        widget.active &&
+        session != null &&
+        _hasScene) {
+      final nextSize = _computeRenderSize();
+      if (nextSize != _lastSentRenderSize) {
+        _sendCamera();
+      }
+    }
+  }
+
+  void _onQualityChanged() {
+    if (!mounted) return;
+    final nextRequested = _qualityController.requestedMode;
+    final nextEffective = _qualityController.effectiveMode;
+    final requestedChanged = nextRequested != _lastRequestedMode;
+    final effectiveChanged = nextEffective != _lastEffectiveMode;
+    _lastRequestedMode = nextRequested;
+    _lastEffectiveMode = nextEffective;
+    final sizeChanged =
+        widget.active &&
+        session != null &&
+        _lastSentRenderSize != null &&
+        _computeRenderSize() != _lastSentRenderSize;
+    if (sizeChanged && _hasScene) {
+      _sendCamera();
+    }
+    if (requestedChanged || effectiveChanged || sizeChanged) {
+      setState(() {});
+    }
+  }
+
+  void _onFrameTimings(List<FrameTiming> timings) {
+    if (!mounted || !widget.active || session == null) {
+      _pendingCameraSubmitMicros = 0;
+      return;
+    }
+    if (_qualityController.interactionState !=
+        InteractionRenderState.interactive) {
+      _pendingCameraSubmitMicros = 0;
+      return;
+    }
+    final submitMicros = _pendingCameraSubmitMicros;
+    _pendingCameraSubmitMicros = 0;
+    for (var i = 0; i < timings.length; i++) {
+      final frameMicros = timings[i].totalSpan.inMicroseconds;
+      final measuredMicros = i == 0
+          ? math.max(frameMicros, submitMicros)
+          : frameMicros;
+      _qualityController.recordFrameInterval(
+        Duration(microseconds: measuredMicros),
+      );
+    }
   }
 
   /// Calls the presenter makes on its own: `health` reports a frame failure
@@ -383,6 +478,7 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
     _pendingFrameFallbackToScene = false;
     _uploadedModels.clear();
     _pendingCamera = null;
+    _lastSentRenderSize = null;
     _cameraScheduled = false;
     session = null;
     textureId = null;
@@ -396,6 +492,33 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
   @override
   void didUpdateWidget(ThreeDView old) {
     super.didUpdateWidget(old);
+    if (old.qualityController != widget.qualityController) {
+      _qualityController.removeListener(_onQualityChanged);
+      _ownedQualityController?.dispose();
+      _ownedQualityController = null;
+      _qualityController =
+          widget.qualityController ??
+          (_ownedQualityController = RenderQualityController(
+            requestedMode: widget.renderQualityMode,
+            adaptiveRendering: widget.adaptiveRendering,
+          ));
+      _lastRequestedMode = _qualityController.requestedMode;
+      _lastEffectiveMode = _qualityController.effectiveMode;
+      _qualityController.addListener(_onQualityChanged);
+      if (widget.active &&
+          session != null &&
+          _hasScene &&
+          _computeRenderSize() != _lastSentRenderSize) {
+        _sendCamera();
+      }
+    } else {
+      if (old.renderQualityMode != widget.renderQualityMode) {
+        _qualityController.setRequestedMode(widget.renderQualityMode);
+      }
+      if (old.adaptiveRendering != widget.adaptiveRendering) {
+        _qualityController.setAdaptiveRendering(widget.adaptiveRendering);
+      }
+    }
     if (old.handle != widget.handle ||
         old.revision != widget.revision ||
         old.assetRevision != widget.assetRevision ||
@@ -464,6 +587,10 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
   @override
   void dispose() {
     _generation++;
+    SchedulerBinding.instance.removeTimingsCallback(_onFrameTimings);
+    _qualityController.removeListener(_onQualityChanged);
+    _ownedQualityController?.dispose();
+    _ownedQualityController = null;
     _clearNativePlacementGhostAsync(refreshScene: false);
     _cameraTick.dispose();
     _presenter.setMethodCallHandler(null);
@@ -757,6 +884,7 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
 
   /// Zooms toward the scene point under logical pixel [at].
   void _zoomAt(Offset at, double factor) {
+    _qualityController.notifyInteraction();
     final ray = camera.ray(at.dx, at.dy, _size.width, _size.height);
     if (ray == null) {
       camera.zoom(factor);
@@ -774,13 +902,23 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
     );
   }
 
-  Map<String, Object?> _cameraPacket(Camera3D target) {
+  RenderSurfaceSize _computeRenderSize() {
     final ratio = MediaQuery.devicePixelRatioOf(context);
+    return computeBoundedRenderSize(
+      _size,
+      ratio,
+      _qualityController.effectiveBudget,
+    );
+  }
+
+  Map<String, Object?> _cameraPacket(Camera3D target) {
+    final surfaceSize = _computeRenderSize();
+    _lastSentRenderSize = surfaceSize;
     return {
       'session': session,
       'matrix': target.matrix(_size.width / math.max(1, _size.height)),
-      'width': (_size.width * ratio).round().clamp(32, 4096),
-      'height': (_size.height * ratio).round().clamp(32, 4096),
+      'width': surfaceSize.width,
+      'height': surfaceSize.height,
     };
   }
 
@@ -819,12 +957,17 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
     if (packet == null) return;
     _pendingCamera = null;
     _cameraInFlight = true;
+    final startedMicros = sceneClock.elapsedMicroseconds;
     try {
       await _presenter.invokeMethod<void>('camera', packet);
       if (mounted && _cameraError != null) setState(() => _cameraError = null);
     } catch (e) {
       if (mounted) setState(() => _cameraError = '3D camera update failed: $e');
     } finally {
+      final submitMicros = sceneClock.elapsedMicroseconds - startedMicros;
+      if (submitMicros > _pendingCameraSubmitMicros) {
+        _pendingCameraSubmitMicros = submitMicros;
+      }
       _cameraInFlight = false;
       if (_pendingCamera != null && mounted) _flushCamera();
     }
@@ -863,6 +1006,7 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
             (down(LogicalKeyboardKey.arrowUp) ? speed * 30 : 0),
       );
     }
+    _qualityController.notifyInteraction();
     _sendCamera();
   }
 
@@ -1207,10 +1351,9 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
         return true;
       }
     }
-    final bounds = _sceneQuery({
-      'kind': 'bounds3d',
-      'entityIds': entityIds,
-    })?['bounds'] as Map<String, Object?>?;
+    final bounds =
+        _sceneQuery({'kind': 'bounds3d', 'entityIds': entityIds})?['bounds']
+            as Map<String, Object?>?;
     if (bounds == null) {
       if (fallbackToScene) {
         _flyTo(_center, _radius);
@@ -1292,6 +1435,7 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
         _flightFromDistance + (_flightToDistance - _flightFromDistance) * k;
     camera.yaw = _flightFromYaw + _flightYawDelta * k;
     camera.pitch = _flightFromPitch + (_flightToPitch - _flightFromPitch) * k;
+    if (t < 1) _qualityController.notifyInteraction();
     _sendCamera();
     if (t >= 1) _flight.stop();
   }
@@ -1445,20 +1589,27 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
                       _focus.requestFocus();
                     },
                   ),
+                  const SizedBox(width: 4),
+                  _buildQualityQuickSwitch(context),
                   IconButton(
                     tooltip: '3D renderer statistics',
                     onPressed: () async {
                       final data = await stats();
                       if (!context.mounted) return;
+                      final surfaceSize = _computeRenderSize();
+                      final lines = [
+                        ...data.entries.map((e) => '${e.key}: ${e.value}'),
+                        'qualityRequested: ${_qualityController.requestedMode.name}',
+                        'qualityEffective: ${_qualityController.effectiveMode.name}',
+                        'adaptiveRendering: ${_qualityController.adaptiveRendering}',
+                        'interactionState: ${_qualityController.interactionState.name}',
+                        'boundedRenderSize: ${surfaceSize.width}x${surfaceSize.height}',
+                      ];
                       showDialog<void>(
                         context: context,
                         builder: (_) => AlertDialog(
                           title: const Text('3D renderer'),
-                          content: SelectableText(
-                            data.entries
-                                .map((e) => '${e.key}: ${e.value}')
-                                .join('\n'),
-                          ),
+                          content: SelectableText(lines.join('\n')),
                           actions: [
                             TextButton(
                               onPressed: () => Navigator.pop(context),
@@ -1618,7 +1769,9 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
                           final press = _pressAt;
                           if (press != null &&
                               (e.localPosition - press).distance >
-                                  (e.kind == PointerDeviceKind.mouse ? 4 : 10)) {
+                                  (e.kind == PointerDeviceKind.mouse
+                                      ? 4
+                                      : 10)) {
                             _pressMoved = true;
                             _hoverAt = null;
                             _lastHoverAt = null;
@@ -1631,6 +1784,9 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
                           if (!_mouseDragging ||
                               e.kind != PointerDeviceKind.mouse)
                             return;
+                          if (_pressMoved && e.delta != Offset.zero) {
+                            _qualityController.notifyInteraction();
+                          }
                           if (_pan)
                             camera.pan(e.delta.dx, e.delta.dy);
                           else if (_pivot case final pivot?)
@@ -1699,6 +1855,10 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
                           onScaleStart: (_) => _lastScale = 1,
                           onScaleUpdate: (e) {
                             if (_mouseDragging) return;
+                            if (e.focalPointDelta != Offset.zero ||
+                                (e.scale - _lastScale).abs() > 1e-4) {
+                              _qualityController.notifyInteraction();
+                            }
                             if (e.pointerCount >= 2) {
                               camera.pan(
                                 e.focalPointDelta.dx,
@@ -1937,6 +2097,89 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
           ),
         ),
       ],
+    );
+  }
+
+  Widget _buildQualityQuickSwitch(BuildContext context) {
+    final requested = _qualityController.requestedMode;
+    final effective = _qualityController.effectiveMode;
+    final tooltip = effective == requested
+        ? '3D graphics quality: ${requested.label}'
+        : '3D graphics quality: ${requested.label} (currently ${effective.label})';
+    final colorScheme = Theme.of(context).colorScheme;
+    return PopupMenuButton<RenderQualityMode>(
+      key: const ValueKey('3d-quality-selector'),
+      tooltip: tooltip,
+      initialValue: requested,
+      onSelected: (mode) {
+        _qualityController.setRequestedMode(mode);
+        widget.onRenderQualityModeChanged?.call(mode);
+        _focus.requestFocus();
+      },
+      itemBuilder: (_) => [
+        for (final mode in RenderQualityMode.values)
+          PopupMenuItem<RenderQualityMode>(
+            key: ValueKey('3d-quality-${mode.name}'),
+            value: mode,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                SizedBox(
+                  width: 20,
+                  child: mode == requested
+                      ? Icon(Icons.check, size: 16, color: colorScheme.primary)
+                      : null,
+                ),
+                const SizedBox(width: 6),
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      mode.label,
+                      style: const TextStyle(fontWeight: FontWeight.w500),
+                    ),
+                    Text(
+                      '${mode.budget.maxDpr.toStringAsFixed(1)}x DPR · '
+                      '≤${(mode.budget.maxRenderPixels / 1000000).toStringAsFixed(1)}M px',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+      ],
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        decoration: ShapeDecoration(
+          color: colorScheme.surface,
+          shape: StadiumBorder(
+            side: BorderSide(color: colorScheme.outlineVariant),
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.tune, size: 15, color: colorScheme.onSurfaceVariant),
+            const SizedBox(width: 5),
+            Text(
+              requested.label,
+              style: Theme.of(context).textTheme.labelMedium
+                  ?.copyWith(fontWeight: FontWeight.w500),
+            ),
+            const SizedBox(width: 2),
+            Icon(
+              Icons.arrow_drop_down,
+              size: 16,
+              color: colorScheme.onSurfaceVariant,
+            ),
+          ],
+        ),
+      ),
     );
   }
 

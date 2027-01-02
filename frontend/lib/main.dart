@@ -72,6 +72,7 @@ import 'asset_rotation.dart';
 import 'room_placement.dart';
 import 'user_config.dart';
 import 'preferences_dialog.dart';
+import 'render_quality.dart';
 import 'three_d_view.dart';
 import 'web_graphics_policy.dart';
 import 'warnings_banner.dart';
@@ -1793,6 +1794,29 @@ class PlanPageState extends State<PlanPage>
         );
       }
     });
+  }
+
+  void _changeRenderQualityMode(RenderQualityMode mode) {
+    if (!_graphicsPolicy.allows3d || _userConfig.renderQualityMode == mode) {
+      return;
+    }
+    unawaited(
+      _userConfig
+          .saveRenderQualityMode(mode)
+          .then((_) {
+            if (mounted) setState(() {});
+          })
+          .catchError((Object error) {
+            if (mounted) {
+              setState(
+                () => _setStatus(
+                  'Could not save 3D quality preference: $error',
+                  isError: true,
+                ),
+              );
+            }
+          }),
+    );
   }
 
   Future<Uint8List> _previewLibraryModel(LibraryModel model) async {
@@ -10783,6 +10807,9 @@ class PlanPageState extends State<PlanPage>
                   floatingOverlay: _build3dAssetItemOverlay(),
                   placement: _threeDPlacementSpec,
                   units: _userConfig.unitSystem,
+                  renderQualityMode: _userConfig.renderQualityMode,
+                  adaptiveRendering: _userConfig.adaptiveRendering,
+                  onRenderQualityModeChanged: _changeRenderQualityMode,
                   onPick: _pickIn3d,
                   onPlace: _placeAssetIn3d,
                   onCancelPlacement: _cancelAssetPlacement,
