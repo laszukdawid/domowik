@@ -401,4 +401,109 @@ mod tests {
         assert_eq!(private_inst["digest"], private_digest);
         assert_eq!(domowik_plan_close(h), status::OK);
     }
+
+    #[test]
+    fn place_room_v3_places_zones_regions_bulkheads_parametric_and_supported_items() {
+        let (h, level) = plan_with_a_level();
+        let req = json!({
+            "kind": "placeRoom",
+            "request": {
+                "levelId": level,
+                "fragment": {
+                    "schemaVersion": 3,
+                    "name": "Kitchen",
+                    "ceilingHeightMm": 2600.0,
+                    "verticesMm": [[0.0, 0.0], [4000.0, 0.0], [4000.0, 3000.0], [0.0, 3000.0]],
+                    "walls": [
+                        {"thicknessMm": 150.0}, {"thicknessMm": 150.0},
+                        {"thicknessMm": 150.0}, {"thicknessMm": 150.0}
+                    ],
+                    "floorFinish": "wood-walnut",
+                    "floorFinishZones": [{
+                        "verticesMm": [[0.0, 0.0], [4000.0, 0.0], [4000.0, 1400.0], [0.0, 1400.0]],
+                        "finish": {"pattern": "ceramic-tile", "baseColor": "#DCD8CE"}
+                    }],
+                    "wallFinishRegions": [{
+                        "wallIndex": 0,
+                        "side": "Left",
+                        "startMm": 500.0,
+                        "endMm": 2900.0,
+                        "bottomMm": 900.0,
+                        "topMm": 1500.0,
+                        "finish": {"pattern": "mosaic-linear", "baseColor": "#E3E7EA"}
+                    }],
+                    "constructionBodies": [{
+                        "name": "Kitchen Bulkhead",
+                        "footprint": {"startMm": [500.0, 300.0], "endMm": [2900.0, 300.0], "widthMm": 600.0},
+                        "dropMm": 350.0
+                    }],
+                    "items": [
+                        {
+                            "id": "counter-1",
+                            "name": "Countertop",
+                            "dimensionsMm": [2400.0, 620.0, 40.0],
+                            "parametric": {
+                                "revision": 1,
+                                "archetype": "countertop",
+                                "widthMm": 2400.0,
+                                "depthMm": 620.0,
+                                "heightMm": 40.0
+                            },
+                            "placement": {"kind": "floor", "positionMm": [1700.0, 310.0], "elevationMm": 860.0}
+                        },
+                        {
+                            "id": "coffee-1",
+                            "name": "Coffee Maker",
+                            "dimensionsMm": [260.0, 300.0, 340.0],
+                            "supportedBy": {
+                                "hostItemId": "counter-1",
+                                "surface": "top",
+                                "clearanceMm": 0.0,
+                                "localPositionMm": [300.0, 0.0]
+                            },
+                            "presentation": "staging",
+                            "placement": {"kind": "floor", "positionMm": [1700.0, 310.0]}
+                        }
+                    ]
+                },
+                "placement": {"mode": "free", "positionMm": [0.0, 0.0], "rotationDeg": 0.0, "anchor": "origin"}
+            },
+            "assets": {}
+        });
+        let (code, body) = edit_json(h, &req);
+        assert_eq!(code, status::OK, "{}", last_error(h));
+        let body = body.unwrap();
+        assert_eq!(body["roomAssets"]["parametric"], 1);
+        assert_eq!(body["roomAssets"]["placeholder"], 1);
+
+        {
+            let (plan, _lease) = crate::resolve(h).unwrap();
+            let guard = plan.lock().unwrap();
+            let doc = guard.session().document();
+            assert_eq!(doc.construction_bodies.len(), 1);
+            assert_eq!(
+                doc.construction_bodies[0].bottom_offsets_mm,
+                [2250.0, 2250.0]
+            );
+            assert_eq!(
+                domowik_format::finishes::room_floor_finish_zones(&doc.room_records[0])
+                    .unwrap()
+                    .len(),
+                1
+            );
+            let coffee = doc
+                .asset_instances
+                .iter()
+                .find(|a| a.display_name.as_deref() == Some("Coffee Maker"))
+                .unwrap();
+            let counter = doc
+                .asset_instances
+                .iter()
+                .find(|a| a.display_name.as_deref() == Some("Countertop"))
+                .unwrap();
+            assert_eq!(coffee.supported_by_host(), Some(counter.id));
+            assert_eq!(coffee.editor_elevation_mm(), Some(900.0));
+        }
+        assert_eq!(domowik_plan_close(h), status::OK);
+    }
 }

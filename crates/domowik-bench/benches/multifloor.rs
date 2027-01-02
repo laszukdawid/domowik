@@ -169,6 +169,9 @@ fn synthetic_loop_closure_fixture() -> (Document, Uuid, rooms::LevelRooms, RoomF
             floor_finish: None,
             items: vec![],
             calibrated: Some(true),
+            floor_finish_zones: vec![],
+            wall_finish_regions: vec![],
+            construction_bodies: vec![],
         };
         if col > 0 {
             frag.openings[0].near_jamb_mm = 1100.0;
@@ -228,6 +231,9 @@ fn synthetic_loop_closure_fixture() -> (Document, Uuid, rooms::LevelRooms, RoomF
         floor_finish: None,
         items: vec![],
         calibrated: Some(false),
+        floor_finish_zones: vec![],
+        wall_finish_regions: vec![],
+        construction_bodies: vec![],
     };
     let ring = vec![
         Point::new(0.0, -2015.0),

@@ -3095,9 +3095,14 @@ pub fn cmd_place_room(path: &Path, fragment_path: &Path, args: &PlaceRoomArgs) -
     }
     let a = &placed.assets;
     if !a.items.is_empty() {
+        let parametric_note = if a.parametric > 0 {
+            format!(", {} parametric", a.parametric)
+        } else {
+            String::new()
+        };
         msg.push_str(&format!(
             "\nItem models: {} embedded ({} new), {} reused, {} placeholder fallback(s), \
-             {} without a model.",
+             {} without a model{parametric_note}.",
             a.embedded, a.new_models, a.reused, a.fallback, a.placeholder
         ));
         for item in &a.items {
@@ -3110,6 +3115,17 @@ pub fn cmd_place_room(path: &Path, fragment_path: &Path, args: &PlaceRoomArgs) -
                 ));
             }
         }
+    }
+    if !r.placed_floor_finish_zone_ids.is_empty()
+        || !r.placed_wall_finish_region_ids.is_empty()
+        || !r.placed_construction_body_ids.is_empty()
+    {
+        msg.push_str(&format!(
+            "\nNative v3 features: {} floor finish zone(s), {} wall finish region(s), {} construction bod(ies).",
+            r.placed_floor_finish_zone_ids.len(),
+            r.placed_wall_finish_region_ids.len(),
+            r.placed_construction_body_ids.len(),
+        ));
     }
     let p = &placed.preflight;
     if p.unique_model_count > 0 || !p.degraded_models.is_empty() {

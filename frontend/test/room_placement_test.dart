@@ -206,6 +206,28 @@ void main() {
       );
       expect(srcV2.name, 'Studio');
       expect(srcV2.itemCount, 1);
+
+      final v3 = {
+        ...v2,
+        'schemaVersion': 3,
+        'floorFinishZones': [
+          {
+            'verticesMm': [
+              [0.0, 0.0],
+              [2000.0, 0.0],
+              [2000.0, 1500.0],
+              [0.0, 1500.0],
+            ],
+            'finish': {'pattern': 'ceramic-tile', 'baseColor': '#DCD8CE'},
+          },
+        ],
+      };
+      final srcV3 = RoomFragmentSource.parseBytes(
+        'kitchen_v3.domo-room.json',
+        _encodeFragment(v3),
+      );
+      expect(srcV3.name, 'Studio');
+      expect(srcV3.itemCount, 1);
     });
 
     test('normalizes rotation angles into [0, 360)', () {

@@ -380,7 +380,9 @@ fn prepare_room_assets_internal(
         .items
         .iter()
         .map(|item| {
-            if prefer_parametric {
+            if let Some(ref spec) = item.parametric {
+                Some(spec.archetype_id())
+            } else if prefer_parametric {
                 resolve_parametric_fragment_item(item).map(|spec| spec.archetype_id())
             } else {
                 None
@@ -831,12 +833,16 @@ mod tests {
 
     fn item(name: &str, digest: Option<&str>, x: f64) -> FragmentItem {
         FragmentItem {
+            id: None,
             name: name.into(),
             role: None,
             catalog_id: None,
             digest: digest.map(str::to_owned),
             dimensions_mm: [800.0, 900.0, 900.0],
             material_colors: None,
+            parametric: None,
+            supported_by: None,
+            presentation: None,
             placement: FragmentItemPlacement::Floor {
                 position_mm: [x, 1500.0],
                 rotation_deg: 0.0,
@@ -865,6 +871,9 @@ mod tests {
             floor_finish: None,
             calibrated: None,
             items,
+            floor_finish_zones: Vec::new(),
+            wall_finish_regions: Vec::new(),
+            construction_bodies: Vec::new(),
         }
     }
 

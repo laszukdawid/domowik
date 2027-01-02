@@ -310,7 +310,7 @@ pub fn list_tools(has_default_plan: bool) -> Vec<Tool> {
                 has_default_plan,
                 json!({
                     "fragment_path": { "type": "string", "description": "Path to .domo-room.json (mutually exclusive with `fragment`)." },
-                    "fragment": { "type": "object", "description": "Inline RoomFragment JSON (schemaVersion: 1|2, verticesMm, walls, openings using nearJambMm)." },
+                    "fragment": { "type": "object", "description": "Inline RoomFragment JSON (schemaVersion: 1|2|3, verticesMm, walls, openings using nearJambMm)." },
                     "level": { "type": "string", "description": "Target level name (required on multi-level plans)." },
                     "x_mm": { "type": "number" },
                     "y_mm": { "type": "number" },
