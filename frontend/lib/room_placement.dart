@@ -150,9 +150,9 @@ class RoomFragmentSource {
       throw const FormatException('Room fragment must be a JSON object');
     }
     final version = decoded['schemaVersion'];
-    if (version is! int || (version != 1 && version != 2)) {
+    if (version is! int || (version != 1 && version != 2 && version != 3)) {
       throw FormatException(
-        'Unsupported room fragment schemaVersion: $version (expected integer 1 or 2)',
+        'Unsupported room fragment schemaVersion: $version (expected integer 1, 2, or 3)',
       );
     }
     final rawName = decoded['name'];

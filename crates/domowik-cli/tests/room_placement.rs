@@ -49,6 +49,9 @@ fn rect_fragment(
         floor_finish: None,
         calibrated: None,
         items: Vec::new(),
+        floor_finish_zones: Vec::new(),
+        wall_finish_regions: Vec::new(),
+        construction_bodies: Vec::new(),
     }
 }
 
@@ -512,6 +515,9 @@ fn l_shaped_concave_room_places_with_strict_interior_seed() {
         floor_finish: None,
         calibrated: None,
         items: Vec::new(),
+        floor_finish_zones: Vec::new(),
+        wall_finish_regions: Vec::new(),
+        construction_bodies: Vec::new(),
     };
 
     let placed = edit::place_room(
@@ -1027,7 +1033,7 @@ fn fragment_validation_refuses_malformed_inputs() {
     assert!(matches!(
         parse_room_fragment_json(&serde_json::to_vec(&bad_ver).unwrap()),
         Err(RoomPlacementError::UnsupportedVersion {
-            expected: domowik_edit::room_placement::ROOM_FRAGMENT_V2_VERSION,
+            expected: domowik_edit::room_placement::ROOM_FRAGMENT_V3_VERSION,
             got: 99
         })
     ));
@@ -1058,6 +1064,9 @@ fn fragment_validation_refuses_malformed_inputs() {
         floor_finish: None,
         calibrated: None,
         items: Vec::new(),
+        floor_finish_zones: Vec::new(),
+        wall_finish_regions: Vec::new(),
+        construction_bodies: Vec::new(),
     };
     assert!(matches!(
         parse_room_fragment_json(&serde_json::to_vec(&bowtie).unwrap()),
@@ -1465,6 +1474,9 @@ fn redundant_collinear_vertex_over_existing_window_does_not_split_host() {
         floor_finish: None,
         calibrated: None,
         items: Vec::new(),
+        floor_finish_zones: Vec::new(),
+        wall_finish_regions: Vec::new(),
+        construction_bodies: Vec::new(),
     };
     // Attach edge 3 ((0, 3000) -> (0, 1500)) aligned to the top half of host_wall_id.
     let placed = edit::place_room(
@@ -2062,6 +2074,9 @@ fn sharp_reflex_corner_places_cleanly_with_exact_bevel_bound() {
         floor_finish: None,
         calibrated: None,
         items: Vec::new(),
+        floor_finish_zones: Vec::new(),
+        wall_finish_regions: Vec::new(),
+        construction_bodies: Vec::new(),
     };
 
     let placed = edit::place_room(
@@ -2122,6 +2137,9 @@ fn unequal_thickness_sharp_reflex_and_obtuse_corners_place_cleanly() {
         floor_finish: None,
         calibrated: None,
         items: Vec::new(),
+        floor_finish_zones: Vec::new(),
+        wall_finish_regions: Vec::new(),
+        construction_bodies: Vec::new(),
     };
     let placed1 = edit::place_room(
         &mut plan1,
@@ -2166,6 +2184,9 @@ fn unequal_thickness_sharp_reflex_and_obtuse_corners_place_cleanly() {
         floor_finish: None,
         calibrated: None,
         items: Vec::new(),
+        floor_finish_zones: Vec::new(),
+        wall_finish_regions: Vec::new(),
+        construction_bodies: Vec::new(),
     };
     let placed2 = edit::place_room(
         &mut plan2,
@@ -2230,6 +2251,9 @@ fn protruding_wall_stub_near_sharp_reflex_is_rejected() {
         floor_finish: None,
         calibrated: None,
         items: Vec::new(),
+        floor_finish_zones: Vec::new(),
+        wall_finish_regions: Vec::new(),
+        construction_bodies: Vec::new(),
     };
 
     let err = edit::place_room(
@@ -2315,12 +2339,16 @@ fn room_fragment_v2_places_finishes_sills_and_attached_items_atomically() {
         calibrated: None,
         items: vec![
             FragmentItem {
+                id: None,
                 name: "Three-seat sofa".into(),
                 role: Some(AssetRole::Furniture),
                 catalog_id: Some("three-seat-sofa".into()),
                 digest: None,
                 dimensions_mm: [2200.0, 900.0, 850.0],
                 material_colors: None,
+                parametric: None,
+                supported_by: None,
+                presentation: None,
                 placement: FragmentItemPlacement::Floor {
                     position_mm: [2500.0, 3200.0],
                     rotation_deg: 180.0,
@@ -2328,12 +2356,16 @@ fn room_fragment_v2_places_finishes_sills_and_attached_items_atomically() {
                 },
             },
             FragmentItem {
+                id: None,
                 name: "Area rug".into(),
                 role: Some(AssetRole::Rug),
                 catalog_id: Some("rectangular-area-rug".into()),
                 digest: None,
                 dimensions_mm: [2400.0, 1600.0, 10.0],
                 material_colors: None,
+                parametric: None,
+                supported_by: None,
+                presentation: None,
                 placement: FragmentItemPlacement::FloorSurface {
                     position_mm: [2500.0, 2100.0],
                     rotation_deg: 0.0,
@@ -2341,12 +2373,16 @@ fn room_fragment_v2_places_finishes_sills_and_attached_items_atomically() {
                 },
             },
             FragmentItem {
+                id: None,
                 name: "Pendant ceiling lamp".into(),
                 role: Some(AssetRole::LampCeiling),
                 catalog_id: Some("pendant-ceiling-lamp".into()),
                 digest: None,
                 dimensions_mm: [360.0, 360.0, 620.0],
                 material_colors: None,
+                parametric: None,
+                supported_by: None,
+                presentation: None,
                 placement: FragmentItemPlacement::Ceiling {
                     position_mm: [2500.0, 2000.0],
                     rotation_deg: 0.0,
@@ -2354,12 +2390,16 @@ fn room_fragment_v2_places_finishes_sills_and_attached_items_atomically() {
                 },
             },
             FragmentItem {
+                id: None,
                 name: "Decora light switch (NA)".into(),
                 role: Some(AssetRole::Switch),
                 catalog_id: Some("decora-light-switch".into()),
                 digest: None,
                 dimensions_mm: [70.0, 20.0, 115.0],
                 material_colors: None,
+                parametric: None,
+                supported_by: None,
+                presentation: None,
                 placement: FragmentItemPlacement::Wall {
                     wall_index: 0,
                     along_wall_mm: 1650.0,
@@ -2368,6 +2408,9 @@ fn room_fragment_v2_places_finishes_sills_and_attached_items_atomically() {
                 },
             },
         ],
+        floor_finish_zones: Vec::new(),
+        wall_finish_regions: Vec::new(),
+        construction_bodies: Vec::new(),
     };
 
     // Round-trip through JSON parser to prove camelCase wire schema.
@@ -2397,12 +2440,16 @@ fn room_fragment_v2_places_finishes_sills_and_attached_items_atomically() {
     // Out-of-room item coordinates and out-of-range wall elevation must be rejected.
     let mut bad_outside = frag_v2.clone();
     bad_outside.items.push(FragmentItem {
+        id: None,
         name: "Stray chair".into(),
         role: Some(AssetRole::Furniture),
         catalog_id: None,
         digest: None,
         dimensions_mm: [600.0, 600.0, 800.0],
         material_colors: None,
+        parametric: None,
+        supported_by: None,
+        presentation: None,
         placement: FragmentItemPlacement::Floor {
             position_mm: [9000.0, 9000.0],
             rotation_deg: 0.0,
@@ -2528,12 +2575,16 @@ fn room_fragment_v2_places_finishes_sills_and_attached_items_atomically() {
         floor_finish: Some("tile-light".into()),
         calibrated: None,
         items: vec![FragmentItem {
+            id: None,
             name: "Duplex receptacle (NA 15A)".into(),
             role: Some(AssetRole::Receptacle),
             catalog_id: Some("us-duplex-receptacle".into()),
             digest: None,
             dimensions_mm: [70.0, 18.0, 115.0],
             material_colors: None,
+            parametric: None,
+            supported_by: None,
+            presentation: None,
             placement: FragmentItemPlacement::Wall {
                 wall_index: 2,
                 along_wall_mm: 400.0,
@@ -2541,6 +2592,9 @@ fn room_fragment_v2_places_finishes_sills_and_attached_items_atomically() {
                 inset_mm: 0.0,
             },
         }],
+        floor_finish_zones: Vec::new(),
+        wall_finish_regions: Vec::new(),
+        construction_bodies: Vec::new(),
     };
 
     let hall_placed = edit::place_room(
@@ -2673,12 +2727,16 @@ fn room_fragment_v2_oblique_transform_and_matched_window_sill_reconciliation() {
         calibrated: None,
         items: vec![
             FragmentItem {
+                id: None,
                 name: "Sofa".into(),
                 role: Some(AssetRole::Furniture),
                 catalog_id: Some("three-seat-sofa".into()),
                 digest: None,
                 dimensions_mm: [2000.0, 900.0, 850.0],
                 material_colors: None,
+                parametric: None,
+                supported_by: None,
+                presentation: None,
                 placement: FragmentItemPlacement::Floor {
                     position_mm: [2000.0, 1000.0],
                     rotation_deg: 30.0,
@@ -2686,12 +2744,16 @@ fn room_fragment_v2_oblique_transform_and_matched_window_sill_reconciliation() {
                 },
             },
             FragmentItem {
+                id: None,
                 name: "Pendant".into(),
                 role: Some(AssetRole::LampCeiling),
                 catalog_id: Some("pendant-ceiling-lamp".into()),
                 digest: None,
                 dimensions_mm: [360.0, 360.0, 500.0],
                 material_colors: None,
+                parametric: None,
+                supported_by: None,
+                presentation: None,
                 placement: FragmentItemPlacement::Ceiling {
                     position_mm: [2000.0, 1500.0],
                     rotation_deg: 0.0,
@@ -2699,6 +2761,9 @@ fn room_fragment_v2_oblique_transform_and_matched_window_sill_reconciliation() {
                 },
             },
         ],
+        floor_finish_zones: Vec::new(),
+        wall_finish_regions: Vec::new(),
+        construction_bodies: Vec::new(),
     };
 
     edit::place_room(
@@ -2778,6 +2843,9 @@ fn room_fragment_v2_oblique_transform_and_matched_window_sill_reconciliation() {
         floor_finish: None,
         calibrated: None,
         items: vec![],
+        floor_finish_zones: Vec::new(),
+        wall_finish_regions: Vec::new(),
+        construction_bodies: Vec::new(),
     };
 
     edit::place_room(

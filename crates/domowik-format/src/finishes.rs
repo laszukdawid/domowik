@@ -526,6 +526,39 @@ pub fn room_floor_finish_zones(room: &RoomRecord) -> Result<Vec<FloorFinishZone>
         .map_err(|e| format!("malformed {FLOOR_FINISH_ZONES_FIELD}: {e}"))
 }
 
+/// Validates, canonicalizes, and writes `floorFinishZones` onto `room`'s flat
+/// field map. Clears the key when `zones` is empty so rooms without zones stay
+/// byte-identical to legacy documents.
+pub fn set_room_floor_finish_zones(
+    room: &mut RoomRecord,
+    zones: Vec<FloorFinishZone>,
+) -> Result<(), String> {
+    if zones.is_empty() {
+        room.unknown.remove(FLOOR_FINISH_ZONES_FIELD);
+        return Ok(());
+    }
+    let mut canonical = Vec::with_capacity(zones.len());
+    let mut ids = BTreeSet::new();
+    for zone in zones {
+        if !ids.insert(zone.id) {
+            return Err(format!("duplicate floorFinishZone id {}", zone.id));
+        }
+        canonical.push(zone.canonicalized()?);
+    }
+    for (i, a) in canonical.iter().enumerate() {
+        for b in canonical.iter().skip(i + 1) {
+            if floor_finish_zones_overlap(&a.vertices_mm, &b.vertices_mm) {
+                return Err(format!("floor finish zones {} and {} overlap", a.id, b.id));
+            }
+        }
+    }
+    let value = serde_json::to_value(&canonical)
+        .map_err(|e| format!("failed to serialise {FLOOR_FINISH_ZONES_FIELD}: {e}"))?;
+    room.unknown
+        .insert(FLOOR_FINISH_ZONES_FIELD.to_owned(), value);
+    Ok(())
+}
+
 /// Validates all `floorFinishZones` on `room`: schema, simple polygons,
 /// unique zone IDs, and non-overlapping zone interiors.
 pub fn validate_room_floor_finish_zones(room: &RoomRecord) -> Result<(), String> {
@@ -555,6 +588,44 @@ pub fn wall_finish_regions(wall: &Wall) -> Result<Vec<WallFinishRegion>, String>
     };
     serde_json::from_value(value.clone())
         .map_err(|e| format!("malformed {WALL_FINISH_REGIONS_FIELD}: {e}"))
+}
+
+/// Validates, canonicalizes, and writes `wallFinishRegions` onto `wall`'s flat
+/// field map. Clears the key when `regions` is empty so walls without finish
+/// regions stay byte-identical to legacy documents.
+pub fn set_wall_finish_regions(
+    wall: &mut Wall,
+    regions: Vec<WallFinishRegion>,
+) -> Result<(), String> {
+    if regions.is_empty() {
+        wall.unknown.remove(WALL_FINISH_REGIONS_FIELD);
+        return Ok(());
+    }
+    let wall_len = wall.length_mm();
+    let wall_height = wall.height_mm;
+    let mut canonical = Vec::with_capacity(regions.len());
+    let mut ids = BTreeSet::new();
+    for region in regions {
+        if !ids.insert(region.id) {
+            return Err(format!("duplicate wallFinishRegion id {}", region.id));
+        }
+        canonical.push(region.canonicalized_for_wall(wall_len, wall_height)?);
+    }
+    for (i, a) in canonical.iter().enumerate() {
+        for b in canonical.iter().skip(i + 1) {
+            if wall_finish_regions_overlap(a, b) {
+                return Err(format!(
+                    "wall finish regions {} and {} overlap on {:?} face",
+                    a.id, b.id, a.side
+                ));
+            }
+        }
+    }
+    let value = serde_json::to_value(&canonical)
+        .map_err(|e| format!("failed to serialise {WALL_FINISH_REGIONS_FIELD}: {e}"))?;
+    wall.unknown
+        .insert(WALL_FINISH_REGIONS_FIELD.to_owned(), value);
+    Ok(())
 }
 
 /// Validates all `wallFinishRegions` on `wall`: schema, host extent bounds,
@@ -931,7 +1002,7 @@ fn signed_double_area_f64(ring: &[[f64; 2]]) -> f64 {
 
 /// Validates that `vertices_mm` forms a bounded, non-degenerate, simple
 /// (non-self-intersecting) polygon with at least 3 vertices.
-fn validate_simple_polygon(vertices_mm: &[[f64; 2]]) -> Result<(), String> {
+pub fn validate_simple_polygon(vertices_mm: &[[f64; 2]]) -> Result<(), String> {
     let n = vertices_mm.len();
     if n < 3 {
         return Err(format!("polygon requires at least 3 vertices (got {n})"));
@@ -2426,5 +2497,58 @@ mod tests {
         // Full coverage leaves zero rectangles.
         let cover = WallSurfaceRect::new(0.0, 3000.0, 0.0, 2500.0);
         assert!(wall_finish_region_rectangles_excluding_openings(&region, &[cover]).is_empty());
+    }
+
+    #[test]
+    fn set_room_floor_finish_zones_and_wall_finish_regions_validate_and_clear() {
+        let mut room = RoomRecord::new(Uuid::now_v7(), Uuid::now_v7(), Point::new(1500.0, 1500.0));
+        let z1 = FloorFinishZone::new(
+            rect_poly(0.0, 0.0, 1500.0, 1500.0),
+            SurfaceFinishSpec::from_preset("tile-light").unwrap(),
+        );
+        let z2_overlap = FloorFinishZone::new(
+            rect_poly(1000.0, 0.0, 2500.0, 1500.0),
+            SurfaceFinishSpec::from_preset("tile-slate").unwrap(),
+        );
+        assert!(set_room_floor_finish_zones(&mut room, vec![z1.clone(), z2_overlap]).is_err());
+        assert!(!room.unknown.contains_key(FLOOR_FINISH_ZONES_FIELD));
+
+        set_room_floor_finish_zones(&mut room, vec![z1.clone()]).expect("valid zone");
+        assert_eq!(room_floor_finish_zones(&room).unwrap(), vec![z1]);
+        set_room_floor_finish_zones(&mut room, vec![]).expect("clear zones");
+        assert!(!room.unknown.contains_key(FLOOR_FINISH_ZONES_FIELD));
+
+        let mut wall = Wall::new(
+            Uuid::now_v7(),
+            Point::new(0.0, 0.0),
+            Point::new(4000.0, 0.0),
+            150.0,
+            2600.0,
+        );
+        let r1 = WallFinishRegion::new(
+            WallSide::Left,
+            500.0,
+            2500.0,
+            900.0,
+            1500.0,
+            SurfaceFinishSpec::solid("#dfe3e6"),
+        );
+        let r2_overlap = WallFinishRegion::new(
+            WallSide::Left,
+            2000.0,
+            3000.0,
+            1000.0,
+            1600.0,
+            SurfaceFinishSpec::solid("#ccd2d8"),
+        );
+        assert!(set_wall_finish_regions(&mut wall, vec![r1.clone(), r2_overlap]).is_err());
+        assert!(!wall.unknown.contains_key(WALL_FINISH_REGIONS_FIELD));
+
+        set_wall_finish_regions(&mut wall, vec![r1]).expect("valid region");
+        let stored = wall_finish_regions(&wall).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].finish.base_color, "#DFE3E6");
+        set_wall_finish_regions(&mut wall, vec![]).expect("clear regions");
+        assert!(!wall.unknown.contains_key(WALL_FINISH_REGIONS_FIELD));
     }
 }

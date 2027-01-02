@@ -34,6 +34,9 @@ fn rect_fragment(name: &str, w: f64, h: f64, calibrated: Option<bool>) -> RoomFr
         floor_finish: None,
         calibrated,
         items: Vec::new(),
+        floor_finish_zones: Vec::new(),
+        wall_finish_regions: Vec::new(),
+        construction_bodies: Vec::new(),
     }
 }
 

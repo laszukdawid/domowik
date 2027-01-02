@@ -120,11 +120,12 @@ const Map<String, String> legacyCatalogIdToArchetype = {
   'kitchen-island': 'kitchen-cabinet',
 };
 
-/// Returns true iff a v2 `RoomFragment` item JSON entry will be converted to
-/// parametric furniture by Rust (`resolve_parametric_fragment_item`) when
-/// `preferParametric: true`, so Flutter can skip downloading GLBs that Rust
-/// would discard before committing.
+/// Returns true iff a v2/v3 `RoomFragment` item JSON entry will be placed as
+/// parametric furniture by Rust (either via explicit v3 `parametric` spec or
+/// via `resolve_parametric_fragment_item` when `preferParametric: true`), so
+/// Flutter can skip downloading GLBs that Rust would discard before committing.
 bool isRoomFragmentItemConvertibleToParametric(Map<Object?, Object?> item) {
+  if (item['parametric'] is Map) return true;
   final catalogId = item['catalogId'];
   if (catalogId is! String) return false;
   final archetype = legacyCatalogIdToArchetype[catalogId];
