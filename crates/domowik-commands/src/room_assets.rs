@@ -31,7 +31,7 @@ use domowik_edit::room_placement::{
 };
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 /// Largest model accepted for one fragment item, in bytes.
@@ -40,6 +40,9 @@ pub const MAX_ROOM_ASSET_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_ROOM_ASSETS_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 /// Most unique model digests one fragment may resolve.
 pub const MAX_ROOM_ASSET_DIGESTS: usize = 256;
+/// Projected whole-scene GPU texture array budget (128 MiB), matching the
+/// interactive 3D renderer's resident texture budget.
+pub const MAX_PROJECTED_SCENE_TEXTURE_BYTES: usize = 128 * 1024 * 1024;
 /// Media type of every model this module embeds.
 pub const ROOM_ASSET_MEDIA_TYPE: &str = "model/gltf-binary";
 /// Descriptor purpose shared with models imported into the editor library.
@@ -57,6 +60,174 @@ pub struct RoomAssetSource<'a> {
     /// `domowik_models::inspect_glb`. Injected so this crate stays free of
     /// model decoders.
     pub inspect: &'a dyn Fn(&[u8]) -> std::result::Result<Value, String>,
+}
+
+/// Derived geometry, texture, and feature metrics for one checked model.
+///
+/// Supplied by the caller's model inspector (for example
+/// `domowik_models::inspect_glb_detailed`) so `domowik-commands` stays free of
+/// model decoders.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelPreflightMetrics {
+    pub source_bytes: usize,
+    pub source_triangles: usize,
+    pub retained_triangles: usize,
+    /// Interactive LOD method: `"exact"` or `"simplified"`.
+    pub lod_method: String,
+    pub texture_layers: u32,
+    pub texture_dimensions: Option<[u32; 2]>,
+    pub decoded_texture_bytes: usize,
+    pub material_count: usize,
+    pub has_normals: bool,
+    pub has_pbr_factors: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsupported_features: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Combined result of detailed GLB validation: glTF `asset` provenance plus
+/// derived [`ModelPreflightMetrics`].
+#[derive(Debug, Clone)]
+pub struct InspectedModel {
+    pub asset: Value,
+    pub metrics: ModelPreflightMetrics,
+}
+
+/// Callback inspecting already-embedded model bytes in a plan to compute
+/// [`ModelPreflightMetrics`] for reused models and projected scene totals.
+pub type ExistingModelInspector<'a> =
+    &'a dyn Fn(&[u8]) -> std::result::Result<ModelPreflightMetrics, String>;
+
+/// Rich model source returning both glTF `asset` provenance and preflight
+/// metrics in a single decode pass.
+pub struct RoomAssetPreflightSource<'a> {
+    pub resolve: &'a mut dyn FnMut(&str) -> std::result::Result<Vec<u8>, String>,
+    pub inspect: &'a dyn Fn(&[u8]) -> std::result::Result<InspectedModel, String>,
+}
+
+/// One fragment item that fell back to a placeholder box.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FallbackItemReport {
+    /// Planned or committed `AssetInstance` UUID for this item.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<Uuid>,
+    pub item_index: usize,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    pub reason: String,
+}
+
+/// One resolved model used by this fragment that was degraded by LOD
+/// simplification or carries unsupported glTF channels/extensions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DegradedModelReport {
+    pub digest: String,
+    pub item_names: Vec<String>,
+    pub source_bytes: usize,
+    pub source_triangles: usize,
+    pub retained_triangles: usize,
+    pub lod_method: String,
+    pub unsupported_features: Vec<String>,
+    pub warnings: Vec<String>,
+    pub reasons: Vec<String>,
+}
+
+/// Projected totals for the entire target plan after placing this fragment
+/// (existing embedded/referenced models plus this fragment's additions).
+///
+/// `unique_model_count`, `embedded_bytes`, and `decoded_texture_bytes_estimate`
+/// are deduplicated per unique model digest (matching `.domo` storage and GPU
+/// texture caching); `total_source_triangles` and `total_retained_triangles`
+/// sum across placed model instances (matching per-frame scene draw cost).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectedSceneTotals {
+    pub unique_model_count: usize,
+    pub embedded_bytes: usize,
+    pub decoded_texture_bytes_estimate: usize,
+    pub total_source_triangles: usize,
+    pub total_retained_triangles: usize,
+    pub total_model_instances: usize,
+}
+
+/// Actionable asset preflight & scene-budget diagnostics for a room placement.
+///
+/// `unique_model_count`, `embedded_bytes` (newly embedded GLB payload bytes),
+/// and `decoded_texture_bytes_estimate` are deduplicated per unique model
+/// digest; `total_source_triangles` and `total_retained_triangles` sum across
+/// placed model instances in this fragment.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomAssetPreflightReport {
+    pub unique_model_count: usize,
+    pub embedded_bytes: usize,
+    pub decoded_texture_bytes_estimate: usize,
+    pub total_source_triangles: usize,
+    pub total_retained_triangles: usize,
+    pub missing_digests: Vec<String>,
+    pub fallback_items: Vec<FallbackItemReport>,
+    pub degraded_models: Vec<DegradedModelReport>,
+    pub projected_scene_totals: ProjectedSceneTotals,
+}
+
+impl RoomAssetPreflightReport {
+    /// Returns actionable reasons why this placement fails `--strict` mode, or
+    /// an empty list when all models resolved cleanly without fallbacks,
+    /// missing digests, degradation, or projected texture budget overflow.
+    pub fn strict_violations(&self) -> Vec<String> {
+        let mut violations = Vec::new();
+        if !self.missing_digests.is_empty() {
+            violations.push(format!(
+                "{} missing model digest(s): {}",
+                self.missing_digests.len(),
+                self.missing_digests.join(", ")
+            ));
+        }
+        if !self.fallback_items.is_empty() {
+            let details: Vec<String> = self
+                .fallback_items
+                .iter()
+                .map(|item| format!("{:?} ({})", item.name, item.reason))
+                .collect();
+            violations.push(format!(
+                "{} item(s) fell back to placeholder: {}",
+                self.fallback_items.len(),
+                details.join("; ")
+            ));
+        }
+        if !self.degraded_models.is_empty() {
+            let details: Vec<String> = self
+                .degraded_models
+                .iter()
+                .map(|m| format!("{} [{}]", m.digest, m.reasons.join("; ")))
+                .collect();
+            violations.push(format!(
+                "{} degraded model(s): {}",
+                self.degraded_models.len(),
+                details.join("; ")
+            ));
+        }
+        if self.projected_scene_totals.decoded_texture_bytes_estimate
+            > MAX_PROJECTED_SCENE_TEXTURE_BYTES
+        {
+            violations.push(format!(
+                "projected scene decoded texture memory ({} bytes) exceeds {} byte budget",
+                self.projected_scene_totals.decoded_texture_bytes_estimate,
+                MAX_PROJECTED_SCENE_TEXTURE_BYTES
+            ));
+        }
+        violations
+    }
+
+    /// True when `--strict` mode accepts this placement cleanly.
+    pub fn is_strict_clean(&self) -> bool {
+        self.strict_violations().is_empty()
+    }
 }
 
 /// What happened to one item's model.
@@ -124,6 +295,9 @@ pub struct PreparedRoomAssets {
     /// Ascending by digest; none is already embedded in the plan.
     pub blobs: Vec<PreparedBlob>,
     pub report: RoomAssetReport,
+    /// Per-digest inspection metrics captured for newly loaded models when a
+    /// [`RoomAssetPreflightSource`] was supplied.
+    pub metrics: BTreeMap<String, ModelPreflightMetrics>,
 }
 
 /// Resolves and checks the models `fragment` names. Read-only.
@@ -145,9 +319,59 @@ pub fn prepare_room_assets(
 /// blobs (while always preserving private/custom GLBs without a recognized
 /// first-party `catalogId` verbatim).
 pub fn prepare_room_assets_with_options(
+    fragment: RoomFragment,
+    embedded: &dyn Fn(&str) -> bool,
+    source: Option<RoomAssetSource<'_>>,
+    prefer_parametric: bool,
+) -> Result<PreparedRoomAssets> {
+    match source {
+        None => prepare_room_assets_internal(fragment, embedded, None, prefer_parametric),
+        Some(source) => {
+            let inspect = |bytes: &[u8]| {
+                (source.inspect)(bytes).map(|asset| (asset, None::<ModelPreflightMetrics>))
+            };
+            prepare_room_assets_internal(
+                fragment,
+                embedded,
+                Some((source.resolve, &inspect)),
+                prefer_parametric,
+            )
+        }
+    }
+}
+
+/// Like [`prepare_room_assets_with_options`], collecting detailed
+/// [`ModelPreflightMetrics`] for every newly resolved model in the same pass.
+pub fn prepare_room_assets_with_preflight(
+    fragment: RoomFragment,
+    embedded: &dyn Fn(&str) -> bool,
+    source: Option<RoomAssetPreflightSource<'_>>,
+    prefer_parametric: bool,
+) -> Result<PreparedRoomAssets> {
+    match source {
+        None => prepare_room_assets_internal(fragment, embedded, None, prefer_parametric),
+        Some(source) => {
+            let inspect = |bytes: &[u8]| {
+                (source.inspect)(bytes).map(|inspected| (inspected.asset, Some(inspected.metrics)))
+            };
+            prepare_room_assets_internal(
+                fragment,
+                embedded,
+                Some((source.resolve, &inspect)),
+                prefer_parametric,
+            )
+        }
+    }
+}
+
+type ResolveFn<'a> = &'a mut dyn FnMut(&str) -> std::result::Result<Vec<u8>, String>;
+type InspectFn<'a> =
+    &'a dyn Fn(&[u8]) -> std::result::Result<(Value, Option<ModelPreflightMetrics>), String>;
+
+fn prepare_room_assets_internal(
     mut fragment: RoomFragment,
     embedded: &dyn Fn(&str) -> bool,
-    mut source: Option<RoomAssetSource<'_>>,
+    mut source: Option<(ResolveFn<'_>, InspectFn<'_>)>,
     prefer_parametric: bool,
 ) -> Result<PreparedRoomAssets> {
     validate_room_fragment(&fragment)?;
@@ -166,6 +390,7 @@ pub fn prepare_room_assets_with_options(
 
     let mut decided: BTreeMap<String, ItemAssetOutcome> = BTreeMap::new();
     let mut blobs: BTreeMap<String, PreparedBlob> = BTreeMap::new();
+    let mut metrics: BTreeMap<String, ModelPreflightMetrics> = BTreeMap::new();
     let mut total = 0usize;
     for (item_index, item) in fragment.items.iter().enumerate() {
         if parametric_archetypes[item_index].is_some() {
@@ -190,14 +415,19 @@ pub fn prepare_room_assets_with_options(
         } else {
             match source.as_mut() {
                 None => fallback("unavailable: no model source was given".into()),
-                Some(source) => match load(source, digest, &item.name, total) {
-                    Ok(blob) => {
-                        total += blob.bytes.len();
-                        blobs.insert(digest.to_owned(), blob);
-                        ItemAssetOutcome::Embedded
+                Some((resolve, inspect)) => {
+                    match load(*resolve, *inspect, digest, &item.name, total) {
+                        Ok((blob, maybe_metrics)) => {
+                            total += blob.bytes.len();
+                            blobs.insert(digest.to_owned(), blob);
+                            if let Some(m) = maybe_metrics {
+                                metrics.insert(digest.to_owned(), m);
+                            }
+                            ItemAssetOutcome::Embedded
+                        }
+                        Err(reason) => fallback(reason),
                     }
-                    Err(reason) => fallback(reason),
-                },
+                }
             }
         };
         decided.insert(digest.to_owned(), outcome);
@@ -251,7 +481,181 @@ pub fn prepare_room_assets_with_options(
         fragment,
         blobs: blobs.into_values().collect(),
         report,
+        metrics,
     })
+}
+
+/// Builds a [`RoomAssetPreflightReport`] for `prepared` against the pre-commit
+/// state of `plan`, correlating `placed_item_ids` 1:1 with `prepared.report.items`
+/// and optionally inspecting already-embedded plan models for reused-model
+/// degradation and accurate `projected_scene_totals`.
+pub fn build_preflight_report(
+    plan: &Plan,
+    prepared: &PreparedRoomAssets,
+    placed_item_ids: &[Uuid],
+    inspect_existing: Option<ExistingModelInspector<'_>>,
+) -> RoomAssetPreflightReport {
+    let mut missing_digests_set = BTreeSet::new();
+    let mut fallback_items = Vec::new();
+    let mut fragment_model_items: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut fragment_instance_counts: BTreeMap<String, usize> = BTreeMap::new();
+
+    for item in &prepared.report.items {
+        let item_id = placed_item_ids.get(item.item_index).copied();
+        match &item.outcome {
+            ItemAssetOutcome::Embedded | ItemAssetOutcome::Reused => {
+                if let Some(digest) = &item.digest {
+                    fragment_model_items
+                        .entry(digest.clone())
+                        .or_default()
+                        .push(item.name.clone());
+                    *fragment_instance_counts.entry(digest.clone()).or_default() += 1;
+                }
+            }
+            ItemAssetOutcome::Fallback { reason } => {
+                if reason.starts_with("unavailable:") {
+                    if let Some(digest) = &item.digest {
+                        missing_digests_set.insert(digest.clone());
+                    }
+                }
+                fallback_items.push(FallbackItemReport {
+                    item_id,
+                    item_index: item.item_index,
+                    name: item.name.clone(),
+                    digest: item.digest.clone(),
+                    reason: reason.clone(),
+                });
+            }
+            ItemAssetOutcome::Placeholder | ItemAssetOutcome::Parametric { .. } => {}
+        }
+    }
+
+    let mut existing_instance_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for inst in &plan.document().asset_instances {
+        if let Some(digest) = inst.model_digest() {
+            if digest != FRAGMENT_PLACEHOLDER_DIGEST {
+                *existing_instance_counts
+                    .entry(digest.to_owned())
+                    .or_default() += 1;
+            }
+        }
+    }
+
+    let mut blob_sizes: BTreeMap<String, usize> = BTreeMap::new();
+    for blob in &prepared.blobs {
+        blob_sizes.insert(blob.digest.clone(), blob.bytes.len());
+    }
+    for (digest, bytes) in &plan.assets {
+        blob_sizes.entry(digest.clone()).or_insert(bytes.len());
+    }
+
+    let mut all_metrics = prepared.metrics.clone();
+    if let Some(inspect_fn) = inspect_existing {
+        let mut to_inspect = BTreeSet::new();
+        for digest in fragment_instance_counts
+            .keys()
+            .chain(existing_instance_counts.keys())
+        {
+            if !all_metrics.contains_key(digest) && plan.assets.contains_key(digest) {
+                to_inspect.insert(digest.clone());
+            }
+        }
+        for digest in to_inspect {
+            if let Some(bytes) = plan.assets.get(&digest) {
+                if let Ok(metrics) = inspect_fn(bytes) {
+                    all_metrics.insert(digest, metrics);
+                }
+            }
+        }
+    }
+
+    let unique_model_count = fragment_instance_counts.len();
+    let embedded_bytes: usize = prepared.blobs.iter().map(|b| b.bytes.len()).sum();
+    let mut decoded_texture_bytes_estimate = 0usize;
+    let mut total_source_triangles = 0usize;
+    let mut total_retained_triangles = 0usize;
+    let mut degraded_models = Vec::new();
+
+    for (digest, &count) in &fragment_instance_counts {
+        if let Some(m) = all_metrics.get(digest) {
+            decoded_texture_bytes_estimate =
+                decoded_texture_bytes_estimate.saturating_add(m.decoded_texture_bytes);
+            total_source_triangles =
+                total_source_triangles.saturating_add(m.source_triangles.saturating_mul(count));
+            total_retained_triangles =
+                total_retained_triangles.saturating_add(m.retained_triangles.saturating_mul(count));
+
+            let mut reasons = Vec::new();
+            if m.lod_method == "simplified" {
+                reasons.push(format!(
+                    "simplified-lod: {} -> {} triangles",
+                    m.source_triangles, m.retained_triangles
+                ));
+            }
+            if !m.unsupported_features.is_empty() {
+                reasons.push(format!(
+                    "unsupported-features: {}",
+                    m.unsupported_features.join(", ")
+                ));
+            }
+            if !reasons.is_empty() {
+                degraded_models.push(DegradedModelReport {
+                    digest: digest.clone(),
+                    item_names: fragment_model_items
+                        .get(digest)
+                        .cloned()
+                        .unwrap_or_default(),
+                    source_bytes: m.source_bytes,
+                    source_triangles: m.source_triangles,
+                    retained_triangles: m.retained_triangles,
+                    lod_method: m.lod_method.clone(),
+                    unsupported_features: m.unsupported_features.clone(),
+                    warnings: m.warnings.clone(),
+                    reasons,
+                });
+            }
+        }
+    }
+
+    let mut projected_counts = existing_instance_counts;
+    for (digest, count) in &fragment_instance_counts {
+        *projected_counts.entry(digest.clone()).or_default() += count;
+    }
+    let mut projected_scene_totals = ProjectedSceneTotals::default();
+    for (digest, total_count) in &projected_counts {
+        projected_scene_totals.total_model_instances = projected_scene_totals
+            .total_model_instances
+            .saturating_add(*total_count);
+        if let Some(&bytes_len) = blob_sizes.get(digest) {
+            projected_scene_totals.unique_model_count += 1;
+            projected_scene_totals.embedded_bytes = projected_scene_totals
+                .embedded_bytes
+                .saturating_add(bytes_len);
+        }
+        if let Some(m) = all_metrics.get(digest) {
+            projected_scene_totals.decoded_texture_bytes_estimate = projected_scene_totals
+                .decoded_texture_bytes_estimate
+                .saturating_add(m.decoded_texture_bytes);
+            projected_scene_totals.total_source_triangles = projected_scene_totals
+                .total_source_triangles
+                .saturating_add(m.source_triangles.saturating_mul(*total_count));
+            projected_scene_totals.total_retained_triangles = projected_scene_totals
+                .total_retained_triangles
+                .saturating_add(m.retained_triangles.saturating_mul(*total_count));
+        }
+    }
+
+    RoomAssetPreflightReport {
+        unique_model_count,
+        embedded_bytes,
+        decoded_texture_bytes_estimate,
+        total_source_triangles,
+        total_retained_triangles,
+        missing_digests: missing_digests_set.into_iter().collect(),
+        fallback_items,
+        degraded_models,
+        projected_scene_totals,
+    }
 }
 
 fn fallback(reason: String) -> ItemAssetOutcome {
@@ -261,12 +665,13 @@ fn fallback(reason: String) -> ItemAssetOutcome {
 /// Fetches and checks one digest's model. `used` is the byte total already
 /// accepted for this fragment.
 fn load(
-    source: &mut RoomAssetSource<'_>,
+    resolve: &mut dyn FnMut(&str) -> std::result::Result<Vec<u8>, String>,
+    inspect: InspectFn<'_>,
     digest: &str,
     name: &str,
     used: usize,
-) -> std::result::Result<PreparedBlob, String> {
-    let bytes = (source.resolve)(digest).map_err(|e| format!("unavailable: {e}"))?;
+) -> std::result::Result<(PreparedBlob, Option<ModelPreflightMetrics>), String> {
+    let bytes = resolve(digest).map_err(|e| format!("unavailable: {e}"))?;
     if bytes.is_empty() || bytes.len() > MAX_ROOM_ASSET_BYTES {
         return Err(format!(
             "model-too-large: {} bytes; a model must be 1..={MAX_ROOM_ASSET_BYTES} bytes",
@@ -282,18 +687,21 @@ fn load(
     if actual != digest {
         return Err(format!("digest-mismatch: the bytes hash to {actual}"));
     }
-    let asset = (source.inspect)(&bytes).map_err(|e| format!("invalid-model: {e}"))?;
+    let (asset, metrics) = inspect(&bytes).map_err(|e| format!("invalid-model: {e}"))?;
     let descriptor = descriptor_for(digest, bytes.len(), &asset, name);
     let faults = descriptor.validate();
     if !faults.is_empty() {
         let faults: Vec<String> = faults.iter().map(ToString::to_string).collect();
         return Err(format!("invalid-provenance: {}", faults.join("; ")));
     }
-    Ok(PreparedBlob {
-        digest: digest.to_owned(),
-        bytes,
-        descriptor,
-    })
+    Ok((
+        PreparedBlob {
+            digest: digest.to_owned(),
+            bytes,
+            descriptor,
+        },
+        metrics,
+    ))
 }
 
 /// The descriptor for a checked GLB, carrying the licence and attribution
@@ -937,5 +1345,181 @@ mod tests {
             .unwrap();
         let rug_spec = placed_rug.parametric().expect("valid rug converted");
         assert_eq!(rug_spec.dimensions_mm(), [2100.0, 1500.0, 18.0]);
+    }
+
+    fn inspect_with_metrics(bytes: &[u8]) -> std::result::Result<InspectedModel, String> {
+        let (asset, r) = domowik_models::inspect_glb_detailed(bytes)?;
+        Ok(InspectedModel {
+            asset,
+            metrics: ModelPreflightMetrics {
+                source_bytes: r.source_bytes,
+                source_triangles: r.source_triangles,
+                retained_triangles: r.interactive_lod.retained_triangles,
+                lod_method: match r.interactive_lod.method {
+                    domowik_models::MeshLodMethod::Exact => "exact".to_owned(),
+                    domowik_models::MeshLodMethod::Simplified => "simplified".to_owned(),
+                },
+                texture_layers: r.texture_layers,
+                texture_dimensions: r.texture_dimensions,
+                decoded_texture_bytes: r.decoded_texture_bytes,
+                material_count: r.material_count,
+                has_normals: r.has_normals,
+                has_pbr_factors: r.has_pbr_factors,
+                unsupported_features: r.unsupported_features,
+                warnings: r.warnings,
+            },
+        })
+    }
+
+    fn inspect_existing(bytes: &[u8]) -> std::result::Result<ModelPreflightMetrics, String> {
+        inspect_with_metrics(bytes).map(|m| m.metrics)
+    }
+
+    fn glb_with_unsupported_ext() -> Vec<u8> {
+        let bin: Vec<u8> = [[0f32, 0., 0.], [0.8, 0., 0.], [0., 0.9, 0.5]]
+            .iter()
+            .flatten()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let root = json!({
+            "asset": {"version": "2.0"},
+            "extensionsUsed": ["KHR_materials_clearcoat"],
+            "buffers": [{"byteLength": bin.len()}],
+            "bufferViews": [{"buffer": 0, "byteLength": bin.len()}],
+            "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
+            "materials": [{
+                "extensions": {"KHR_materials_clearcoat": {"clearcoatFactor": 1.0}}
+            }],
+            "meshes": [{"primitives": [{"material": 0, "attributes": {"POSITION": 0}}]}],
+            "nodes": [{"mesh": 0}],
+            "scenes": [{"nodes": [0]}],
+            "scene": 0
+        });
+        let mut text = serde_json::to_vec(&root).unwrap();
+        text.resize(text.len().next_multiple_of(4), b' ');
+        let mut out = b"glTF".to_vec();
+        for value in [
+            2u32,
+            (28 + text.len() + bin.len()) as u32,
+            text.len() as u32,
+            0x4e4f534a,
+        ] {
+            out.extend(value.to_le_bytes());
+        }
+        out.extend(text);
+        out.extend((bin.len() as u32).to_le_bytes());
+        out.extend(0x004e4942u32.to_le_bytes());
+        out.extend(bin);
+        out
+    }
+
+    #[test]
+    fn preflight_report_tracks_models_fallbacks_degraded_and_projected_totals() {
+        let (mut plan, level_id) = plan_with_level();
+        let clean = cc_by_glb();
+        let clean_digest = domowik_container::digest_of(&clean);
+        let degraded = glb_with_unsupported_ext();
+        let degraded_digest = domowik_container::digest_of(&degraded);
+        let missing_digest = domowik_container::digest_of(b"missing-model");
+
+        let store = BTreeMap::from([
+            (clean_digest.clone(), clean.clone()),
+            (degraded_digest.clone(), degraded.clone()),
+        ]);
+        let frag = fragment(vec![
+            item("Chair A", Some(&clean_digest), 900.0),
+            item("Chair B", Some(&clean_digest), 1700.0),
+            item("Clearcoat Lamp", Some(&degraded_digest), 2500.0),
+            item("Missing Sofa", Some(&missing_digest), 3200.0),
+        ]);
+        let mut resolve = |digest: &str| {
+            store
+                .get(digest)
+                .cloned()
+                .ok_or_else(|| "not found".to_owned())
+        };
+        let prepared = prepare_room_assets_with_preflight(
+            frag,
+            &|d| plan.assets.contains_key(d),
+            Some(RoomAssetPreflightSource {
+                resolve: &mut resolve,
+                inspect: &inspect_with_metrics,
+            }),
+            false,
+        )
+        .unwrap();
+        let planned = place_room_operations(
+            plan.document(),
+            &request(level_id, prepared.fragment.clone(), 0.0),
+        )
+        .unwrap();
+        let preflight = build_preflight_report(
+            &plan,
+            &prepared,
+            &planned.report.placed_item_ids,
+            Some(&inspect_existing),
+        );
+
+        assert_eq!(preflight.unique_model_count, 2);
+        assert_eq!(preflight.embedded_bytes, clean.len() + degraded.len());
+        assert_eq!(preflight.total_source_triangles, 3); // 2 chairs + 1 lamp (1 tri each)
+        assert_eq!(preflight.total_retained_triangles, 3);
+        assert_eq!(preflight.missing_digests, vec![missing_digest.clone()]);
+        assert_eq!(preflight.fallback_items.len(), 1);
+        assert_eq!(
+            preflight.fallback_items[0].item_id,
+            Some(planned.report.placed_item_ids[3])
+        );
+        assert_eq!(preflight.fallback_items[0].name, "Missing Sofa");
+        assert_eq!(
+            preflight.fallback_items[0].digest.as_deref(),
+            Some(missing_digest.as_str())
+        );
+        assert!(preflight.fallback_items[0]
+            .reason
+            .starts_with("unavailable:"));
+        assert_eq!(preflight.degraded_models.len(), 1);
+        assert_eq!(preflight.degraded_models[0].digest, degraded_digest);
+        assert_eq!(
+            preflight.degraded_models[0].unsupported_features,
+            vec!["KHR_materials_clearcoat"]
+        );
+        assert!(!preflight.is_strict_clean());
+        assert_eq!(preflight.projected_scene_totals.unique_model_count, 2);
+        assert_eq!(
+            preflight.projected_scene_totals.embedded_bytes,
+            clean.len() + degraded.len()
+        );
+        assert_eq!(preflight.projected_scene_totals.total_model_instances, 3);
+
+        // Commit Room 1, then run preflight for a second room reusing the degraded model.
+        commit_room_assets(&mut plan, planned.operations, prepared.blobs).unwrap();
+        let frag2 = fragment(vec![item("Second Lamp", Some(&degraded_digest), 1200.0)]);
+        let prepared2 = prepare_room_assets_with_preflight(
+            frag2,
+            &|d| plan.assets.contains_key(d),
+            None,
+            false,
+        )
+        .unwrap();
+        let planned2 = place_room_operations(
+            plan.document(),
+            &request(level_id, prepared2.fragment.clone(), 10_000.0),
+        )
+        .unwrap();
+        let preflight2 = build_preflight_report(
+            &plan,
+            &prepared2,
+            &planned2.report.placed_item_ids,
+            Some(&inspect_existing),
+        );
+        assert_eq!(preflight2.unique_model_count, 1);
+        assert_eq!(preflight2.embedded_bytes, 0);
+        assert_eq!(preflight2.degraded_models.len(), 1);
+        assert_eq!(preflight2.degraded_models[0].digest, degraded_digest);
+        assert_eq!(preflight2.projected_scene_totals.unique_model_count, 2);
+        assert_eq!(preflight2.projected_scene_totals.total_model_instances, 4);
+        assert_eq!(preflight2.projected_scene_totals.total_source_triangles, 4);
+        assert!(!preflight2.is_strict_clean());
     }
 }
