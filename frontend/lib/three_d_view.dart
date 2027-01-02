@@ -528,6 +528,7 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
     final started = sceneClock.elapsedMicroseconds;
     final poseRevision = widget.poseRevision;
     var installed = false;
+    var receivedInstanceOnly = false;
     _poseOnly = false;
     _loading = true;
     _loadingPoseOnly = poseOnly;
@@ -569,6 +570,7 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
           'sceneToken': _sceneToken,
         })) as Map<String, Object?>;
       }
+      receivedInstanceOnly = scene['instanceOnly'] == true;
       if (!current()) {
         // A presenter that loads in Rust has already installed this scene,
         // but its camera metadata was not applied: load again when shown.
@@ -668,11 +670,16 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
       if (!current()) return;
     } catch (e) {
       if (current()) {
-        if (poseOnly) {
+        if (poseOnly ||
+            receivedInstanceOnly ||
+            (_presenterLoadsScene &&
+                _sceneToken != null &&
+                '$e'.contains('unknown mesh'))) {
           // A presenter may have lost resident resources. Retry once with a
           // complete scene; never keep requesting names-only data after that.
           _hasScene = false;
           _poseOnly = false;
+          _sceneToken = null;
           _sceneDirty = true;
         } else {
           setState(() => _error = 'Could not build 3D scene: $e');
@@ -681,7 +688,7 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
     } finally {
       loadSamples?.add(
         SceneLoadSample(
-          poseOnly,
+          poseOnly || receivedInstanceOnly,
           started,
           sceneClock.elapsedMicroseconds,
           installed,
