@@ -1,4 +1,9 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion, Throughput};
+use std::collections::{BTreeSet, HashSet};
+
+mod fixtures {
+    pub mod dense_kitchen;
+}
 fn bench(c: &mut Criterion) {
     c.bench_function("3D asset pose / projection and matrices", |b| {
         b.iter(|| {
@@ -151,5 +156,167 @@ fn export(c: &mut Criterion) {
     });
     group.finish();
 }
-criterion_group!(benches, bench, export);
+/// Synthetic dense-kitchen fixture (18 walls, 7 openings, 3 rooms, 50
+/// furniture instances): full scene derivation vs cached-floor rebuild,
+/// warm pose-only asset updates, and DSW1/DSW2 encode/decode latency.
+fn dense_kitchen(c: &mut Criterion) {
+    let fixture = fixtures::dense_kitchen::build_fixture();
+    assert_eq!(
+        fixture.doc.walls.len(),
+        fixtures::dense_kitchen::EXPECTED_WALLS
+    );
+    assert_eq!(
+        fixture.doc.openings.len(),
+        fixtures::dense_kitchen::EXPECTED_OPENINGS
+    );
+    assert_eq!(
+        fixture.doc.asset_instances.len(),
+        fixtures::dense_kitchen::EXPECTED_FURNITURE_INSTANCES
+    );
+    assert_eq!(
+        fixture.floors[&fixture.level_id].len(),
+        fixtures::dense_kitchen::EXPECTED_ROOMS
+    );
+    assert!(
+        fixture.doc.validate().is_empty(),
+        "dense-kitchen fixture must be a valid document"
+    );
+
+    let ghosted = BTreeSet::new();
+    let baseline_scene = domowik_scene::build_with_floors(
+        &fixture.doc,
+        &[fixture.level_id],
+        &ghosted,
+        &fixture.model_heights,
+        &fixture.floors,
+    )
+    .expect("dense-kitchen scene builds");
+
+    let mut group = c.benchmark_group("dense_kitchen");
+    group.bench_function("full_scene_build", |b| {
+        b.iter(|| {
+            domowik_scene::build(
+                black_box(&fixture.doc),
+                &[fixture.level_id],
+                &ghosted,
+                &fixture.model_heights,
+            )
+            .unwrap()
+        })
+    });
+    group.bench_function("full_scene_build_cached_floors", |b| {
+        b.iter(|| {
+            domowik_scene::build_with_floors(
+                black_box(&fixture.doc),
+                &[fixture.level_id],
+                &ghosted,
+                &fixture.model_heights,
+                &fixture.floors,
+            )
+            .unwrap()
+        })
+    });
+
+    let single_asset = &fixture.dragged_asset_ids[..1];
+    group.bench_function("pose_only_single_asset_update", |b| {
+        b.iter_batched_ref(
+            || baseline_scene.nodes.clone(),
+            |nodes| {
+                fixtures::dense_kitchen::apply_pose_only_update(
+                    &fixture,
+                    nodes,
+                    baseline_scene.origin_mm,
+                    black_box(single_asset),
+                    black_box([120.0, -80.0]),
+                )
+            },
+            BatchSize::SmallInput,
+        )
+    });
+
+    let selected_group: HashSet<_> = fixture.dragged_asset_ids.iter().copied().collect();
+    group.bench_function("pose_only_group_10_assets_with_highlight", |b| {
+        b.iter_batched_ref(
+            || baseline_scene.nodes.clone(),
+            |nodes| {
+                let updated = fixtures::dense_kitchen::apply_pose_only_update(
+                    &fixture,
+                    nodes,
+                    baseline_scene.origin_mm,
+                    black_box(&fixture.dragged_asset_ids),
+                    black_box([120.0, -80.0]),
+                );
+                domowik_scene::pick::highlight(nodes, black_box(&selected_group));
+                updated
+            },
+            BatchSize::SmallInput,
+        )
+    });
+
+    let dsw1_full =
+        fixtures::dense_kitchen::encode_dsw_full(&baseline_scene, &fixture.asset_meshes, false)
+            .expect("DSW1 full encode succeeds");
+    let dsw2_full =
+        fixtures::dense_kitchen::encode_dsw_full(&baseline_scene, &fixture.asset_meshes, true)
+            .expect("DSW2 textured full encode succeeds");
+    let mut posed_nodes = baseline_scene.nodes.clone();
+    fixtures::dense_kitchen::apply_pose_only_update(
+        &fixture,
+        &mut posed_nodes,
+        baseline_scene.origin_mm,
+        single_asset,
+        [120.0, -80.0],
+    );
+    let dsw1_pose = fixtures::dense_kitchen::encode_dsw_pose_only(&baseline_scene, &posed_nodes, 1)
+        .expect("DSW1 pose-only encode succeeds");
+
+    group.throughput(Throughput::Bytes(dsw1_full.len() as u64));
+    group.bench_function("dsw1_encode_full_scene", |b| {
+        b.iter(|| {
+            fixtures::dense_kitchen::encode_dsw_full(
+                black_box(&baseline_scene),
+                black_box(&fixture.asset_meshes),
+                false,
+            )
+            .unwrap()
+        })
+    });
+    group.bench_function("dsw1_decode_full_scene", |b| {
+        b.iter(|| domowik_scene_wire::decode(black_box(&dsw1_full)).unwrap())
+    });
+
+    group.throughput(Throughput::Bytes(dsw2_full.len() as u64));
+    group.bench_function("dsw2_encode_textured_full_scene", |b| {
+        b.iter(|| {
+            fixtures::dense_kitchen::encode_dsw_full(
+                black_box(&baseline_scene),
+                black_box(&fixture.asset_meshes),
+                true,
+            )
+            .unwrap()
+        })
+    });
+    group.bench_function("dsw2_decode_textured_full_scene", |b| {
+        b.iter(|| domowik_scene_wire::decode(black_box(&dsw2_full)).unwrap())
+    });
+
+    group.throughput(Throughput::Bytes(dsw1_pose.len() as u64));
+    group.bench_function("dsw1_encode_pose_only_update", |b| {
+        b.iter(|| {
+            fixtures::dense_kitchen::encode_dsw_pose_only(
+                black_box(&baseline_scene),
+                black_box(&posed_nodes),
+                1,
+            )
+            .unwrap()
+        })
+    });
+    group.bench_function("dsw1_decode_pose_only_update", |b| {
+        b.iter(|| domowik_scene_wire::decode(black_box(&dsw1_pose)).unwrap())
+    });
+
+    group.finish();
+}
+
+criterion_group!(benches, bench, dense_kitchen, export);
 criterion_main!(benches);

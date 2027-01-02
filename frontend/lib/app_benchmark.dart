@@ -267,9 +267,37 @@ class _AppBenchmark {
       'sceneRequests': view.sceneRequests - requestsBefore.$1,
       'meshRequests': view.meshRequests - requestsBefore.$2,
     };
+    final workCounters = _workCountersForScenario(
+      statsBefore,
+      statsAfter,
+      loads,
+    );
+    record['workCounters'] = workCounters.toJson();
     final (rss, maxRss) = hostMemory();
     record['memory'] = {'rssBytes': rss, 'maxRssBytes': maxRss};
     _scenarios.add(record);
+  }
+
+  /// Derives deterministic [WorkCounters] across one scenario from scene-load
+  /// samples and any counter fields reported by the active presenter's stats.
+  static WorkCounters _workCountersForScenario(
+    Map<String, Object?> before,
+    Map<String, Object?> after,
+    List<SceneLoadSample> loads,
+  ) {
+    final beforeCounters = WorkCounters.fromJson(before);
+    final afterCounters = WorkCounters.fromJson(after);
+    final delta = afterCounters.deltaFrom(beforeCounters);
+    final fullBuilds = loads.where((s) => !s.poseOnly && s.ok).length;
+    final poseUpdates = loads.where((s) => s.poseOnly && s.ok).length;
+    return delta.copyWith(
+      fullSceneBuilds: delta.fullSceneBuilds > 0
+          ? delta.fullSceneBuilds
+          : fullBuilds,
+      poseOnlyUpdates: delta.poseOnlyUpdates > 0
+          ? delta.poseOnlyUpdates
+          : poseUpdates,
+    );
   }
 
   /// Lets in-flight scene work and timing batches finish before measuring.
@@ -330,6 +358,13 @@ class _AppBenchmark {
         record['openTo3dMs'] = shown == null
             ? null
             : (shown.endMicros - t0) / 1000;
+        record['timingBreakdown'] = InteractionTimingBreakdown.of([
+          InteractionTimingSample(
+            inputReceivedUs: t0,
+            previewCommandUs: refreshed,
+            firstFramePresentedUs: shown?.endMicros,
+          ),
+        ], missing: shown == null ? 1 : 0).toJson();
         if (shown == null) throw StateError('no 3D scene after opening');
       },
     );
@@ -430,13 +465,29 @@ class _AppBenchmark {
           ...page._activeAssets.take(20).map((a) => a.id),
         ];
         final ms = _Latency();
+        final timings = <InteractionTimingSample>[];
         for (final id in ids) {
           final t0 = sceneClock.elapsedMicroseconds;
           page._clickSelect([id], Offset.zero);
-          _to3d(ms, await _loadAfter(t0), t0);
+          final dispatched = sceneClock.elapsedMicroseconds;
+          final load = await _loadAfter(t0);
+          _to3d(ms, load, t0);
+          if (load != null) {
+            timings.add(
+              InteractionTimingSample(
+                inputReceivedUs: t0,
+                previewCommandUs: dispatched,
+                firstFramePresentedUs: load.endMicros,
+              ),
+            );
+          }
         }
         page._benchSetState(page._selection.clear);
         _latencies(record, 'selectTo3dMs', ms);
+        record['timingBreakdown'] = InteractionTimingBreakdown.of(
+          timings,
+          missing: ms.missing,
+        ).toJson();
       },
     );
 
@@ -489,6 +540,7 @@ class _AppBenchmark {
         if (targets.isEmpty) throw StateError('no walls on the active level');
         final commit = <double>[];
         final to3d = _Latency();
+        final timings = <InteractionTimingSample>[];
         for (var i = 0; i < 20; i++) {
           final wall = targets[i % targets.length];
           final t0 = sceneClock.elapsedMicroseconds;
@@ -502,15 +554,30 @@ class _AppBenchmark {
                   },
             'benchmark edit',
           );
-          commit.add((sceneClock.elapsedMicroseconds - t0) / 1000);
+          final committedAt = sceneClock.elapsedMicroseconds;
+          commit.add((committedAt - t0) / 1000);
           if (code != ok) {
             _problems.add('${_workload['name']}/wall-edit: edit $i refused');
             continue;
           }
-          _to3d(to3d, await _loadAfter(t0), t0);
+          final load = await _loadAfter(t0);
+          _to3d(to3d, load, t0);
+          if (load != null) {
+            timings.add(
+              InteractionTimingSample(
+                inputReceivedUs: t0,
+                previewCommandUs: committedAt,
+                firstFramePresentedUs: load.endMicros,
+              ),
+            );
+          }
         }
         _latencies(record, 'commitAndRefreshMs', commit);
         _latencies(record, 'editTo3dMs', to3d);
+        record['timingBreakdown'] = InteractionTimingBreakdown.of(
+          timings,
+          missing: to3d.missing,
+        ).toJson();
       },
     );
 
@@ -522,14 +589,30 @@ class _AppBenchmark {
       (record) async {
         final step = <double>[];
         final to3d = _Latency();
+        final timings = <InteractionTimingSample>[];
         for (var i = 0; i < 20; i++) {
           final t0 = sceneClock.elapsedMicroseconds;
           page._changeHistory(redo: i >= 10);
-          step.add((sceneClock.elapsedMicroseconds - t0) / 1000);
-          _to3d(to3d, await _loadAfter(t0), t0);
+          final steppedAt = sceneClock.elapsedMicroseconds;
+          step.add((steppedAt - t0) / 1000);
+          final load = await _loadAfter(t0);
+          _to3d(to3d, load, t0);
+          if (load != null) {
+            timings.add(
+              InteractionTimingSample(
+                inputReceivedUs: t0,
+                previewCommandUs: steppedAt,
+                firstFramePresentedUs: load.endMicros,
+              ),
+            );
+          }
         }
         _latencies(record, 'historyStepMs', step);
         _latencies(record, 'historyTo3dMs', to3d);
+        record['timingBreakdown'] = InteractionTimingBreakdown.of(
+          timings,
+          missing: to3d.missing,
+        ).toJson();
       },
     );
 
@@ -542,17 +625,33 @@ class _AppBenchmark {
         final ids = page._levels.map((l) => l.id).toList();
         final activate = <double>[];
         final to3d = _Latency();
+        final timings = <InteractionTimingSample>[];
         for (var round = 0; round < 3; round++) {
           for (final id in ids) {
             if (id == page._levelId) continue;
             final t0 = sceneClock.elapsedMicroseconds;
             page._activateLevel(id);
-            activate.add((sceneClock.elapsedMicroseconds - t0) / 1000);
-            _to3d(to3d, await _loadAfter(t0), t0);
+            final activatedAt = sceneClock.elapsedMicroseconds;
+            activate.add((activatedAt - t0) / 1000);
+            final load = await _loadAfter(t0);
+            _to3d(to3d, load, t0);
+            if (load != null) {
+              timings.add(
+                InteractionTimingSample(
+                  inputReceivedUs: t0,
+                  previewCommandUs: activatedAt,
+                  firstFramePresentedUs: load.endMicros,
+                ),
+              );
+            }
           }
         }
         _latencies(record, 'activateMs', activate);
         _latencies(record, 'activateTo3dMs', to3d);
+        record['timingBreakdown'] = InteractionTimingBreakdown.of(
+          timings,
+          missing: to3d.missing,
+        ).toJson();
       },
     );
   }
@@ -670,6 +769,7 @@ class _AppBenchmark {
     // so a load that started later but still showed an older preview is
     // never credited with the move.
     final moves = <(int, int)>[];
+    final moveTimings = <(int, int, int)>[];
     await _pointers.press(start);
     var at = start;
     for (var i = 0; i < _steps; i++) {
@@ -677,10 +777,12 @@ class _AppBenchmark {
       final sent = sceneClock.elapsedMicroseconds;
       final revision = page._posePreviewRevision;
       _pointers.move(at);
+      final dispatched = sceneClock.elapsedMicroseconds;
       final classified = page._dragClassified;
       await _frame();
       if (classified && page._posePreviewRevision > revision) {
         moves.add((sent, page._posePreviewRevision));
+        moveTimings.add((sent, dispatched, page._posePreviewRevision));
       }
       if (i == 10) record['dragMode'] = page._mode.name;
       if (attempt == 1 &&
@@ -735,16 +837,22 @@ class _AppBenchmark {
             s.poseRevision >= firstRevision)
           s,
     ]..sort((a, b) => a.startMicros.compareTo(b.startMicros));
-    final inputTo3d = _Latency();
-    for (final ms in inputLatencies(moves, [
+    final previewTuples = [
       for (final s in previews) (s.startMicros, s.endMicros, s.poseRevision),
-    ])) {
+    ];
+    final inputTo3d = _Latency();
+    for (final ms in inputLatencies(moves, previewTuples)) {
       if (ms == null) {
         inputTo3d.missing++;
       } else {
         inputTo3d.samples.add(ms);
       }
     }
+    final dragBreakdown = interactionDragTimings(moveTimings, previewTuples);
+    record['timingBreakdown'] = InteractionTimingBreakdown.of(
+      dragBreakdown.samples,
+      missing: dragBreakdown.missing,
+    ).toJson();
     final statusBefore = page._status;
     final t0 = sceneClock.elapsedMicroseconds;
     _pointers.release(at);

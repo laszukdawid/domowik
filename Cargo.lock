@@ -513,6 +513,7 @@ dependencies = [
  "domowik-format",
  "domowik-geometry",
  "domowik-models",
+ "domowik-scene-wire",
  "earcutr",
  "image",
  "openusd",
