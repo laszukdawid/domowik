@@ -61,7 +61,7 @@ impl MeshBuilder {
         Ok(mat)
     }
 
-    fn charge_part(&mut self, extra_tris: usize) -> Result<(), String> {
+    pub(crate) fn charge_part(&mut self, extra_tris: usize) -> Result<(), String> {
         self.parts += 1;
         if self.parts > MAX_PARAMETRIC_PARTS {
             return Err("Parametric furniture exceeded part budget".into());
@@ -72,7 +72,13 @@ impl MeshBuilder {
         Ok(())
     }
 
-    fn push_tri(&mut self, a: [f64; 3], b: [f64; 3], c: [f64; 3], mat: &Arc<ModelMaterial>) {
+    pub(crate) fn push_tri(
+        &mut self,
+        a: [f64; 3],
+        b: [f64; 3],
+        c: [f64; 3],
+        mat: &Arc<ModelMaterial>,
+    ) {
         let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
         let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
         let nx = e1[1] * e2[2] - e1[2] * e2[1];

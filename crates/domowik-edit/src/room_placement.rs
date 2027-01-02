@@ -5126,4 +5126,155 @@ mod loop_closure_tests {
         .expect("exact doorway attach");
         assert!(hall_edit.report.loop_closure_discrepancies.is_empty());
     }
+
+    #[test]
+    fn resolve_parametric_fragment_item_maps_exact_kitchen_v2_ids_and_respects_placement_and_bounds(
+    ) {
+        use domowik_format::{KitchenCabinetVariant, ParametricKind};
+
+        let make_floor = |cat: Option<&str>, digest: Option<&str>, dims: [f64; 3]| FragmentItem {
+            name: "Item".into(),
+            role: None,
+            catalog_id: cat.map(str::to_owned),
+            digest: digest.map(str::to_owned),
+            dimensions_mm: dims,
+            material_colors: None,
+            placement: FragmentItemPlacement::Floor {
+                position_mm: [1200.0, 1200.0],
+                rotation_deg: 0.0,
+                elevation_mm: 0.0,
+            },
+        };
+
+        let private_digest = format!("sha256:{}", "a".repeat(64));
+
+        for (slug, dims, expected_variant) in [
+            (
+                "kitchen-base-cabinet",
+                [610.0, 600.0, 900.0],
+                KitchenCabinetVariant::Base,
+            ),
+            (
+                "kitchen-wall-cabinet",
+                [820.0, 355.0, 710.0],
+                KitchenCabinetVariant::Upper,
+            ),
+            (
+                "pantry-cabinet",
+                [600.0, 600.0, 2100.0],
+                KitchenCabinetVariant::Tall,
+            ),
+            (
+                "sink-cabinet",
+                [900.0, 600.0, 900.0],
+                KitchenCabinetVariant::SinkBase,
+            ),
+            (
+                "kitchen-island",
+                [1650.0, 820.0, 900.0],
+                KitchenCabinetVariant::Island,
+            ),
+        ] {
+            let item = make_floor(Some(slug), None, dims);
+            let spec = resolve_parametric_fragment_item(&item)
+                .unwrap_or_else(|| panic!("expected {slug} to resolve"));
+            assert_eq!(spec.archetype_id(), "kitchen-cabinet");
+            assert_eq!(spec.dimensions_mm(), dims);
+            let ParametricKind::KitchenCabinet(kc) = spec.kind else {
+                panic!("expected KitchenCabinet");
+            };
+            assert_eq!(kc.variant, expected_variant);
+        }
+
+        // Wall-hosted kitchen-wall-cabinet converts cleanly; ceiling and floorSurface reject.
+        let wall_upper = FragmentItem {
+            name: "Upper".into(),
+            role: None,
+            catalog_id: Some("kitchen-wall-cabinet".into()),
+            digest: None,
+            dimensions_mm: [800.0, 350.0, 700.0],
+            material_colors: None,
+            placement: FragmentItemPlacement::Wall {
+                wall_index: 0,
+                along_wall_mm: 1000.0,
+                elevation_mm: 1450.0,
+                inset_mm: 0.0,
+            },
+        };
+        assert!(resolve_parametric_fragment_item(&wall_upper).is_some());
+
+        let mut ceiling_upper = wall_upper.clone();
+        ceiling_upper.placement = FragmentItemPlacement::Ceiling {
+            position_mm: [1200.0, 1200.0],
+            rotation_deg: 0.0,
+            drop_mm: 0.0,
+        };
+        assert!(resolve_parametric_fragment_item(&ceiling_upper).is_none());
+
+        let mut surface_base =
+            make_floor(Some("kitchen-base-cabinet"), None, [600.0, 600.0, 900.0]);
+        surface_base.placement = FragmentItemPlacement::FloorSurface {
+            position_mm: [1200.0, 1200.0],
+            rotation_deg: 0.0,
+            thickness_mm: 10.0,
+        };
+        assert!(resolve_parametric_fragment_item(&surface_base).is_none());
+
+        // Ambiguous catalogId ("kitchen-upper-cabinet") + private digest MUST NOT convert.
+        let ambiguous = make_floor(
+            Some("kitchen-upper-cabinet"),
+            Some(&private_digest),
+            [800.0, 350.0, 700.0],
+        );
+        assert!(resolve_parametric_fragment_item(&ambiguous).is_none());
+
+        // Private digest without catalogId MUST NOT convert.
+        let private_only = make_floor(None, Some(&private_digest), [600.0, 600.0, 900.0]);
+        assert!(resolve_parametric_fragment_item(&private_only).is_none());
+
+        // Out-of-bounds dimensions MUST NOT clamp or convert.
+        let oob = make_floor(
+            Some("kitchen-base-cabinet"),
+            Some(&private_digest),
+            [3000.0, 600.0, 900.0],
+        );
+        assert!(resolve_parametric_fragment_item(&oob).is_none());
+
+        // With prefer_parametric: false, recognized kitchen items keep their model digest verbatim.
+        let doc = Document::with_ground_floor();
+        let level_id = doc.levels[0].id;
+        let mut frag = rect_frag("Kitchen", 4000.0, 3000.0, 150.0, None, false);
+        frag.schema_version = ROOM_FRAGMENT_V2_VERSION;
+        frag.items.push(make_floor(
+            Some("kitchen-base-cabinet"),
+            Some(&private_digest),
+            [600.0, 600.0, 900.0],
+        ));
+        let edit_static = place_room_operations_with_options(
+            &doc,
+            &RoomPlacementRequest {
+                level_id,
+                fragment: frag,
+                placement: RoomPlacementMode::Free {
+                    position_mm: [0.0, 0.0],
+                    rotation_deg: 0.0,
+                    anchor: PlacementAnchor::Origin,
+                },
+            },
+            RoomPlacementOptions {
+                prefer_parametric: false,
+            },
+        )
+        .expect("place static");
+        let mut projected = doc.clone();
+        for op in &edit_static.operations {
+            crate::apply_preview(&mut projected, op);
+        }
+        assert_eq!(projected.asset_instances.len(), 1);
+        assert!(!projected.asset_instances[0].is_parametric());
+        assert_eq!(
+            projected.asset_instances[0].model_digest(),
+            Some(private_digest.as_str())
+        );
+    }
 }

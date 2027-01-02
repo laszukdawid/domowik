@@ -1522,4 +1522,250 @@ mod tests {
         assert_eq!(preflight2.projected_scene_totals.total_source_triangles, 4);
         assert!(!preflight2.is_strict_clean());
     }
+
+    #[test]
+    fn prefer_parametric_converts_all_five_kitchen_v2_items_and_preserves_private_and_ambiguous_digests(
+    ) {
+        use domowik_edit::room_placement::{
+            place_room_operations_with_options, FragmentItemPlacement, RoomPlacementOptions,
+        };
+        use domowik_format::{
+            appearance::RgbColor, AssetAttachment, KitchenCabinetVariant, ParametricKind,
+        };
+
+        let (mut plan, level_id) = plan_with_level();
+        let private_glb = cc_by_glb();
+        let private_digest = domowik_container::digest_of(&private_glb);
+        let unused_catalog_digest = domowik_container::digest_of(b"unused-kitchen-catalog-glb");
+
+        // 1. kitchen-base-cabinet -> Base (exact dims, rotation 90°, materialColors preserved;
+        //    shares private_digest with a private item to verify shared digests are STILL fetched!)
+        let mut base = item("Base Cab", Some(&private_digest), 600.0);
+        base.catalog_id = Some("kitchen-base-cabinet".into());
+        base.dimensions_mm = [623.5, 612.0, 905.0];
+        base.material_colors = Some(BTreeMap::from([
+            ("default".to_owned(), RgbColor([0xE8, 0xE2, 0xD8])),
+            ("front".to_owned(), RgbColor([0x3B, 0x52, 0x49])),
+            ("worktop".to_owned(), RgbColor([0xF2, 0xF0, 0xEA])),
+            ("handle".to_owned(), RgbColor([0xC8, 0xA2, 0x5A])),
+        ]));
+        base.placement = FragmentItemPlacement::Floor {
+            position_mm: [600.0, 500.0],
+            rotation_deg: 90.0,
+            elevation_mm: 0.0,
+        };
+
+        // 2. kitchen-wall-cabinet -> Upper (wall-hosted, exact elevation & inset preserved)
+        let mut upper = item("Wall Cab", Some(&unused_catalog_digest), 1400.0);
+        upper.catalog_id = Some("kitchen-wall-cabinet".into());
+        upper.dimensions_mm = [835.0, 360.0, 715.0];
+        upper.placement = FragmentItemPlacement::Wall {
+            wall_index: 0,
+            along_wall_mm: 1500.0,
+            elevation_mm: 1460.0,
+            inset_mm: 5.0,
+        };
+
+        // 3. pantry-cabinet -> Tall (exact dims + non-zero floor elevation preserved)
+        let mut pantry = item("Tall Pantry", Some(&unused_catalog_digest), 2200.0);
+        pantry.catalog_id = Some("pantry-cabinet".into());
+        pantry.dimensions_mm = [640.0, 610.0, 2180.0];
+        pantry.placement = FragmentItemPlacement::Floor {
+            position_mm: [2200.0, 500.0],
+            rotation_deg: 0.0,
+            elevation_mm: 15.0,
+        };
+
+        // 4. sink-cabinet -> SinkBase (full 900 mm sink-base unit, NOT bare KitchenSink!)
+        let mut sink_cab = item("Sink Base", Some(&unused_catalog_digest), 1500.0);
+        sink_cab.catalog_id = Some("sink-cabinet".into());
+        sink_cab.dimensions_mm = [915.0, 605.0, 902.0];
+        sink_cab.placement = FragmentItemPlacement::Floor {
+            position_mm: [1500.0, 500.0],
+            rotation_deg: 180.0,
+            elevation_mm: 0.0,
+        };
+
+        // 5. kitchen-island -> Island (exact dims + rotation 270°)
+        let mut island = item("Center Island", Some(&unused_catalog_digest), 2000.0);
+        island.catalog_id = Some("kitchen-island".into());
+        island.dimensions_mm = [1780.0, 860.0, 915.0];
+        island.placement = FragmentItemPlacement::Floor {
+            position_mm: [2000.0, 1800.0],
+            rotation_deg: 270.0,
+            elevation_mm: 0.0,
+        };
+
+        // 6. Ambiguous catalogId ("kitchen-upper-cabinet") + private digest -> MUST keep private GLB!
+        let mut ambiguous_private = item("Ambiguous Upper Scan", Some(&private_digest), 3100.0);
+        ambiguous_private.catalog_id = Some("kitchen-upper-cabinet".into());
+        ambiguous_private.dimensions_mm = [800.0, 350.0, 700.0];
+
+        // 7. Out-of-bounds recognized catalogId + private digest -> MUST NOT clamp; keeps private GLB!
+        let mut oob_wall = item("Oversized Wall Cab", Some(&private_digest), 3400.0);
+        oob_wall.catalog_id = Some("kitchen-wall-cabinet".into());
+        oob_wall.dimensions_mm = [800.0, 750.0, 700.0]; // depth > 600 max for Upper
+
+        // 8. Pure private GLB without catalogId sharing private_digest -> embedded verbatim!
+        let pure_private = item("Custom Range Hood", Some(&private_digest), 3600.0);
+
+        let frag = fragment(vec![
+            base,
+            upper,
+            pantry,
+            sink_cab,
+            island,
+            ambiguous_private,
+            oob_wall,
+            pure_private,
+        ]);
+        let mut fetched_digests = Vec::new();
+        let mut resolve = |digest: &str| {
+            fetched_digests.push(digest.to_owned());
+            if digest == private_digest {
+                Ok(private_glb.clone())
+            } else {
+                Err("catalog GLB should never be fetched for converted items".into())
+            }
+        };
+
+        let prepared = prepare_room_assets_with_options(
+            frag,
+            &|d| plan.assets.contains_key(d),
+            Some(RoomAssetSource {
+                resolve: &mut resolve,
+                inspect: &domowik_models::inspect_glb,
+            }),
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(prepared.report.parametric, 5);
+        assert_eq!(prepared.report.embedded, 3);
+        assert_eq!(prepared.report.fallback, 0);
+        assert_eq!(fetched_digests, vec![private_digest.clone()]);
+        for report_item in prepared.report.items.iter().take(5) {
+            assert_eq!(
+                report_item.outcome,
+                ItemAssetOutcome::Parametric {
+                    archetype: "kitchen-cabinet".into()
+                }
+            );
+        }
+
+        let ops = place_room_operations_with_options(
+            plan.document(),
+            &request(level_id, prepared.fragment, 0.0),
+            RoomPlacementOptions {
+                prefer_parametric: true,
+            },
+        )
+        .unwrap()
+        .operations;
+        commit_room_assets(&mut plan, ops, prepared.blobs).unwrap();
+
+        // Round-trip through .domo archive (0.4 schema gate) and validate every placed item!
+        let encoded = plan.encode().expect("encode kitchen plan");
+        let reopened = Plan::open_bytes("kitchen.domo", &encoded).expect("reopen kitchen plan");
+        let doc = reopened.document();
+        assert!(doc.validate().is_empty(), "errors: {:?}", doc.validate());
+
+        let find = |name: &str| {
+            doc.asset_instances
+                .iter()
+                .find(|a| a.display_name.as_deref() == Some(name))
+                .unwrap_or_else(|| panic!("missing placed asset {name}"))
+        };
+
+        let placed_base = find("Base Cab");
+        let ParametricKind::KitchenCabinet(ref base_kc) = placed_base.parametric().unwrap().kind
+        else {
+            panic!("expected KitchenCabinet");
+        };
+        assert_eq!(base_kc.variant, KitchenCabinetVariant::Base);
+        assert_eq!(
+            placed_base.parametric().unwrap().dimensions_mm(),
+            [623.5, 612.0, 905.0]
+        );
+        assert!((placed_base.transform.rotation_deg - 90.0).abs() < 1e-6);
+        assert_eq!(
+            placed_base.unknown["materialColors"]["front"],
+            json!("#3B5249")
+        );
+        assert_eq!(
+            placed_base.unknown["materialColors"]["worktop"],
+            json!("#F2F0EA")
+        );
+
+        let placed_upper = find("Wall Cab");
+        let ParametricKind::KitchenCabinet(ref upper_kc) = placed_upper.parametric().unwrap().kind
+        else {
+            panic!("expected KitchenCabinet");
+        };
+        assert_eq!(upper_kc.variant, KitchenCabinetVariant::Upper);
+        assert_eq!(
+            placed_upper.parametric().unwrap().dimensions_mm(),
+            [835.0, 360.0, 715.0]
+        );
+        assert!(matches!(
+            placed_upper.attachment,
+            Some(AssetAttachment::Wall {
+                elevation_mm,
+                inset_mm,
+                ..
+            }) if (elevation_mm - 1460.0).abs() < 1e-6 && (inset_mm - 5.0).abs() < 1e-6
+        ));
+
+        let placed_pantry = find("Tall Pantry");
+        let ParametricKind::KitchenCabinet(ref pantry_kc) =
+            placed_pantry.parametric().unwrap().kind
+        else {
+            panic!("expected KitchenCabinet");
+        };
+        assert_eq!(pantry_kc.variant, KitchenCabinetVariant::Tall);
+        assert_eq!(
+            placed_pantry.parametric().unwrap().dimensions_mm(),
+            [640.0, 610.0, 2180.0]
+        );
+        assert_eq!(placed_pantry.unknown["editorElevationMm"], json!(15.0));
+
+        let placed_sink = find("Sink Base");
+        let ParametricKind::KitchenCabinet(ref sink_kc) = placed_sink.parametric().unwrap().kind
+        else {
+            panic!("expected KitchenCabinet(SinkBase), not bare KitchenSink");
+        };
+        assert_eq!(sink_kc.variant, KitchenCabinetVariant::SinkBase);
+        assert_eq!(
+            placed_sink.parametric().unwrap().dimensions_mm(),
+            [915.0, 605.0, 902.0]
+        );
+        assert!((placed_sink.transform.rotation_deg - 180.0).abs() < 1e-6);
+
+        let placed_island = find("Center Island");
+        let ParametricKind::KitchenCabinet(ref island_kc) =
+            placed_island.parametric().unwrap().kind
+        else {
+            panic!("expected KitchenCabinet");
+        };
+        assert_eq!(island_kc.variant, KitchenCabinetVariant::Island);
+        assert_eq!(
+            placed_island.parametric().unwrap().dimensions_mm(),
+            [1780.0, 860.0, 915.0]
+        );
+        assert!((placed_island.transform.rotation_deg - 270.0).abs() < 1e-6);
+
+        // Private / ambiguous / out-of-bounds items stayed GLB models verbatim!
+        for name in [
+            "Ambiguous Upper Scan",
+            "Oversized Wall Cab",
+            "Custom Range Hood",
+        ] {
+            let inst = find(name);
+            assert!(
+                !inst.is_parametric(),
+                "{name} must remain model-backed GLB, not parametric"
+            );
+            assert_eq!(inst.model_digest(), Some(private_digest.as_str()));
+        }
+    }
 }

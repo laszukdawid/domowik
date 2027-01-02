@@ -11,8 +11,8 @@ use domowik_format::{
     describe_parametric_archetype, parametric_archetypes, AssetDigest, AutoCount, BaseStyle,
     BedStyle, BenchStyle, ChairStyle, ChaiseSide, CurtainPanels, DeskStyle, DetailLevel,
     DoorMechanism, FootprintShape, FrontStyle, Handing, HandleStyle, HeadboardStyle,
-    ParametricAsset, ParametricKind, ReceptacleStyle, SideboardLayout, SofaArmStyle, StoolStyle,
-    SwitchStyle, TableLegStyle, WallDecorStyle,
+    KitchenFrontStyle, KitchenHandleStyle, ParametricAsset, ParametricKind, ReceptacleStyle,
+    SideboardLayout, SofaArmStyle, StoolStyle, SwitchStyle, TableLegStyle, WallDecorStyle,
 };
 use serde_json::json;
 use std::io::Read;
@@ -183,6 +183,10 @@ pub fn apply_patch(spec: &mut ParametricAsset, patch: &ParametricPatch) -> Resul
         ParametricKind::WallDecor(_) => &["wall_decor_style", "shape"],
         ParametricKind::LightSwitch(_) => &["switch_style", "gangs"],
         ParametricKind::Receptacle(_) => &["receptacle_style", "gangs"],
+        ParametricKind::KitchenCabinet(_) => &["doors", "drawers", "front_style", "handle_style"],
+        ParametricKind::CornerCabinet(_) => &["handing", "front_style", "handle_style"],
+        ParametricKind::Countertop(_) => &[],
+        ParametricKind::KitchenSink(_) => &[],
     };
     let checks: [(&str, bool); 37] = [
         ("doors", patch.doors.is_some()),
@@ -499,6 +503,81 @@ pub fn apply_patch(spec: &mut ParametricAsset, patch: &ParametricPatch) -> Resul
             }
             if let Some(v) = patch.detail {
                 r.detail = v;
+            }
+        }
+        ParametricKind::KitchenCabinet(k) => {
+            if let Some(v) = patch.doors {
+                k.door_count = v;
+            }
+            if let Some(v) = patch.drawers {
+                k.drawer_count = v;
+            }
+            if let Some(v) = patch.front_style {
+                k.front_style = match v {
+                    FrontStyle::Shaker => KitchenFrontStyle::Shaker,
+                    FrontStyle::Flat => KitchenFrontStyle::Flat,
+                    FrontStyle::Louvered => {
+                        return Err(CliError::Usage(
+                            "kitchen-cabinet front_style only supports `shaker` or `flat`".into(),
+                        ))
+                    }
+                };
+            }
+            if let Some(v) = patch.handle_style {
+                k.handle_style =
+                    match v {
+                        HandleStyle::Bar => KitchenHandleStyle::Bar,
+                        HandleStyle::Knob => KitchenHandleStyle::Knob,
+                        HandleStyle::None => KitchenHandleStyle::None,
+                        HandleStyle::Recessed => return Err(CliError::Usage(
+                            "kitchen-cabinet handle_style only supports `bar`, `knob`, or `none`"
+                                .into(),
+                        )),
+                    };
+            }
+            if let Some(v) = patch.detail {
+                k.detail = v;
+            }
+        }
+        ParametricKind::CornerCabinet(c) => {
+            if let Some(v) = patch.handing {
+                c.handing = v;
+            }
+            if let Some(v) = patch.front_style {
+                c.front_style = match v {
+                    FrontStyle::Shaker => KitchenFrontStyle::Shaker,
+                    FrontStyle::Flat => KitchenFrontStyle::Flat,
+                    FrontStyle::Louvered => {
+                        return Err(CliError::Usage(
+                            "corner-cabinet front_style only supports `shaker` or `flat`".into(),
+                        ))
+                    }
+                };
+            }
+            if let Some(v) = patch.handle_style {
+                c.handle_style =
+                    match v {
+                        HandleStyle::Bar => KitchenHandleStyle::Bar,
+                        HandleStyle::Knob => KitchenHandleStyle::Knob,
+                        HandleStyle::None => KitchenHandleStyle::None,
+                        HandleStyle::Recessed => return Err(CliError::Usage(
+                            "corner-cabinet handle_style only supports `bar`, `knob`, or `none`"
+                                .into(),
+                        )),
+                    };
+            }
+            if let Some(v) = patch.detail {
+                c.detail = v;
+            }
+        }
+        ParametricKind::Countertop(ct) => {
+            if let Some(v) = patch.detail {
+                ct.detail = v;
+            }
+        }
+        ParametricKind::KitchenSink(ks) => {
+            if let Some(v) = patch.detail {
+                ks.detail = v;
             }
         }
     }

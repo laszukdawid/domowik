@@ -11,6 +11,7 @@
 //! and placement directly.
 
 use crate::layout::{AssetAttachment, AssetRole};
+use crate::parametric_kitchen::*;
 use crate::parametric_living::*;
 use crate::{is_well_formed_digest, PLACEHOLDER_ASSET_DIGEST};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -1024,6 +1025,10 @@ pub enum ParametricKind {
     WallDecor(WallDecorParams),
     LightSwitch(LightSwitchParams),
     Receptacle(ReceptacleParams),
+    KitchenCabinet(KitchenCabinetParams),
+    CornerCabinet(CornerCabinetParams),
+    Countertop(CountertopParams),
+    KitchenSink(KitchenSinkParams),
 }
 
 /// Versioned parametric furniture specification stored inside `AssetSource::Parametric`.
@@ -1192,6 +1197,38 @@ impl ParametricAsset {
             revision: PARAMETRIC_REVISION_V1,
             preset,
             kind: ParametricKind::Receptacle(params),
+        }
+    }
+
+    pub fn kitchen_cabinet(params: KitchenCabinetParams, preset: Option<String>) -> Self {
+        Self {
+            revision: PARAMETRIC_REVISION_V1,
+            preset,
+            kind: ParametricKind::KitchenCabinet(params),
+        }
+    }
+
+    pub fn corner_cabinet(params: CornerCabinetParams, preset: Option<String>) -> Self {
+        Self {
+            revision: PARAMETRIC_REVISION_V1,
+            preset,
+            kind: ParametricKind::CornerCabinet(params),
+        }
+    }
+
+    pub fn countertop(params: CountertopParams, preset: Option<String>) -> Self {
+        Self {
+            revision: PARAMETRIC_REVISION_V1,
+            preset,
+            kind: ParametricKind::Countertop(params),
+        }
+    }
+
+    pub fn kitchen_sink(params: KitchenSinkParams, preset: Option<String>) -> Self {
+        Self {
+            revision: PARAMETRIC_REVISION_V1,
+            preset,
+            kind: ParametricKind::KitchenSink(params),
         }
     }
 
@@ -2053,6 +2090,190 @@ impl ParametricAsset {
                 };
                 Some(Self::receptacle(params, preset_id))
             }
+            "kitchen-cabinet" => {
+                let mut params = KitchenCabinetParams::default();
+                let preset_id = match preset {
+                    Some("kitchen-base-cabinet" | "base") | None => {
+                        params.width_mm = 600.0;
+                        params.depth_mm = 600.0;
+                        params.height_mm = 900.0;
+                        params.variant = KitchenCabinetVariant::Base;
+                        Some("kitchen-base-cabinet".to_owned())
+                    }
+                    Some("kitchen-wall-cabinet" | "upper") => {
+                        params.width_mm = 800.0;
+                        params.depth_mm = 350.0;
+                        params.height_mm = 700.0;
+                        params.variant = KitchenCabinetVariant::Upper;
+                        params.toe_kick_height_mm = 0.0;
+                        params.toe_kick_inset_mm = 0.0;
+                        Some("kitchen-wall-cabinet".to_owned())
+                    }
+                    Some("pantry-cabinet" | "tall" | "pantry") => {
+                        params.width_mm = 600.0;
+                        params.depth_mm = 600.0;
+                        params.height_mm = 2100.0;
+                        params.variant = KitchenCabinetVariant::Tall;
+                        Some("pantry-cabinet".to_owned())
+                    }
+                    Some("sink-cabinet" | "sink-base") => {
+                        params.width_mm = 900.0;
+                        params.depth_mm = 600.0;
+                        params.height_mm = 900.0;
+                        params.variant = KitchenCabinetVariant::SinkBase;
+                        params.sink_bowls = Some(SinkBowlConfig::Single);
+                        Some("sink-cabinet".to_owned())
+                    }
+                    Some("kitchen-island" | "island") => {
+                        params.width_mm = 1600.0;
+                        params.depth_mm = 800.0;
+                        params.height_mm = 900.0;
+                        params.variant = KitchenCabinetVariant::Island;
+                        Some("kitchen-island".to_owned())
+                    }
+                    Some(_) => return None,
+                };
+                Some(Self::kitchen_cabinet(params, preset_id))
+            }
+            "corner-cabinet" => {
+                let mut params = CornerCabinetParams::default();
+                let preset_id = match preset {
+                    Some("l-corner-cabinet" | "l-corner" | "left") | None => {
+                        params.width_mm = 900.0;
+                        params.depth_mm = 900.0;
+                        params.height_mm = 900.0;
+                        params.style = CornerCabinetStyle::LCorner;
+                        params.mount = CornerCabinetMount::Base;
+                        params.handing = Handing::Left;
+                        Some("l-corner-cabinet".to_owned())
+                    }
+                    Some("l-corner-cabinet-right" | "right") => {
+                        params.width_mm = 900.0;
+                        params.depth_mm = 900.0;
+                        params.height_mm = 900.0;
+                        params.style = CornerCabinetStyle::LCorner;
+                        params.mount = CornerCabinetMount::Base;
+                        params.handing = Handing::Right;
+                        Some("l-corner-cabinet-right".to_owned())
+                    }
+                    Some("diagonal-corner-cabinet" | "diagonal") => {
+                        params.width_mm = 900.0;
+                        params.depth_mm = 900.0;
+                        params.height_mm = 900.0;
+                        params.style = CornerCabinetStyle::Diagonal;
+                        params.mount = CornerCabinetMount::Base;
+                        params.handing = Handing::Left;
+                        Some("diagonal-corner-cabinet".to_owned())
+                    }
+                    Some("upper-corner-cabinet" | "upper") => {
+                        params.width_mm = 600.0;
+                        params.depth_mm = 600.0;
+                        params.height_mm = 700.0;
+                        params.style = CornerCabinetStyle::Diagonal;
+                        params.mount = CornerCabinetMount::Upper;
+                        params.handing = Handing::Left;
+                        params.toe_kick_height_mm = 0.0;
+                        params.toe_kick_inset_mm = 0.0;
+                        Some("upper-corner-cabinet".to_owned())
+                    }
+                    Some(_) => return None,
+                };
+                Some(Self::corner_cabinet(params, preset_id))
+            }
+            "countertop" => {
+                let mut params = CountertopParams::default();
+                let preset_id = match preset {
+                    Some("straight-countertop" | "straight") | None => {
+                        params.width_mm = 1800.0;
+                        params.depth_mm = 620.0;
+                        params.thickness_mm = 40.0;
+                        params.edge_profile = CountertopEdgeProfile::Square;
+                        Some("straight-countertop".to_owned())
+                    }
+                    Some("sink-cutout-countertop" | "sink-cutout") => {
+                        params.width_mm = 1800.0;
+                        params.depth_mm = 620.0;
+                        params.thickness_mm = 40.0;
+                        params.edge_profile = CountertopEdgeProfile::Beveled;
+                        params.cutouts = vec![CountertopCutout {
+                            kind: CutoutKind::Sink,
+                            center_x_mm: 0.0,
+                            center_y_mm: 0.0,
+                            width_mm: 760.0,
+                            depth_mm: 450.0,
+                            corner_radius_mm: 30.0,
+                        }];
+                        Some("sink-cutout-countertop".to_owned())
+                    }
+                    Some("cooktop-cutout-countertop" | "cooktop-cutout") => {
+                        params.width_mm = 1800.0;
+                        params.depth_mm = 620.0;
+                        params.thickness_mm = 40.0;
+                        params.edge_profile = CountertopEdgeProfile::Square;
+                        params.cutouts = vec![CountertopCutout {
+                            kind: CutoutKind::Cooktop,
+                            center_x_mm: 0.0,
+                            center_y_mm: 0.0,
+                            width_mm: 560.0,
+                            depth_mm: 490.0,
+                            corner_radius_mm: 0.0,
+                        }];
+                        Some("cooktop-cutout-countertop".to_owned())
+                    }
+                    Some("island-countertop" | "island") => {
+                        params.width_mm = 1600.0;
+                        params.depth_mm = 900.0;
+                        params.thickness_mm = 40.0;
+                        params.edge_profile = CountertopEdgeProfile::Bullnose;
+                        Some("island-countertop".to_owned())
+                    }
+                    Some(_) => return None,
+                };
+                Some(Self::countertop(params, preset_id))
+            }
+            "kitchen-sink" => {
+                let mut params = KitchenSinkParams::default();
+                let preset_id = match preset {
+                    Some("single-bowl-sink" | "single") | None => {
+                        params.width_mm = 600.0;
+                        params.depth_mm = 500.0;
+                        params.height_mm = 420.0;
+                        params.bowls = SinkBowlConfig::Single;
+                        params.mount_style = SinkMountStyle::TopMount;
+                        params.faucet_style = FaucetStyle::Gooseneck;
+                        Some("single-bowl-sink".to_owned())
+                    }
+                    Some("double-bowl-sink" | "double") => {
+                        params.width_mm = 860.0;
+                        params.depth_mm = 500.0;
+                        params.height_mm = 450.0;
+                        params.bowls = SinkBowlConfig::Double;
+                        params.mount_style = SinkMountStyle::TopMount;
+                        params.faucet_style = FaucetStyle::Gooseneck;
+                        Some("double-bowl-sink".to_owned())
+                    }
+                    Some("undermount-sink" | "undermount") => {
+                        params.width_mm = 760.0;
+                        params.depth_mm = 480.0;
+                        params.height_mm = 420.0;
+                        params.bowls = SinkBowlConfig::Single;
+                        params.mount_style = SinkMountStyle::Undermount;
+                        params.faucet_style = FaucetStyle::Gooseneck;
+                        Some("undermount-sink".to_owned())
+                    }
+                    Some("farmhouse-sink" | "apron") => {
+                        params.width_mm = 840.0;
+                        params.depth_mm = 520.0;
+                        params.height_mm = 450.0;
+                        params.bowls = SinkBowlConfig::Single;
+                        params.mount_style = SinkMountStyle::ApronFront;
+                        params.faucet_style = FaucetStyle::Gooseneck;
+                        Some("farmhouse-sink".to_owned())
+                    }
+                    Some(_) => return None,
+                };
+                Some(Self::kitchen_sink(params, preset_id))
+            }
             _ => None,
         }
     }
@@ -2138,6 +2359,12 @@ impl ParametricAsset {
             "us-duplex-receptacle" | "gfci-receptacle" | "eu-wall-receptacle" => {
                 Self::from_archetype("receptacle", Some(catalog_id))
             }
+            // Kitchen cabinetry (5)
+            "kitchen-base-cabinet"
+            | "kitchen-wall-cabinet"
+            | "pantry-cabinet"
+            | "sink-cabinet"
+            | "kitchen-island" => Self::from_archetype("kitchen-cabinet", Some(catalog_id)),
             _ => None,
         }
     }
@@ -2247,6 +2474,10 @@ impl ParametricAsset {
             ParametricKind::WallDecor(_) => "wall-decor",
             ParametricKind::LightSwitch(_) => "light-switch",
             ParametricKind::Receptacle(_) => "receptacle",
+            ParametricKind::KitchenCabinet(_) => "kitchen-cabinet",
+            ParametricKind::CornerCabinet(_) => "corner-cabinet",
+            ParametricKind::Countertop(_) => "countertop",
+            ParametricKind::KitchenSink(_) => "kitchen-sink",
         }
     }
 
@@ -2317,6 +2548,23 @@ impl ParametricAsset {
                 ReceptacleStyle::UsbNa => "USB Receptacle",
                 _ => "Receptacle",
             },
+            ParametricKind::KitchenCabinet(k) => match k.variant {
+                KitchenCabinetVariant::Base => "Kitchen Base Cabinet",
+                KitchenCabinetVariant::Upper => "Kitchen Wall Cabinet",
+                KitchenCabinetVariant::Tall => "Tall Pantry Cabinet",
+                KitchenCabinetVariant::SinkBase => "Kitchen Sink Cabinet",
+                KitchenCabinetVariant::Island => "Kitchen Island",
+            },
+            ParametricKind::CornerCabinet(c) => match (c.mount, c.style) {
+                (CornerCabinetMount::Upper, _) => "Upper Corner Cabinet",
+                (_, CornerCabinetStyle::Diagonal) => "Diagonal Corner Cabinet",
+                (_, CornerCabinetStyle::LCorner) => "Corner Cabinet",
+            },
+            ParametricKind::Countertop(_) => "Countertop",
+            ParametricKind::KitchenSink(s) => match s.bowls {
+                SinkBowlConfig::Double => "Double Kitchen Sink",
+                SinkBowlConfig::Single => "Kitchen Sink",
+            },
         }
     }
 
@@ -2360,6 +2608,12 @@ impl ParametricAsset {
                 ReceptacleStyle::SchukoEu => Some(300.0),
                 _ => Some(350.0),
             },
+            ParametricKind::KitchenCabinet(k) if k.variant == KitchenCabinetVariant::Upper => {
+                Some(1450.0)
+            }
+            ParametricKind::CornerCabinet(c) if c.mount == CornerCabinetMount::Upper => {
+                Some(1450.0)
+            }
             _ => None,
         }
     }
@@ -2533,6 +2787,46 @@ impl ParametricAsset {
                     ReceptacleParams::MAX_HEIGHT_MM,
                 ],
             ),
+            ParametricKind::KitchenCabinet(k) => k.variant_bounds_mm(),
+            ParametricKind::CornerCabinet(_) => (
+                [
+                    CornerCabinetParams::MIN_WIDTH_MM,
+                    CornerCabinetParams::MAX_WIDTH_MM,
+                ],
+                [
+                    CornerCabinetParams::MIN_DEPTH_MM,
+                    CornerCabinetParams::MAX_DEPTH_MM,
+                ],
+                [
+                    CornerCabinetParams::MIN_HEIGHT_MM,
+                    CornerCabinetParams::MAX_HEIGHT_MM,
+                ],
+            ),
+            ParametricKind::Countertop(_) => (
+                [
+                    CountertopParams::MIN_WIDTH_MM,
+                    CountertopParams::MAX_WIDTH_MM,
+                ],
+                [
+                    CountertopParams::MIN_DEPTH_MM,
+                    CountertopParams::MAX_DEPTH_MM,
+                ],
+                [
+                    CountertopParams::MIN_THICKNESS_MM,
+                    CountertopParams::MAX_THICKNESS_MM,
+                ],
+            ),
+            ParametricKind::KitchenSink(s) => (
+                [s.min_width_for_config(), KitchenSinkParams::MAX_WIDTH_MM],
+                [
+                    KitchenSinkParams::MIN_DEPTH_MM,
+                    KitchenSinkParams::MAX_DEPTH_MM,
+                ],
+                [
+                    KitchenSinkParams::MIN_HEIGHT_MM,
+                    KitchenSinkParams::MAX_HEIGHT_MM,
+                ],
+            ),
         }
     }
 
@@ -2558,6 +2852,10 @@ impl ParametricAsset {
             ParametricKind::WallDecor(w) => [w.width_mm, w.depth_mm, w.height_mm],
             ParametricKind::LightSwitch(s) => [s.width_mm, s.depth_mm, s.height_mm],
             ParametricKind::Receptacle(r) => [r.width_mm, r.depth_mm, r.height_mm],
+            ParametricKind::KitchenCabinet(k) => [k.width_mm, k.depth_mm, k.height_mm],
+            ParametricKind::CornerCabinet(c) => [c.width_mm, c.depth_mm, c.height_mm],
+            ParametricKind::Countertop(ct) => [ct.width_mm, ct.depth_mm, ct.thickness_mm],
+            ParametricKind::KitchenSink(ks) => [ks.width_mm, ks.depth_mm, ks.height_mm],
         }
     }
 
@@ -2659,6 +2957,48 @@ impl ParametricAsset {
                 r.depth_mm = depth_mm;
                 r.height_mm = height_mm;
             }
+            ParametricKind::KitchenCabinet(k) => {
+                k.width_mm = width_mm;
+                k.depth_mm = depth_mm;
+                k.height_mm = height_mm;
+            }
+            ParametricKind::CornerCabinet(c) => {
+                c.width_mm = width_mm;
+                c.depth_mm = depth_mm;
+                c.height_mm = height_mm;
+            }
+            ParametricKind::Countertop(ct) => {
+                let old_w = ct.width_mm;
+                let old_d = ct.depth_mm;
+                if let Some(ref mut poly) = ct.outline_mm {
+                    if old_w > 1e-6 && old_d > 1e-6 {
+                        let sx = width_mm / old_w;
+                        let sy = depth_mm / old_d;
+                        let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+                        let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+                        for p in poly.iter() {
+                            min_x = min_x.min(p[0]);
+                            max_x = max_x.max(p[0]);
+                            min_y = min_y.min(p[1]);
+                            max_y = max_y.max(p[1]);
+                        }
+                        let cx = 0.5 * (min_x + max_x);
+                        let cy = 0.5 * (min_y + max_y);
+                        for p in poly.iter_mut() {
+                            p[0] = cx + (p[0] - cx) * sx;
+                            p[1] = cy + (p[1] - cy) * sy;
+                        }
+                    }
+                }
+                ct.width_mm = width_mm;
+                ct.depth_mm = depth_mm;
+                ct.thickness_mm = height_mm;
+            }
+            ParametricKind::KitchenSink(ks) => {
+                ks.width_mm = width_mm;
+                ks.depth_mm = depth_mm;
+                ks.height_mm = height_mm;
+            }
         }
     }
 
@@ -2708,6 +3048,28 @@ impl ParametricAsset {
                     LocalBoxMm {
                         center_mm: [wing_cx, -d * 0.5 + main_d + wing_d * 0.5],
                         width_mm: wing_w,
+                        depth_mm: wing_d,
+                    },
+                ]
+            }
+            ParametricKind::CornerCabinet(corner)
+                if corner.style == CornerCabinetStyle::LCorner =>
+            {
+                let run_d = corner.resolved_run_depth_mm();
+                let wing_d = (d - run_d).max(1.0);
+                let wing_cx = match corner.handing {
+                    Handing::Left => -w * 0.5 + run_d * 0.5,
+                    Handing::Right => w * 0.5 - run_d * 0.5,
+                };
+                vec![
+                    LocalBoxMm {
+                        center_mm: [0.0, -d * 0.5 + run_d * 0.5],
+                        width_mm: w,
+                        depth_mm: run_d,
+                    },
+                    LocalBoxMm {
+                        center_mm: [wing_cx, -d * 0.5 + run_d + wing_d * 0.5],
+                        width_mm: run_d,
                         depth_mm: wing_d,
                     },
                 ]
@@ -2774,6 +3136,23 @@ impl ParametricAsset {
                 };
                 Some(l_polygon_normalized(handing, my, wf))
             }
+            ParametricKind::CornerCabinet(corner) => {
+                let run_d = corner.resolved_run_depth_mm();
+                let my = -0.5 + (run_d / d).clamp(0.1, 0.9);
+                let wf = (run_d / w).clamp(0.1, 0.9);
+                match corner.style {
+                    CornerCabinetStyle::LCorner => {
+                        Some(l_polygon_normalized(corner.handing, my, wf))
+                    }
+                    CornerCabinetStyle::Diagonal => {
+                        Some(diagonal_corner_polygon_normalized(corner.handing, my, wf))
+                    }
+                }
+            }
+            ParametricKind::Countertop(ct) if ct.outline_mm.is_some() => {
+                let (centered, _) = ct.centered_outline_mm().ok()?;
+                Some(centered.into_iter().map(|p| [p[0] / w, p[1] / d]).collect())
+            }
             _ if self.is_round_horizontal() => {
                 Some(ellipse_polygon_normalized(self.round_footprint_segments()))
             }
@@ -2814,6 +3193,10 @@ impl ParametricAsset {
             ParametricKind::WallDecor(w) => w.validate(),
             ParametricKind::LightSwitch(s) => s.validate(),
             ParametricKind::Receptacle(r) => r.validate(),
+            ParametricKind::KitchenCabinet(k) => k.validate(),
+            ParametricKind::CornerCabinet(c) => c.validate(),
+            ParametricKind::Countertop(ct) => ct.validate(),
+            ParametricKind::KitchenSink(ks) => ks.validate(),
         }
     }
 
@@ -3102,6 +3485,101 @@ impl ParametricAsset {
                     r.detail.as_str(),
                 )
             }
+            ParametricKind::KitchenCabinet(k) => {
+                let doors = match k.door_count {
+                    AutoCount::Auto => format!("a{}", k.resolved_door_count()),
+                    AutoCount::Fixed(n) => format!("f{n}"),
+                };
+                let drawers = match k.drawer_count {
+                    AutoCount::Auto => format!("a{}", k.resolved_drawer_count()),
+                    AutoCount::Fixed(n) => format!("f{n}"),
+                };
+                let sink = k.sink_bowls.map_or("none", SinkBowlConfig::as_str);
+                format!(
+                    "parametric:v{}:kitchen-cabinet:w{}:d{}:h{}:vr={}:f={}:dr={}:dw={}:tkh={}:tki={}:hd={}:wt={}:sk={}:dt={}",
+                    self.revision,
+                    canon_mm(k.width_mm),
+                    canon_mm(k.depth_mm),
+                    canon_mm(k.height_mm),
+                    k.variant.as_str(),
+                    k.front_style.as_str(),
+                    doors,
+                    drawers,
+                    canon_mm(k.resolved_toe_kick_height_mm()),
+                    canon_mm(k.resolved_toe_kick_inset_mm()),
+                    k.handle_style.as_str(),
+                    u8::from(k.resolved_has_worktop()),
+                    sink,
+                    k.detail.as_str(),
+                )
+            }
+            ParametricKind::CornerCabinet(c) => format!(
+                "parametric:v{}:corner-cabinet:w{}:d{}:h{}:st={}:mt={}:hn={}:rd={}:f={}:hd={}:tkh={}:tki={}:wt={}:dt={}",
+                self.revision,
+                canon_mm(c.width_mm),
+                canon_mm(c.depth_mm),
+                canon_mm(c.height_mm),
+                c.style.as_str(),
+                c.mount.as_str(),
+                c.handing.as_str(),
+                canon_mm(c.resolved_run_depth_mm()),
+                c.front_style.as_str(),
+                c.handle_style.as_str(),
+                canon_mm(c.resolved_toe_kick_height_mm()),
+                canon_mm(c.resolved_toe_kick_inset_mm()),
+                u8::from(c.resolved_has_worktop()),
+                c.detail.as_str(),
+            ),
+            ParametricKind::Countertop(ct) => {
+                let mut key = format!(
+                    "parametric:v{}:countertop:w{}:d{}:t{}:ep={}:dt={}",
+                    self.revision,
+                    canon_mm(ct.width_mm),
+                    canon_mm(ct.depth_mm),
+                    canon_mm(ct.thickness_mm),
+                    ct.edge_profile.as_str(),
+                    ct.detail.as_str(),
+                );
+                if let Some(ref poly) = ct.outline_mm {
+                    key.push_str(":ol=");
+                    for (i, p) in poly.iter().enumerate() {
+                        if i > 0 {
+                            key.push(';');
+                        }
+                        key.push_str(&format!("{},{}", canon_mm(p[0]), canon_mm(p[1])));
+                    }
+                }
+                if !ct.cutouts.is_empty() {
+                    key.push_str(":cu=");
+                    for (i, cu) in ct.cutouts.iter().enumerate() {
+                        if i > 0 {
+                            key.push(';');
+                        }
+                        key.push_str(&format!(
+                            "{}:{},{},{},{},{}",
+                            cu.kind.as_str(),
+                            canon_mm(cu.center_x_mm),
+                            canon_mm(cu.center_y_mm),
+                            canon_mm(cu.width_mm),
+                            canon_mm(cu.depth_mm),
+                            canon_mm(cu.corner_radius_mm),
+                        ));
+                    }
+                }
+                key
+            }
+            ParametricKind::KitchenSink(ks) => format!(
+                "parametric:v{}:kitchen-sink:w{}:d{}:h{}:bw={}:mt={}:fc={}:db={}:dt={}",
+                self.revision,
+                canon_mm(ks.width_mm),
+                canon_mm(ks.depth_mm),
+                canon_mm(ks.height_mm),
+                ks.bowls.as_str(),
+                ks.mount_style.as_str(),
+                ks.faucet_style.as_str(),
+                u8::from(ks.drainboard),
+                ks.detail.as_str(),
+            ),
         }
     }
 
@@ -3295,6 +3773,58 @@ impl ParametricAsset {
                 "resolvedGangs": r.resolved_gangs(),
                 "gangsIsAuto": matches!(r.gangs, AutoCount::Auto),
                 "detail": r.detail,
+            }),
+            ParametricKind::KitchenCabinet(k) => serde_json::json!({
+                "archetype": "kitchen-cabinet",
+                "revision": self.revision,
+                "dimensionsMm": [k.width_mm, k.depth_mm, k.height_mm],
+                "variant": k.variant,
+                "frontStyle": k.front_style,
+                "resolvedDoorCount": k.resolved_door_count(),
+                "resolvedDrawerCount": k.resolved_drawer_count(),
+                "doorCountIsAuto": matches!(k.door_count, AutoCount::Auto),
+                "drawerCountIsAuto": matches!(k.drawer_count, AutoCount::Auto),
+                "toeKickHeightMm": k.resolved_toe_kick_height_mm(),
+                "toeKickInsetMm": k.resolved_toe_kick_inset_mm(),
+                "handleStyle": k.handle_style,
+                "hasWorktop": k.resolved_has_worktop(),
+                "sinkBowls": k.sink_bowls,
+                "detail": k.detail,
+            }),
+            ParametricKind::CornerCabinet(c) => serde_json::json!({
+                "archetype": "corner-cabinet",
+                "revision": self.revision,
+                "dimensionsMm": [c.width_mm, c.depth_mm, c.height_mm],
+                "style": c.style,
+                "mount": c.mount,
+                "handing": c.handing,
+                "resolvedRunDepthMm": c.resolved_run_depth_mm(),
+                "frontStyle": c.front_style,
+                "handleStyle": c.handle_style,
+                "toeKickHeightMm": c.resolved_toe_kick_height_mm(),
+                "toeKickInsetMm": c.resolved_toe_kick_inset_mm(),
+                "hasWorktop": c.resolved_has_worktop(),
+                "detail": c.detail,
+            }),
+            ParametricKind::Countertop(ct) => serde_json::json!({
+                "archetype": "countertop",
+                "revision": self.revision,
+                "dimensionsMm": [ct.width_mm, ct.depth_mm, ct.thickness_mm],
+                "thicknessMm": ct.thickness_mm,
+                "edgeProfile": ct.edge_profile,
+                "cutoutCount": ct.cutouts.len(),
+                "hasCustomOutline": ct.outline_mm.is_some(),
+                "detail": ct.detail,
+            }),
+            ParametricKind::KitchenSink(ks) => serde_json::json!({
+                "archetype": "kitchen-sink",
+                "revision": self.revision,
+                "dimensionsMm": [ks.width_mm, ks.depth_mm, ks.height_mm],
+                "bowls": ks.bowls,
+                "mountStyle": ks.mount_style,
+                "faucetStyle": ks.faucet_style,
+                "drainboard": ks.drainboard,
+                "detail": ks.detail,
             }),
         }
     }
@@ -4216,6 +4746,154 @@ const RECEPTACLE_PRESETS: &[ParametricPresetInfo] = &[
     },
 ];
 
+const KITCHEN_CABINET_PRESETS: &[ParametricPresetInfo] = &[
+    ParametricPresetInfo {
+        id: "kitchen-base-cabinet",
+        label: "Base",
+        width_mm: 600.0,
+        depth_mm: 600.0,
+        height_mm: 900.0,
+        legacy_catalog_id: Some("kitchen-base-cabinet"),
+    },
+    ParametricPresetInfo {
+        id: "kitchen-wall-cabinet",
+        label: "Upper",
+        width_mm: 800.0,
+        depth_mm: 350.0,
+        height_mm: 700.0,
+        legacy_catalog_id: Some("kitchen-wall-cabinet"),
+    },
+    ParametricPresetInfo {
+        id: "pantry-cabinet",
+        label: "Tall Pantry",
+        width_mm: 600.0,
+        depth_mm: 600.0,
+        height_mm: 2100.0,
+        legacy_catalog_id: Some("pantry-cabinet"),
+    },
+    ParametricPresetInfo {
+        id: "sink-cabinet",
+        label: "Sink Base",
+        width_mm: 900.0,
+        depth_mm: 600.0,
+        height_mm: 900.0,
+        legacy_catalog_id: Some("sink-cabinet"),
+    },
+    ParametricPresetInfo {
+        id: "kitchen-island",
+        label: "Island",
+        width_mm: 1600.0,
+        depth_mm: 800.0,
+        height_mm: 900.0,
+        legacy_catalog_id: Some("kitchen-island"),
+    },
+];
+
+const CORNER_CABINET_PRESETS: &[ParametricPresetInfo] = &[
+    ParametricPresetInfo {
+        id: "l-corner-cabinet",
+        label: "L-Corner (L)",
+        width_mm: 900.0,
+        depth_mm: 900.0,
+        height_mm: 900.0,
+        legacy_catalog_id: None,
+    },
+    ParametricPresetInfo {
+        id: "l-corner-cabinet-right",
+        label: "L-Corner (R)",
+        width_mm: 900.0,
+        depth_mm: 900.0,
+        height_mm: 900.0,
+        legacy_catalog_id: None,
+    },
+    ParametricPresetInfo {
+        id: "diagonal-corner-cabinet",
+        label: "Diagonal",
+        width_mm: 900.0,
+        depth_mm: 900.0,
+        height_mm: 900.0,
+        legacy_catalog_id: None,
+    },
+    ParametricPresetInfo {
+        id: "upper-corner-cabinet",
+        label: "Upper Corner",
+        width_mm: 600.0,
+        depth_mm: 600.0,
+        height_mm: 700.0,
+        legacy_catalog_id: None,
+    },
+];
+
+const COUNTERTOP_PRESETS: &[ParametricPresetInfo] = &[
+    ParametricPresetInfo {
+        id: "straight-countertop",
+        label: "Straight",
+        width_mm: 1800.0,
+        depth_mm: 620.0,
+        height_mm: 40.0,
+        legacy_catalog_id: None,
+    },
+    ParametricPresetInfo {
+        id: "sink-cutout-countertop",
+        label: "Sink Cutout",
+        width_mm: 1800.0,
+        depth_mm: 620.0,
+        height_mm: 40.0,
+        legacy_catalog_id: None,
+    },
+    ParametricPresetInfo {
+        id: "cooktop-cutout-countertop",
+        label: "Cooktop Cutout",
+        width_mm: 1800.0,
+        depth_mm: 620.0,
+        height_mm: 40.0,
+        legacy_catalog_id: None,
+    },
+    ParametricPresetInfo {
+        id: "island-countertop",
+        label: "Island Top",
+        width_mm: 1600.0,
+        depth_mm: 900.0,
+        height_mm: 40.0,
+        legacy_catalog_id: None,
+    },
+];
+
+const KITCHEN_SINK_PRESETS: &[ParametricPresetInfo] = &[
+    ParametricPresetInfo {
+        id: "single-bowl-sink",
+        label: "Single Bowl",
+        width_mm: 600.0,
+        depth_mm: 500.0,
+        height_mm: 420.0,
+        legacy_catalog_id: None,
+    },
+    ParametricPresetInfo {
+        id: "double-bowl-sink",
+        label: "Double Bowl",
+        width_mm: 860.0,
+        depth_mm: 500.0,
+        height_mm: 450.0,
+        legacy_catalog_id: None,
+    },
+    ParametricPresetInfo {
+        id: "undermount-sink",
+        label: "Undermount",
+        width_mm: 760.0,
+        depth_mm: 480.0,
+        height_mm: 420.0,
+        legacy_catalog_id: None,
+    },
+    ParametricPresetInfo {
+        id: "farmhouse-sink",
+        label: "Farmhouse",
+        width_mm: 840.0,
+        depth_mm: 520.0,
+        height_mm: 450.0,
+        legacy_catalog_id: None,
+    },
+];
+
 /// Registry of all supported parametric furniture archetypes.
 pub fn parametric_archetypes() -> &'static [ParametricArchetypeInfo] {
     static ALL: &[ParametricArchetypeInfo] = &[
@@ -4649,6 +5327,137 @@ pub fn parametric_archetypes() -> &'static [ParametricArchetypeInfo] {
             ],
             presets: RECEPTACLE_PRESETS,
         },
+        ParametricArchetypeInfo {
+            id: "kitchen-cabinet",
+            name: "Kitchen cabinet",
+            category: "Kitchen and bathroom",
+            revision: PARAMETRIC_REVISION_V1,
+            width_range_mm: [
+                KitchenCabinetParams::MIN_WIDTH_MM,
+                KitchenCabinetParams::MAX_WIDTH_MM,
+            ],
+            depth_range_mm: [
+                KitchenCabinetParams::MIN_DEPTH_MM,
+                KitchenCabinetParams::MAX_DEPTH_MM,
+            ],
+            height_range_mm: [
+                KitchenCabinetParams::MIN_HEIGHT_MM,
+                KitchenCabinetParams::MAX_HEIGHT_MM,
+            ],
+            material_slots: KITCHEN_CABINET_MATERIAL_SLOTS,
+            search_aliases: &[
+                "kitchen cabinet",
+                "base cabinet",
+                "kitchen base cabinet",
+                "wall cabinet",
+                "upper cabinet",
+                "kitchen wall cabinet",
+                "pantry",
+                "pantry cabinet",
+                "tall cabinet",
+                "sink cabinet",
+                "sink base",
+                "kitchen island",
+                "island",
+                "cabinetry",
+                "kitchen",
+            ],
+            presets: KITCHEN_CABINET_PRESETS,
+        },
+        ParametricArchetypeInfo {
+            id: "corner-cabinet",
+            name: "Corner cabinet",
+            category: "Kitchen and bathroom",
+            revision: PARAMETRIC_REVISION_V1,
+            width_range_mm: [
+                CornerCabinetParams::MIN_WIDTH_MM,
+                CornerCabinetParams::MAX_WIDTH_MM,
+            ],
+            depth_range_mm: [
+                CornerCabinetParams::MIN_DEPTH_MM,
+                CornerCabinetParams::MAX_DEPTH_MM,
+            ],
+            height_range_mm: [
+                CornerCabinetParams::MIN_HEIGHT_MM,
+                CornerCabinetParams::MAX_HEIGHT_MM,
+            ],
+            material_slots: CORNER_CABINET_MATERIAL_SLOTS,
+            search_aliases: &[
+                "corner cabinet",
+                "kitchen corner cabinet",
+                "l corner cabinet",
+                "lazy susan",
+                "diagonal corner cabinet",
+                "upper corner cabinet",
+                "kitchen",
+            ],
+            presets: CORNER_CABINET_PRESETS,
+        },
+        ParametricArchetypeInfo {
+            id: "countertop",
+            name: "Countertop",
+            category: "Kitchen and bathroom",
+            revision: PARAMETRIC_REVISION_V1,
+            width_range_mm: [
+                CountertopParams::MIN_WIDTH_MM,
+                CountertopParams::MAX_WIDTH_MM,
+            ],
+            depth_range_mm: [
+                CountertopParams::MIN_DEPTH_MM,
+                CountertopParams::MAX_DEPTH_MM,
+            ],
+            height_range_mm: [
+                CountertopParams::MIN_THICKNESS_MM,
+                CountertopParams::MAX_THICKNESS_MM,
+            ],
+            material_slots: COUNTERTOP_MATERIAL_SLOTS,
+            search_aliases: &[
+                "countertop",
+                "worktop",
+                "kitchen counter",
+                "counter slab",
+                "sink cutout",
+                "cooktop cutout",
+                "island top",
+                "butcher block",
+                "quartz",
+                "granite",
+                "kitchen",
+            ],
+            presets: COUNTERTOP_PRESETS,
+        },
+        ParametricArchetypeInfo {
+            id: "kitchen-sink",
+            name: "Kitchen sink",
+            category: "Kitchen and bathroom",
+            revision: PARAMETRIC_REVISION_V1,
+            width_range_mm: [
+                KitchenSinkParams::MIN_WIDTH_MM,
+                KitchenSinkParams::MAX_WIDTH_MM,
+            ],
+            depth_range_mm: [
+                KitchenSinkParams::MIN_DEPTH_MM,
+                KitchenSinkParams::MAX_DEPTH_MM,
+            ],
+            height_range_mm: [
+                KitchenSinkParams::MIN_HEIGHT_MM,
+                KitchenSinkParams::MAX_HEIGHT_MM,
+            ],
+            material_slots: KITCHEN_SINK_MATERIAL_SLOTS,
+            search_aliases: &[
+                "kitchen sink",
+                "sink",
+                "basin",
+                "single bowl sink",
+                "double bowl sink",
+                "undermount sink",
+                "farmhouse sink",
+                "apron sink",
+                "faucet",
+                "kitchen",
+            ],
+            presets: KITCHEN_SINK_PRESETS,
+        },
     ];
     ALL
 }
@@ -4681,6 +5490,19 @@ fn l_polygon_normalized(handing: Handing, my: f64, wing_frac: f64) -> Vec<[f64; 
                 [wx, my],
                 [-0.5, my],
             ]
+        }
+    }
+}
+
+fn diagonal_corner_polygon_normalized(handing: Handing, my: f64, wing_frac: f64) -> Vec<[f64; 2]> {
+    match handing {
+        Handing::Left => {
+            let wx = -0.5 + wing_frac;
+            vec![[-0.5, -0.5], [0.5, -0.5], [0.5, my], [wx, 0.5], [-0.5, 0.5]]
+        }
+        Handing::Right => {
+            let wx = 0.5 - wing_frac;
+            vec![[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [wx, 0.5], [-0.5, my]]
         }
     }
 }
@@ -4766,7 +5588,7 @@ mod tests {
     #[test]
     fn all_storage_archetypes_presets_and_legacy_aliases_validate_and_round_trip() {
         let archetypes = parametric_archetypes();
-        assert_eq!(archetypes.len(), 19);
+        assert_eq!(archetypes.len(), 23);
         for arch in archetypes {
             let def = ParametricAsset::from_archetype(arch.id, None).expect("default");
             def.validate().expect("default validates");

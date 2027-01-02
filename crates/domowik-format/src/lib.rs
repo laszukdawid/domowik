@@ -27,9 +27,11 @@ pub use finishes::{
 pub mod layout;
 pub use layout::*;
 pub mod parametric;
+pub mod parametric_kitchen;
 pub mod parametric_living;
 pub mod support;
 pub use parametric::*;
+pub use parametric_kitchen::*;
 pub use parametric_living::*;
 pub use support::*;
 

@@ -5,6 +5,7 @@
 //! emit byte-identical normalized vertices and deterministic cache keys.
 
 mod decor;
+mod kitchen;
 mod primitives;
 mod seating;
 mod storage;
@@ -14,8 +15,9 @@ use crate::appearance::{self, ModelMaterial};
 use crate::{ModelMesh, Preview, Triangle};
 use domowik_format::appearance::MaterialColors;
 use domowik_format::{
-    BenchStyle, ChaiseSide, CurtainPanels, DeskStyle, DoorMechanism, FootprintShape, Handing,
-    ParametricAsset, ParametricKind, WallDecorStyle,
+    BenchStyle, ChaiseSide, CornerCabinetStyle, CurtainPanels, CutoutKind, DeskStyle,
+    DoorMechanism, FootprintShape, Handing, KitchenCabinetVariant, ParametricAsset, ParametricKind,
+    SinkBowlConfig, WallDecorStyle,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -83,6 +85,10 @@ pub(crate) fn build_triangles(spec: &ParametricAsset) -> Result<Vec<Triangle>, S
         ParametricKind::WallDecor(wd) => decor::build_wall_decor(wd, &mut builder)?,
         ParametricKind::LightSwitch(ls) => decor::build_light_switch(ls, &mut builder)?,
         ParametricKind::Receptacle(rc) => decor::build_receptacle(rc, &mut builder)?,
+        ParametricKind::KitchenCabinet(kc) => kitchen::build_kitchen_cabinet(kc, &mut builder)?,
+        ParametricKind::CornerCabinet(cc) => kitchen::build_corner_cabinet(cc, &mut builder)?,
+        ParametricKind::Countertop(ct) => kitchen::build_countertop(ct, &mut builder)?,
+        ParametricKind::KitchenSink(ks) => kitchen::build_kitchen_sink(ks, &mut builder)?,
     }
     let triangles = builder.finish();
     if triangles.is_empty() {
@@ -211,6 +217,8 @@ pub fn resolve_slot_color(
             | "plate"
             | "switch"
             | "outlet"
+            | "worktop"
+            | "basin"
     ) {
         return colors.get("default").copied();
     }
@@ -222,8 +230,16 @@ fn apply_colors(triangles: &mut [Triangle], colors: &MaterialColors) -> Result<(
     if colors.is_empty() {
         return Ok(());
     }
+    let has_default_slot = triangles.iter().any(|t| t.material.key == "default");
     for t in triangles {
-        if let Some(color) = resolve_slot_color(&t.material.key, colors) {
+        let resolved = colors.get(&t.material.key).copied().or_else(|| {
+            if !has_default_slot {
+                resolve_slot_color(&t.material.key, colors)
+            } else {
+                None
+            }
+        });
+        if let Some(color) = resolved {
             t.color[..3].copy_from_slice(&color.rgb().map(f64::from));
             t.texture = None;
         }
@@ -462,6 +478,128 @@ pub fn plan_symbol(spec: &ParametricAsset) -> PlanSymbol {
                 lines.push([[gx + 0.05, -0.35], [gx + 0.05, 0.35]]);
             }
         }
+        ParametricKind::KitchenCabinet(kc) => {
+            let doors = usize::from(kc.resolved_door_count());
+            // Front door/drawer reveal band along +Y front edge
+            lines.push([[-0.46, 0.36], [0.46, 0.36]]);
+            for i in 1..doors {
+                let x = -0.5 + (i as f64) / (doors as f64);
+                lines.push([[x, 0.36], [x, 0.5]]);
+            }
+            match kc.variant {
+                KitchenCabinetVariant::Upper => {
+                    // Architectural dashed-style inner shelf cue for upper wall cabinets
+                    lines.push([[-0.42, -0.10], [-0.14, -0.10]]);
+                    lines.push([[0.14, -0.10], [0.42, -0.10]]);
+                }
+                KitchenCabinetVariant::Tall => {
+                    // Diagonal pantry cross-brace cue
+                    lines.push([[-0.42, -0.42], [0.42, 0.30]]);
+                    lines.push([[0.42, -0.42], [-0.42, 0.30]]);
+                }
+                KitchenCabinetVariant::SinkBase => {
+                    // Recessed sink cutout & basin outline inside top view
+                    lines.push([[-0.34, -0.30], [0.34, -0.30]]);
+                    lines.push([[0.34, -0.30], [0.34, 0.24]]);
+                    lines.push([[0.34, 0.24], [-0.34, 0.24]]);
+                    lines.push([[-0.34, 0.24], [-0.34, -0.30]]);
+                    // Faucet spout stem from back ledge
+                    lines.push([[0.0, -0.42], [0.0, -0.18]]);
+                }
+                KitchenCabinetVariant::Island => {
+                    // Seating overhang setback line along back (-Y)
+                    lines.push([[-0.46, -0.22], [0.46, -0.22]]);
+                }
+                KitchenCabinetVariant::Base => {}
+            }
+        }
+        ParametricKind::CornerCabinet(cc) => {
+            let run_d = cc.resolved_run_depth_mm();
+            let my = -0.5 + (run_d / cc.depth_mm).clamp(0.1, 0.9);
+            let wf = (run_d / cc.width_mm).clamp(0.1, 0.9);
+            match cc.style {
+                CornerCabinetStyle::LCorner => {
+                    let ix = match cc.handing {
+                        Handing::Left => -0.5 + wf,
+                        Handing::Right => 0.5 - wf,
+                    };
+                    lines.push([[ix, -0.46], [ix, my]]);
+                    lines.push([[-0.46, my], [0.46, my]]);
+                }
+                CornerCabinetStyle::Diagonal => {
+                    let (p0, p1) = match cc.handing {
+                        Handing::Left => ([0.44, my - 0.04], [-0.5 + wf - 0.04, 0.44]),
+                        Handing::Right => ([-0.44, my - 0.04], [0.5 - wf + 0.04, 0.44]),
+                    };
+                    lines.push([p0, p1]);
+                }
+            }
+        }
+        ParametricKind::Countertop(ct) => {
+            // Inset edge cue + explicit schematic outlines for every cutout
+            lines.push([[-0.46, 0.42], [0.46, 0.42]]);
+            if let Ok((_, shift)) = ct.centered_outline_mm() {
+                for cu in &ct.cutouts {
+                    let cx = (cu.center_x_mm - shift[0]) / ct.width_mm;
+                    let cy = (cu.center_y_mm - shift[1]) / ct.depth_mm;
+                    let hw = (cu.width_mm / ct.width_mm) * 0.5;
+                    let hd = (cu.depth_mm / ct.depth_mm) * 0.5;
+                    let (x0, x1, y0, y1) = (cx - hw, cx + hw, cy - hd, cy + hd);
+                    lines.push([[x0, y0], [x1, y0]]);
+                    lines.push([[x1, y0], [x1, y1]]);
+                    lines.push([[x1, y1], [x0, y1]]);
+                    lines.push([[x0, y1], [x0, y0]]);
+                    match cu.kind {
+                        CutoutKind::Sink => {
+                            lines.push([[cx - hw * 0.25, cy], [cx + hw * 0.25, cy]]);
+                            lines.push([[cx, cy - hd * 0.25], [cx, cy + hd * 0.25]]);
+                        }
+                        CutoutKind::Cooktop => {
+                            for bx in [-0.45, 0.45] {
+                                for by in [-0.45, 0.45] {
+                                    let px = cx + bx * hw;
+                                    let py = cy + by * hd;
+                                    lines.push([[px - hw * 0.14, py], [px + hw * 0.14, py]]);
+                                    lines.push([[px, py - hd * 0.14], [px, py + hd * 0.14]]);
+                                }
+                            }
+                        }
+                        CutoutKind::Custom => {
+                            lines.push([[x0, y0], [x1, y1]]);
+                        }
+                    }
+                }
+            }
+        }
+        ParametricKind::KitchenSink(ks) => {
+            let x_end = if ks.drainboard { 0.14 } else { 0.42 };
+            let draw_bowl = |lines: &mut Vec<[[f64; 2]; 2]>, x0: f64, x1: f64| {
+                lines.push([[x0, -0.26], [x1, -0.26]]);
+                lines.push([[x1, -0.26], [x1, 0.38]]);
+                lines.push([[x1, 0.38], [x0, 0.38]]);
+                lines.push([[x0, 0.38], [x0, -0.26]]);
+                let mx = 0.5 * (x0 + x1);
+                lines.push([[mx - 0.05, 0.06], [mx + 0.05, 0.06]]);
+                lines.push([[mx, 0.01], [mx, 0.11]]);
+            };
+            match ks.bowls {
+                SinkBowlConfig::Single => draw_bowl(&mut lines, -0.42, x_end),
+                SinkBowlConfig::Double => {
+                    let mid = 0.5 * (-0.42 + x_end);
+                    draw_bowl(&mut lines, -0.42, mid - 0.03);
+                    draw_bowl(&mut lines, mid + 0.03, x_end);
+                }
+            }
+            if ks.drainboard {
+                for r in 0..3 {
+                    let ry = -0.18 + (r as f64) * 0.22;
+                    lines.push([[0.20, ry], [0.42, ry]]);
+                }
+            }
+            // Rear faucet spout indicator
+            let fx = 0.5 * (-0.42 + x_end);
+            lines.push([[fx, -0.44], [fx, -0.14]]);
+        }
     }
     PlanSymbol {
         lines,
@@ -471,6 +609,7 @@ pub fn plan_symbol(spec: &ParametricAsset) -> PlanSymbol {
                 | ParametricKind::Rug(_)
                 | ParametricKind::Ottoman(_)
                 | ParametricKind::Stool(_)
+                | ParametricKind::Countertop(_)
         ),
         outline: spec.footprint_polygon_normalized(),
     }
