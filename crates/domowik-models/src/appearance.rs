@@ -4,6 +4,74 @@ use domowik_format::appearance::MaterialColors;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
+/// Packed per-vertex PBR material record size in bytes (2 × `Unorm8x4`).
+pub const MATERIAL_BYTES_PER_VERTEX: usize = 8;
+/// `material_flags` bit 0: surface uses physically-based metallic-roughness
+/// shading; unset (`0`) selects legacy architectural compatibility shading.
+pub const MATERIAL_FLAG_PBR: u8 = 1;
+/// Legacy/architectural matte dielectric default roughness (`0.85` -> `217/255`).
+pub const LEGACY_DEFAULT_ROUGHNESS: f64 = 0.85;
+/// Packed 8-byte default for legacy/architectural matte surfaces:
+/// `[metallic=0, roughness=217 (~0.85), reserved=0, flags=0, emissive=(0,0,0), reserved=0]`.
+pub const LEGACY_DEFAULT_MATERIAL_BYTES: [u8; MATERIAL_BYTES_PER_VERTEX] =
+    [0, 217, 0, 0, 0, 0, 0, 0];
+
+/// Scalar metallic-roughness PBR factors retained from a glTF material.
+/// Factors are finite and clamped to `[0.0, 1.0]`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PbrMaterial {
+    pub metallic_factor: f64,
+    pub roughness_factor: f64,
+    pub emissive_factor: [f64; 3],
+    pub pbr_enabled: bool,
+}
+
+impl PbrMaterial {
+    pub fn new(
+        metallic_factor: f64,
+        roughness_factor: f64,
+        emissive_factor: [f64; 3],
+        pbr_enabled: bool,
+    ) -> Self {
+        let unit = |v: f64| {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        Self {
+            metallic_factor: unit(metallic_factor),
+            roughness_factor: unit(roughness_factor),
+            emissive_factor: emissive_factor.map(unit),
+            pbr_enabled,
+        }
+    }
+
+    /// Packs scalar factors into the 8-byte per-vertex GPU/DSW3 layout
+    /// (2 × `Unorm8x4`):
+    /// - `[0..4]`: `[metallic_u8, roughness_u8, reserved_0, flags_u8]`
+    /// - `[4..8]`: `[emissive_r_u8, emissive_g_u8, emissive_b_u8, reserved_0]`
+    pub fn pack_bytes(self) -> [u8; MATERIAL_BYTES_PER_VERTEX] {
+        let q = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        [
+            q(self.metallic_factor),
+            q(self.roughness_factor),
+            0,
+            if self.pbr_enabled {
+                MATERIAL_FLAG_PBR
+            } else {
+                0
+            },
+            q(self.emissive_factor[0]),
+            q(self.emissive_factor[1]),
+            q(self.emissive_factor[2]),
+            0,
+        ]
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelMaterial {
@@ -11,13 +79,40 @@ pub struct ModelMaterial {
     pub name: String,
     /// Original display-space sRGB plus opacity, in [0,1].
     pub color: [f64; 4],
+    /// Scalar glTF PBR factors when authored on the source material;
+    /// absent for legacy/architectural matte surfaces.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pbr: Option<PbrMaterial>,
 }
 impl ModelMaterial {
-    pub(crate) fn new(key: String, name: String, color: [f64; 4]) -> Self {
+    pub fn new(key: String, name: String, color: [f64; 4]) -> Self {
+        Self::with_pbr(key, name, color, None)
+    }
+
+    pub(crate) fn with_pbr(
+        key: String,
+        name: String,
+        color: [f64; 4],
+        pbr: Option<PbrMaterial>,
+    ) -> Self {
         Self {
             key,
             name,
             color: color.map(|c| c.clamp(0., 1.)),
+            pbr,
+        }
+    }
+
+    /// Returns whether this material carries glTF-authored PBR shading.
+    pub fn has_pbr(&self) -> bool {
+        self.pbr.is_some_and(|p| p.pbr_enabled)
+    }
+
+    /// Packed 8-byte per-vertex material record for GPU and DSW3 transport.
+    pub fn packed_bytes(&self) -> [u8; MATERIAL_BYTES_PER_VERTEX] {
+        match self.pbr {
+            Some(pbr) => pbr.pack_bytes(),
+            None => LEGACY_DEFAULT_MATERIAL_BYTES,
         }
     }
 }
@@ -69,6 +164,7 @@ impl ModelMesh {
                 .texture
                 .as_ref()
                 .map_or(0, |t| t.rgba.len() + t.coordinates.len() * 4)
+            + self.material_bytes.as_ref().map_or(0, Vec::len)
     }
 
     /// Reuses decoded geometry and material membership without another decode or

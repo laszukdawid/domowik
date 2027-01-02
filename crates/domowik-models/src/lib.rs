@@ -277,6 +277,12 @@ pub struct ModelMesh {
     /// Absent for colour-only models. Not authoritative document content.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub texture: Option<ModelTexture>,
+    /// Packed per-vertex scalar PBR material bytes (`8 * vertex_count`,
+    /// 2 × `Unorm8x4`: `[metallic_u8, roughness_u8, 0, flags_u8, emissive_r_u8,
+    /// emissive_g_u8, emissive_b_u8, 0]`). Present when any primitive carries
+    /// glTF-authored PBR factors; absent for legacy/matte models.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub material_bytes: Option<Vec<u8>>,
     pub height_ratio: f64,
     pub source_triangles: usize,
     pub triangles: usize,
@@ -344,6 +350,7 @@ pub(crate) fn build_mesh(triangles: &[Triangle], budget: usize) -> Result<ModelM
         return Err("Model proportions exceed GPU coordinate range".into());
     }
     let materials = appearance::collect(triangles);
+    let has_pbr = materials.iter().any(appearance::ModelMaterial::has_pbr);
     let material_indices: std::collections::BTreeMap<_, _> = materials
         .iter()
         .enumerate()
@@ -361,159 +368,56 @@ pub(crate) fn build_mesh(triangles: &[Triangle], budget: usize) -> Result<ModelM
         }
     }
 
-    let (vertices, coordinates, triangle_materials, lod_method) = if triangles.len() <= budget {
-        // Exact-geometry fast path: preserve unquantized vertex positions,
-        // UV seams, material boundaries, and valid source normals.
-        let mut vertices = Vec::with_capacity(triangles.len() * 30);
-        let mut coordinates = if images.is_empty() {
-            Vec::new()
-        } else {
-            Vec::with_capacity(triangles.len() * 15)
-        };
-        let mut triangle_materials = Vec::with_capacity(triangles.len());
-        // Position normalization applies diag(1/extent_x, 1/extent_x, 1/extent_z),
-        // whose inverse-transpose normal matrix is proportional to
-        // diag(extent_x, extent_x, extent_z). Scale by max(extent_x, extent_z)
-        // so normal mapping is invariant to absolute model scale.
-        let extent_scale = extent[0].max(extent[2]);
-        let norm_scale = [
-            extent[0] / extent_scale,
-            extent[0] / extent_scale,
-            extent[2] / extent_scale,
-        ];
-        for t in triangles {
-            let p = t.points.map(|pt| {
-                [
-                    (pt[0] - min[0]) / extent[0] - 0.5,
-                    (pt[1] - min[1]) / extent[0],
-                    (pt[2] - min[2]) / extent[2] - 0.5,
-                ]
-            });
-            let a = std::array::from_fn::<_, 3, _>(|k| p[1][k] - p[0][k]);
-            let b = std::array::from_fn::<_, 3, _>(|k| p[2][k] - p[0][k]);
-            let face_n = [
-                a[1] * b[2] - a[2] * b[1],
-                a[2] * b[0] - a[0] * b[2],
-                a[0] * b[1] - a[1] * b[0],
+    let (vertices, coordinates, material_bytes, triangle_materials, lod_method) =
+        if triangles.len() <= budget {
+            // Exact-geometry fast path: preserve unquantized vertex positions,
+            // UV seams, material boundaries, and valid source normals.
+            let mut vertices = Vec::with_capacity(triangles.len() * 30);
+            let mut coordinates = if images.is_empty() {
+                Vec::new()
+            } else {
+                Vec::with_capacity(triangles.len() * 15)
+            };
+            let mut material_bytes = if has_pbr {
+                Vec::with_capacity(triangles.len() * 3 * appearance::MATERIAL_BYTES_PER_VERTEX)
+            } else {
+                Vec::new()
+            };
+            let mut triangle_materials = Vec::with_capacity(triangles.len());
+            // Position normalization applies diag(1/extent_x, 1/extent_x, 1/extent_z),
+            // whose inverse-transpose normal matrix is proportional to
+            // diag(extent_x, extent_x, extent_z). Scale by max(extent_x, extent_z)
+            // so normal mapping is invariant to absolute model scale.
+            let extent_scale = extent[0].max(extent[2]);
+            let norm_scale = [
+                extent[0] / extent_scale,
+                extent[0] / extent_scale,
+                extent[2] / extent_scale,
             ];
-            let face_len = face_n[0].hypot(face_n[1]).hypot(face_n[2]);
-            if !face_len.is_finite() || face_len <= 1e-15 {
-                continue;
-            }
-            let unit_face_n = [
-                face_n[0] / face_len,
-                face_n[1] / face_len,
-                face_n[2] / face_len,
-            ];
-            let layer = t
-                .texture
-                .as_ref()
-                .map(|s| {
-                    images
-                        .iter()
-                        .position(|i| std::sync::Arc::ptr_eq(i, &s.image))
-                        .unwrap() as i32
-                })
-                .unwrap_or(-1);
-            let wrap = t.texture.as_ref().map(|s| s.wrap).unwrap_or([0; 2]);
-            triangle_materials.push(material_indices[t.material.key.as_str()]);
-            for (i, pt) in p.into_iter().enumerate() {
-                let normal = t
-                    .normals
-                    .and_then(|ns| {
-                        let sn = ns[i];
-                        let sn_len = sn[0].hypot(sn[1]).hypot(sn[2]);
-                        if !sn.iter().all(|v| v.is_finite())
-                            || !sn_len.is_finite()
-                            || sn_len <= 1e-12
-                        {
-                            return None;
-                        }
-                        let mapped = [
-                            sn[0] / sn_len * norm_scale[0],
-                            sn[1] / sn_len * norm_scale[1],
-                            sn[2] / sn_len * norm_scale[2],
-                        ];
-                        let len = mapped[0].hypot(mapped[1]).hypot(mapped[2]);
-                        if !len.is_finite() || len <= f64::MIN_POSITIVE {
-                            return None;
-                        }
-                        let unit = [mapped[0] / len, mapped[1] / len, mapped[2] / len];
-                        unit.iter().all(|v| (*v as f32).is_finite()).then_some(unit)
-                    })
-                    .unwrap_or(unit_face_n);
-                vertices.extend(pt.map(|v| v as f32));
-                vertices.extend(normal.map(|v| v as f32));
-                vertices.extend(t.color.map(|v| v.clamp(0., 1.) as f32));
-                if !images.is_empty() {
-                    coordinates.extend([
-                        t.uv[i][0] as f32,
-                        t.uv[i][1] as f32,
-                        layer as f32,
-                        wrap[0] as f32,
-                        wrap[1] as f32,
-                    ]);
-                }
-            }
-        }
-        if vertices.is_empty() {
-            return Err("Model has no non-degenerate triangles".into());
-        }
-        (
-            vertices,
-            coordinates,
-            triangle_materials,
-            MeshLodMethod::Exact,
-        )
-    } else {
-        // Bounded simplification path for meshes exceeding the triangle budget.
-        // Aborts each grid pass as soon as it exceeds `budget` so peak working
-        // allocations stay O(budget).
-        let mut vertices = Vec::new();
-        let mut coordinates = Vec::new();
-        let mut triangle_materials = Vec::new();
-        let mut over_budget = true;
-        for grid in [128., 64., 32., 16., 8.] {
-            vertices.clear();
-            coordinates.clear();
-            triangle_materials.clear();
-            over_budget = false;
-            let mut seen = std::collections::BTreeSet::new();
-            let mut seen_plain = std::collections::BTreeSet::new();
             for t in triangles {
-                let keys = t.points.map(|p| {
-                    std::array::from_fn::<_, 3, _>(|k| {
-                        if extent[k] == 0. {
-                            0i32
-                        } else {
-                            ((p[k] - min[k]) / extent[k] * grid).round() as i32
-                        }
-                    })
-                });
-                if keys[0] == keys[1] || keys[1] == keys[2] || keys[2] == keys[0] {
-                    continue;
-                }
-                let p = keys.map(|p| {
+                let p = t.points.map(|pt| {
                     [
-                        (p[0] as f64 / grid) - 0.5,
-                        p[1] as f64 / grid * height_ratio,
-                        (p[2] as f64 / grid) - 0.5,
+                        (pt[0] - min[0]) / extent[0] - 0.5,
+                        (pt[1] - min[1]) / extent[0],
+                        (pt[2] - min[2]) / extent[2] - 0.5,
                     ]
                 });
                 let a = std::array::from_fn::<_, 3, _>(|k| p[1][k] - p[0][k]);
                 let b = std::array::from_fn::<_, 3, _>(|k| p[2][k] - p[0][k]);
-                let n = [
+                let face_n = [
                     a[1] * b[2] - a[2] * b[1],
                     a[2] * b[0] - a[0] * b[2],
                     a[0] * b[1] - a[1] * b[0],
                 ];
-                let length = n[0].hypot(n[1]).hypot(n[2]);
-                if length <= 1e-12 {
+                let face_len = face_n[0].hypot(face_n[1]).hypot(face_n[2]);
+                if !face_len.is_finite() || face_len <= 1e-15 {
                     continue;
                 }
-                let mut ordered = keys;
-                ordered.sort();
-                let color = t.color.map(|c| (c.clamp(0., 1.) * 255.).round() as u8);
+                let unit_face_n = [
+                    face_n[0] / face_len,
+                    face_n[1] / face_len,
+                    face_n[2] / face_len,
+                ];
                 let layer = t
                     .texture
                     .as_ref()
@@ -524,26 +428,36 @@ pub(crate) fn build_mesh(triangles: &[Triangle], budget: usize) -> Result<ModelM
                             .unwrap() as i32
                     })
                     .unwrap_or(-1);
-                let uv_key = t.uv.map(|uv| uv.map(f64::to_bits));
                 let wrap = t.texture.as_ref().map(|s| s.wrap).unwrap_or([0; 2]);
-                let unique = if images.is_empty() {
-                    // Colour-only models retain the compact pre-texture LOD key
-                    // and do not allocate a redundant derived UV array.
-                    seen_plain.insert((ordered, color, &t.material.key))
-                } else {
-                    seen.insert((ordered, color, layer, uv_key, wrap, &t.material.key))
-                };
-                if !unique {
-                    continue;
-                }
-                if triangle_materials.len() >= budget {
-                    over_budget = true;
-                    break;
-                }
+                let packed_mat = t.material.packed_bytes();
                 triangle_materials.push(material_indices[t.material.key.as_str()]);
-                for (i, p) in p.into_iter().enumerate() {
-                    vertices.extend(p.map(|v| v as f32));
-                    vertices.extend(n.map(|v| (v / length) as f32));
+                for (i, pt) in p.into_iter().enumerate() {
+                    let normal = t
+                        .normals
+                        .and_then(|ns| {
+                            let sn = ns[i];
+                            let sn_len = sn[0].hypot(sn[1]).hypot(sn[2]);
+                            if !sn.iter().all(|v| v.is_finite())
+                                || !sn_len.is_finite()
+                                || sn_len <= 1e-12
+                            {
+                                return None;
+                            }
+                            let mapped = [
+                                sn[0] / sn_len * norm_scale[0],
+                                sn[1] / sn_len * norm_scale[1],
+                                sn[2] / sn_len * norm_scale[2],
+                            ];
+                            let len = mapped[0].hypot(mapped[1]).hypot(mapped[2]);
+                            if !len.is_finite() || len <= f64::MIN_POSITIVE {
+                                return None;
+                            }
+                            let unit = [mapped[0] / len, mapped[1] / len, mapped[2] / len];
+                            unit.iter().all(|v| (*v as f32).is_finite()).then_some(unit)
+                        })
+                        .unwrap_or(unit_face_n);
+                    vertices.extend(pt.map(|v| v as f32));
+                    vertices.extend(normal.map(|v| v as f32));
                     vertices.extend(t.color.map(|v| v.clamp(0., 1.) as f32));
                     if !images.is_empty() {
                         coordinates.extend([
@@ -554,22 +468,133 @@ pub(crate) fn build_mesh(triangles: &[Triangle], budget: usize) -> Result<ModelM
                             wrap[1] as f32,
                         ]);
                     }
+                    if has_pbr {
+                        material_bytes.extend_from_slice(&packed_mat);
+                    }
                 }
             }
-            if !over_budget {
-                break;
+            if vertices.is_empty() {
+                return Err("Model has no non-degenerate triangles".into());
             }
-        }
-        if over_budget {
-            return Err("Model cannot fit the interactive LOD budget".into());
-        }
-        (
-            vertices,
-            coordinates,
-            triangle_materials,
-            MeshLodMethod::Simplified,
-        )
-    };
+            (
+                vertices,
+                coordinates,
+                material_bytes,
+                triangle_materials,
+                MeshLodMethod::Exact,
+            )
+        } else {
+            // Bounded simplification path for meshes exceeding the triangle budget.
+            // Aborts each grid pass as soon as it exceeds `budget` so peak working
+            // allocations stay O(budget).
+            let mut vertices = Vec::new();
+            let mut coordinates = Vec::new();
+            let mut material_bytes = Vec::new();
+            let mut triangle_materials = Vec::new();
+            let mut over_budget = true;
+            for grid in [128., 64., 32., 16., 8.] {
+                vertices.clear();
+                coordinates.clear();
+                material_bytes.clear();
+                triangle_materials.clear();
+                over_budget = false;
+                let mut seen = std::collections::BTreeSet::new();
+                let mut seen_plain = std::collections::BTreeSet::new();
+                for t in triangles {
+                    let keys = t.points.map(|p| {
+                        std::array::from_fn::<_, 3, _>(|k| {
+                            if extent[k] == 0. {
+                                0i32
+                            } else {
+                                ((p[k] - min[k]) / extent[k] * grid).round() as i32
+                            }
+                        })
+                    });
+                    if keys[0] == keys[1] || keys[1] == keys[2] || keys[2] == keys[0] {
+                        continue;
+                    }
+                    let p = keys.map(|p| {
+                        [
+                            (p[0] as f64 / grid) - 0.5,
+                            p[1] as f64 / grid * height_ratio,
+                            (p[2] as f64 / grid) - 0.5,
+                        ]
+                    });
+                    let a = std::array::from_fn::<_, 3, _>(|k| p[1][k] - p[0][k]);
+                    let b = std::array::from_fn::<_, 3, _>(|k| p[2][k] - p[0][k]);
+                    let n = [
+                        a[1] * b[2] - a[2] * b[1],
+                        a[2] * b[0] - a[0] * b[2],
+                        a[0] * b[1] - a[1] * b[0],
+                    ];
+                    let length = n[0].hypot(n[1]).hypot(n[2]);
+                    if length <= 1e-12 {
+                        continue;
+                    }
+                    let mut ordered = keys;
+                    ordered.sort();
+                    let color = t.color.map(|c| (c.clamp(0., 1.) * 255.).round() as u8);
+                    let layer = t
+                        .texture
+                        .as_ref()
+                        .map(|s| {
+                            images
+                                .iter()
+                                .position(|i| std::sync::Arc::ptr_eq(i, &s.image))
+                                .unwrap() as i32
+                        })
+                        .unwrap_or(-1);
+                    let uv_key = t.uv.map(|uv| uv.map(f64::to_bits));
+                    let wrap = t.texture.as_ref().map(|s| s.wrap).unwrap_or([0; 2]);
+                    let unique = if images.is_empty() {
+                        // Colour-only models retain the compact pre-texture LOD key
+                        // and do not allocate a redundant derived UV array.
+                        seen_plain.insert((ordered, color, &t.material.key))
+                    } else {
+                        seen.insert((ordered, color, layer, uv_key, wrap, &t.material.key))
+                    };
+                    if !unique {
+                        continue;
+                    }
+                    if triangle_materials.len() >= budget {
+                        over_budget = true;
+                        break;
+                    }
+                    let packed_mat = t.material.packed_bytes();
+                    triangle_materials.push(material_indices[t.material.key.as_str()]);
+                    for (i, p) in p.into_iter().enumerate() {
+                        vertices.extend(p.map(|v| v as f32));
+                        vertices.extend(n.map(|v| (v / length) as f32));
+                        vertices.extend(t.color.map(|v| v.clamp(0., 1.) as f32));
+                        if !images.is_empty() {
+                            coordinates.extend([
+                                t.uv[i][0] as f32,
+                                t.uv[i][1] as f32,
+                                layer as f32,
+                                wrap[0] as f32,
+                                wrap[1] as f32,
+                            ]);
+                        }
+                        if has_pbr {
+                            material_bytes.extend_from_slice(&packed_mat);
+                        }
+                    }
+                }
+                if !over_budget {
+                    break;
+                }
+            }
+            if over_budget {
+                return Err("Model cannot fit the interactive LOD budget".into());
+            }
+            (
+                vertices,
+                coordinates,
+                material_bytes,
+                triangle_materials,
+                MeshLodMethod::Simplified,
+            )
+        };
     if vertices.len() / 30 > budget || vertices.is_empty() {
         return Err("Model cannot fit the interactive LOD budget".into());
     }
@@ -578,6 +603,7 @@ pub(crate) fn build_mesh(triangles: &[Triangle], budget: usize) -> Result<ModelM
     }
     Ok(ModelMesh {
         texture: texture::array(&images, coordinates)?,
+        material_bytes: has_pbr.then_some(material_bytes),
         height_ratio,
         source_triangles: triangles.len(),
         triangles: vertices.len() / 30,

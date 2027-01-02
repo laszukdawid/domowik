@@ -148,29 +148,37 @@ impl WebRenderer {
                 transparent: p.transparent,
             })
             .collect();
+        let instance_only =
+            frame.header.extra.get("instanceOnly") == Some(&serde_json::Value::Bool(true));
         self.renderer
-            .set_scene_textured(
+            .set_scene_with_materials(
                 frame
                     .meshes
                     .iter()
-                    .filter(|_| {
-                        frame.header.extra.get("instanceOnly")
-                            != Some(&serde_json::Value::Bool(true))
-                    })
+                    .filter(|_| !instance_only)
                     .map(|(k, v)| (k.as_str(), v.as_slice())),
                 &instances,
-                frame.textures.iter().map(|(key, t)| {
-                    (
-                        key.as_str(),
-                        domowik_renderer::TextureData {
-                            width: t.width,
-                            height: t.height,
-                            layers: t.layers,
-                            rgba: &t.rgba,
-                            coordinates: &t.coordinates,
-                        },
-                    )
-                }),
+                frame
+                    .textures
+                    .iter()
+                    .filter(|_| !instance_only)
+                    .map(|(key, t)| {
+                        (
+                            key.as_str(),
+                            domowik_renderer::TextureData {
+                                width: t.width,
+                                height: t.height,
+                                layers: t.layers,
+                                rgba: &t.rgba,
+                                coordinates: &t.coordinates,
+                            },
+                        )
+                    }),
+                frame
+                    .materials
+                    .iter()
+                    .filter(|_| !instance_only)
+                    .map(|(key, bytes)| (key.as_str(), bytes.as_slice())),
             )
             .map_err(|e| JsError::new(&e))?;
         Ok(crate::scene_summary(&frame))

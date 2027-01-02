@@ -162,5 +162,81 @@ int main(int argc,char** argv) {
     g_assert_cmpstr(prepared.groups[4].mesh.c_str(),==,"builtin:door_glass");
     g_assert_true(prepared.groups[4].transparent);
   });
+  g_test_add_func("/scene/pbr-materials-decode-and-cache-invalidation",[]{
+    // Untextured PBR mesh with valid 8 * vertex_count materials bytes decodes cleanly.
+    const float vertices[30]={};
+    const uint8_t chrome[24]={
+      245,33,0,1,0,0,0,0,
+      245,33,0,1,0,0,0,0,
+      245,33,0,1,0,0,0,0,
+    };
+    const uint8_t matte[24]={
+      0,217,0,1,0,0,0,0,
+      0,217,0,1,0,0,0,0,
+      0,217,0,1,0,0,0,0,
+    };
+    auto make_mesh=[&](const uint8_t* mat,size_t mat_len){
+      auto* m=fl_value_new_map();
+      fl_value_set_string_take(m,"vertices",fl_value_new_float32_list(vertices,30));
+      if(mat){fl_value_set_string_take(m,"materials",fl_value_new_uint8_list(mat,mat_len));}
+      return m;
+    };
+    g_autoptr(FlValue) valid=make_mesh(chrome,24);
+    Mesh decoded_chrome;
+    g_assert_true(decode_mesh(valid,decoded_chrome));
+    g_assert_cmpuint(decoded_chrome.materials.size(),==,24);
+    g_assert_cmpuint(decoded_chrome.materials[0],==,245);
+    g_assert_cmpuint(decoded_chrome.materials[3],==,1);
+
+    // Wrong length or wrong type is rejected.
+    g_autoptr(FlValue) short_mat=make_mesh(chrome,16);
+    Mesh bad;
+    g_assert_false(decode_mesh(short_mat,bad));
+    g_autoptr(FlValue) wrong_type=fl_value_new_map();
+    fl_value_set_string_take(wrong_type,"vertices",fl_value_new_float32_list(vertices,30));
+    fl_value_set_string_take(wrong_type,"materials",fl_value_new_string("bad"));
+    g_assert_false(decode_mesh(wrong_type,bad));
+
+    // same_mesh detects material-only changes and presence/absence of materials.
+    g_autoptr(FlValue) valid_matte=make_mesh(matte,24);
+    Mesh decoded_matte;
+    g_assert_true(decode_mesh(valid_matte,decoded_matte));
+    g_autoptr(FlValue) plain_val=make_mesh(nullptr,0);
+    Mesh decoded_plain;
+    g_assert_true(decode_mesh(plain_val,decoded_plain));
+    g_assert_true(same_mesh(decoded_chrome,decoded_chrome));
+    g_assert_false(same_mesh(decoded_chrome,decoded_matte));
+    g_assert_false(same_mesh(decoded_chrome,decoded_plain));
+  });
+  g_test_add_func("/scene/camera-world-pos",[]{
+    const std::array<float,16> id={1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
+    const auto ortho=camera_world_pos(id);
+    g_assert_cmpfloat(ortho[3],==,0.f);
+    g_assert_cmpfloat(std::abs(ortho[2]+1.f),<=,1e-5f);
+
+    // Simple perspective projection looking down -Z from eye=(0, 2, 5).
+    const float n=0.1f,f=100.f,cot=1.7320508f;
+    const std::array<float,16> proj={
+      cot,0,0,0,
+      0,cot,0,0,
+      0,0,(f+n)/(n-f),-1,
+      0,0,2*f*n/(n-f),0,
+    };
+    const std::array<float,16> view={
+      1,0,0,0,
+      0,1,0,0,
+      0,0,1,0,
+      0,-2,-5,1,
+    };
+    std::array<float,16> vp{};
+    for(int c=0;c<4;++c)for(int r=0;r<4;++r){
+      float s=0.f;for(int k=0;k<4;++k)s+=proj[k*4+r]*view[c*4+k];vp[c*4+r]=s;
+    }
+    const auto persp=camera_world_pos(vp);
+    g_assert_cmpfloat(persp[3],==,1.f);
+    g_assert_cmpfloat(std::abs(persp[0]-0.f),<=,1e-3f);
+    g_assert_cmpfloat(std::abs(persp[1]-2.f),<=,1e-3f);
+    g_assert_cmpfloat(std::abs(persp[2]-5.f),<=,1e-3f);
+  });
   return g_test_run();
 }

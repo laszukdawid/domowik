@@ -98,16 +98,19 @@ working external-cache profile.
 
 Embedded GLB base-colour textures support PNG/JPEG/WebP, float or normalized
 integer UVs (`TEXCOORD_0/1`, including Draco), `KHR_texture_transform`, and
-repeat/clamp/mirrored wrapping. Filtering is bilinear without mipmaps; this is
-diffuse textured rendering, not full glTF PBR or material-alpha fidelity.
-External files/data URIs, OBJ texture maps, normal and roughness maps remain
-unsupported. Referenced malformed/unsupported images produce diagnostics.
+repeat/clamp/mirrored wrapping. Scalar glTF PBR factors (`metallicFactor`,
+`roughnessFactor`, and `emissiveFactor`) are retained per primitive for
+metallic-roughness GGX shading. Filtering is bilinear without mipmaps; external
+files/data URIs, OBJ texture maps, normal maps, metallic-roughness maps, and
+emissive maps remain unsupported. Referenced malformed/unsupported images produce diagnostics.
 Source images are limited to 4096 pixels per edge, reduced to at most 2048 for
 display, at most 16 base-colour images and 64 MiB of decoded display pixels per
-model; the bridge's 128 MiB cache also counts textures and UVs. Limits affect
-derived rendering only. Original embedded bytes and the plan format do not
-change. Internal browser frames use DSW2 when textured (DSW1 otherwise); update
-core and renderer modules together. Old scene readers reject DSW2 explicitly.
+model; the bridge's 128 MiB cache also counts textures, UVs, and per-vertex
+material bytes. Limits affect derived rendering only. Original embedded bytes
+and the plan format do not change. Internal browser frames use DSW3 when
+carrying per-vertex PBR materials, DSW2 when textured without materials, and
+DSW1 otherwise; update core and renderer modules together. Old scene readers
+reject DSW2 and DSW3 explicitly.
 
 Supported model paths are GLB, OBJ, ZIP-OBJ and self-contained OpenUSD
 (`.usda`, `.usdc`, `.usdz`), with static scene handling. GLB, OBJ, ZIP-OBJ and

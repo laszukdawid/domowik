@@ -723,6 +723,7 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
         })) as Map<String, Object?>;
         if (!current()) return;
         final texture = mesh['texture'] as Map<String, Object?>?;
+        final materialBytes = mesh['materialBytes'] as List?;
         await _presenter.invokeMethod<void>('mesh', {
           'session': surface,
           'id': digest,
@@ -739,6 +740,10 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
                     .toList(),
               ),
             },
+          if (materialBytes != null)
+            'materials': materialBytes is Uint8List
+                ? materialBytes
+                : Uint8List.fromList(materialBytes.cast<int>()),
           'vertices': Float32List.fromList(
             (mesh['vertices'] as List)
                 .cast<num>()

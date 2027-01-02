@@ -5304,11 +5304,11 @@ pub unsafe extern "C" fn domowik_plan_assets(
             };
             let result = match input {
                 ResolvedInput::PlaceholderBox => {
-                    serde_json::to_vec(&vec![domowik_models::appearance::ModelMaterial {
-                        key: "default".to_owned(),
-                        name: "Placeholder color".to_owned(),
-                        color: [0.85, 0.85, 0.85, 1.0],
-                    }])
+                    serde_json::to_vec(&vec![domowik_models::appearance::ModelMaterial::new(
+                        "default".to_owned(),
+                        "Placeholder color".to_owned(),
+                        [0.85, 0.85, 0.85, 1.0],
+                    )])
                     .map_err(|e| e.to_string())
                 }
                 ResolvedInput::Parametric(spec) => {
@@ -6976,11 +6976,108 @@ def Mesh "Lamp" {
         let warm = scene_frame_of(h, json!({"levelIds":[level],"poseOnly":true,"sceneToken":frame.header.extra["sceneToken"]})).unwrap();
         assert_eq!(warm.header.extra["instanceOnly"], true);
         assert!(warm.textures.is_empty());
+        assert!(warm.materials.is_empty());
         assert_eq!(
             warm.header.extra["modelDecodes"],
             frame.header.extra["modelDecodes"]
         );
         assert_eq!(state(h)["document_revision"], before["document_revision"]);
+        assert_eq!(domowik_plan_close(h), status::OK);
+    }
+
+    #[test]
+    fn gltf_pbr_materials_cross_dsw3_scene_frames_and_linux_mesh_json() {
+        let positions: Vec<u8> = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let indices: Vec<u8> = [0u32, 1, 2]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let mut bin = Vec::new();
+        bin.extend_from_slice(&positions);
+        let idx_offset = bin.len();
+        bin.extend_from_slice(&indices);
+        bin.resize(bin.len().next_multiple_of(4), 0);
+        let j = json!({
+            "asset": {"version": "2.0"},
+            "buffers": [{"byteLength": bin.len()}],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": positions.len()},
+                {"buffer": 0, "byteOffset": idx_offset, "byteLength": indices.len()}
+            ],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "type": "VEC3", "count": 3},
+                {"bufferView": 1, "componentType": 5125, "type": "SCALAR", "count": 3}
+            ],
+            "materials": [{
+                "name": "ChromeLamp",
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": [0.9, 0.9, 0.92, 1.0],
+                    "metallicFactor": 0.96,
+                    "roughnessFactor": 0.13
+                },
+                "emissiveFactor": [0.2, 0.4, 0.6]
+            }],
+            "meshes": [{"primitives": [{"material": 0, "attributes": {"POSITION": 0}, "indices": 1}]}],
+            "nodes": [{"mesh": 0}],
+            "scenes": [{"nodes": [0]}],
+            "scene": 0
+        });
+        let bytes = crate::texture_fixture::pack(&j, &bin);
+        let (h, level) = create();
+        let imported = import(h, "chrome.glb", &bytes).unwrap();
+        let placed = request(
+            h,
+            json!({"kind":"place","digest":imported["digest"],"levelId":level,"positionMm":[0,0]}),
+        )
+        .unwrap();
+        let digest = imported["digest"].as_str().unwrap();
+
+        // Untextured PBR model emits DSW3 with packed material bytes and no textures.
+        let req_bytes = serde_json::to_vec(&json!({"levelIds":[level]})).unwrap();
+        let mut out = DomowikBuf {
+            data: std::ptr::null_mut(),
+            len: 0,
+            token: 0,
+        };
+        let code = unsafe {
+            domowik_plan_scene_frame(h, req_bytes.as_ptr(), req_bytes.len() as u64, &mut out)
+        };
+        assert_eq!(code, status::OK);
+        let raw_frame = unsafe { std::slice::from_raw_parts(out.data, out.len as usize) }.to_vec();
+        domowik_buffer_free(out.token);
+        assert_eq!(&raw_frame[..4], &domowik_scene_wire::MATERIAL_MAGIC);
+        let frame = domowik_scene_wire::decode(&raw_frame).unwrap();
+        assert!(frame.textures.is_empty());
+        let expected_vert = [245u8, 33, 0, 1, 51, 102, 153, 0];
+        let expected_stream = expected_vert.repeat(3);
+        assert_eq!(frame.materials[digest], expected_stream);
+
+        // Linux mesh JSON exposes materialBytes matching the DSW3 payload.
+        let mesh = request(h, json!({"kind":"mesh","digest":digest})).unwrap();
+        let json_mat: Vec<u8> = mesh["materialBytes"]
+            .as_array()
+            .expect("materialBytes present")
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u8)
+            .collect();
+        assert_eq!(json_mat, expected_stream);
+
+        // Warm pose update reuses resident GPU meshes and omits materials.
+        request(
+            h,
+            json!({"kind":"pose","instanceId":placed["instanceId"],"positionMm":[50,0,0],"rotationDeg":[0,0,30],"preview":true}),
+        )
+        .unwrap();
+        let warm = scene_frame_of(
+            h,
+            json!({"levelIds":[level],"poseOnly":true,"sceneToken":frame.header.extra["sceneToken"]}),
+        )
+        .unwrap();
+        assert_eq!(warm.header.extra["instanceOnly"], true);
+        assert!(warm.materials.is_empty());
         assert_eq!(domowik_plan_close(h), status::OK);
     }
 
@@ -10907,23 +11004,40 @@ pub(crate) fn scene_frame(
         ]),
         ..Default::default()
     };
-    let textures = models
-        .iter()
-        .filter(|(d, _)| index.contains_key(d.as_str()))
-        .filter_map(|(d, m)| {
-            m.texture.as_ref().map(|t| {
-                (
-                    d.clone(),
-                    domowik_scene_wire::Texture {
-                        width: t.width,
-                        height: t.height,
-                        layers: t.layers,
-                        rgba: t.rgba.clone(),
-                        coordinates: t.coordinates.clone(),
-                    },
-                )
+    let textures = if scene.instance_only {
+        BTreeMap::new()
+    } else {
+        models
+            .iter()
+            .filter(|(d, _)| index.contains_key(d.as_str()))
+            .filter_map(|(d, m)| {
+                m.texture.as_ref().map(|t| {
+                    (
+                        d.clone(),
+                        domowik_scene_wire::Texture {
+                            width: t.width,
+                            height: t.height,
+                            layers: t.layers,
+                            rgba: t.rgba.clone(),
+                            coordinates: t.coordinates.clone(),
+                        },
+                    )
+                })
             })
-        })
-        .collect();
-    domowik_scene_wire::encode_textured(header, meshes, &instances, &textures)
+            .collect()
+    };
+    let materials = if scene.instance_only {
+        BTreeMap::new()
+    } else {
+        models
+            .iter()
+            .filter(|(d, _)| index.contains_key(d.as_str()))
+            .filter_map(|(d, m)| {
+                m.material_bytes
+                    .as_ref()
+                    .map(|bytes| (d.clone(), bytes.clone()))
+            })
+            .collect()
+    };
+    domowik_scene_wire::encode_with_materials(header, meshes, &instances, &textures, &materials)
 }

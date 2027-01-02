@@ -167,6 +167,7 @@ pub fn mesh(spec: &ParametricAsset) -> Result<ModelMesh, String> {
     Ok(ModelMesh {
         vertices,
         texture: None,
+        material_bytes: None,
         height_ratio,
         source_triangles: triangles.len(),
         triangles: tri_count,

@@ -133,6 +133,18 @@ fn array<const N: usize>(v: &Value, default: [f64; N]) -> Result<[f64; N], Strin
     }
     Ok(out)
 }
+fn scalar_clamped(v: &Value, default: f64) -> Result<f64, String> {
+    if v.is_null() {
+        return Ok(default);
+    }
+    v.as_f64()
+        .filter(|n| n.is_finite())
+        .map(|n| n.clamp(0.0, 1.0))
+        .ok_or_else(|| "Invalid glTF scalar material factor".into())
+}
+fn array_clamped<const N: usize>(v: &Value, default: [f64; N]) -> Result<[f64; N], String> {
+    array(v, default).map(|values| values.map(|n| n.clamp(0.0, 1.0)))
+}
 fn local(node: &Value) -> Result<Matrix, String> {
     if !node["matrix"].is_null() {
         return array(&node["matrix"], IDENTITY);
@@ -430,6 +442,7 @@ fn primitive(
     let mut texture = None;
     let mut key = "default".to_owned();
     let mut name = "Default".to_owned();
+    let mut pbr = None;
     if !p["material"].is_null() {
         let index = integer(&p["material"])?;
         let m = at(j, "materials", index)?;
@@ -439,10 +452,8 @@ fn primitive(
             .map(str::to_owned)
             .unwrap_or_else(|| format!("Material {}", index + 1));
         texture = texture_info(j, bin, m, images)?;
-        color = array(
-            &m["pbrMetallicRoughness"]["baseColorFactor"],
-            [1., 1., 1., 1.],
-        )?;
+        let pbr_mr = &m["pbrMetallicRoughness"];
+        color = array(&pbr_mr["baseColorFactor"], [1., 1., 1., 1.])?;
         if color.iter().any(|c| !(0.0..=1.0).contains(c)) {
             return Err("glTF base-colour factor must be in 0..1".into());
         }
@@ -453,8 +464,14 @@ fn primitive(
                 1.055 * c.powf(1. / 2.4) - 0.055
             };
         }
+        let metallic = scalar_clamped(&pbr_mr["metallicFactor"], 1.0)?;
+        let roughness = scalar_clamped(&pbr_mr["roughnessFactor"], 1.0)?;
+        let emissive = array_clamped(&m["emissiveFactor"], [0.0, 0.0, 0.0])?;
+        pbr = Some(appearance::PbrMaterial::new(
+            metallic, roughness, emissive, true,
+        ));
     }
-    let material = std::sync::Arc::new(appearance::ModelMaterial::new(key, name, color));
+    let material = std::sync::Arc::new(appearance::ModelMaterial::with_pbr(key, name, color, pbr));
     let draco = &p["extensions"]["KHR_draco_mesh_compression"];
     let (vertices, indices, mut uvs, normals) = if !draco.is_null() {
         let bytes = view(j, bin, integer(&draco["bufferView"])?)?;

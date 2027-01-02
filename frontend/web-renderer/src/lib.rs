@@ -66,7 +66,10 @@ pub fn scene_summary(frame: &domowik_scene_wire::Frame) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use domowik_scene_wire::{decode, encode, encode_textured, Header, Instance, Texture};
+    use domowik_scene_wire::{
+        decode, encode, encode_textured, encode_with_materials, Header, Instance, Texture,
+        MATERIAL_MAGIC,
+    };
     use std::collections::BTreeMap;
 
     #[test]
@@ -176,5 +179,67 @@ mod tests {
             assert_eq!(summary["meshes"], 3);
             assert_eq!(summary["instances"], expected_names.len());
         }
+    }
+
+    #[test]
+    fn dsw3_frame_carries_pbr_materials_for_textured_and_untextured_meshes() {
+        let tri: Vec<f32> = vec![0.0; 30];
+        let chrome_mat = [245u8, 33, 0, 1, 0, 0, 0, 0].repeat(3);
+        let emissive_mat = [0u8, 128, 0, 1, 255, 180, 64, 0].repeat(3);
+        let rgba = vec![
+            255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        ];
+        let coords = [0.5, 0.5, 0.0, 0.0, 0.0].repeat(3);
+        let textures = BTreeMap::from([(
+            "textured_pbr".to_owned(),
+            Texture {
+                width: 2,
+                height: 2,
+                layers: 1,
+                rgba,
+                coordinates: coords,
+            },
+        )]);
+        let materials = BTreeMap::from([
+            ("textured_pbr".to_owned(), emissive_mat.clone()),
+            ("untextured_chrome".to_owned(), chrome_mat.clone()),
+        ]);
+        let wire_instances = vec![
+            Instance {
+                mesh: 0,
+                transparent: false,
+                matrix: [1.0; 16],
+                normal_matrix: [1.0; 9],
+                color: [1.0; 4],
+            },
+            Instance {
+                mesh: 1,
+                transparent: false,
+                matrix: [1.0; 16],
+                normal_matrix: [1.0; 9],
+                color: [1.0; 4],
+            },
+        ];
+        let bytes = encode_with_materials(
+            Header::default(),
+            [
+                ("textured_pbr", tri.as_slice()),
+                ("untextured_chrome", tri.as_slice()),
+            ],
+            &wire_instances,
+            &textures,
+            &materials,
+        )
+        .unwrap();
+        assert_eq!(&bytes[..4], &MATERIAL_MAGIC);
+        let frame = decode(&bytes).unwrap();
+        assert_eq!(frame.materials["untextured_chrome"], chrome_mat);
+        assert_eq!(frame.materials["textured_pbr"], emissive_mat);
+        assert!(frame.textures.contains_key("textured_pbr"));
+        assert!(!frame.textures.contains_key("untextured_chrome"));
+        let mapped = instances(&frame);
+        assert_eq!(mapped.len(), 2);
+        assert_eq!(mapped[0].mesh, "textured_pbr");
+        assert_eq!(mapped[1].mesh, "untextured_chrome");
     }
 }

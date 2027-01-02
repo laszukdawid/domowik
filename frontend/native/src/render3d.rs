@@ -423,9 +423,13 @@ pub unsafe extern "C" fn domowik_r3d_load_scene(
                 },
             ))
         });
+        let materials = scene.required_models.iter().filter_map(|d| {
+            let bytes = models.get(d)?.material_bytes.as_deref()?;
+            Some((d.as_str(), bytes))
+        });
         if let Err(e) = gpu
             .renderer
-            .set_scene_textured(meshes, &instances, textures)
+            .set_scene_with_materials(meshes, &instances, textures, materials)
         {
             return r.refuse(e);
         }
