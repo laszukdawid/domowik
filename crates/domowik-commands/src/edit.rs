@@ -13,7 +13,9 @@ use crate::error::{CommandError, Result};
 use crate::levels::{level_list, resolve_level, resolve_room};
 use crate::refs;
 use crate::room_assets::{
-    commit_room_assets, prepare_room_assets_with_options, RoomAssetReport, RoomAssetSource,
+    build_preflight_report, commit_room_assets, prepare_room_assets_with_options,
+    prepare_room_assets_with_preflight, ExistingModelInspector, PreparedRoomAssets,
+    RoomAssetPreflightReport, RoomAssetPreflightSource, RoomAssetReport, RoomAssetSource,
 };
 use domowik_container::Plan;
 use domowik_document::operation::{Operation, OperationKind};
@@ -914,12 +916,15 @@ pub enum RoomPlacementTarget {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoomPlaced {
-    /// Committed batch id, or `None` for `--dry-run`.
+    /// Committed batch id, or `None` for `--dry-run` (or when `--strict`
+    /// refuses to commit degraded/fallback asset placement).
     pub batch_id: Option<Uuid>,
     pub dry_run: bool,
     pub report: RoomPlacementReport,
     /// What happened to each item's model.
     pub assets: RoomAssetReport,
+    /// Rich asset preflight and projected scene totals.
+    pub preflight: RoomAssetPreflightReport,
 }
 
 /// Validates, previews, and optionally commits a [`RoomFragment`] into `plan`
@@ -964,6 +969,68 @@ pub fn place_room_with_assets_and_options(
     assets: Option<RoomAssetSource<'_>>,
     prefer_parametric: bool,
 ) -> Result<RoomPlaced> {
+    let (level_id, placement) = resolve_room_placement_target(plan, level, target, label)?;
+    let prepared = prepare_room_assets_with_options(
+        fragment,
+        &|d| plan.assets.contains_key(d),
+        assets,
+        prefer_parametric,
+    )?;
+    commit_or_preview_room_placement(
+        plan,
+        prepared,
+        level_id,
+        placement,
+        dry_run,
+        false,
+        None,
+        prefer_parametric,
+    )
+}
+
+/// Like [`place_room_with_assets_and_options`], collecting detailed per-model
+/// [`ModelPreflightMetrics`], inspecting existing/reused models for
+/// `projectedSceneTotals` and degradation diagnostics, and refusing to mutate
+/// `plan` when `strict` is enabled and [`RoomAssetPreflightReport::is_strict_clean`]
+/// is false.
+#[allow(clippy::too_many_arguments)]
+pub fn place_room_with_preflight(
+    plan: &mut Plan,
+    fragment: RoomFragment,
+    level: Option<&str>,
+    target: RoomPlacementTarget,
+    dry_run: bool,
+    strict: bool,
+    label: &str,
+    assets: Option<RoomAssetPreflightSource<'_>>,
+    inspect_existing: Option<ExistingModelInspector<'_>>,
+    prefer_parametric: bool,
+) -> Result<RoomPlaced> {
+    let (level_id, placement) = resolve_room_placement_target(plan, level, target, label)?;
+    let prepared = prepare_room_assets_with_preflight(
+        fragment,
+        &|d| plan.assets.contains_key(d),
+        assets,
+        prefer_parametric,
+    )?;
+    commit_or_preview_room_placement(
+        plan,
+        prepared,
+        level_id,
+        placement,
+        dry_run,
+        strict,
+        inspect_existing,
+        prefer_parametric,
+    )
+}
+
+fn resolve_room_placement_target(
+    plan: &Plan,
+    level: Option<&str>,
+    target: RoomPlacementTarget,
+    label: &str,
+) -> Result<(Uuid, RoomPlacementMode)> {
     if level.is_none() && plan.document().levels.len() > 1 {
         let candidates = crate::levels::display_levels(plan.document())
             .into_iter()
@@ -1039,16 +1106,23 @@ pub fn place_room_with_assets_and_options(
             }
         }
     };
+    Ok((level_id, placement))
+}
 
-    let prepared = prepare_room_assets_with_options(
-        fragment,
-        &|d| plan.assets.contains_key(d),
-        assets,
-        prefer_parametric,
-    )?;
+#[allow(clippy::too_many_arguments)]
+fn commit_or_preview_room_placement(
+    plan: &mut Plan,
+    prepared: PreparedRoomAssets,
+    level_id: Uuid,
+    placement: RoomPlacementMode,
+    dry_run: bool,
+    strict: bool,
+    inspect_existing: Option<ExistingModelInspector<'_>>,
+    prefer_parametric: bool,
+) -> Result<RoomPlaced> {
     let req = RoomPlacementRequest {
         level_id,
-        fragment: prepared.fragment,
+        fragment: prepared.fragment.clone(),
         placement,
     };
     let planned = place_room_operations_with_options(
@@ -1056,7 +1130,14 @@ pub fn place_room_with_assets_and_options(
         &req,
         RoomPlacementOptions { prefer_parametric },
     )?;
-    let batch_id = if dry_run {
+    let preflight = build_preflight_report(
+        plan,
+        &prepared,
+        &planned.report.placed_item_ids,
+        inspect_existing,
+    );
+    let strict_blocked = strict && !preflight.is_strict_clean();
+    let batch_id = if dry_run || strict_blocked {
         // Run the exact same authoritative Session::commit admission (including editability
         // checks) via zero-clone rollback validation without mutating the document or history.
         plan.session()?.validate_commit(&planned.operations)?;
@@ -1073,6 +1154,7 @@ pub fn place_room_with_assets_and_options(
         dry_run,
         report: planned.report,
         assets: prepared.report,
+        preflight,
     })
 }
 

@@ -8,10 +8,15 @@
 
 pub mod appearance;
 mod glb;
+pub mod inspect;
 mod obj;
 pub mod parametric;
 mod texture;
 mod usd;
+pub use inspect::{
+    inspect_asset, inspect_asset_with_budget, inspect_glb_detailed, AssetInspectionReport,
+    LodReport,
+};
 use serde::Serialize;
 pub use texture::ModelTexture;
 
@@ -308,14 +313,18 @@ pub fn mesh_for_budget(bytes: &[u8], budget: MeshLodBudget) -> Result<ModelMesh,
 /// meshes exceeding `budget` run bounded simplification
 /// ([`MeshLodMethod::Simplified`]).
 pub fn mesh_with_budget(bytes: &[u8], budget: usize) -> Result<ModelMesh, String> {
-    let budget = budget.clamp(MIN_TRIANGLE_BUDGET, DETAILED_TRIANGLE_BUDGET);
     let triangles = decode(bytes)?;
+    build_mesh(&triangles, budget)
+}
+
+pub(crate) fn build_mesh(triangles: &[Triangle], budget: usize) -> Result<ModelMesh, String> {
+    let budget = budget.clamp(MIN_TRIANGLE_BUDGET, DETAILED_TRIANGLE_BUDGET);
     if triangles.is_empty() {
         return Err("Model has no triangles".into());
     }
     let mut min = [f64::INFINITY; 3];
     let mut max = [f64::NEG_INFINITY; 3];
-    for t in &triangles {
+    for t in triangles {
         for p in t.points {
             for k in 0..3 {
                 if !p[k].is_finite() || p[k].abs() > 1e12 {
@@ -334,14 +343,14 @@ pub fn mesh_with_budget(bytes: &[u8], budget: usize) -> Result<ModelMesh, String
     if !height_ratio.is_finite() {
         return Err("Model proportions exceed GPU coordinate range".into());
     }
-    let materials = appearance::collect(&triangles);
+    let materials = appearance::collect(triangles);
     let material_indices: std::collections::BTreeMap<_, _> = materials
         .iter()
         .enumerate()
         .map(|(i, m)| (m.key.as_str(), i))
         .collect();
     let mut images: Vec<std::sync::Arc<texture::Image>> = Vec::new();
-    for t in &triangles {
+    for t in triangles {
         if let Some(surface) = &t.texture {
             if !images
                 .iter()
@@ -372,7 +381,7 @@ pub fn mesh_with_budget(bytes: &[u8], budget: usize) -> Result<ModelMesh, String
             extent[0] / extent_scale,
             extent[2] / extent_scale,
         ];
-        for t in &triangles {
+        for t in triangles {
             let p = t.points.map(|pt| {
                 [
                     (pt[0] - min[0]) / extent[0] - 0.5,
@@ -471,7 +480,7 @@ pub fn mesh_with_budget(bytes: &[u8], budget: usize) -> Result<ModelMesh, String
             over_budget = false;
             let mut seen = std::collections::BTreeSet::new();
             let mut seen_plain = std::collections::BTreeSet::new();
-            for t in &triangles {
+            for t in triangles {
                 let keys = t.points.map(|p| {
                     std::array::from_fn::<_, 3, _>(|k| {
                         if extent[k] == 0. {

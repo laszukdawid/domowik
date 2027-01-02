@@ -1598,6 +1598,87 @@ pub fn cmd_asset_remove(path: &Path, digest: &str) -> Result<String> {
     Ok(msg)
 }
 
+/// Inspects a 3D model file (`.glb`, `.usdz`/`.usd`, `.obj`, `.zip`) and
+/// reports geometry, interactive LOD, uniform texture-array GPU memory,
+/// materials, normals, unsupported glTF features, and warnings. Read-only.
+pub fn cmd_asset_inspect(path: &Path, json_out: bool, budget: Option<usize>) -> Result<String> {
+    use std::io::Read;
+    let triangle_budget = match budget {
+        Some(b)
+            if !(domowik_models::MIN_TRIANGLE_BUDGET
+                ..=domowik_models::DETAILED_TRIANGLE_BUDGET)
+                .contains(&b) =>
+        {
+            return Err(CliError::Usage(format!(
+                "--budget must be between {} and {}, got {b}",
+                domowik_models::MIN_TRIANGLE_BUDGET,
+                domowik_models::DETAILED_TRIANGLE_BUDGET
+            )));
+        }
+        Some(b) => b,
+        None => domowik_models::INTERACTIVE_TRIANGLE_BUDGET,
+    };
+
+    const MAX_INSPECT_READ: u64 = 64 * 1024 * 1024 + 1;
+    let file = std::fs::File::open(path)
+        .map_err(|e| CliError::Failure(format!("cannot read {}: {e}", path.display())))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_INSPECT_READ)
+        .read_to_end(&mut bytes)
+        .map_err(|e| CliError::Failure(format!("cannot read {}: {e}", path.display())))?;
+
+    let report = domowik_models::inspect_asset_with_budget(&bytes, triangle_budget)
+        .map_err(CliError::Failure)?;
+
+    if json_out {
+        return serde_json::to_string_pretty(&report)
+            .map_err(|e| CliError::Failure(format!("failed to serialise inspection report: {e}")));
+    }
+
+    let method = match report.interactive_lod.method {
+        domowik_models::MeshLodMethod::Exact => "exact",
+        domowik_models::MeshLodMethod::Simplified => "simplified",
+    };
+    let mut out = format!("{}\n", path.display());
+    out.push_str(&format!("  source bytes: {}\n", report.source_bytes));
+    out.push_str(&format!(
+        "  triangles:    {} source -> {} retained ({method}, budget {})\n",
+        report.source_triangles,
+        report.interactive_lod.retained_triangles,
+        report.interactive_lod.requested_triangles
+    ));
+    out.push_str(&format!(
+        "  materials:    {} (normals: {}, PBR factors: {})\n",
+        report.material_count,
+        if report.has_normals { "yes" } else { "no" },
+        if report.has_pbr_factors { "yes" } else { "no" }
+    ));
+    match report.texture_dimensions {
+        Some([w, h]) => out.push_str(&format!(
+            "  textures:     {} layer(s), {}x{}, {} decoded bytes\n",
+            report.texture_layers, w, h, report.decoded_texture_bytes
+        )),
+        None => out.push_str("  textures:     none (0 decoded bytes)\n"),
+    }
+    if report.unsupported_features.is_empty() {
+        out.push_str("  unsupported:  none\n");
+    } else {
+        out.push_str(&format!(
+            "  unsupported:  {}\n",
+            report.unsupported_features.join(", ")
+        ));
+    }
+    if report.warnings.is_empty() {
+        out.push_str("  warnings:     none");
+    } else {
+        out.push_str("  warnings:");
+        for warning in &report.warnings {
+            out.push_str(&format!("\n    - {warning}"));
+        }
+    }
+    Ok(out)
+}
+
 /// Renders a level to a PNG file.
 pub fn cmd_export_png(
     path: &Path,
@@ -2812,6 +2893,7 @@ pub struct PlaceRoomArgs {
     pub level: Option<String>,
     pub target: edit::RoomPlacementTarget,
     pub dry_run: bool,
+    pub strict: bool,
     pub json: bool,
     /// Directory of item models named `<64 lowercase hex>.glb`.
     pub assets: Option<std::path::PathBuf>,
@@ -2820,13 +2902,53 @@ pub struct PlaceRoomArgs {
     pub prefer_parametric: bool,
 }
 
+fn to_preflight_metrics(
+    report: &domowik_models::AssetInspectionReport,
+) -> domowik_commands::room_assets::ModelPreflightMetrics {
+    domowik_commands::room_assets::ModelPreflightMetrics {
+        source_bytes: report.source_bytes,
+        source_triangles: report.source_triangles,
+        retained_triangles: report.interactive_lod.retained_triangles,
+        lod_method: match report.interactive_lod.method {
+            domowik_models::MeshLodMethod::Exact => "exact".to_owned(),
+            domowik_models::MeshLodMethod::Simplified => "simplified".to_owned(),
+        },
+        texture_layers: report.texture_layers,
+        texture_dimensions: report.texture_dimensions,
+        decoded_texture_bytes: report.decoded_texture_bytes,
+        material_count: report.material_count,
+        has_normals: report.has_normals,
+        has_pbr_factors: report.has_pbr_factors,
+        unsupported_features: report.unsupported_features.clone(),
+        warnings: report.warnings.clone(),
+    }
+}
+
+fn inspect_glb_preflight(
+    bytes: &[u8],
+) -> std::result::Result<domowik_commands::room_assets::InspectedModel, String> {
+    let (asset, report) = domowik_models::inspect_glb_detailed(bytes)?;
+    Ok(domowik_commands::room_assets::InspectedModel {
+        asset,
+        metrics: to_preflight_metrics(&report),
+    })
+}
+
+fn inspect_existing_model_metrics(
+    bytes: &[u8],
+) -> std::result::Result<domowik_commands::room_assets::ModelPreflightMetrics, String> {
+    let report = domowik_models::inspect_asset(bytes)?;
+    Ok(to_preflight_metrics(&report))
+}
+
 /// Places a `.domo-room.json` [`domowik_edit::room_placement::RoomFragment`]
 /// into an existing `.domo` plan as one atomic undoable batch (or prints a
 /// dry-run diagnostic report without modifying the file).
 ///
 /// Item models come from `args.assets` and are embedded in the same batch;
-/// any the plan cannot hold becomes a placeholder box. There is no catalog
-/// lookup here.
+/// any the plan cannot hold becomes a placeholder box unless `args.strict` is
+/// set, in which case any fallback, missing digest, degraded model, or scene
+/// texture budget violation fails non-zero without mutating the target plan.
 pub fn cmd_place_room(path: &Path, fragment_path: &Path, args: &PlaceRoomArgs) -> Result<String> {
     use std::io::Read;
     if let Some(dir) = &args.assets {
@@ -2860,30 +2982,41 @@ pub fn cmd_place_room(path: &Path, fragment_path: &Path, args: &PlaceRoomArgs) -
         Some(dir) => read_room_asset(dir, digest),
         None => Err("no --assets directory was given".to_owned()),
     };
-    let placed = edit::place_room_with_assets_and_options(
+    let placed = edit::place_room_with_preflight(
         &mut plan,
         fragment,
         args.level.as_deref(),
         args.target.clone(),
         args.dry_run,
+        args.strict,
         &label(path),
-        Some(domowik_commands::room_assets::RoomAssetSource {
+        Some(domowik_commands::room_assets::RoomAssetPreflightSource {
             resolve: &mut resolve,
-            inspect: &domowik_models::inspect_glb,
+            inspect: &inspect_glb_preflight,
         }),
+        Some(&inspect_existing_model_metrics),
         args.prefer_parametric,
     )?;
-    if !args.dry_run {
+    let strict_violations = placed.preflight.strict_violations();
+    let strict_failed = args.strict && !strict_violations.is_empty();
+    if !args.dry_run && !strict_failed {
         plan.save()?;
     }
 
     if args.json {
-        return serde_json::to_string_pretty(&placed)
-            .map_err(|e| CliError::Failure(format!("failed to serialise placement report: {e}")));
+        let encoded = serde_json::to_string_pretty(&placed)
+            .map_err(|e| CliError::Failure(format!("failed to serialise placement report: {e}")))?;
+        return if strict_failed {
+            Err(CliError::Report(encoded))
+        } else {
+            Ok(encoded)
+        };
     }
 
     let r = &placed.report;
-    let action = if placed.dry_run {
+    let action = if strict_failed {
+        "Strict preflight failed"
+    } else if placed.dry_run {
         "Dry-run valid"
     } else {
         "Placed room"
@@ -2945,8 +3078,36 @@ pub fn cmd_place_room(path: &Path, fragment_path: &Path, args: &PlaceRoomArgs) -
             }
         }
     }
+    let p = &placed.preflight;
+    if p.unique_model_count > 0 || !p.degraded_models.is_empty() {
+        msg.push_str(&format!(
+            "\nAsset preflight: {} unique model(s), {} embedded bytes, {} decoded texture bytes, \
+             {} -> {} triangles (scene total: {} model(s), {} embedded bytes, {} decoded texture bytes).",
+            p.unique_model_count,
+            p.embedded_bytes,
+            p.decoded_texture_bytes_estimate,
+            p.total_source_triangles,
+            p.total_retained_triangles,
+            p.projected_scene_totals.unique_model_count,
+            p.projected_scene_totals.embedded_bytes,
+            p.projected_scene_totals.decoded_texture_bytes_estimate,
+        ));
+        for model in &p.degraded_models {
+            msg.push_str(&format!(
+                "\n  degraded model {}: {}",
+                model.digest,
+                model.reasons.join("; ")
+            ));
+        }
+    }
     for w in &r.warnings {
         msg.push_str(&format!("\nwarning: {w}"));
+    }
+    if strict_failed {
+        for v in &strict_violations {
+            msg.push_str(&format!("\nstrict violation: {v}"));
+        }
+        return Err(CliError::Report(msg));
     }
     if !placed.dry_run {
         append_warnings(&mut msg, plan.document());

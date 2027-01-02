@@ -654,13 +654,25 @@ fn primitive(
     Ok(())
 }
 
+/// Parses and returns the GLB JSON chunk root object. Assumes the header was
+/// already checked by [`decode`]; still bounds-checked, never panics.
+pub(crate) fn json(bytes: &[u8]) -> Result<Value, String> {
+    if !bytes.starts_with(b"glTF") || bytes.len() < 20 {
+        return Err("Not a binary glTF (GLB) model".into());
+    }
+    let json_len = u32_at(bytes, 12)? as usize;
+    if u32_at(bytes, 16)? != 0x4e4f534a || json_len > 16 * 1024 * 1024 {
+        return Err("Invalid GLB JSON chunk".into());
+    }
+    let end = 20usize.checked_add(json_len).ok_or("GLB chunk overflow")?;
+    serde_json::from_slice(bytes.get(20..end).ok_or("Truncated GLB JSON")?)
+        .map_err(|e| e.to_string())
+}
+
 /// The JSON chunk's `asset` object. Assumes the header was already checked by
 /// [`decode`]; still bounds-checked, never panics.
 pub(crate) fn asset(bytes: &[u8]) -> Result<Value, String> {
-    let json_len = u32_at(bytes, 12)? as usize;
-    let end = 20usize.checked_add(json_len).ok_or("GLB chunk overflow")?;
-    let mut j: Value = serde_json::from_slice(bytes.get(20..end).ok_or("Truncated GLB JSON")?)
-        .map_err(|e| e.to_string())?;
+    let mut j = json(bytes)?;
     match j.get_mut("asset").map(Value::take) {
         Some(asset @ Value::Object(_)) => Ok(asset),
         _ => Err("Missing glTF asset object".into()),

@@ -603,6 +603,10 @@ enum Command {
         /// Validate and print the placement report without modifying the plan file.
         #[arg(long)]
         dry_run: bool,
+        /// Fail non-zero (without modifying the plan file) if any item falls back
+        /// to a placeholder, misses a digest, exceeds budget, or uses a degraded model.
+        #[arg(long)]
+        strict: bool,
         /// Emit a machine-readable JSON placement report.
         #[arg(long)]
         json: bool,
@@ -1145,6 +1149,18 @@ enum AssetCommand {
         path: PathBuf,
         /// The `sha256:<hex>` digest to remove.
         digest: String,
+    },
+    /// Inspect a 3D model file (.glb/.usdz/.usd/.obj/.zip) and report geometry,
+    /// interactive LOD, texture memory, material, and unsupported-feature diagnostics.
+    Inspect {
+        /// Path to the model file to inspect.
+        path: PathBuf,
+        /// Emit a machine-readable JSON inspection report.
+        #[arg(long)]
+        json: bool,
+        /// Triangle budget for interactive LOD inspection (100..=50000; default 20000).
+        #[arg(long)]
+        budget: Option<usize>,
     },
     /// Manage the local content cache (ASSET-STRATEGY §10.6, §10.7).
     #[command(subcommand)]
@@ -1794,6 +1810,9 @@ fn main() -> ExitCode {
             }
             AssetCommand::Verify { path } => domowik_cli::cmd_asset_verify(path),
             AssetCommand::Remove { path, digest } => domowik_cli::cmd_asset_remove(path, digest),
+            AssetCommand::Inspect { path, json, budget } => {
+                domowik_cli::cmd_asset_inspect(path, *json, *budget)
+            }
             AssetCommand::Cache(cmd) => match cmd {
                 CacheCommand::Status { root } => domowik_cli::cmd_cache_status(root),
                 CacheCommand::Pin {
@@ -1907,6 +1926,7 @@ fn main() -> ExitCode {
             align,
             slide,
             dry_run,
+            strict,
             json,
             assets,
             prefer_parametric,
@@ -1955,6 +1975,7 @@ fn main() -> ExitCode {
                     level: level.clone(),
                     target,
                     dry_run: *dry_run,
+                    strict: *strict,
                     json: *json,
                     assets: assets.clone(),
                     prefer_parametric: *prefer_parametric,
