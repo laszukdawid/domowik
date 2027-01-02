@@ -193,7 +193,9 @@ pub fn update_parametric(
             serde_json::to_value(&next_transform).map_err(|e| e.to_string())?,
         );
     }
-    Ok(vec![Operation::set_fields(asset_id, fields)])
+    let mut ops = vec![Operation::set_fields(asset_id, fields)];
+    crate::support::append_support_propagation(doc, &mut ops, &[asset_id], None)?;
+    Ok(ops)
 }
 
 /// Atomically replaces an instance's content source (parametric <-> imported GLB/USD/OBJ
@@ -429,8 +431,18 @@ pub fn replace_asset_source(
         "transform".into(),
         serde_json::to_value(&preview.transform).map_err(|e| e.to_string())?,
     );
+    crate::support::sync_supported_local_after_pose_change(
+        doc,
+        asset_id,
+        preview.transform.translation_mm,
+        preview.transform.rotation_deg,
+        &mut fields,
+        None,
+    )?;
 
-    Ok(vec![Operation::set_fields(asset_id, fields)])
+    let mut ops = vec![Operation::set_fields(asset_id, fields)];
+    crate::support::append_support_propagation(doc, &mut ops, &[asset_id], None)?;
+    Ok(ops)
 }
 
 /// Local edge of a parametric furniture footprint being dragged in 2D.
@@ -876,7 +888,17 @@ pub fn resize_parametric_edge(
             serde_json::to_value(&res.attachment).map_err(|e| e.to_string())?,
         );
     }
-    Ok(vec![Operation::set_fields(asset_id, fields)])
+    crate::support::sync_supported_local_after_pose_change(
+        doc,
+        asset_id,
+        res.preview_instance.transform.translation_mm,
+        res.preview_instance.transform.rotation_deg,
+        &mut fields,
+        None,
+    )?;
+    let mut ops = vec![Operation::set_fields(asset_id, fields)];
+    crate::support::append_support_propagation(doc, &mut ops, &[asset_id], None)?;
+    Ok(ops)
 }
 
 #[cfg(test)]

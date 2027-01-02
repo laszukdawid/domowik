@@ -1248,6 +1248,154 @@ pub fn add_bulkhead(plan: &mut Plan, input: NewBulkhead<'_>, label: &str) -> Res
     })
 }
 
+// -------------------------------------------------- horizontal support
+
+/// Summary returned after attaching a supported asset to a host asset's top surface.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SupportedAssetAttached {
+    /// Committed batch id, or `None` when the child was already attached identically.
+    pub batch_id: Option<Uuid>,
+    pub child_id: Uuid,
+    pub child_short_id: String,
+    pub host_id: Uuid,
+    pub host_short_id: String,
+    pub support: domowik_format::SupportAttachment,
+    pub translation_mm: [f64; 2],
+    pub rotation_deg: f64,
+    pub elevation_mm: f64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub overhang_advisories: Vec<domowik_edit::support::SupportOverhangAdvisory>,
+}
+
+/// Attaches `child` to `host`'s horizontal `surface` with vertical `clearance_mm`,
+/// deriving host-local offsets from their current world poses and snapping the
+/// child's elevation onto the host's top plane in one atomic undoable batch.
+///
+/// Both `child` and `host` accept UUID, 4+ hex short ID (optional `#`), or
+/// unique display name via [`crate::clearance::resolve_asset`].
+pub fn attach_supported_asset(
+    plan: &mut Plan,
+    child: &str,
+    host: &str,
+    surface: domowik_format::SupportSurface,
+    clearance_mm: f64,
+    label: &str,
+) -> Result<SupportedAssetAttached> {
+    attach_supported_asset_with_options(
+        plan,
+        child,
+        host,
+        surface,
+        clearance_mm,
+        domowik_edit::support::AttachSupportOptions::default(),
+        label,
+    )
+}
+
+/// Like [`attach_supported_asset`], allowing explicit host-local coordinates
+/// and/or relative yaw overrides.
+pub fn attach_supported_asset_with_options(
+    plan: &mut Plan,
+    child: &str,
+    host: &str,
+    surface: domowik_format::SupportSurface,
+    clearance_mm: f64,
+    options: domowik_edit::support::AttachSupportOptions,
+    label: &str,
+) -> Result<SupportedAssetAttached> {
+    let child_id = crate::clearance::resolve_asset(plan.document(), child, None, label)?.id;
+    let host_id = crate::clearance::resolve_asset(plan.document(), host, None, label)?.id;
+    let ops = domowik_edit::support::attach_supported_asset_with_options(
+        plan.document(),
+        child_id,
+        host_id,
+        surface,
+        clearance_mm,
+        options,
+        None,
+    )
+    .map_err(CommandError::refused)?;
+    let batch_id = if ops.is_empty() {
+        None
+    } else {
+        Some(commit(plan, ops)?)
+    };
+    let child_after = plan
+        .document()
+        .asset_instance(child_id)
+        .ok_or_else(|| CommandError::refused("attached child asset missing from document"))?;
+    let support = child_after
+        .support_attachment()
+        .map_err(CommandError::refused)?
+        .ok_or_else(|| CommandError::refused("attached child missing supportedBy metadata"))?;
+    let elevation_mm = child_after.editor_elevation_mm().unwrap_or(0.0);
+    let overhang_advisories =
+        domowik_edit::support::validate_support_after_resize(plan.document(), host_id)
+            .into_iter()
+            .filter(|a| a.child_asset_id == child_id)
+            .collect();
+    Ok(SupportedAssetAttached {
+        batch_id,
+        child_id,
+        child_short_id: refs::short_id(child_id),
+        host_id,
+        host_short_id: refs::short_id(host_id),
+        support,
+        translation_mm: child_after.transform.translation_mm,
+        rotation_deg: child_after.transform.rotation_deg,
+        elevation_mm,
+        overhang_advisories,
+    })
+}
+
+/// Summary returned after detaching a supported asset from its host.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SupportedAssetDetached {
+    /// Committed batch id, or `None` when the asset was not supported.
+    pub batch_id: Option<Uuid>,
+    pub child_id: Uuid,
+    pub child_short_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_host_id: Option<Uuid>,
+    pub translation_mm: [f64; 2],
+    pub rotation_deg: f64,
+    pub elevation_mm: f64,
+}
+
+/// Clears `supportedBy` on `child` while preserving its exact current world
+/// position, rotation, and elevation in one atomic undoable batch.
+pub fn detach_supported_asset(
+    plan: &mut Plan,
+    child: &str,
+    label: &str,
+) -> Result<SupportedAssetDetached> {
+    let resolved = crate::clearance::resolve_asset(plan.document(), child, None, label)?;
+    let child_id = resolved.id;
+    let previous_host_id = resolved.supported_by_host();
+    let ops = domowik_edit::support::detach_supported_asset(plan.document(), child_id)
+        .map_err(CommandError::refused)?;
+    let batch_id = if ops.is_empty() {
+        None
+    } else {
+        Some(commit(plan, ops)?)
+    };
+    let child_after = plan
+        .document()
+        .asset_instance(child_id)
+        .ok_or_else(|| CommandError::refused("detached child asset missing from document"))?;
+    Ok(SupportedAssetDetached {
+        batch_id,
+        child_id,
+        child_short_id: refs::short_id(child_id),
+        previous_host_id,
+        translation_mm: child_after.transform.translation_mm,
+        rotation_deg: child_after.transform.rotation_deg,
+        elevation_mm: child_after.editor_elevation_mm().unwrap_or(0.0),
+    })
+}
+
 // ------------------------------------------------------------- undo/redo
 
 #[derive(Debug, Clone, Serialize)]

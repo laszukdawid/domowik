@@ -40,6 +40,7 @@ pub mod furniture;
 pub mod layout;
 pub mod level_align;
 pub mod room_placement;
+pub mod support;
 
 /// Why an edit could not be built.
 #[derive(Debug, thiserror::Error)]
@@ -132,6 +133,10 @@ pub enum EditError {
     /// length. The command is refused whole, before any effect.
     #[error("list-order: {0}")]
     LevelListOrder(String),
+
+    /// A horizontal object-to-object support propagation or invariant error.
+    #[error("support: {0}")]
+    Support(String),
 }
 
 /// The result of building one edit.
@@ -469,7 +474,12 @@ pub fn apply_preview(doc: &mut Document, op: &Operation) {
                 if let Ok(mut value) = serde_json::to_value(&current) {
                     if let Some(object) = value.as_object_mut() {
                         for (k, v) in fields {
-                            object.insert(k.clone(), v.clone());
+                            // FORMAT-SPEC §4.2 O2: `null` clears an optional field to absent.
+                            if v.is_null() {
+                                object.remove(k);
+                            } else {
+                                object.insert(k.clone(), v.clone());
+                            }
                         }
                     }
                     if let Ok(updated) = serde_json::from_value(value) {
@@ -1646,6 +1656,13 @@ pub fn set_wall_operations(
 
     resolve_contacts(doc, level_id, &mut projected, &mut edit, &affected)?;
 
+    let moved_hosts = support::moved_wall_hosted_support_roots(doc, &projected);
+    if !moved_hosts.is_empty() {
+        let prop_ops = support::propagate_support_transforms(&projected, &moved_hosts)
+            .map_err(EditError::Support)?;
+        edit.operations.extend(prop_ops);
+    }
+
     Ok(edit)
 }
 
@@ -1716,6 +1733,7 @@ pub fn translate_selection_operations(
     let mut level = None;
     let mut eligible_levels: Option<std::collections::BTreeSet<Uuid>> = None;
     let mut nodes = std::collections::BTreeSet::new();
+    let mut selected_assets = Vec::new();
     let mut edit = WallEdit::default();
     for id in &ids {
         if let Some(stair) = doc.staircase(*id) {
@@ -1752,6 +1770,7 @@ pub fn translate_selection_operations(
             transform.translation_mm[1] += delta.y;
             edit.operations
                 .push(set_field(*id, "transform", serde_json::json!(transform)));
+            selected_assets.push(*id);
             asset.level_id
         } else if let Some(opening) = doc.openings.iter().find(|opening| opening.id == *id) {
             if !ids.contains(&opening.host_wall_id) {
@@ -1803,6 +1822,44 @@ pub fn translate_selection_operations(
         }
         resolve_contacts(doc, level, &mut projected, &mut edit, &affected)
             .map_err(|error| error.to_string())?;
+
+        // Propagate horizontal support attachments atomically:
+        // 1) Collect all moved asset hosts (directly selected assets + wall-hosted
+        //    support roots moved by translated walls).
+        let mut moved_hosts = selected_assets.clone();
+        moved_hosts.extend(support::moved_wall_hosted_support_roots(doc, &projected));
+        moved_hosts.sort_unstable();
+        moved_hosts.dedup();
+        let moved_host_set: std::collections::HashSet<Uuid> = moved_hosts.iter().copied().collect();
+
+        // 2) For any selected supported child whose host did NOT move with it,
+        //    recompute its host-local support offset so it stays synced.
+        for asset_id in &selected_assets {
+            if !support::has_support_ancestor_in(doc, *asset_id, &moved_host_set) {
+                if let Some(moved) = projected.asset_instance(*asset_id).cloned() {
+                    let mut fields = serde_json::Map::new();
+                    support::sync_supported_local_after_pose_change(
+                        &projected,
+                        *asset_id,
+                        moved.transform.translation_mm,
+                        moved.transform.rotation_deg,
+                        &mut fields,
+                        None,
+                    )?;
+                    if !fields.is_empty() {
+                        let op = Operation::set_fields(*asset_id, fields);
+                        apply_preview(&mut projected, &op);
+                        edit.operations.push(op);
+                    }
+                }
+            }
+        }
+
+        // 3) Propagate updated world poses to all transitive supported descendants.
+        if !moved_hosts.is_empty() {
+            let prop_ops = support::propagate_support_transforms(&projected, &moved_hosts)?;
+            edit.operations.extend(prop_ops);
+        }
     }
     Ok(edit.operations)
 }
@@ -1973,9 +2030,15 @@ pub fn remove_wall_operations(doc: &Document, wall_id: Uuid) -> WallEdit {
     for id in &hosted {
         edit.operations.push(Operation::delete(*id));
     }
-    // Wall-attached assets also depend on the host wall; delete them before
-    // the wall so undo restores the wall before its hosted assets.
+    // Wall-attached assets also depend on the host wall; detach any items
+    // supported on them first (preserving world pose) and delete the wall-
+    // attached assets before the wall so undo restores wall -> host -> children.
     let hosted_assets: Vec<Uuid> = doc.wall_attached_assets(wall_id).map(|a| a.id).collect();
+    edit.operations
+        .extend(support::detach_children_of_deleted_assets(
+            doc,
+            &hosted_assets,
+        ));
     for id in &hosted_assets {
         edit.operations.push(Operation::delete(*id));
     }

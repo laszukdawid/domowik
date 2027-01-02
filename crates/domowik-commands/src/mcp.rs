@@ -395,6 +395,10 @@ the plan untouched.\n\
 ## Construction\n\
 - `construction.add_bulkhead`: `{ \"type\": \"construction.add_bulkhead\", \"name\": \"Kitchen bulkhead\", \"level\"?, \"startMm\": [0,0], \"endMm\": [3000,0], \"widthMm\": 600, \"dropMm\": 300, \"ceilingHeightMm\"?, \"color\"?: \"#F2F0EB\" }`\n\
 \n\
+## Support Attachments\n\
+- `asset.attach_support`: `{ \"type\": \"asset.attach_support\", \"child\": \"...\", \"host\": \"...\", \"surface\"?: \"top\", \"clearanceMm\"?: 0, \"localPositionMm\"?: [x,y], \"localRotationDeg\"?: 0 }`\n\
+- `asset.detach_support`: `{ \"type\": \"asset.detach_support\", \"child\": \"...\" }`\n\
+\n\
 ## Appearance & Colors\n\
 - `color.wall`: `{ \"type\": \"color.wall\", \"wall\": \"2000,0\", \"color\"?: \"#D8CDB7\", \"side\"?: \"left\"|\"right\", \"reset\"?: false }`\n\
 - `color.room`: `{ \"type\": \"color.room\", \"room\": \"Kitchen\", \"color\"?: \"#D8CDB7\", \"reset\"?: false }`\n\
@@ -734,6 +738,18 @@ pub enum BatchCommand {
         #[serde(default)]
         reset: bool,
     },
+    #[serde(rename = "asset.attach_support")]
+    AssetAttachSupport {
+        child: String,
+        host: String,
+        surface: Option<String>,
+        #[serde(default)]
+        clearance_mm: f64,
+        local_position_mm: Option<[f64; 2]>,
+        local_rotation_deg: Option<f64>,
+    },
+    #[serde(rename = "asset.detach_support")]
+    AssetDetachSupport { child: String },
     #[serde(rename = "undo")]
     Undo {},
     #[serde(rename = "redo")]
@@ -878,6 +894,19 @@ impl BatchCommand {
                 strings.extend(color.as_deref());
                 strings.extend(style.as_deref());
             }
+            Self::AssetAttachSupport {
+                child,
+                host,
+                surface,
+                ..
+            } => {
+                strings.push(child);
+                strings.push(host);
+                strings.extend(surface.as_deref());
+            }
+            Self::AssetDetachSupport { child } => {
+                strings.push(child);
+            }
             Self::Undo {} | Self::Redo {} => {}
         }
         if let Some(too_long) = strings.into_iter().find(|s| s.len() > MAX_STRING_BYTES) {
@@ -916,6 +945,8 @@ impl BatchCommand {
             Self::ColorWall { .. } => "color.wall",
             Self::ColorRoom { .. } => "color.room",
             Self::ColorDoor { .. } => "color.door",
+            Self::AssetAttachSupport { .. } => "asset.attach_support",
+            Self::AssetDetachSupport { .. } => "asset.detach_support",
             Self::Undo {} => "undo",
             Self::Redo {} => "redo",
         }
@@ -1492,6 +1523,42 @@ pub fn execute_batch_command(
                 "openingId": opening_id,
                 "shortId": refs::short_id(opening_id),
             }))
+        }
+        BatchCommand::AssetAttachSupport {
+            child,
+            host,
+            surface,
+            clearance_mm,
+            local_position_mm,
+            local_rotation_deg,
+        } => {
+            let parsed_surface = match surface.as_deref() {
+                None => domowik_format::SupportSurface::Top,
+                Some(raw) if raw.trim().eq_ignore_ascii_case("top") => {
+                    domowik_format::SupportSurface::Top
+                }
+                Some(other) => {
+                    return Err(CommandError::usage(format!(
+                        "unknown support surface {other:?}; expected \"top\""
+                    )));
+                }
+            };
+            let options = domowik_edit::support::AttachSupportOptions {
+                local_position_mm,
+                local_rotation_deg,
+            };
+            serde_json::to_value(edit::attach_supported_asset_with_options(
+                plan,
+                &child,
+                &host,
+                parsed_surface,
+                clearance_mm,
+                options,
+                plan_label,
+            )?)
+        }
+        BatchCommand::AssetDetachSupport { child } => {
+            serde_json::to_value(edit::detach_supported_asset(plan, &child, plan_label)?)
         }
         BatchCommand::Undo {} => serde_json::to_value(edit::undo(plan)?),
         BatchCommand::Redo {} => serde_json::to_value(edit::redo(plan)?),
