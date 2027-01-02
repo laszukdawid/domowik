@@ -26,6 +26,15 @@ wgpu = { version = "=30.0.1", default-features = false, features = ["std", "wgsl
 objc2 = "0.6.3"
 objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLTexture", "MTLResource", "MTLAllocation", "MTLTypes", "MTLPixelFormat", "MTLDevice"] }
 
+[dev-dependencies]
+domowik-format = { path = "../../crates/domowik-format" }
+domowik-geometry = { path = "../../crates/domowik-geometry" }
+domowik-models = { path = "../../crates/domowik-models" }
+domowik-scene = { path = "../../crates/domowik-scene" }
+domowik-scene-wire = { path = "../../crates/domowik-scene-wire" }
+serde_json = "1.0"
+uuid = { version = "1", features = ["v7"] }
+
 [[bench]]
 name = "renderer"
 harness = false

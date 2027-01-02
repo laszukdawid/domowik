@@ -21,6 +21,7 @@ image = { version = "=0.25.9", default-features = false, features = ["png", "jpe
 
 [dev-dependencies]
 criterion.workspace = true
+domowik-scene-wire = { path = "../domowik-scene-wire" }
 zip.workspace = true
 
 [[bench]]
