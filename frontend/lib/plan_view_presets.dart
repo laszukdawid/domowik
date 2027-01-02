@@ -1058,6 +1058,102 @@ class LabelCollisionPlacer {
       inner.bottom <= outer.bottom;
 }
 
+/// Compact view-local header row that mounts inline beside the `2D Layers`
+/// title with virtually zero extra vertical height, expanding
+/// [PlanViewPresetControls] on demand so sidebar lists and previews never get
+/// pushed below the fold.
+class PlanViewPresetSection extends StatefulWidget {
+  const PlanViewPresetSection({
+    super.key,
+    required this.header,
+    required this.config,
+    required this.onChanged,
+    this.initiallyExpanded = false,
+  });
+
+  final Widget header;
+  final PlanViewConfig config;
+  final ValueChanged<PlanViewConfig> onChanged;
+  final bool initiallyExpanded;
+
+  @override
+  State<PlanViewPresetSection> createState() => _PlanViewPresetSectionState();
+}
+
+class _PlanViewPresetSectionState extends State<PlanViewPresetSection> {
+  late bool _expanded = widget.initiallyExpanded;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final presetLabel = widget.config.preset.label;
+    final labelSuffix = widget.config.labelMode == PlanLabelMode.auto
+        ? ''
+        : ' · ${widget.config.labelMode.label}';
+    final summary = '$presetLabel$labelSuffix';
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Expanded(child: widget.header),
+            const SizedBox(width: 6),
+            Tooltip(
+              message:
+                  '2D view preset: $presetLabel (labels: ${widget.config.labelMode.label})',
+              child: InkWell(
+                key: const ValueKey('view-preset-toggle'),
+                borderRadius: BorderRadius.circular(12),
+                onTap: () => setState(() => _expanded = !_expanded),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: theme.colorScheme.surfaceContainerHighest.withValues(
+                      alpha: 0.65,
+                    ),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color: theme.colorScheme.outlineVariant,
+                      width: 0.8,
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        summary,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.labelSmall,
+                      ),
+                      const SizedBox(width: 2),
+                      Icon(
+                        _expanded ? Icons.expand_less : Icons.expand_more,
+                        size: 14,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+        if (_expanded) ...[
+          const SizedBox(height: 8),
+          PlanViewPresetControls(
+            config: widget.config,
+            onChanged: widget.onChanged,
+          ),
+        ],
+      ],
+    );
+  }
+}
+
 /// Compact view-local controls for switching 2D view presets, label modes, and
 /// custom elevation cut-plane bands inside the Layers panel.
 class PlanViewPresetControls extends StatelessWidget {
@@ -1078,6 +1174,7 @@ class PlanViewPresetControls extends StatelessWidget {
     final sliderStart = range.minMm.clamp(0.0, sliderEnd);
 
     return Column(
+      mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Text('2D View Preset', style: theme.textTheme.titleSmall),

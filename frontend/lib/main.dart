@@ -13935,11 +13935,11 @@ class PlanPageState extends State<PlanPage>
           ),
         ),
       const Divider(height: 20),
-      PlanViewPresetControls(
+      PlanViewPresetSection(
+        header: Text('2D Layers', style: theme.textTheme.titleSmall),
         config: _viewConfig,
         onChanged: (next) => setState(() => _viewConfig = next),
       ),
-      Text('2D Layers', style: theme.textTheme.titleSmall),
       const SizedBox(height: 6),
       Wrap(
         spacing: 6,

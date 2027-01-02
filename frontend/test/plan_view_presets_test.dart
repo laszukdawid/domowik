@@ -667,5 +667,48 @@ void main() {
         expect(config.labelMode, PlanLabelMode.none);
       },
     );
+
+    testWidgets(
+      'PlanViewPresetSection starts collapsed on a single header row and expands preset controls on tap',
+      (tester) async {
+        var config = const PlanViewConfig();
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                width: 280,
+                child: StatefulBuilder(
+                  builder: (context, setState) => PlanViewPresetSection(
+                    header: const Text('2D Layers'),
+                    config: config,
+                    onChanged: (next) => setState(() => config = next),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        // Collapsed by default: chips hidden, compact header row stays <= 36 px.
+        expect(find.byKey(const ValueKey('view-preset-kitchen')), findsNothing);
+        expect(find.text('Furnished'), findsOneWidget);
+        final collapsedHeight = tester
+            .getSize(find.byType(PlanViewPresetSection))
+            .height;
+        expect(collapsedHeight, lessThanOrEqualTo(36.0));
+
+        // Expanding reveals full preset and label controls.
+        await tester.tap(find.byKey(const ValueKey('view-preset-toggle')));
+        await tester.pump();
+        expect(
+          find.byKey(const ValueKey('view-preset-kitchen')),
+          findsOneWidget,
+        );
+        await tester.tap(find.byKey(const ValueKey('view-preset-kitchen')));
+        await tester.pump();
+        expect(config.preset, PlanViewPreset.kitchen);
+        expect(find.text('Kitchen'), findsWidgets);
+      },
+    );
   });
 }
