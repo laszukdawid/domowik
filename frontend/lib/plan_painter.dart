@@ -19,6 +19,7 @@ import 'package:flutter/material.dart';
 
 import 'editor_fonts.dart';
 import 'furniture_resize.dart';
+import 'plan_view_presets.dart';
 import 'plan_viewport.dart';
 import 'stair_resize.dart';
 import 'measurement_units.dart';
@@ -567,6 +568,7 @@ class PlanPainter extends CustomPainter {
     this.furnitureResizePreview,
     this.showFurnitureResizeHandles = true,
     this.visibleLayers = const {'furniture', 'lighting', 'electrical'},
+    this.viewConfig = const PlanViewConfig(),
   });
 
   final List<Wall> walls;
@@ -595,6 +597,7 @@ class PlanPainter extends CustomPainter {
   final FurnitureResizePreview? furnitureResizePreview;
   final bool showFurnitureResizeHandles;
   final Set<String> visibleLayers;
+  final PlanViewConfig viewConfig;
 
   List<FurnitureResizeHandle> get furnitureHandles {
     if (!showFurnitureResizeHandles ||
@@ -609,7 +612,8 @@ class PlanPainter extends CustomPainter {
           (a) =>
               a.id == selected &&
               a.isParametric &&
-              visibleLayers.contains(a.layer),
+              visibleLayers.contains(a.layer) &&
+              preparePlanAssets([a], viewConfig, visibleLayers).isNotEmpty,
         )
         .firstOrNull;
     if (asset == null) return const [];
@@ -690,6 +694,10 @@ class PlanPainter extends CustomPainter {
   /// number of levels merely visible underneath would answer a different
   /// question and would stop failing on exactly the bug it exists to catch.
   static int wallsPainted = 0;
+
+  /// Screen-space bounding boxes of labels emitted during the most recent
+  /// active-level `paint` pass (for deterministic collision-free verification).
+  static List<PlacedPlanLabel> lastPlacedLabels = const [];
 
   /// Reduced-emphasis alpha for a ghosted layer.
   ///
@@ -798,24 +806,76 @@ class PlanPainter extends CustomPainter {
     // selection is available to them and none is drawn: §2.4 makes non-active
     // levels visual only.
     for (final layer in backgroundLevels) {
+      final layerOpacity = layer.ghosted ? ghostOpacity : 1.0;
       _paintLevel(
         canvas,
         layer.walls,
         layer.derived,
-        opacity: layer.ghosted ? ghostOpacity : 1.0,
+        opacity: layerOpacity,
         countWalls: false,
+        paintRoomLabels: viewConfig.labelMode != PlanLabelMode.none,
+        paintOverheadConstruction: true,
       );
-      _paintAssets(
+      _paintPreparedAssets(
         canvas,
-        layer.assets,
-        opacity: layer.ghosted ? ghostOpacity : 1.0,
+        preparePlanAssets(layer.assets, viewConfig, visibleLayers),
+        opacity: layerOpacity,
         active: false,
       );
     }
 
-    // The active level, at full emphasis, above every passive one.
-    _paintLevel(canvas, walls, derived, opacity: 1.0, countWalls: true);
-    _paintAssets(canvas, assets, opacity: 1.0, active: true);
+    // Active level painted in deterministic architectural priority order:
+    // 1. Floor finishes -> 2. Floor-surface rugs -> 3. Low architectural
+    // features & wall mass -> 4. Main footprints, cabinetry, countertops,
+    // major appliances -> 5. Overhead bulkheads & dashed overhead outlines ->
+    // 6. Selection overlays -> 7. Collision-managed labels.
+    final preparedActive = preparePlanAssets(assets, viewConfig, visibleLayers);
+    _paintRoomFloors(canvas, derived, opacity: 1.0);
+    _paintPreparedAssets(
+      canvas,
+      [
+        for (final item in preparedActive)
+          if (item.drawPriority < 20) item,
+      ],
+      opacity: 1.0,
+      active: true,
+    );
+    _paintLevel(
+      canvas,
+      walls,
+      derived,
+      opacity: 1.0,
+      countWalls: true,
+      paintRoomFloors: false,
+      paintRoomLabels: false,
+      paintOverheadConstruction: false,
+    );
+    _paintPreparedAssets(
+      canvas,
+      [
+        for (final item in preparedActive)
+          if (item.drawPriority >= 20 && item.drawPriority < 70) item,
+      ],
+      opacity: 1.0,
+      active: true,
+    );
+    _paintConstructionPass(
+      canvas,
+      derived.construction,
+      opacity: 1.0,
+      countWalls: true,
+      overheadOnly: true,
+      paintDirectionLabels: false,
+    );
+    _paintPreparedAssets(
+      canvas,
+      [
+        for (final item in preparedActive)
+          if (item.drawPriority >= 70) item,
+      ],
+      opacity: 1.0,
+      active: true,
+    );
     if (constructionPreview.isNotEmpty) {
       _paintLevel(
         canvas,
@@ -829,6 +889,9 @@ class PlanPainter extends CustomPainter {
         ),
         opacity: 0.65,
         countWalls: false,
+        paintRoomFloors: false,
+        paintRoomLabels: false,
+        paintOverheadConstruction: true,
       );
     }
     if (roomCommitPulse != null) {
@@ -842,6 +905,8 @@ class PlanPainter extends CustomPainter {
     if (clearanceOverlay != null) {
       paintClearanceOverlay(canvas, size, clearanceOverlay!, toScreen);
     }
+
+    _paintActiveLabels(canvas, size, derived, preparedActive);
 
     if (showGrid) _paintGrid(canvas, size, rulers: true);
     for (final handle in stairHandles) {
@@ -969,21 +1034,16 @@ class PlanPainter extends CustomPainter {
     }
   }
 
-  void _paintAssets(
+  void _paintPreparedAssets(
     Canvas canvas,
-    List<AssetFootprint> models, {
+    List<ClassifiedPlanAsset> items, {
     required double opacity,
     required bool active,
   }) {
-    final visible = models
-        .where((a) => visibleLayers.contains(a.layer))
-        .toList();
-    // Draw floor-surface items (rugs) first so standing furniture paints on top.
-    visible.sort((a, b) {
-      if (a.isFloorSurface == b.isFloorSurface) return 0;
-      return a.isFloorSurface ? -1 : 1;
-    });
-    for (final asset in visible) {
+    for (final item in items) {
+      final asset = item.asset;
+      final style = item.style;
+      if (!style.isVisible) continue;
       final delta = active && (groupPreview?.$1.contains(asset.id) ?? false)
           ? groupPreview!.$2
           : active && assetPreview?.$1 == asset.id
@@ -991,20 +1051,36 @@ class PlanPainter extends CustomPainter {
           : Offset.zero;
       final points = asset.corners.map((p) => toScreen(p + delta)).toList();
       if (points.length != 4 ||
-          points.any((p) => !p.dx.isFinite || !p.dy.isFinite))
+          points.any((p) => !p.dx.isFinite || !p.dy.isFinite)) {
         continue;
+      }
       final path = _assetOutlinePath(asset, points);
       final chosen =
           active && (selected == asset.id || selectedIds.contains(asset.id));
       final screenCenter = toScreen(asset.position + delta);
-      if (_paintTechnicalSymbol(canvas, asset, screenCenter, opacity, chosen)) {
+      if (_paintTechnicalSymbol(
+        canvas,
+        asset,
+        screenCenter,
+        opacity,
+        chosen,
+        style: style,
+      )) {
         continue;
       }
-      // A tilted model's cached, untilted image is not its top projection.
+
+      // Skip opaque top-down model preview images for dashed overhead outlines
+      // and dimmed reference outlines so base cabinetry underneath stays clear.
+      final allowPreviewImage =
+          style != PlanItemVisualStyle.dashedOverhead &&
+          style != PlanItemVisualStyle.dimmedReference;
       final image =
-          asset.rotationXDeg % 360 != 0 || asset.rotationYDeg % 360 != 0
+          !allowPreviewImage ||
+              asset.rotationXDeg % 360 != 0 ||
+              asset.rotationYDeg % 360 != 0
           ? null
           : modelPreviews[asset.previewKey];
+
       if (image != null) {
         // Native footprint corners transport the transform, including rotation.
         // Image top-left is local (-width/2,+depth/2), hence corner 3.
@@ -1039,53 +1115,229 @@ class PlanPainter extends CustomPainter {
             ..color = Color.fromRGBO(255, 255, 255, opacity),
         );
         canvas.restore();
-      } else
-        canvas.drawPath(
-          path,
-          Paint()
-            ..color = _fade(
-              chosen ? const Color(0xFFB8DDD5) : const Color(0xFFE0D6C5),
-              opacity,
-            ),
+      } else {
+        final fillColor = _assetFillColor(item, chosen);
+        if (fillColor != null) {
+          canvas.drawPath(path, Paint()..color = _fade(fillColor, opacity));
+        }
+      }
+
+      if (chosen || image == null) {
+        final strokePaint = Paint()
+          ..color = _fade(_assetStrokeColor(item, chosen), opacity)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = chosen
+              ? 2.0
+              : (style == PlanItemVisualStyle.emphasizedElevated ||
+                    style == PlanItemVisualStyle.emphasizedCeiling)
+              ? 1.7
+              : 1.0;
+        if (style.isDashed) {
+          _drawDashedPath(canvas, path, strokePaint, dash: 7.0, gap: 5.0);
+        } else {
+          canvas.drawPath(path, strokePaint);
+        }
+      }
+      if (style != PlanItemVisualStyle.dimmedReference) {
+        _paintParametricPlanSymbol(
+          canvas,
+          asset,
+          points,
+          opacity,
+          chosen,
+          dashed: style.isDashed,
         );
-      if (chosen || image == null)
-        canvas.drawPath(
-          path,
-          Paint()
-            ..color = _fade(
-              chosen ? const Color(0xFF28796C) : const Color(0xFF80725F),
-              opacity,
-            )
-            ..style = PaintingStyle.stroke
-            ..strokeWidth = chosen ? 2 : 1,
+      }
+    }
+  }
+
+  Color? _assetFillColor(ClassifiedPlanAsset item, bool chosen) {
+    if (chosen && !item.style.isDashed) return const Color(0xFFB8DDD5);
+    switch (item.style) {
+      case PlanItemVisualStyle.hidden:
+      case PlanItemVisualStyle.dashedOverhead:
+      case PlanItemVisualStyle.dimmedReference:
+        return null;
+      case PlanItemVisualStyle.solid:
+        return item.category == PlanItemCategory.floorFinish
+            ? const Color(0xFFEDE6DA)
+            : const Color(0xFFE0D6C5);
+      case PlanItemVisualStyle.countertop:
+        return const Color(0xC7F0ECE4);
+      case PlanItemVisualStyle.appliance:
+        return item.category == PlanItemCategory.technicalFixture
+            ? const Color(0xFFD6E3EA)
+            : const Color(0xFFD8E2E8);
+      case PlanItemVisualStyle.emphasizedElevated:
+        return const Color(0xFFD5E4EE);
+      case PlanItemVisualStyle.emphasizedCeiling:
+        return item.asset.role == 'lampCeiling'
+            ? const Color(0xFFF5E6C8)
+            : const Color(0xFFE8DFF2);
+    }
+  }
+
+  Color _assetStrokeColor(ClassifiedPlanAsset item, bool chosen) {
+    if (chosen) return const Color(0xFF28796C);
+    switch (item.style) {
+      case PlanItemVisualStyle.hidden:
+        return Colors.transparent;
+      case PlanItemVisualStyle.solid:
+        return item.category == PlanItemCategory.floorFinish
+            ? const Color(0xFF9D9282)
+            : const Color(0xFF80725F);
+      case PlanItemVisualStyle.countertop:
+        return const Color(0xFF7A7062);
+      case PlanItemVisualStyle.appliance:
+        return const Color(0xFF455866);
+      case PlanItemVisualStyle.dashedOverhead:
+        return const Color(0xFF5B6F82);
+      case PlanItemVisualStyle.emphasizedElevated:
+        return const Color(0xFF24557A);
+      case PlanItemVisualStyle.emphasizedCeiling:
+        return item.asset.role == 'lampCeiling'
+            ? const Color(0xFF9A6510)
+            : const Color(0xFF4A3D7A);
+      case PlanItemVisualStyle.dimmedReference:
+        return const Color(0x8CB5AFA4);
+    }
+  }
+
+  void _paintActiveLabels(
+    Canvas canvas,
+    Size size,
+    Derived levelDerived,
+    List<ClassifiedPlanAsset> preparedAssets,
+  ) {
+    if (viewConfig.labelMode == PlanLabelMode.none) {
+      lastPlacedLabels = const [];
+      return;
+    }
+
+    final force = viewConfig.labelMode == PlanLabelMode.all;
+    final placer = LabelCollisionPlacer(
+      bounds: Offset.zero & size,
+      padding: 3.0,
+    );
+
+    // 1. Reserve & paint room labels first (BEHAVIOR-SPEC R5.3.3).
+    for (final room in levelDerived.rooms) {
+      final rect = _labelRoom(canvas, room, 1.0);
+      if (rect != null && room.label != null) {
+        placer.reserve(
+          PlacedPlanLabel(
+            kind: 'room',
+            entityId: room.recordId,
+            text: room.label!,
+            rect: rect,
+          ),
         );
-      _paintParametricPlanSymbol(canvas, asset, points, opacity, chosen);
-      final center = image == null
-          ? toScreen(asset.position + delta)
-          : Offset(
-              toScreen(asset.position + delta).dx,
-              points.map((p) => p.dy).reduce(math.max) + 10,
-            );
-      final label = TextPainter(
+      }
+    }
+
+    // 2. Reserve & paint stair direction badges next.
+    for (final item in levelDerived.construction) {
+      if (item.direction.isEmpty) continue;
+      if (item.id == resizingStairId &&
+          constructionPreview.isNotEmpty &&
+          !identical(levelDerived.construction, constructionPreview)) {
+        continue;
+      }
+      final rect = _paintStairDirectionLabel(canvas, item, 1.0);
+      if (rect != null) {
+        placer.reserve(
+          PlacedPlanLabel(
+            kind: 'stair',
+            entityId: item.id,
+            text: item.direction,
+            rect: rect,
+          ),
+        );
+      }
+    }
+
+    // 3. Collision-managed asset labels in deterministic priority order.
+    final ordered = sortForLabelPlacement(
+      preparedAssets,
+      selectedId: selected,
+      selectedIds: selectedIds,
+    );
+    for (final item in ordered) {
+      final asset = item.asset;
+      final chosen = selected == asset.id || selectedIds.contains(asset.id);
+      if (!force &&
+          !passesAutoLabelThreshold(item, view.zoom, isSelected: chosen)) {
+        continue;
+      }
+      if (force && item.style == PlanItemVisualStyle.dimmedReference) {
+        continue;
+      }
+      if (asset.name.trim().isEmpty) continue;
+
+      final delta = (groupPreview?.$1.contains(asset.id) ?? false)
+          ? groupPreview!.$2
+          : assetPreview?.$1 == asset.id
+          ? assetPreview!.$2
+          : Offset.zero;
+      final points = asset.corners.map((p) => toScreen(p + delta)).toList();
+      if (points.length != 4 ||
+          points.any((p) => !p.dx.isFinite || !p.dy.isFinite)) {
+        continue;
+      }
+      final screenRect = view.planRectToScreen(item.aabbMm.shift(delta));
+      final allowPreviewImage =
+          item.style != PlanItemVisualStyle.dashedOverhead &&
+          item.style != PlanItemVisualStyle.dimmedReference;
+      final hasImage =
+          allowPreviewImage &&
+          asset.rotationXDeg % 360 == 0 &&
+          asset.rotationYDeg % 360 == 0 &&
+          modelPreviews[asset.previewKey] != null;
+
+      final labelColor = switch (item.style) {
+        PlanItemVisualStyle.dashedOverhead => const Color(0xFF455A6E),
+        PlanItemVisualStyle.emphasizedElevated => const Color(0xFF1B4361),
+        PlanItemVisualStyle.emphasizedCeiling => const Color(0xFF3F326B),
+        _ => const Color(0xFF33475B),
+      };
+      final tp = TextPainter(
         text: TextSpan(
           text: asset.name,
           style: TextStyle(
             fontFamily: editorFontFamily,
             fontFamilyFallback: editorFontFallback,
             fontSize: 11,
-            color: _fade(const Color(0xFF33475B), opacity),
+            fontWeight: chosen ? FontWeight.w600 : FontWeight.w400,
+            color: labelColor,
           ),
         ),
-        // One line, never broken mid-word: a name may run wider than a
-        // small footprint, up to 180 px, and is ellipsised beyond that.
         maxLines: 1,
         ellipsis: '…',
         textAlign: TextAlign.center,
         textDirection: TextDirection.ltr,
       )..layout(maxWidth: 180);
-      label.paint(canvas, center - Offset(label.width / 2, label.height / 2));
-      label.dispose();
+
+      final candidates = LabelCollisionPlacer.candidateCentersForRect(
+        screenRect,
+        tp.size,
+        gap: 6.0,
+        preferBelowFirst: hasImage,
+      );
+      final placed = placer.tryPlace(
+        kind: 'asset',
+        entityId: asset.id,
+        text: asset.name,
+        labelSize: tp.size,
+        candidates: candidates,
+        force: force,
+      );
+      if (placed != null) {
+        tp.paint(canvas, placed.rect.topLeft);
+      }
+      tp.dispose();
     }
+
+    lastPlacedLabels = placer.placed;
   }
 
   /// Builds the exact 2D perimeter path for an asset, honoring non-rectangular
@@ -1122,8 +1374,9 @@ class PlanPainter extends CustomPainter {
     AssetFootprint asset,
     List<Offset> points,
     double opacity,
-    bool chosen,
-  ) {
+    bool chosen, {
+    bool dashed = false,
+  }) {
     final symbol = asset.planSymbol;
     if (symbol == null || points.length != 4) return;
     final lines = symbol['lines'] as List?;
@@ -1137,7 +1390,11 @@ class PlanPainter extends CustomPainter {
         p0 + ux * (nx + 0.5) + uy * (ny + 0.5);
     final paint = Paint()
       ..color = _fade(
-        chosen ? const Color(0xFF1F6358) : const Color(0xFF4F473D),
+        chosen
+            ? const Color(0xFF1F6358)
+            : dashed
+            ? const Color(0xFF5B6F82)
+            : const Color(0xFF4F473D),
         opacity * 0.72,
       )
       ..style = PaintingStyle.stroke
@@ -1159,7 +1416,14 @@ class PlanPainter extends CustomPainter {
         (a[1] as num).toDouble(),
       );
       final end = mapLocal((b[0] as num).toDouble(), (b[1] as num).toDouble());
-      canvas.drawLine(start, end, paint);
+      if (dashed) {
+        final linePath = Path()
+          ..moveTo(start.dx, start.dy)
+          ..lineTo(end.dx, end.dy);
+        _drawDashedPath(canvas, linePath, paint, dash: 5.0, gap: 4.0);
+      } else {
+        canvas.drawLine(start, end, paint);
+      }
     }
   }
 
@@ -1170,8 +1434,9 @@ class PlanPainter extends CustomPainter {
     AssetFootprint asset,
     Offset center,
     double opacity,
-    bool chosen,
-  ) {
+    bool chosen, {
+    PlanItemVisualStyle style = PlanItemVisualStyle.appliance,
+  }) {
     final role = asset.role;
     if (role != 'switch' &&
         role != 'receptacle' &&
@@ -1180,29 +1445,58 @@ class PlanPainter extends CustomPainter {
         role != 'thermostat') {
       return false;
     }
+    final effectiveOpacity = style == PlanItemVisualStyle.dimmedReference
+        ? opacity * 0.35
+        : opacity;
     final ink = Paint()
       ..color = _fade(
         chosen ? const Color(0xFF28796C) : const Color(0xFF2B4C7E),
-        opacity,
+        effectiveOpacity,
       )
       ..style = PaintingStyle.stroke
       ..strokeWidth = chosen ? 2.2 : 1.5;
     final fill = Paint()
       ..color = _fade(
         chosen ? const Color(0xFFD6EFE9) : const Color(0xFFFAF9F6),
-        opacity,
+        effectiveOpacity,
       );
     const r = 7.0;
     if (role == 'lampCeiling' || role == 'lampWall') {
+      final emphasized =
+          style == PlanItemVisualStyle.emphasizedCeiling ||
+          style == PlanItemVisualStyle.emphasizedElevated;
       final lampInk = Paint()
         ..color = _fade(
-          chosen ? const Color(0xFF28796C) : const Color(0xFFB57614),
-          opacity,
+          chosen
+              ? const Color(0xFF28796C)
+              : style.isDashed
+              ? const Color(0xFF5B6F82)
+              : const Color(0xFFB57614),
+          effectiveOpacity,
         )
         ..style = PaintingStyle.stroke
-        ..strokeWidth = chosen ? 2.2 : 1.5;
-      canvas.drawCircle(center, r, fill);
-      canvas.drawCircle(center, r, lampInk);
+        ..strokeWidth = chosen
+            ? 2.2
+            : emphasized
+            ? 2.0
+            : 1.5;
+      final circleRect = Rect.fromCircle(center: center, radius: r);
+      if (style.isDashed) {
+        final circlePath = Path()..addOval(circleRect);
+        _drawDashedPath(canvas, circlePath, lampInk, dash: 4.0, gap: 3.0);
+      } else {
+        final lampFill = Paint()
+          ..color = _fade(
+            chosen
+                ? const Color(0xFFD6EFE9)
+                : emphasized
+                ? const Color(0xFFF5E6C8)
+                : const Color(0xFFFAF9F6),
+            effectiveOpacity,
+          );
+        canvas.drawCircle(center, r, lampFill);
+        canvas.drawCircle(center, r, lampInk);
+      }
       const d = r * 0.7;
       canvas.drawLine(
         center + const Offset(-d, -d),
@@ -1310,29 +1604,25 @@ class PlanPainter extends CustomPainter {
   /// active level, so dropping an annotation the active level shows would be a
   /// rendering decision the specification has not made; tiering the existing
   /// output is not.
-  void _paintLevel(
+  void _paintRoomFloors(
     Canvas canvas,
-    List<Wall> levelWalls,
     Derived levelDerived, {
     required double opacity,
-    required bool countWalls,
   }) {
     final scale = view.zoom;
-
-    // Rooms first, beneath the walls, each labelled with the area the CORE
-    // measured. Resolved room floor finishes tint the floor subtly in 2D and
-    // draw lightweight plank/tile pattern lines where applicable.
     final defaultRoomFill = Paint()
       ..color = _fade(const Color(0xFFEFF3F7), opacity);
-    final recordStyles = <String, (String, Color)>{
-      for (final rec in levelDerived.roomRecords)
-        if (rec.floorStyleRef != null &&
-            resolveFloorFinishColor(rec.floorStyleRef) != null)
-          rec.id: (
-            rec.floorStyleRef!,
-            resolveFloorFinishColor(rec.floorStyleRef)!,
-          ),
-    };
+    final recordStyles = viewConfig.preset == PlanViewPreset.architecture
+        ? const <String, (String, Color)>{}
+        : <String, (String, Color)>{
+            for (final rec in levelDerived.roomRecords)
+              if (rec.floorStyleRef != null &&
+                  resolveFloorFinishColor(rec.floorStyleRef) != null)
+                rec.id: (
+                  rec.floorStyleRef!,
+                  resolveFloorFinishColor(rec.floorStyleRef)!,
+                ),
+          };
     final floorRings = levelDerived.floorSurfaces ?? levelDerived.rooms;
     for (final room in floorRings) {
       final recId = room.recordId;
@@ -1378,8 +1668,138 @@ class PlanPainter extends CustomPainter {
         }
       }
     }
-    for (final room in levelDerived.rooms) {
-      _labelRoom(canvas, room, opacity);
+  }
+
+  void _paintConstructionPass(
+    Canvas canvas,
+    List<PlanConstruction> items, {
+    required double opacity,
+    required bool countWalls,
+    required bool overheadOnly,
+    required bool paintDirectionLabels,
+  }) {
+    final scale = view.zoom;
+    for (final item in items) {
+      if (item.id == resizingStairId &&
+          constructionPreview.isNotEmpty &&
+          !identical(items, constructionPreview)) {
+        continue;
+      }
+      final visual = classifyConstructionVisual(item, viewConfig);
+      if (!visual.style.isVisible) continue;
+      if (visual.isOverhead != overheadOnly) continue;
+
+      canvas.save();
+      final moving = groupPreview;
+      // Both floor drawings represent the same assembly. Move the passive
+      // drawing too, but keep selection emphasis exclusive to the active one.
+      if (moving != null && moving.$1.contains(item.id)) {
+        canvas.translate(moving.$2.dx * scale, -moving.$2.dy * scale);
+      }
+      final selectedConstruction =
+          countWalls && (item.id == selected || selectedIds.contains(item.id));
+      final path = Path()..fillType = PathFillType.evenOdd;
+      for (final ring in [item.outline, ...item.holes]) {
+        if (ring.isEmpty) continue;
+        final first = toScreen(ring.first);
+        path.moveTo(first.dx, first.dy);
+        for (final p in ring.skip(1)) {
+          final s = toScreen(p);
+          path.lineTo(s.dx, s.dy);
+        }
+        path.close();
+      }
+      final Color? fillColor = selectedConstruction
+          ? const Color(0x66E0663A)
+          : switch (visual.style) {
+              PlanItemVisualStyle.dashedOverhead ||
+              PlanItemVisualStyle.dimmedReference ||
+              PlanItemVisualStyle.hidden => null,
+              PlanItemVisualStyle.emphasizedElevated => const Color(0xFFD5E4EE),
+              PlanItemVisualStyle.emphasizedCeiling => const Color(0xFFDCE8F5),
+              _ => const Color(0xFFE6DFD2),
+            };
+      if (fillColor != null) {
+        canvas.drawPath(path, Paint()..color = _fade(fillColor, opacity));
+      }
+      final strokeColor = selectedConstruction
+          ? (item.id == selected
+                ? const Color(0xFFE0663A)
+                : const Color(0xFF73A7A0))
+          : switch (visual.style) {
+              PlanItemVisualStyle.dashedOverhead => const Color(0xFF5B6F82),
+              PlanItemVisualStyle.emphasizedElevated ||
+              PlanItemVisualStyle.emphasizedCeiling => const Color(0xFF24557A),
+              PlanItemVisualStyle.dimmedReference => const Color(0x8C9AA4AD),
+              _ => const Color(0xFF405363),
+            };
+      final ink = Paint()
+        ..color = _fade(strokeColor, opacity)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = math.max(1.0, 12 * scale);
+      if (visual.style.isDashed) {
+        _drawDashedPath(canvas, path, ink, dash: 7.0, gap: 5.0);
+      } else {
+        canvas.drawPath(path, ink);
+      }
+      for (final segment in item.segments) {
+        canvas.drawLine(toScreen(segment.$1), toScreen(segment.$2), ink);
+      }
+      if (paintDirectionLabels && item.direction.isNotEmpty) {
+        _paintStairDirectionLabel(canvas, item, opacity);
+      }
+      canvas.restore();
+    }
+  }
+
+  Rect? _paintStairDirectionLabel(
+    Canvas canvas,
+    PlanConstruction item,
+    double opacity,
+  ) {
+    if (item.direction.isEmpty) return null;
+    final moving = groupPreview;
+    final shift = (moving != null && moving.$1.contains(item.id))
+        ? moving.$2
+        : Offset.zero;
+    final text = TextPainter(
+      text: TextSpan(
+        text: item.direction,
+        style: TextStyle(
+          fontSize: 11,
+          color: _fade(const Color(0xFF243B53), opacity),
+          backgroundColor: _fade(const Color(0xFFE6DFD2), opacity),
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    final at = toScreen(item.labelAt + shift);
+    final topLeft = at - Offset(text.width / 2, text.height + 3);
+    text.paint(canvas, topLeft);
+    final rect = topLeft & text.size;
+    text.dispose();
+    return rect;
+  }
+
+  void _paintLevel(
+    Canvas canvas,
+    List<Wall> levelWalls,
+    Derived levelDerived, {
+    required double opacity,
+    required bool countWalls,
+    bool paintRoomFloors = true,
+    bool paintRoomLabels = true,
+    bool paintOverheadConstruction = true,
+  }) {
+    final scale = view.zoom;
+
+    if (paintRoomFloors) {
+      _paintRoomFloors(canvas, levelDerived, opacity: opacity);
+    }
+    if (paintRoomLabels) {
+      for (final room in levelDerived.rooms) {
+        _labelRoom(canvas, room, opacity);
+      }
     }
 
     // Aperture tint BENEATH the wall mass: the core's drawn region already
@@ -1458,73 +1878,23 @@ class PlanPainter extends CustomPainter {
     }
     if (colored && opacity < 1) canvas.restore();
 
-    for (final item in levelDerived.construction) {
-      if (item.id == resizingStairId &&
-          constructionPreview.isNotEmpty &&
-          !identical(levelDerived.construction, constructionPreview))
-        continue;
-      canvas.save();
-      final moving = groupPreview;
-      // Both floor drawings represent the same assembly. Move the passive
-      // drawing too, but keep selection emphasis exclusive to the active one.
-      if (moving != null && moving.$1.contains(item.id)) {
-        canvas.translate(moving.$2.dx * scale, -moving.$2.dy * scale);
-      }
-      final selectedConstruction =
-          countWalls && (item.id == selected || selectedIds.contains(item.id));
-      final path = Path()..fillType = PathFillType.evenOdd;
-      for (final ring in [item.outline, ...item.holes]) {
-        if (ring.isEmpty) continue;
-        final first = toScreen(ring.first);
-        path.moveTo(first.dx, first.dy);
-        for (final p in ring.skip(1)) {
-          final s = toScreen(p);
-          path.lineTo(s.dx, s.dy);
-        }
-        path.close();
-      }
-      canvas.drawPath(
-        path,
-        Paint()
-          ..color = _fade(
-            selectedConstruction
-                ? const Color(0x66E0663A)
-                : const Color(0xFFE6DFD2),
-            opacity,
-          ),
+    _paintConstructionPass(
+      canvas,
+      levelDerived.construction,
+      opacity: opacity,
+      countWalls: countWalls,
+      overheadOnly: false,
+      paintDirectionLabels: paintRoomLabels,
+    );
+    if (paintOverheadConstruction) {
+      _paintConstructionPass(
+        canvas,
+        levelDerived.construction,
+        opacity: opacity,
+        countWalls: countWalls,
+        overheadOnly: true,
+        paintDirectionLabels: paintRoomLabels,
       );
-      final ink = Paint()
-        ..color = _fade(
-          selectedConstruction
-              ? (item.id == selected
-                    ? const Color(0xFFE0663A)
-                    : const Color(0xFF73A7A0))
-              : const Color(0xFF405363),
-          opacity,
-        )
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = math.max(1.0, 12 * scale);
-      canvas.drawPath(path, ink);
-      for (final segment in item.segments) {
-        canvas.drawLine(toScreen(segment.$1), toScreen(segment.$2), ink);
-      }
-      if (item.direction.isNotEmpty) {
-        final text = TextPainter(
-          text: TextSpan(
-            text: item.direction,
-            style: TextStyle(
-              fontSize: 11,
-              color: _fade(const Color(0xFF243B53), opacity),
-              backgroundColor: _fade(const Color(0xFFE6DFD2), opacity),
-            ),
-          ),
-          textDirection: TextDirection.ltr,
-        )..layout();
-        final at = toScreen(item.labelAt);
-        text.paint(canvas, at - Offset(text.width / 2, text.height + 3));
-        text.dispose();
-      }
-      canvas.restore();
     }
 
     // Centre lines are drawn only when the core has not produced a region yet
@@ -1874,11 +2244,11 @@ class PlanPainter extends CustomPainter {
   /// digit, so 30.245 m² shows as 30.24 and Dart's rounding gives 30.25. A
   /// normative rule implemented twice is a rule implemented differently.
   /// Imperial is only a display conversion of the core's unrounded area.
-  void _labelRoom(Canvas canvas, Ring room, double opacity) {
+  Rect? _labelRoom(Canvas canvas, Ring room, double opacity) {
     final anchor = room.labelAnchorMm;
     final label = room.label;
     final area = room.displayAreaM2;
-    if (anchor == null || label == null || area == null) return;
+    if (anchor == null || label == null || area == null) return null;
 
     final at = toScreen(anchor);
     final tp = TextPainter(
@@ -1908,8 +2278,11 @@ class PlanPainter extends CustomPainter {
       textAlign: TextAlign.center,
       textDirection: TextDirection.ltr,
     )..layout();
-    tp.paint(canvas, at - Offset(tp.width / 2, tp.height / 2));
+    final topLeft = at - Offset(tp.width / 2, tp.height / 2);
+    tp.paint(canvas, topLeft);
+    final rect = topLeft & tp.size;
     tp.dispose();
+    return rect;
   }
 
   void _paintRoomPreview(Canvas canvas, Size size, RoomPreviewState preview) {
@@ -3120,6 +3493,7 @@ class PlanPainter extends CustomPainter {
       old.snapGuide != snapGuide ||
       old.view != view ||
       old.showGrid != showGrid ||
+      old.viewConfig != viewConfig ||
       !setEquals(old.visibleLayers, visibleLayers) ||
       !listEquals(old.backgroundLevels, backgroundLevels);
 }

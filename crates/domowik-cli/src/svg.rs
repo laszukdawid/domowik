@@ -13,7 +13,15 @@
 
 use crate::label::{self, LabelWarning};
 use crate::plan_on_level;
-use domowik_format::{Document, Hinge, Opening, OpeningKind, OpeningMechanism, Point, Side};
+use crate::view_preset::{
+    candidate_anchors_for_aabb, classify_construction, compact_asset_label, contours_bounds,
+    label_order_indices, passes_auto_label_threshold, prepare_level_assets, ClassifiedConstruction,
+    ExportViewOptions, ItemVisualStyle, LabelKind, LabelMode, LabelPlacer, PlacedLabelBox,
+    PlanItemCategory, PlanRect, PlanViewPreset, ResolvedPlanAsset,
+};
+use domowik_format::{
+    AssetRole, Document, FloorFinish, Hinge, Opening, OpeningKind, OpeningMechanism, Point, Side,
+};
 use domowik_geometry::cuts::{level_drawn_region, level_has_openings, Aperture};
 use domowik_geometry::polygon::Polygon;
 use domowik_geometry::rooms;
@@ -21,6 +29,16 @@ use domowik_geometry::walls;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use uuid::Uuid;
+
+/// Result of an options-aware SVG export, including placed label boxes for
+/// deterministic overlap verification.
+#[derive(Debug)]
+pub struct SvgRender {
+    pub svg: String,
+    pub label_warnings: Vec<LabelWarning>,
+    pub construction_diagnostics: Vec<String>,
+    pub placed_labels: Vec<PlacedLabelBox>,
+}
 
 /// Margin around the drawing, in millimetres.
 const MARGIN_MM: f64 = 500.0;
@@ -475,6 +493,691 @@ pub fn render_level_diagnostics(
 
     svg.push_str("</g>\n</svg>\n");
     (svg, labels.warnings, construction_diagnostics)
+}
+
+/// Renders `level_id` to SVG honoring view presets, elevation filtering,
+/// dashed overhead outlines, draw priority, and collision-free labels.
+///
+/// When `options` specifies neither a preset, a custom elevation range, nor a
+/// label mode, delegates verbatim to [`render_level_diagnostics`] so existing
+/// default SVG output stays byte-for-byte unchanged.
+pub fn render_level_with_options(
+    doc: &Document,
+    level_id: Uuid,
+    assets: &BTreeMap<String, Vec<u8>>,
+    options: &ExportViewOptions,
+) -> SvgRender {
+    if options.is_legacy_plain(false) {
+        let (svg, label_warnings, construction_diagnostics) =
+            render_level_diagnostics(doc, level_id, assets);
+        let (region, plan_rooms) = plan_on_level(doc, level_id);
+        let projection = rooms::project_against(doc, level_id, region, plan_rooms);
+        let mut placed_labels = Vec::new();
+        if let Ok(labels) = label::labels_for(doc, &projection) {
+            for placed in &labels.placed {
+                let all_contours: Vec<Vec<[f64; 2]>> = placed
+                    .lines
+                    .iter()
+                    .flat_map(|l| l.contours.iter().cloned())
+                    .collect();
+                if let Some(bounds_mm) = contours_bounds(&all_contours) {
+                    let text = placed
+                        .lines
+                        .iter()
+                        .map(|l| l.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    placed_labels.push(PlacedLabelBox {
+                        kind: LabelKind::Room,
+                        entity_id: Some(placed.record),
+                        text,
+                        bounds_mm,
+                    });
+                }
+            }
+        }
+        return SvgRender {
+            svg,
+            label_warnings,
+            construction_diagnostics,
+            placed_labels,
+        };
+    }
+
+    let preset = options
+        .effective_preset(false)
+        .unwrap_or(PlanViewPreset::Furnished);
+    let label_mode = options.effective_labels(false).unwrap_or(LabelMode::Auto);
+    let custom_range = options.effective_custom_range();
+
+    let walls: Vec<_> = doc.walls_on_level(level_id).collect();
+    let mut asset_dim_cache = std::collections::HashMap::new();
+    let prepared_assets = prepare_level_assets(
+        doc,
+        level_id,
+        assets,
+        &mut asset_dim_cache,
+        preset,
+        custom_range,
+    );
+
+    let (mut min, mut max) = doc
+        .bounds()
+        .unwrap_or((Point::new(0.0, 0.0), Point::new(1000.0, 1000.0)));
+    for (a, b) in crate::png::background_extents(doc, level_id, assets) {
+        min = Point::new(min.x.min(a.x), min.y.min(a.y));
+        max = Point::new(max.x.max(b.x), max.y.max(b.y));
+    }
+    for asset in &prepared_assets {
+        min = Point::new(min.x.min(asset.aabb.min_x), min.y.min(asset.aabb.min_y));
+        max = Point::new(max.x.max(asset.aabb.max_x), max.y.max(asset.aabb.max_y));
+    }
+
+    let (min_x, min_y) = (min.x - MARGIN_MM, min.y - MARGIN_MM);
+    let width = (max.x - min.x) + 2.0 * MARGIN_MM;
+    let height = (max.y - min.y) + 2.0 * MARGIN_MM;
+    let px_w = (width / 10.0).clamp(200.0, 2000.0);
+    let px_h = (height / 10.0).clamp(200.0, 2000.0);
+    let eff_scale = (px_w / width.max(1.0)).min(px_h / height.max(1.0));
+    let canvas_bounds = PlanRect::new(min_x, min_y, min_x + width, min_y + height);
+
+    let level_name = doc
+        .level(level_id)
+        .map(|l| l.name.as_str())
+        .unwrap_or("Unknown level");
+
+    let mut svg = String::with_capacity(512 + walls.len() * 160 + prepared_assets.len() * 200);
+    let _ = write!(
+        svg,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{min_x} {min_y} {width} {height}" width="{px_w}" height="{px_h}" data-view-preset="{preset}" data-label-mode="{label_mode}">
+<title>{title}</title>
+<rect x="{min_x}" y="{min_y}" width="{width}" height="{height}" fill="#f7f6f3"/>
+<g transform="translate(0,{flip}) scale(1,-1)">
+"##,
+        min_x = fmt(min_x),
+        min_y = fmt(min_y),
+        width = fmt(width),
+        height = fmt(height),
+        px_w = fmt(px_w),
+        px_h = fmt(px_h),
+        preset = preset.as_str(),
+        label_mode = label_mode.as_str(),
+        title = escape(level_name),
+        flip = fmt(2.0 * min_y + height),
+    );
+
+    if walls.is_empty() {
+        svg.push_str("<!-- no walls on this level -->\n");
+    }
+
+    // 1. Background images first, under everything.
+    if let Some(level) = doc.level(level_id) {
+        let mut images = level.background_images.clone();
+        images.sort_by_key(|b| b.stack_ordinal);
+        for image in images {
+            let Some(bytes) = assets.get(&image.digest) else {
+                continue;
+            };
+            let Some((w_px, h_px)) = png_dimensions(bytes) else {
+                continue;
+            };
+            let mm = image.anchor.scale_uniform;
+            if !mm.is_finite() || mm <= 0.0 {
+                continue;
+            }
+            let (tx, ty) = (
+                image.anchor.translation_mm[0],
+                image.anchor.translation_mm[1],
+            );
+            let theta = image.anchor.rotation_deg;
+            if !theta.is_finite() {
+                continue;
+            }
+            let _ = writeln!(
+                svg,
+                r##"<g transform="translate({},{}) rotate({}) scale({},{})"><image x="0" y="0" width="{}" height="{}" href="data:image/png;base64,{}"/></g>"##,
+                fmt(tx),
+                fmt(ty),
+                fmt(theta),
+                fmt(mm),
+                fmt(-mm),
+                w_px,
+                h_px,
+                base64(bytes)
+            );
+        }
+    }
+
+    let (region, plan_rooms) = plan_on_level(doc, level_id);
+    let projection = rooms::project_against(doc, level_id, region, plan_rooms);
+
+    // 2. Room floors & resolved floor finish tints.
+    let floor_surfaces = domowik_geometry::architecture::cut_surfaces(
+        doc,
+        domowik_format::OpeningHost::LevelFloor(level_id),
+        &projection.faces,
+    );
+    for (idx, room) in floor_surfaces.iter().enumerate() {
+        let fill = if preset == PlanViewPreset::Architecture {
+            "#ffffff".to_owned()
+        } else {
+            projection
+                .effective_record(idx)
+                .and_then(|id| doc.room_record(id))
+                .and_then(|rec| rec.floor_style_ref.as_deref())
+                .and_then(FloorFinish::resolve)
+                .map(|finish| blend_floor_tint(finish.color.0, 0.25))
+                .unwrap_or_else(|| "#ffffff".to_owned())
+        };
+        let _ = writeln!(
+            svg,
+            r##"<path d="{d}" fill-rule="evenodd" fill="{fill}"/>"##,
+            d = path_data(room)
+        );
+    }
+
+    // 3. Floor-surface assets (rugs / floor coverings), beneath furniture and architecture.
+    for asset in prepared_assets.iter().filter(|a| a.draw_priority < 20) {
+        emit_svg_asset(&mut svg, asset);
+    }
+
+    // 4. Low architectural features (low bodies and stairs).
+    let (raw_construction, construction_diagnostics) =
+        domowik_geometry::architecture::plan_reporting(doc, level_id);
+    let construction = classify_construction(doc, raw_construction, preset, custom_range);
+    let font = label::Annotator::new().ok();
+    for item in construction.iter().filter(|c| !c.is_overhead) {
+        emit_svg_construction(&mut svg, item);
+    }
+
+    // 5. Aperture tints, wall mass, wall paints, and door sills/swings.
+    let footprint = |wall: &domowik_format::Wall, opening: &domowik_format::Opening| {
+        let host = walls::WallSolid::new(wall.start(), wall.end(), wall.thickness_mm);
+        Aperture::of(opening, 0, &host)?.footprint(&host)
+    };
+    for wall in &walls {
+        for opening in doc.openings_on_wall(wall.id) {
+            let Some(poly) = footprint(wall, opening) else {
+                continue;
+            };
+            let points = poly
+                .iter()
+                .map(|p| format!("{},{}", fmt(p.x), fmt(p.y)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let fill = match opening.kind {
+                OpeningKind::Door => "#f7f6f3",
+                OpeningKind::Window => "#bcd3e8",
+            };
+            let _ = writeln!(svg, r##"<polygon points="{points}" fill="{fill}"/>"##);
+        }
+    }
+
+    let cut;
+    let drawn = if level_has_openings(doc, level_id) {
+        cut = level_drawn_region(doc, level_id);
+        &cut
+    } else {
+        &projection.occupied
+    };
+    for component in drawn {
+        let _ = writeln!(
+            svg,
+            r##"<path d="{d}" fill-rule="evenodd" fill="#3c3a36" stroke="#1b1a18" stroke-width="4"/>"##,
+            d = path_data(component)
+        );
+    }
+    let paints = domowik_geometry::cuts::wall_paints(doc, level_id);
+    if !paints.is_empty() {
+        let clip = drawn.iter().map(path_data).collect::<Vec<_>>().join(" ");
+        let _ = writeln!(
+            svg,
+            r#"<defs><clipPath id="wall-colors"><path d="{clip}" clip-rule="evenodd"/></clipPath></defs><g clip-path="url(#wall-colors)">"#
+        );
+        for part in paints {
+            let p = Polygon {
+                outer: part.outer.into_iter().map(Point::from).collect(),
+                holes: vec![],
+            };
+            let color = part
+                .color
+                .map(|c| c.hex())
+                .unwrap_or_else(|| "#3c3a36".into());
+            let _ = writeln!(svg, r#"<path d="{}" fill="{color}"/>"#, path_data(&p));
+        }
+        svg.push_str("</g>\n");
+        for component in drawn {
+            let _ = writeln!(
+                svg,
+                r##"<path d="{}" fill="none" stroke="#1b1a18" stroke-width="4"/>"##,
+                path_data(component)
+            );
+        }
+    }
+
+    for wall in &walls {
+        for opening in doc.openings_on_wall(wall.id) {
+            if opening.kind != OpeningKind::Door {
+                continue;
+            }
+            let Some((s0, s1)) = opening.span(wall.length_mm()) else {
+                continue;
+            };
+            let a = lerp(wall.start(), wall.end(), s0.clamp(0.0, 1.0));
+            let b = lerp(wall.start(), wall.end(), s1.clamp(0.0, 1.0));
+            let _ = writeln!(
+                svg,
+                r##"<line x1="{}" y1="{}" x2="{}" y2="{}" stroke="#8a6f3c" stroke-width="24"/>"##,
+                fmt(a.x),
+                fmt(a.y),
+                fmt(b.x),
+                fmt(b.y)
+            );
+            draw_swing(&mut svg, opening, a, b);
+        }
+    }
+
+    // 6. Main footprints, cabinetry, countertops, appliances, floor fixtures (and
+    //    minor props when visible in Detailed/Custom).
+    for asset in prepared_assets
+        .iter()
+        .filter(|a| a.draw_priority >= 20 && a.draw_priority < 70)
+    {
+        emit_svg_asset(&mut svg, asset);
+    }
+
+    // 7. Overhead architectural features (bulkheads / soffits) and overhead
+    //    assets (upper cabinets 1200–2100 mm, ceiling fixtures 2100+ mm).
+    for item in construction.iter().filter(|c| c.is_overhead) {
+        emit_svg_construction(&mut svg, item);
+    }
+    for asset in prepared_assets.iter().filter(|a| a.draw_priority >= 70) {
+        emit_svg_asset(&mut svg, asset);
+    }
+
+    // 8. Collision-managed labels last, on top of everything.
+    let mut label_warnings = Vec::new();
+    let pad_mm = (4.0 / eff_scale.max(0.01)).clamp(20.0, 60.0);
+    let mut placer = LabelPlacer::new(Some(canvas_bounds), pad_mm);
+
+    if label_mode != LabelMode::None {
+        // Reserve & draw room labels first (BEHAVIOR-SPEC R5.3.3).
+        let room_labels = match label::labels_for(doc, &projection) {
+            Ok(labels) => labels,
+            Err(error) => {
+                let _ = writeln!(
+                    svg,
+                    "<!-- room labels unavailable: {} -->",
+                    escape(error.message())
+                );
+                label::Labels::default()
+            }
+        };
+        label_warnings = room_labels.warnings;
+        for placed in &room_labels.placed {
+            let all_contours: Vec<Vec<[f64; 2]>> = placed
+                .lines
+                .iter()
+                .flat_map(|l| l.contours.iter().cloned())
+                .collect();
+            let bounds = contours_bounds(&all_contours);
+            if let Some(b) = bounds {
+                let text = placed
+                    .lines
+                    .iter()
+                    .map(|l| l.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                placer.reserve(PlacedLabelBox {
+                    kind: LabelKind::Room,
+                    entity_id: Some(placed.record),
+                    text,
+                    bounds_mm: b,
+                });
+            }
+            for line in &placed.lines {
+                let line_bounds = contours_bounds(&line.contours);
+                emit_svg_glyph_path(
+                    &mut svg,
+                    &line.contours,
+                    "#1b1a18",
+                    &line.text,
+                    LabelKind::Room,
+                    Some(placed.record),
+                    line_bounds,
+                );
+            }
+        }
+
+        // Reserve & draw stair direction labels next.
+        for item in &construction {
+            if item.item.direction.is_empty() {
+                continue;
+            }
+            if let Some((contours, _)) = font.as_ref().and_then(|f| {
+                f.text(
+                    item.item.direction,
+                    120.0,
+                    item.item.label_mm[0],
+                    item.item.label_mm[1] + 80.0,
+                )
+            }) {
+                let b = contours_bounds(&contours);
+                if let Some(rect) = b {
+                    placer.reserve(PlacedLabelBox {
+                        kind: LabelKind::Stair,
+                        entity_id: Some(item.item.id),
+                        text: item.item.direction.to_owned(),
+                        bounds_mm: rect,
+                    });
+                }
+                emit_svg_glyph_path(
+                    &mut svg,
+                    &contours,
+                    "#243b53",
+                    item.item.direction,
+                    LabelKind::Stair,
+                    Some(item.item.id),
+                    b,
+                );
+            }
+        }
+
+        // Place visible asset labels in deterministic priority order.
+        if let Some(annotator) = font.as_ref() {
+            let em = (10.5 / eff_scale.max(0.01)).clamp(55.0, 110.0);
+            let cap = annotator.cap_height(em);
+            let label_h = (cap + 0.35 * em).max(em);
+            let gap_mm = 0.45 * em;
+            let force = label_mode == LabelMode::All;
+
+            for idx in label_order_indices(&prepared_assets) {
+                let asset = &prepared_assets[idx];
+                if !force && !passes_auto_label_threshold(asset, eff_scale) {
+                    continue;
+                }
+                if force && matches!(asset.style, ItemVisualStyle::DimmedReference) {
+                    continue;
+                }
+                let Some(text) = compact_asset_label(asset.inst, false) else {
+                    continue;
+                };
+                let Some(label_w) = annotator.width(&text, em) else {
+                    continue;
+                };
+                let candidates = candidate_anchors_for_aabb(asset.aabb, label_w, label_h, gap_mm);
+                let Some(placed) = placer.try_place(
+                    LabelKind::Asset,
+                    Some(asset.inst.id),
+                    text.clone(),
+                    label_w,
+                    label_h,
+                    &candidates,
+                    force,
+                ) else {
+                    continue;
+                };
+                let [cx, cy] = placed.bounds_mm.center();
+                if let Some((contours, _)) = annotator.text(&text, em, cx, cy - cap * 0.5) {
+                    let ink = match asset.style {
+                        ItemVisualStyle::DashedOverhead => "#455a6e",
+                        ItemVisualStyle::EmphasizedElevated => "#1b4361",
+                        ItemVisualStyle::EmphasizedCeiling => "#3f326b",
+                        _ => "#264638",
+                    };
+                    emit_svg_glyph_path(
+                        &mut svg,
+                        &contours,
+                        ink,
+                        &text,
+                        LabelKind::Asset,
+                        Some(asset.inst.id),
+                        Some(placed.bounds_mm),
+                    );
+                }
+            }
+        }
+    }
+
+    svg.push_str("</g>\n</svg>\n");
+    SvgRender {
+        svg,
+        label_warnings,
+        construction_diagnostics,
+        placed_labels: placer.into_placed(),
+    }
+}
+
+fn blend_floor_tint([r, g, b]: [u8; 3], factor: f64) -> String {
+    let blend = |c: u8| -> u8 { ((255.0 * (1.0 - factor) + f64::from(c) * factor).round()) as u8 };
+    format!("#{:02x}{:02x}{:02x}", blend(r), blend(g), blend(b))
+}
+
+fn emit_svg_asset(svg: &mut String, asset: &ResolvedPlanAsset<'_>) {
+    let [w, d] = asset.footprint_mm;
+    let center = asset.center_mm;
+    let (sin, cos) = asset.rotation_deg.rem_euclid(360.0).to_radians().sin_cos();
+    let rot = |lx: f64, ly: f64| -> [f64; 2] {
+        [
+            center[0] + lx * cos - ly * sin,
+            center[1] + lx * sin + ly * cos,
+        ]
+    };
+    let (hw, hd) = (w * 0.5, d * 0.5);
+    let symbol = asset
+        .inst
+        .parametric()
+        .map(domowik_models::parametric::plan_symbol);
+    let outline_pts: Vec<[f64; 2]> = match symbol.as_ref().and_then(|s| s.outline.as_ref()) {
+        Some(poly) if poly.len() >= 3 => poly.iter().map(|p| rot(p[0] * w, p[1] * d)).collect(),
+        _ => vec![rot(-hw, -hd), rot(hw, -hd), rot(hw, hd), rot(-hw, hd)],
+    };
+    let pts = outline_pts
+        .iter()
+        .map(|p| format!("{},{}", fmt(p[0]), fmt(p[1])))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let is_ceiling_lamp = matches!(asset.inst.role, Some(AssetRole::LampCeiling));
+    let (fill, fill_opacity, stroke, stroke_w, dash, stroke_opacity) = match asset.style {
+        ItemVisualStyle::Hidden => return,
+        ItemVisualStyle::Solid => {
+            if asset.category == PlanItemCategory::FloorFinish {
+                ("#ede6da", None, "#9d9282", "10", None, None)
+            } else {
+                ("#e4dbcb", None, "#645a4c", "14", None, None)
+            }
+        }
+        ItemVisualStyle::Countertop => ("#f0ece4", Some("0.78"), "#7a7062", "12", None, None),
+        ItemVisualStyle::Appliance => {
+            if asset.category == PlanItemCategory::TechnicalFixture {
+                ("#d6e3ea", None, "#4c6475", "12", None, None)
+            } else {
+                ("#d8e2e8", None, "#455866", "14", None, None)
+            }
+        }
+        ItemVisualStyle::DashedOverhead => ("none", None, "#5b6f82", "12", Some("60 45"), None),
+        ItemVisualStyle::EmphasizedElevated => ("#d5e4ee", None, "#24557a", "18", None, None),
+        ItemVisualStyle::EmphasizedCeiling => {
+            if is_ceiling_lamp {
+                ("#f5e6c8", None, "#9a6510", "18", None, None)
+            } else {
+                ("#e8dff2", None, "#4a3d7a", "18", None, None)
+            }
+        }
+        ItemVisualStyle::DimmedReference => ("none", None, "#b5afa4", "8", None, Some("0.55")),
+    };
+
+    let title = escape(asset.inst.display_name.as_deref().unwrap_or("Furniture"));
+    let _ = write!(
+        svg,
+        r##"<polygon data-entity="{}" data-view-style="{}" data-elevation-band="{}" points="{pts}" fill="{fill}" stroke="{stroke}" stroke-width="{stroke_w}""##,
+        asset.inst.id,
+        asset.style.as_str(),
+        asset.elevation_band.as_str(),
+    );
+    if let Some(fo) = fill_opacity {
+        let _ = write!(svg, r#" fill-opacity="{fo}""#);
+    }
+    if let Some(da) = dash {
+        let _ = write!(svg, r#" stroke-dasharray="{da}""#);
+    }
+    if let Some(so) = stroke_opacity {
+        let _ = write!(svg, r#" stroke-opacity="{so}""#);
+    }
+    let _ = writeln!(svg, "><title>{title}</title></polygon>");
+
+    // Interior graphic: ceiling lamp cross, parametric plan lines, or subtle front tick.
+    if is_ceiling_lamp {
+        let c0 = rot(-hw * 0.65, -hd * 0.65);
+        let c1 = rot(hw * 0.65, hd * 0.65);
+        let c2 = rot(-hw * 0.65, hd * 0.65);
+        let c3 = rot(hw * 0.65, -hd * 0.65);
+        for [a, b] in [[c0, c1], [c2, c3]] {
+            let _ = write!(
+                svg,
+                r##"<line x1="{}" y1="{}" x2="{}" y2="{}" stroke="{stroke}" stroke-width="10""##,
+                fmt(a[0]),
+                fmt(a[1]),
+                fmt(b[0]),
+                fmt(b[1]),
+            );
+            if let Some(da) = dash {
+                let _ = write!(svg, r#" stroke-dasharray="{da}""#);
+            }
+            let _ = writeln!(svg, "/>");
+        }
+        return;
+    }
+
+    if matches!(asset.style, ItemVisualStyle::DimmedReference) {
+        return;
+    }
+
+    if let Some(symbol) = symbol {
+        for [a, b] in symbol.lines {
+            let p0 = rot(a[0] * w, a[1] * d);
+            let p1 = rot(b[0] * w, b[1] * d);
+            let _ = write!(
+                svg,
+                r##"<line x1="{}" y1="{}" x2="{}" y2="{}" stroke="{stroke}" stroke-width="10""##,
+                fmt(p0[0]),
+                fmt(p0[1]),
+                fmt(p1[0]),
+                fmt(p1[1]),
+            );
+            if let Some(da) = dash {
+                let _ = write!(svg, r#" stroke-dasharray="{da}""#);
+            }
+            let _ = writeln!(svg, "/>");
+        }
+    } else if !matches!(
+        asset.category,
+        PlanItemCategory::FloorFinish | PlanItemCategory::Countertop
+    ) {
+        let p0 = rot(0.0, hd - (d * 0.25).min(150.0));
+        let p1 = rot(0.0, hd);
+        let _ = write!(
+            svg,
+            r##"<line x1="{}" y1="{}" x2="{}" y2="{}" stroke="{stroke}" stroke-width="10""##,
+            fmt(p0[0]),
+            fmt(p0[1]),
+            fmt(p1[0]),
+            fmt(p1[1]),
+        );
+        if let Some(da) = dash {
+            let _ = write!(svg, r#" stroke-dasharray="{da}""#);
+        }
+        let _ = writeln!(svg, "/>");
+    }
+}
+
+fn emit_svg_construction(svg: &mut String, entry: &ClassifiedConstruction) {
+    let item = &entry.item;
+    let p = Polygon {
+        outer: item.outline_mm.iter().copied().map(Point::from).collect(),
+        holes: item
+            .holes_mm
+            .iter()
+            .map(|h| h.iter().copied().map(Point::from).collect())
+            .collect(),
+    };
+    let (fill, stroke, stroke_w, dash, stroke_opacity) = match entry.style {
+        ItemVisualStyle::Hidden => return,
+        ItemVisualStyle::DashedOverhead => ("none", "#5b6f82", "12", Some("60 45"), None),
+        ItemVisualStyle::EmphasizedElevated => ("#d5e4ee", "#24557a", "16", None, None),
+        ItemVisualStyle::EmphasizedCeiling => ("#dce8f5", "#24557a", "18", None, None),
+        ItemVisualStyle::DimmedReference => ("none", "#9aa4ad", "8", None, Some("0.55")),
+        _ => ("#e6dfd2", "#405363", "12", None, None),
+    };
+    let _ = write!(
+        svg,
+        r##"<path data-entity="{}" data-view-style="{}" data-elevation-band="{}" d="{}" fill-rule="evenodd" fill="{fill}" stroke="{stroke}" stroke-width="{stroke_w}""##,
+        item.id,
+        entry.style.as_str(),
+        entry.elevation_band.as_str(),
+        path_data(&p),
+    );
+    if let Some(da) = dash {
+        let _ = write!(svg, r#" stroke-dasharray="{da}""#);
+    }
+    if let Some(so) = stroke_opacity {
+        let _ = write!(svg, r#" stroke-opacity="{so}""#);
+    }
+    let _ = writeln!(svg, "><title>{}</title></path>", escape(&item.name));
+    for [a, b] in &item.segments_mm {
+        let _ = write!(
+            svg,
+            r##"<line x1="{}" y1="{}" x2="{}" y2="{}" stroke="{stroke}" stroke-width="{stroke_w}""##,
+            fmt(a[0]),
+            fmt(a[1]),
+            fmt(b[0]),
+            fmt(b[1]),
+        );
+        if let Some(so) = stroke_opacity {
+            let _ = write!(svg, r#" stroke-opacity="{so}""#);
+        }
+        let _ = writeln!(svg, "/>");
+    }
+}
+
+fn emit_svg_glyph_path(
+    svg: &mut String,
+    contours: &[Vec<[f64; 2]>],
+    fill: &str,
+    title: &str,
+    kind: LabelKind,
+    entity_id: Option<Uuid>,
+    bounds: Option<PlanRect>,
+) {
+    let mut d = String::new();
+    for contour in contours {
+        for (i, p) in contour.iter().enumerate() {
+            let cmd = if i == 0 { 'M' } else { 'L' };
+            let _ = write!(d, "{cmd}{} {} ", fmt(p[0]), fmt(p[1]));
+        }
+        d.push_str("Z ");
+    }
+    let _ = write!(svg, r##"<path data-label-kind="{}""##, kind.as_str(),);
+    if let Some(id) = entity_id {
+        let _ = write!(svg, r#" data-label-entity="{id}""#);
+    }
+    if let Some(b) = bounds {
+        let _ = write!(
+            svg,
+            r#" data-label-bounds="{},{},{},{}""#,
+            fmt(b.min_x),
+            fmt(b.min_y),
+            fmt(b.max_x),
+            fmt(b.max_y),
+        );
+    }
+    let _ = writeln!(
+        svg,
+        r##" d="{d}" fill-rule="nonzero" fill="{fill}"><title>{t}</title></path>"##,
+        d = d.trim_end(),
+        t = escape(title),
+    );
 }
 
 /// Draws a door leaf and its swing arc from the R4.0.4 fields.

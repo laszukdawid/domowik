@@ -58,6 +58,7 @@ import 'editor_workflows.dart';
 import 'file_workflows.dart';
 import 'plan_session.dart';
 import 'plan_geometry_cache.dart';
+import 'plan_view_presets.dart';
 import 'plan_viewport.dart';
 import 'selection_state.dart';
 import 'inspector_metric.dart';
@@ -471,6 +472,7 @@ class PlanPageState extends State<PlanPage>
   List<Wall> _walls = const [];
   List<AssetFootprint> _assetInstances = const [];
   final Set<String> _visibleLayers = {'furniture', 'lighting', 'electrical'};
+  PlanViewConfig _viewConfig = const PlanViewConfig();
 
   /// How many captured instances the plan-session clipboard holds (issue
   /// 0113), mirrored from the native `list` response. Never persisted, never
@@ -11919,6 +11921,7 @@ class PlanPageState extends State<PlanPage>
                     clearanceOverlay: _resolveClearanceOverlay(),
                     resizingStairId: _resizingStairId,
                     visibleLayers: Set<String>.of(_visibleLayers),
+                    viewConfig: _viewConfig,
                     showStairResizeHandles:
                         !_wallChainTool &&
                         _placing == null &&
@@ -13932,6 +13935,10 @@ class PlanPageState extends State<PlanPage>
           ),
         ),
       const Divider(height: 20),
+      PlanViewPresetControls(
+        config: _viewConfig,
+        onChanged: (next) => setState(() => _viewConfig = next),
+      ),
       Text('2D Layers', style: theme.textTheme.titleSmall),
       const SizedBox(height: 6),
       Wrap(

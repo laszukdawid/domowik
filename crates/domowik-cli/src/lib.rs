@@ -25,6 +25,7 @@ pub mod mcp;
 pub mod png;
 pub mod refs;
 pub mod svg;
+pub mod view_preset;
 
 use domowik_commands::edit;
 use domowik_commands::levels::{display_levels, level_list, numbered_records};
@@ -665,6 +666,22 @@ pub fn cmd_validate(path: &Path) -> Result<String> {
 
 /// Renders a level to an SVG file.
 pub fn cmd_export_svg(path: &Path, out: &Path, level_name: Option<&str>) -> Result<String> {
+    cmd_export_svg_with_options(
+        path,
+        out,
+        level_name,
+        &view_preset::ExportViewOptions::default(),
+    )
+}
+
+/// Renders a level to an SVG file honoring view presets and label placement options.
+pub fn cmd_export_svg_with_options(
+    path: &Path,
+    out: &Path,
+    level_name: Option<&str>,
+    options: &view_preset::ExportViewOptions,
+) -> Result<String> {
+    options.validate().map_err(CliError::Usage)?;
     let pkg = read_package(path)?;
     let projection = pkg.project().map_err(CliError::from)?;
     let doc = &projection.document;
@@ -688,15 +705,14 @@ pub fn cmd_export_svg(path: &Path, out: &Path, level_name: Option<&str>) -> Resu
             .ok_or_else(|| CliError::Failure(format!("{} has no levels", path.display())))?,
     };
 
-    let (svg, label_warnings, construction_diagnostics) =
-        svg::render_level_diagnostics(doc, level_id, &pkg.assets);
-    std::fs::write(out, svg.as_bytes())
+    let rendered = svg::render_level_with_options(doc, level_id, &pkg.assets, options);
+    std::fs::write(out, rendered.svg.as_bytes())
         .map_err(|e| CliError::Failure(format!("could not write {}: {e}", out.display())))?;
 
     let count = doc.walls_on_level(level_id).count();
     let mut msg = format!("Wrote {} ({count} wall(s)).", out.display());
-    append_label_warnings(&mut msg, &label_warnings);
-    append_construction_diagnostics(&mut msg, &construction_diagnostics);
+    append_label_warnings(&mut msg, &rendered.label_warnings);
+    append_construction_diagnostics(&mut msg, &rendered.construction_diagnostics);
     Ok(msg)
 }
 
@@ -1606,16 +1622,33 @@ pub fn cmd_export_png(
     scale: f64,
     review: bool,
 ) -> Result<String> {
+    cmd_export_png_with_options(
+        path,
+        out,
+        level_name,
+        scale,
+        review,
+        &view_preset::ExportViewOptions::default(),
+    )
+}
+
+/// Renders a level to a PNG file honoring view presets and label placement options.
+pub fn cmd_export_png_with_options(
+    path: &Path,
+    out: &Path,
+    level_name: Option<&str>,
+    scale: f64,
+    review: bool,
+    options: &view_preset::ExportViewOptions,
+) -> Result<String> {
+    options.validate().map_err(CliError::Usage)?;
     let pkg = read_package(path)?;
     let projection = pkg.project().map_err(CliError::from)?;
     let doc = &projection.document;
     let level_id = resolve_level(doc, level_name, path)?;
 
-    let raster = if review {
-        png::render_level_review(doc, level_id, scale, &pkg.assets)?
-    } else {
-        png::render_level_with_assets(doc, level_id, scale, &pkg.assets)?
-    };
+    let raster =
+        png::render_level_with_options(doc, level_id, scale, &pkg.assets, review, options)?;
     std::fs::write(out, &raster.png)
         .map_err(|e| CliError::Failure(format!("could not write {}: {e}", out.display())))?;
 
