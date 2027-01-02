@@ -83,6 +83,7 @@ impl MeshBuilder {
         }
         self.triangles.push(Triangle {
             points: [a, b, c],
+            normals: None,
             color: mat.color,
             uv: [[0.0, 0.0]; 3],
             texture: None,

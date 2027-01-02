@@ -93,7 +93,7 @@ pub(crate) fn build_triangles(spec: &ParametricAsset) -> Result<Vec<Triangle>, S
 
 /// Exact unquantized GPU-ready [`ModelMesh`] for a parametric specification.
 ///
-/// Bypasses [`crate::mesh_with_budget`]'s 128-cell voxel clustering so thin door
+/// Emits directly from procedural physical-space triangles so thin door
 /// reveals, bevels, legs, and handles stay crisp while obeying the exact
 /// normalized `ModelMesh` contract (centered X/Z, grounded at Y=0, width/depth
 /// normalized to 1.0, height scaled to `extent_y / extent_x`).
@@ -170,6 +170,7 @@ pub fn mesh(spec: &ParametricAsset) -> Result<ModelMesh, String> {
         height_ratio,
         source_triangles: triangles.len(),
         triangles: tri_count,
+        lod_method: crate::MeshLodMethod::Exact,
         materials,
         triangle_materials,
     })

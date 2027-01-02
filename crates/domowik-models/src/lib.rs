@@ -60,6 +60,9 @@ pub(crate) fn zip_declared_entry_count(bytes: &[u8]) -> Option<u64> {
 #[derive(Clone)]
 pub(crate) struct Triangle {
     pub points: [[f64; 3]; 3],
+    /// Optional per-vertex source normals in Domowik model space (`[0.0; 3]`
+    /// marks an individual missing or degenerate normal for face-normal fallback).
+    pub normals: Option<[[f64; 3]; 3]>,
     pub color: [f64; 4],
     pub uv: [[f64; 2]; 3],
     pub texture: Option<texture::Surface>,
@@ -172,27 +175,95 @@ fn decode(bytes: &[u8]) -> Result<Vec<Triangle>, String> {
     Ok(triangles)
 }
 
+/// Minimum triangle budget accepted by [`mesh_with_budget`].
+pub const MIN_TRIANGLE_BUDGET: usize = 100;
+/// Triangle budget used by [`inspect_glb`] and asset-resolution checks.
+/// Matches [`INTERACTIVE_TRIANGLE_BUDGET`] so valid interactive furniture
+/// models (including ~10k–20k triangle GLBs) pass inspection cleanly while
+/// keeping peak validation memory tightly bounded.
+pub const VALIDATION_TRIANGLE_BUDGET: usize = 20_000;
+/// Default interactive 3D display budget per model (~2.6–3.8 MiB vertex/UV
+/// payload at the ceiling). Models at or below this count take the exact
+/// unquantized path and preserve vertex positions, UVs, material boundaries,
+/// and valid source normals.
+pub const INTERACTIVE_TRIANGLE_BUDGET: usize = 20_000;
+/// Higher-detail triangle budget for hero or close-up inspection (~6.4–9.4 MiB
+/// vertex/UV payload at the ceiling).
+pub const DETAILED_TRIANGLE_BUDGET: usize = 50_000;
+
+/// Named triangle-budget tiers for derived 3D meshes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MeshLodBudget {
+    /// Import / resolution validation tier ([`VALIDATION_TRIANGLE_BUDGET`]).
+    Validation,
+    /// Interactive 3D viewport tier ([`INTERACTIVE_TRIANGLE_BUDGET`]).
+    Interactive,
+    /// High-detail inspection tier ([`DETAILED_TRIANGLE_BUDGET`]).
+    Detailed,
+    /// Caller-specified triangle ceiling, clamped to
+    /// [`MIN_TRIANGLE_BUDGET`]..=[`DETAILED_TRIANGLE_BUDGET`].
+    Custom(usize),
+}
+
+impl MeshLodBudget {
+    /// Resolves this tier to a clamped maximum triangle count.
+    pub const fn max_triangles(self) -> usize {
+        let raw = match self {
+            Self::Validation => VALIDATION_TRIANGLE_BUDGET,
+            Self::Interactive => INTERACTIVE_TRIANGLE_BUDGET,
+            Self::Detailed => DETAILED_TRIANGLE_BUDGET,
+            Self::Custom(n) => n,
+        };
+        if raw < MIN_TRIANGLE_BUDGET {
+            MIN_TRIANGLE_BUDGET
+        } else if raw > DETAILED_TRIANGLE_BUDGET {
+            DETAILED_TRIANGLE_BUDGET
+        } else {
+            raw
+        }
+    }
+}
+
+/// How derived GPU display geometry in [`ModelMesh`] was produced from the
+/// decoded source triangles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MeshLodMethod {
+    /// Source triangles fit within the requested budget and were normalized
+    /// directly without voxel clustering, preserving exact vertex positions,
+    /// UVs, material boundaries, and valid source normals.
+    Exact,
+    /// Source triangles exceeded the requested budget and were reduced via
+    /// bounded vertex-clustering simplification.
+    Simplified,
+}
+
 /// Checks that `bytes` are a binary glTF 2.0 model the interactive renderer
 /// accepts, and returns its glTF `asset` object verbatim.
 ///
-/// The mesh check is the one the editor applies before showing an embedded
-/// model (a 5,000-triangle [`mesh_with_budget`]), so bytes accepted here never
-/// resolve as undecodable later. Callers read provenance (`copyright`,
-/// `extras`) from the returned object; nothing in it is interpreted here.
-/// Same input limits and thread safety as [`mesh`]; no I/O.
+/// The mesh check uses [`VALIDATION_TRIANGLE_BUDGET`] (matching
+/// [`INTERACTIVE_TRIANGLE_BUDGET`]), so bytes accepted here never resolve as
+/// undecodable later and ~10k–20k triangle models are neither falsely rejected
+/// nor unnecessarily simplified during inspection. Callers read provenance
+/// (`copyright`, `extras`) from the returned object; nothing in it is
+/// interpreted here. Same input limits and thread safety as [`mesh`]; no I/O.
 pub fn inspect_glb(bytes: &[u8]) -> Result<serde_json::Value, String> {
     if !bytes.starts_with(b"glTF") {
         return Err("Not a binary glTF (GLB) model".into());
     }
-    mesh_with_budget(bytes, 5000)?;
+    mesh_with_budget(bytes, VALIDATION_TRIANGLE_BUDGET)?;
     glb::asset(bytes)
 }
 
 /// Shared GPU-ready model geometry, centered in X/Z and grounded at Y=0.
 /// XYZ, normal XYZ, RGBA per vertex. Coordinates are normalized to original
 /// width/depth, with height expressed as a ratio of the original width.
-/// Fast LOD uses bounded vertex clustering over the normalized bounding box;
-/// it changes derived display geometry only, never original asset bytes.
+/// Models fitting within the requested triangle budget preserve exact vertex
+/// positions, UVs, material boundaries, and valid source normals
+/// ([`MeshLodMethod::Exact`]). Models exceeding the budget fall back to bounded
+/// vertex clustering ([`MeshLodMethod::Simplified`]); original asset bytes are
+/// never modified.
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelMesh {
@@ -204,24 +275,40 @@ pub struct ModelMesh {
     pub height_ratio: f64,
     pub source_triangles: usize,
     pub triangles: usize,
+    /// Whether this mesh kept exact source geometry or ran simplification.
+    pub lod_method: MeshLodMethod,
     pub materials: Vec<appearance::ModelMaterial>,
     /// Material membership of each retained triangle; CPU-only derivation.
     #[serde(skip)]
     pub triangle_materials: Vec<usize>,
 }
 
-/// Decode once for an interactive 3D renderer. At most 20,000 retained triangles
-/// in fast mode. Cached by the caller's content digest; camera movement should
-/// never call this function. Material colors and shape are approximated by LOD.
+/// Decode once for an interactive 3D renderer using
+/// [`INTERACTIVE_TRIANGLE_BUDGET`] (20,000 triangles). Cached by the caller's
+/// content digest; camera movement should never call this function. Meshes at
+/// or below the budget keep exact geometry and valid source normals; larger
+/// meshes fall back to bounded LOD simplification.
 pub fn mesh(bytes: &[u8]) -> Result<ModelMesh, String> {
-    mesh_with_budget(bytes, 20000)
+    mesh_with_budget(bytes, INTERACTIVE_TRIANGLE_BUDGET)
 }
 
-/// Fast interactive rendering can request a smaller visual triangle budget.
+/// Decode once using a named [`MeshLodBudget`] tier.
+pub fn mesh_for_budget(bytes: &[u8], budget: MeshLodBudget) -> Result<ModelMesh, String> {
+    mesh_with_budget(bytes, budget.max_triangles())
+}
+
+/// Fast interactive rendering can request a specific visual triangle budget.
 /// The original bytes and 2D geometry are unaffected. Budgets are bounded to
-/// 100..20,000 triangles and applied before GPU upload, never during navigation.
+/// [`MIN_TRIANGLE_BUDGET`]..=[`DETAILED_TRIANGLE_BUDGET`] (100..=50,000
+/// triangles) and applied before GPU upload, never during navigation.
+///
+/// When the decoded triangle count is at or below `budget`, exact vertex
+/// positions, UVs, material boundaries, and valid source normals are preserved
+/// without vertex-clustering quantization ([`MeshLodMethod::Exact`]). Only
+/// meshes exceeding `budget` run bounded simplification
+/// ([`MeshLodMethod::Simplified`]).
 pub fn mesh_with_budget(bytes: &[u8], budget: usize) -> Result<ModelMesh, String> {
-    let budget = budget.clamp(100, 20000);
+    let budget = budget.clamp(MIN_TRIANGLE_BUDGET, DETAILED_TRIANGLE_BUDGET);
     let triangles = decode(bytes)?;
     if triangles.is_empty() {
         return Err("Model has no triangles".into());
@@ -240,18 +327,19 @@ pub fn mesh_with_budget(bytes: &[u8], budget: usize) -> Result<ModelMesh, String
         }
     }
     let extent = std::array::from_fn::<_, 3, _>(|k| max[k] - min[k]);
-    if extent[0] <= 0. || extent[2] <= 0. {
+    if !extent.iter().all(|v| v.is_finite()) || extent[0] <= 0. || extent[2] <= 0. {
         return Err("Model has no horizontal extent".into());
     }
-    let mut vertices = Vec::new();
-    let mut coordinates = Vec::new();
+    let height_ratio = extent[1] / extent[0];
+    if !height_ratio.is_finite() {
+        return Err("Model proportions exceed GPU coordinate range".into());
+    }
     let materials = appearance::collect(&triangles);
     let material_indices: std::collections::BTreeMap<_, _> = materials
         .iter()
         .enumerate()
         .map(|(i, m)| (m.key.as_str(), i))
         .collect();
-    let mut triangle_materials = Vec::new();
     let mut images: Vec<std::sync::Arc<texture::Image>> = Vec::new();
     for t in &triangles {
         if let Some(surface) = &t.texture {
@@ -263,28 +351,51 @@ pub fn mesh_with_budget(bytes: &[u8], budget: usize) -> Result<ModelMesh, String
             }
         }
     }
-    for grid in [128., 64., 32., 16., 8.] {
-        vertices.clear();
-        coordinates.clear();
-        triangle_materials.clear();
-        let mut seen = std::collections::BTreeSet::new();
-        let mut seen_plain = std::collections::BTreeSet::new();
+
+    let (vertices, coordinates, triangle_materials, lod_method) = if triangles.len() <= budget {
+        // Exact-geometry fast path: preserve unquantized vertex positions,
+        // UV seams, material boundaries, and valid source normals.
+        let mut vertices = Vec::with_capacity(triangles.len() * 30);
+        let mut coordinates = if images.is_empty() {
+            Vec::new()
+        } else {
+            Vec::with_capacity(triangles.len() * 15)
+        };
+        let mut triangle_materials = Vec::with_capacity(triangles.len());
+        // Position normalization applies diag(1/extent_x, 1/extent_x, 1/extent_z),
+        // whose inverse-transpose normal matrix is proportional to
+        // diag(extent_x, extent_x, extent_z). Scale by max(extent_x, extent_z)
+        // so normal mapping is invariant to absolute model scale.
+        let extent_scale = extent[0].max(extent[2]);
+        let norm_scale = [
+            extent[0] / extent_scale,
+            extent[0] / extent_scale,
+            extent[2] / extent_scale,
+        ];
         for t in &triangles {
-            let keys = t.points.map(|p| {
-                std::array::from_fn::<_, 3, _>(|k| {
-                    if extent[k] == 0. {
-                        0i32
-                    } else {
-                        ((p[k] - min[k]) / extent[k] * grid).round() as i32
-                    }
-                })
+            let p = t.points.map(|pt| {
+                [
+                    (pt[0] - min[0]) / extent[0] - 0.5,
+                    (pt[1] - min[1]) / extent[0],
+                    (pt[2] - min[2]) / extent[2] - 0.5,
+                ]
             });
-            if keys[0] == keys[1] || keys[1] == keys[2] || keys[2] == keys[0] {
+            let a = std::array::from_fn::<_, 3, _>(|k| p[1][k] - p[0][k]);
+            let b = std::array::from_fn::<_, 3, _>(|k| p[2][k] - p[0][k]);
+            let face_n = [
+                a[1] * b[2] - a[2] * b[1],
+                a[2] * b[0] - a[0] * b[2],
+                a[0] * b[1] - a[1] * b[0],
+            ];
+            let face_len = face_n[0].hypot(face_n[1]).hypot(face_n[2]);
+            if !face_len.is_finite() || face_len <= 1e-15 {
                 continue;
             }
-            let mut ordered = keys;
-            ordered.sort();
-            let color = t.color.map(|c| (c.clamp(0., 1.) * 255.).round() as u8);
+            let unit_face_n = [
+                face_n[0] / face_len,
+                face_n[1] / face_len,
+                face_n[2] / face_len,
+            ];
             let layer = t
                 .texture
                 .as_ref()
@@ -295,40 +406,35 @@ pub fn mesh_with_budget(bytes: &[u8], budget: usize) -> Result<ModelMesh, String
                         .unwrap() as i32
                 })
                 .unwrap_or(-1);
-            let uv_key = t.uv.map(|uv| uv.map(f64::to_bits));
             let wrap = t.texture.as_ref().map(|s| s.wrap).unwrap_or([0; 2]);
-            let unique = if images.is_empty() {
-                // Colour-only models retain the compact pre-texture LOD key
-                // and do not allocate a redundant derived UV array.
-                seen_plain.insert((ordered, color, &t.material.key))
-            } else {
-                seen.insert((ordered, color, layer, uv_key, wrap, &t.material.key))
-            };
-            if !unique {
-                continue;
-            }
-            let p = keys.map(|p| {
-                [
-                    (p[0] as f64 / grid) - 0.5,
-                    p[1] as f64 / grid * extent[1] / extent[0],
-                    (p[2] as f64 / grid) - 0.5,
-                ]
-            });
-            let a = std::array::from_fn::<_, 3, _>(|k| p[1][k] - p[0][k]);
-            let b = std::array::from_fn::<_, 3, _>(|k| p[2][k] - p[0][k]);
-            let n = [
-                a[1] * b[2] - a[2] * b[1],
-                a[2] * b[0] - a[0] * b[2],
-                a[0] * b[1] - a[1] * b[0],
-            ];
-            let length = n[0].hypot(n[1]).hypot(n[2]);
-            if length <= 1e-12 {
-                continue;
-            }
             triangle_materials.push(material_indices[t.material.key.as_str()]);
-            for (i, p) in p.into_iter().enumerate() {
-                vertices.extend(p.map(|v| v as f32));
-                vertices.extend(n.map(|v| (v / length) as f32));
+            for (i, pt) in p.into_iter().enumerate() {
+                let normal = t
+                    .normals
+                    .and_then(|ns| {
+                        let sn = ns[i];
+                        let sn_len = sn[0].hypot(sn[1]).hypot(sn[2]);
+                        if !sn.iter().all(|v| v.is_finite())
+                            || !sn_len.is_finite()
+                            || sn_len <= 1e-12
+                        {
+                            return None;
+                        }
+                        let mapped = [
+                            sn[0] / sn_len * norm_scale[0],
+                            sn[1] / sn_len * norm_scale[1],
+                            sn[2] / sn_len * norm_scale[2],
+                        ];
+                        let len = mapped[0].hypot(mapped[1]).hypot(mapped[2]);
+                        if !len.is_finite() || len <= f64::MIN_POSITIVE {
+                            return None;
+                        }
+                        let unit = [mapped[0] / len, mapped[1] / len, mapped[2] / len];
+                        unit.iter().all(|v| (*v as f32).is_finite()).then_some(unit)
+                    })
+                    .unwrap_or(unit_face_n);
+                vertices.extend(pt.map(|v| v as f32));
+                vertices.extend(normal.map(|v| v as f32));
                 vertices.extend(t.color.map(|v| v.clamp(0., 1.) as f32));
                 if !images.is_empty() {
                     coordinates.extend([
@@ -341,21 +447,132 @@ pub fn mesh_with_budget(bytes: &[u8], budget: usize) -> Result<ModelMesh, String
                 }
             }
         }
-        if vertices.len() / 30 <= budget {
-            break;
+        if vertices.is_empty() {
+            return Err("Model has no non-degenerate triangles".into());
         }
-    }
+        (
+            vertices,
+            coordinates,
+            triangle_materials,
+            MeshLodMethod::Exact,
+        )
+    } else {
+        // Bounded simplification path for meshes exceeding the triangle budget.
+        // Aborts each grid pass as soon as it exceeds `budget` so peak working
+        // allocations stay O(budget).
+        let mut vertices = Vec::new();
+        let mut coordinates = Vec::new();
+        let mut triangle_materials = Vec::new();
+        let mut over_budget = true;
+        for grid in [128., 64., 32., 16., 8.] {
+            vertices.clear();
+            coordinates.clear();
+            triangle_materials.clear();
+            over_budget = false;
+            let mut seen = std::collections::BTreeSet::new();
+            let mut seen_plain = std::collections::BTreeSet::new();
+            for t in &triangles {
+                let keys = t.points.map(|p| {
+                    std::array::from_fn::<_, 3, _>(|k| {
+                        if extent[k] == 0. {
+                            0i32
+                        } else {
+                            ((p[k] - min[k]) / extent[k] * grid).round() as i32
+                        }
+                    })
+                });
+                if keys[0] == keys[1] || keys[1] == keys[2] || keys[2] == keys[0] {
+                    continue;
+                }
+                let p = keys.map(|p| {
+                    [
+                        (p[0] as f64 / grid) - 0.5,
+                        p[1] as f64 / grid * height_ratio,
+                        (p[2] as f64 / grid) - 0.5,
+                    ]
+                });
+                let a = std::array::from_fn::<_, 3, _>(|k| p[1][k] - p[0][k]);
+                let b = std::array::from_fn::<_, 3, _>(|k| p[2][k] - p[0][k]);
+                let n = [
+                    a[1] * b[2] - a[2] * b[1],
+                    a[2] * b[0] - a[0] * b[2],
+                    a[0] * b[1] - a[1] * b[0],
+                ];
+                let length = n[0].hypot(n[1]).hypot(n[2]);
+                if length <= 1e-12 {
+                    continue;
+                }
+                let mut ordered = keys;
+                ordered.sort();
+                let color = t.color.map(|c| (c.clamp(0., 1.) * 255.).round() as u8);
+                let layer = t
+                    .texture
+                    .as_ref()
+                    .map(|s| {
+                        images
+                            .iter()
+                            .position(|i| std::sync::Arc::ptr_eq(i, &s.image))
+                            .unwrap() as i32
+                    })
+                    .unwrap_or(-1);
+                let uv_key = t.uv.map(|uv| uv.map(f64::to_bits));
+                let wrap = t.texture.as_ref().map(|s| s.wrap).unwrap_or([0; 2]);
+                let unique = if images.is_empty() {
+                    // Colour-only models retain the compact pre-texture LOD key
+                    // and do not allocate a redundant derived UV array.
+                    seen_plain.insert((ordered, color, &t.material.key))
+                } else {
+                    seen.insert((ordered, color, layer, uv_key, wrap, &t.material.key))
+                };
+                if !unique {
+                    continue;
+                }
+                if triangle_materials.len() >= budget {
+                    over_budget = true;
+                    break;
+                }
+                triangle_materials.push(material_indices[t.material.key.as_str()]);
+                for (i, p) in p.into_iter().enumerate() {
+                    vertices.extend(p.map(|v| v as f32));
+                    vertices.extend(n.map(|v| (v / length) as f32));
+                    vertices.extend(t.color.map(|v| v.clamp(0., 1.) as f32));
+                    if !images.is_empty() {
+                        coordinates.extend([
+                            t.uv[i][0] as f32,
+                            t.uv[i][1] as f32,
+                            layer as f32,
+                            wrap[0] as f32,
+                            wrap[1] as f32,
+                        ]);
+                    }
+                }
+            }
+            if !over_budget {
+                break;
+            }
+        }
+        if over_budget {
+            return Err("Model cannot fit the interactive LOD budget".into());
+        }
+        (
+            vertices,
+            coordinates,
+            triangle_materials,
+            MeshLodMethod::Simplified,
+        )
+    };
     if vertices.len() / 30 > budget || vertices.is_empty() {
         return Err("Model cannot fit the interactive LOD budget".into());
     }
-    if vertices.iter().any(|v| !v.is_finite()) || !(extent[1] / extent[0]).is_finite() {
+    if vertices.iter().any(|v| !v.is_finite()) {
         return Err("Model proportions exceed GPU coordinate range".into());
     }
     Ok(ModelMesh {
         texture: texture::array(&images, coordinates)?,
-        height_ratio: extent[1] / extent[0],
+        height_ratio,
         source_triangles: triangles.len(),
         triangles: vertices.len() / 30,
+        lod_method,
         vertices,
         materials,
         triangle_materials,

@@ -165,6 +165,62 @@ fn multiply(a: Matrix, b: Matrix) -> Matrix {
 fn transform(m: Matrix, p: [f64; 3]) -> [f64; 3] {
     std::array::from_fn(|i| m[i] * p[0] + m[4 + i] * p[1] + m[8 + i] * p[2] + m[12 + i])
 }
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+/// Returns `(normal_matrix_columns, flip_winding)` for the upper-left 3x3
+/// linear part of `m`. Columns are scaled to preserve the exact inverse-
+/// transpose direction and sign without overflow/underflow; singular transforms
+/// return `(None, false)` so callers fall back to computed face normals.
+fn normal_transform(m: Matrix) -> (Option<[[f64; 3]; 3]>, bool) {
+    let raw = [[m[0], m[1], m[2]], [m[4], m[5], m[6]], [m[8], m[9], m[10]]];
+    let scale = raw.iter().flatten().fold(0.0f64, |acc, v| acc.max(v.abs()));
+    if !scale.is_finite() || scale == 0.0 {
+        return (None, false);
+    }
+    let c = raw.map(|col| col.map(|v| v / scale));
+    let cof = [cross(c[1], c[2]), cross(c[2], c[0]), cross(c[0], c[1])];
+    let det = dot(c[0], cof[0]);
+    if !det.is_finite() || det.abs() <= 1e-12 {
+        return (None, false);
+    }
+    let cols_max = cof.iter().flatten().fold(0.0f64, |acc, v| acc.max(v.abs()));
+    if !cols_max.is_finite() || cols_max == 0.0 {
+        return (None, false);
+    }
+    let inv = if det < 0.0 {
+        -1.0 / cols_max
+    } else {
+        1.0 / cols_max
+    };
+    let cols = cof.map(|col| col.map(|v| v * inv));
+    (Some(cols), det < 0.0)
+}
+fn transform_normal(cols: [[f64; 3]; 3], n: [f64; 3]) -> [f64; 3] {
+    if !n.iter().all(|v| v.is_finite()) {
+        return [0.0; 3];
+    }
+    let n_len = n[0].hypot(n[1]).hypot(n[2]);
+    if !n_len.is_finite() || n_len <= 1e-12 {
+        return [0.0; 3];
+    }
+    let u = [n[0] / n_len, n[1] / n_len, n[2] / n_len];
+    let out = std::array::from_fn::<_, 3, _>(|i| {
+        cols[0][i] * u[0] + cols[1][i] * u[1] + cols[2][i] * u[2]
+    });
+    let len = out[0].hypot(out[1]).hypot(out[2]);
+    if !len.is_finite() || len <= 1e-15 {
+        return [0.0; 3];
+    }
+    [out[0] / len, out[1] / len, out[2] / len]
+}
 
 struct TextureInfo {
     surface: texture::Surface,
@@ -302,6 +358,66 @@ fn uv_accessor(j: &Value, bin: &[u8], id: usize, count: usize) -> Result<Vec<[f6
     Ok(out)
 }
 
+fn normal_accessor(
+    j: &Value,
+    bin: &[u8],
+    id: usize,
+    count: usize,
+) -> Result<Vec<[f64; 3]>, String> {
+    let a = at(j, "accessors", id)?;
+    if a["type"] != "VEC3" || integer(&a["count"])? != count || !a["sparse"].is_null() {
+        return Err("Invalid glTF normal accessor".into());
+    }
+    let kind = integer(&a["componentType"])?;
+    let size = match kind {
+        5126 => 4,
+        5120 if a["normalized"] == true => 1,
+        5122 if a["normalized"] == true => 2,
+        _ => return Err("Unsupported glTF normal component type".into()),
+    };
+    let v = at(j, "bufferViews", integer(&a["bufferView"])?)?;
+    let bytes = view(j, bin, integer(&a["bufferView"])?)?;
+    let stride = if v["byteStride"].is_null() {
+        size * 3
+    } else {
+        integer(&v["byteStride"])?
+    };
+    let start = offset(&a["byteOffset"])?;
+    if stride < size * 3
+        || stride > 256
+        || count == 0
+        || (count - 1)
+            .checked_mul(stride)
+            .and_then(|n| n.checked_add(start))
+            .and_then(|n| n.checked_add(size * 3))
+            .is_none_or(|n| n > bytes.len())
+    {
+        return Err("Truncated/invalid glTF normal accessor".into());
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let mut n = [0.; 3];
+        for (c, value) in n.iter_mut().enumerate() {
+            let at = start + i * stride + c * size;
+            *value = match kind {
+                5120 => (f64::from(bytes[at] as i8) / 127.).max(-1.),
+                5122 => {
+                    (f64::from(i16::from_le_bytes([bytes[at], bytes[at + 1]])) / 32767.).max(-1.)
+                }
+                _ => f64::from(f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())),
+            };
+        }
+        // Individual non-finite normals degrade cleanly to the zero sentinel
+        // so the exact path falls back per-vertex to the computed face normal.
+        out.push(if n.iter().all(|v| v.is_finite()) {
+            n
+        } else {
+            [0.0; 3]
+        });
+    }
+    Ok(out)
+}
+
 fn primitive(
     j: &Value,
     bin: &[u8],
@@ -340,7 +456,7 @@ fn primitive(
     }
     let material = std::sync::Arc::new(appearance::ModelMaterial::new(key, name, color));
     let draco = &p["extensions"]["KHR_draco_mesh_compression"];
-    let (vertices, indices, mut uvs) = if !draco.is_null() {
+    let (vertices, indices, mut uvs, normals) = if !draco.is_null() {
         let bytes = view(j, bin, integer(&draco["bufferView"])?)?;
         let limits = draco_core::DecodeLimits::default()
             .with_max_points(MAX_VERTICES as u64)
@@ -400,7 +516,34 @@ fn primitive(
         } else {
             vec![[0.; 2]; vertices.len()]
         };
-        (vertices, indices, uvs)
+        let normals = if draco["attributes"]["NORMAL"].is_null() {
+            None
+        } else {
+            let id = u32::try_from(integer(&draco["attributes"]["NORMAL"])?)
+                .map_err(|_| "Invalid Draco normal id")?;
+            let attr = mesh
+                .attribute_by_unique_id(id)
+                .ok_or("Missing Draco normals")?;
+            if attr.num_components() != 3 {
+                return Err("Draco normal attribute must have three components".into());
+            }
+            Some(
+                attr.read_f32s(mesh.num_points(), 3)
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .map(|v| {
+                        let n = [f64::from(v[0]), f64::from(v[1]), f64::from(v[2])];
+                        if n.iter().all(|c| c.is_finite()) {
+                            n
+                        } else {
+                            [0.0; 3]
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        (vertices, indices, uvs, normals)
     } else {
         let positions = accessor(j, bin, integer(&p["attributes"]["POSITION"])?, true)?;
         if positions.len() / 3 > MAX_VERTICES {
@@ -430,7 +573,17 @@ fn primitive(
         } else {
             vec![[0.; 2]; vertices.len()]
         };
-        (vertices, indices, uvs)
+        let normals = if p["attributes"]["NORMAL"].is_null() {
+            None
+        } else {
+            Some(normal_accessor(
+                j,
+                bin,
+                integer(&p["attributes"]["NORMAL"])?,
+                vertices.len(),
+            )?)
+        };
+        (vertices, indices, uvs, normals)
     };
     if let Some(t) = &texture {
         let (s, c) = t.rotation.sin_cos();
@@ -445,6 +598,15 @@ fn primitive(
     if indices.len() < 3 {
         return Err("glTF primitive has fewer than three indices".into());
     }
+    let (normal_cols, flip_winding) = normal_transform(matrix);
+    let transformed_normals = match (&normals, normal_cols) {
+        (Some(raw), Some(cols)) => Some(
+            raw.iter()
+                .map(|&n| transform_normal(cols, n))
+                .collect::<Vec<_>>(),
+        ),
+        _ => None,
+    };
     let mode = if p["mode"].is_null() {
         4
     } else {
@@ -452,13 +614,22 @@ fn primitive(
     };
     let faces: Box<dyn Iterator<Item = [usize; 3]>> = match mode {
         4 => Box::new(indices.as_chunks::<3>().0.iter().copied()),
-        5 => Box::new(indices.windows(3).map(|v| [v[0], v[1], v[2]])),
+        5 => Box::new(indices.windows(3).enumerate().map(|(i, v)| {
+            if i % 2 == 0 {
+                [v[0], v[1], v[2]]
+            } else {
+                [v[1], v[0], v[2]]
+            }
+        })),
         6 => Box::new(indices[1..].windows(2).map(|v| [indices[0], v[0], v[1]])),
         _ => return Err("Unsupported non-triangle glTF primitive".into()),
     };
-    for face in faces {
+    for mut face in faces {
         if triangles.len() >= MAX_TRIANGLES {
             return Err("Model exceeds triangle budget".into());
+        }
+        if flip_winding {
+            face.swap(1, 2);
         }
         let mut points = [[0.; 3]; 3];
         for i in 0..3 {
@@ -468,8 +639,12 @@ fn primitive(
             );
         }
         let uv = face.map(|i| uvs[i]);
+        let tri_normals = transformed_normals
+            .as_ref()
+            .map(|ns| face.map(|i| ns.get(i).copied().unwrap_or([0.0; 3])));
         triangles.push(Triangle {
             points,
+            normals: tri_normals,
             color,
             uv,
             texture: texture.as_ref().map(|t| t.surface.clone()),
