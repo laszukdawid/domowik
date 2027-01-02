@@ -9,6 +9,7 @@ Map<String, Object?> prepareSceneArrays(Map<String, Object?> scene) {
       for (final entry in (scene['meshes'] as Map<String, Object?>).entries)
         entry.key: sceneFloats(entry.value as List),
   };
+  final finishes = scene['finishes'] as Map<String, Object?>?;
   final nodes = [
     for (final item in scene['nodes'] as List)
       <String, Object?>{
@@ -25,7 +26,12 @@ Map<String, Object?> prepareSceneArrays(Map<String, Object?> scene) {
     // The UI can submit these dictionaries directly. Do not traverse thousands
     // of already-prepared arrays again merely to wrap each in a vertices map.
     'presenterMeshes': {
-      for (final entry in meshes.entries) entry.key: {'vertices': entry.value},
+      for (final entry in meshes.entries)
+        entry.key: <String, Object?>{
+          'vertices': entry.value,
+          if (finishes != null && finishes[entry.key] != null)
+            'finish': finishes[entry.key],
+        },
     },
   };
 }

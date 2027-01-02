@@ -54,14 +54,15 @@ use crate::label::{self, LabelWarning};
 use crate::refs;
 use crate::view_preset::{
     candidate_anchors_for_aabb, classify_construction, compact_asset_label, contours_bounds,
-    label_order_indices, passes_auto_label_threshold, prepare_level_assets, ClassifiedConstruction,
-    ExportViewOptions, ItemVisualStyle, LabelKind, LabelMode, LabelPlacer, PlacedLabelBox,
-    PlanItemCategory, PlanRect, PlanViewPreset, ResolvedPlanAsset,
+    label_order_indices, passes_auto_label_threshold, prepare_level_assets,
+    prepare_level_floor_paints, ClassifiedConstruction, ExportViewOptions, ItemVisualStyle,
+    LabelKind, LabelMode, LabelPlacer, PlacedLabelBox, PlanItemCategory, PlanRect, PlanViewPreset,
+    ResolvedPlanAsset,
 };
 use crate::{plan_on_level, CliError};
 use domowik_format::layout::{resolve_asset_dimensions, resolve_asset_pose_with_dims};
 use domowik_format::{
-    AssetInstance, AssetRole, Document, FloorFinish, OpeningKind, OpeningMechanism, Point, Side,
+    AssetInstance, AssetRole, Document, OpeningKind, OpeningMechanism, Point, Side,
 };
 use domowik_geometry::cuts::{level_drawn_region, level_has_openings, Aperture};
 use domowik_geometry::polygon::Polygon;
@@ -95,7 +96,6 @@ pub const MAX_PIXELS: u64 = 64 << 20;
 /// const function, and a `LazyLock` for six opaque colours would be more
 /// machinery than the thing it holds.
 const BACKGROUND: (u8, u8, u8) = (0xf7, 0xf6, 0xf3);
-const ROOM_FILL: (u8, u8, u8) = (0xff, 0xff, 0xff);
 const FURNITURE_FILL: (u8, u8, u8) = (0xe4, 0xdb, 0xcb);
 const FIXTURE_FILL: (u8, u8, u8) = (0xd6, 0xe3, 0xea);
 const FURNITURE_STROKE: (u8, u8, u8) = (0x64, 0x5a, 0x4c);
@@ -358,14 +358,11 @@ fn render_legacy(
         ..Paint::default()
     };
 
-    // Rooms first, underneath: the floor a person would stand on.
-    for room in &domowik_geometry::architecture::cut_surfaces(
-        doc,
-        domowik_format::OpeningHost::LevelFloor(level_id),
-        &projection.faces,
-    ) {
-        if let Some(path) = polygon_path(room, &to_px) {
-            paint.set_color(rgb(ROOM_FILL));
+    // Rooms first, underneath: the floor a person would stand on (including
+    // any clipped floorFinishZones partitioned cleanly without overlap).
+    for floor in prepare_level_floor_paints(doc, level_id, &projection, false, true) {
+        if let Some(path) = polygon_path(&floor.polygon, &to_px) {
+            paint.set_color(rgb(floor.rgb));
             pixmap.fill_path(
                 &path,
                 &paint,
@@ -913,26 +910,13 @@ fn render_with_preset(
         ..Paint::default()
     };
 
-    // 2. Room floors & resolved floor finishes.
-    let floor_surfaces = domowik_geometry::architecture::cut_surfaces(
-        doc,
-        domowik_format::OpeningHost::LevelFloor(level_id),
-        &projection.faces,
-    );
-    for (idx, room) in floor_surfaces.iter().enumerate() {
-        let fill = if preset == PlanViewPreset::Architecture {
-            ROOM_FILL
-        } else {
-            projection
-                .effective_record(idx)
-                .and_then(|id| doc.room_record(id))
-                .and_then(|rec| rec.floor_style_ref.as_deref())
-                .and_then(FloorFinish::resolve)
-                .map(|finish| blend_rgb_with_white(finish.color.0, 0.25))
-                .unwrap_or(ROOM_FILL)
-        };
-        if let Some(path) = polygon_path(room, &to_px) {
-            paint.set_color(rgb(fill));
+    // 2. Room floors & resolved floor finishes (including clipped floorFinishZones).
+    let show_finishes = preset != PlanViewPreset::Architecture;
+    for floor in
+        prepare_level_floor_paints(doc, level_id, &projection, show_finishes, show_finishes)
+    {
+        if let Some(path) = polygon_path(&floor.polygon, &to_px) {
+            paint.set_color(rgb(floor.rgb));
             pixmap.fill_path(
                 &path,
                 &paint,
@@ -1404,11 +1388,6 @@ fn render_with_preset(
         construction_diagnostics,
         placed_labels: placer.into_placed(),
     })
-}
-
-fn blend_rgb_with_white([r, g, b]: [u8; 3], factor: f64) -> (u8, u8, u8) {
-    let blend = |c: u8| -> u8 { ((255.0 * (1.0 - factor) + f64::from(c) * factor).round()) as u8 };
-    (blend(r), blend(g), blend(b))
 }
 
 fn paint_classified_asset(

@@ -105,6 +105,7 @@ typedef struct {
   NSMutableData *_leases;  // Lease[]
   float _camera[16];
   int _width, _height;
+  int _shadowsEnabled, _finishDetail, _specularEnabled;
   BOOL _dirty, _rendering, _closed, _identityCamera;
   uint64_t _cameraUpdates, _waits;
   int _waitStreak;
@@ -138,6 +139,9 @@ typedef struct {
   _leases = [NSMutableData data];
   _width = 800;
   _height = 600;
+  _shadowsEnabled = 0;
+  _finishDetail = 1;
+  _specularEnabled = 1;
   _targets = [NSMutableDictionary dictionary];
   for (int i = 0; i < 16; i++) _camera[i] = (i % 5 == 0) ? 1.f : 0.f;
   return self;
@@ -159,11 +163,19 @@ typedef struct {
   return buffer;
 }
 
-- (void)setCamera:(const double *)matrix width:(int)width height:(int)height {
+- (void)setCamera:(const double *)matrix
+            width:(int)width
+           height:(int)height
+   shadowsEnabled:(int)shadowsEnabled
+     finishDetail:(int)finishDetail
+  specularEnabled:(int)specularEnabled {
   os_unfair_lock_lock(&_lock);
   for (int i = 0; i < 16; i++) _camera[i] = (float)matrix[i];
   _width = MAX(32, MIN(4096, width));
   _height = MAX(32, MIN(4096, height));
+  _shadowsEnabled = shadowsEnabled;
+  _finishDetail = finishDetail;
+  _specularEnabled = specularEnabled;
   _cameraUpdates++;
   os_unfair_lock_unlock(&_lock);
   [self requestFrame];
@@ -249,6 +261,9 @@ typedef struct {
     memcpy(camera, _camera, sizeof camera);
     BOOL identity = _identityCamera;
     int width = _width, height = _height;
+    int shadowsEnabled = _shadowsEnabled;
+    int finishDetail = _finishDetail;
+    int specularEnabled = _specularEnabled;
     os_unfair_lock_unlock(&_lock);
     if (identity) {
       for (int i = 0; i < 16; i++) camera[i] = (i % 5 == 0) ? 1.f : 0.f;
@@ -280,6 +295,9 @@ typedef struct {
       continue;
     }
     uint64_t target = [self targetFor:buffer width:width height:height];
+    if (target) {
+      domowik_r3d_set_render_options(_renderer, shadowsEnabled, finishDetail, specularEnabled);
+    }
     if (!target || domowik_r3d_render(_renderer, target, camera, identity ? 0 : 1) != DOMOWIK_OK) {
       [self fail:target ? LastError(_renderer) : @"3D target import failed"];
       CVPixelBufferRelease(buffer);
@@ -538,7 +556,21 @@ static void CloseInBackground(NSObject<FlutterTextureRegistry> *textures,
         return;
       }
     }
-    [session setCamera:m width:width.intValue height:height.intValue];
+    int shadowsEnabled = [args[@"shadowsEnabled"] isKindOfClass:NSNumber.class]
+                             ? ([args[@"shadowsEnabled"] boolValue] ? 1 : 0)
+                             : 0;
+    int finishDetail = [args[@"finishDetail"] isKindOfClass:NSNumber.class]
+                           ? [args[@"finishDetail"] intValue]
+                           : 1;
+    int specularEnabled = [args[@"specularEnabled"] isKindOfClass:NSNumber.class]
+                              ? ([args[@"specularEnabled"] boolValue] ? 1 : 0)
+                              : 1;
+    [session setCamera:m
+                 width:width.intValue
+                height:height.intValue
+        shadowsEnabled:shadowsEnabled
+          finishDetail:finishDetail
+       specularEnabled:specularEnabled];
     result(nil);
   } else if ([call.method isEqualToString:@"loadScene"]) {
     [session loadScene:args reply:result];

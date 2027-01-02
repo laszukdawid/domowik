@@ -1372,6 +1372,117 @@ pub fn label_order_indices(assets: &[ResolvedPlanAsset<'_>]) -> Vec<usize> {
     indices
 }
 
+/// One clipped floor finish polygon ready for shared 2D SVG and PNG export.
+#[derive(Debug, Clone)]
+pub struct FloorPaintPolygon {
+    pub polygon: domowik_geometry::polygon::Polygon,
+    pub rgb: (u8, u8, u8),
+    pub zone_id: Option<Uuid>,
+}
+
+fn blend_floor_rgb_with_white([r, g, b]: [u8; 3], factor: f64) -> (u8, u8, u8) {
+    let blend = |c: u8| -> u8 { ((255.0 * (1.0 - factor) + f64::from(c) * factor).round()) as u8 };
+    (blend(r), blend(g), blend(b))
+}
+
+/// Resolves all room floor polygons on `level_id` for the shared 2D paint
+/// model, clipping `floorFinishZones` cleanly against room boundaries and
+/// `OpeningHost::LevelFloor` openings via
+/// [`domowik_format::finishes::partition_room_floor_finishes`].
+pub fn prepare_level_floor_paints(
+    doc: &Document,
+    level_id: Uuid,
+    projection: &domowik_geometry::rooms::LevelRooms,
+    paint_base_finish: bool,
+    paint_zones: bool,
+) -> Vec<FloorPaintPolygon> {
+    use domowik_format::finishes::{
+        partition_room_floor_finishes, room_floor_finish_zones, FinishPolygon,
+    };
+    use domowik_format::{FloorFinish, Point};
+    use domowik_geometry::polygon::Polygon;
+
+    let floor_openings: Vec<FinishPolygon> = doc
+        .hosted_openings
+        .iter()
+        .filter(|o| {
+            o.host == domowik_format::OpeningHost::LevelFloor(level_id) && o.footprint.valid()
+        })
+        .map(|o| FinishPolygon::new(o.footprint.corners().to_vec()))
+        .collect();
+
+    let mut out = Vec::with_capacity(projection.faces.len());
+    for (idx, face) in projection.faces.iter().enumerate() {
+        let record = projection
+            .effective_record(idx)
+            .and_then(|id| doc.room_record(id));
+        let zones = if paint_zones {
+            record
+                .and_then(|r| room_floor_finish_zones(r).ok())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let base_rgb = if paint_base_finish || !zones.is_empty() {
+            record
+                .and_then(|r| r.floor_style_ref.as_deref())
+                .and_then(FloorFinish::resolve)
+                .map(|finish| blend_floor_rgb_with_white(finish.color.0, 0.25))
+                .unwrap_or((0xff, 0xff, 0xff))
+        } else {
+            (0xff, 0xff, 0xff)
+        };
+        if zones.is_empty() {
+            for poly in domowik_geometry::architecture::cut_surfaces(
+                doc,
+                domowik_format::OpeningHost::LevelFloor(level_id),
+                std::slice::from_ref(face),
+            ) {
+                out.push(FloorPaintPolygon {
+                    polygon: poly,
+                    rgb: base_rgb,
+                    zone_id: None,
+                });
+            }
+            continue;
+        }
+        let room_fp = FinishPolygon {
+            outer: face.outer.iter().map(|p| [p.x, p.y]).collect(),
+            holes: face
+                .holes
+                .iter()
+                .map(|h| h.iter().map(|p| [p.x, p.y]).collect())
+                .collect(),
+        };
+        let partitions = partition_room_floor_finishes(&room_fp, &floor_openings, &zones);
+        for part in partitions {
+            let rgb = match &part.finish {
+                Some(spec) => spec
+                    .base_rgb()
+                    .map(|c| blend_floor_rgb_with_white(c.0, 0.25))
+                    .unwrap_or(base_rgb),
+                None => base_rgb,
+            };
+            for fp in part.polygons {
+                let poly = Polygon {
+                    outer: fp.outer.into_iter().map(Point::from).collect(),
+                    holes: fp
+                        .holes
+                        .into_iter()
+                        .map(|h| h.into_iter().map(Point::from).collect())
+                        .collect(),
+                };
+                out.push(FloorPaintPolygon {
+                    polygon: poly,
+                    rgb,
+                    zone_id: part.zone_id,
+                });
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -122,4 +122,36 @@ void main() {
       expect(packet.nodes, hasLength(1));
     },
   );
+
+  test(
+    'explicit surface finish metadata is forwarded onto presenterMeshes',
+    () async {
+      final finish = {
+        'pattern': 'ceramic-tile',
+        'moduleM': [0.6, 0.6],
+        'groutM': 0.003,
+        'groutColor': [0.7, 0.68, 0.64],
+        'rotationRad': 0.0,
+        'roughness': 0.35,
+        'seed': 7,
+        'floorTopOnly': true,
+        'uvOrigin': [0.0, 0.0, 0.0],
+        'uvUAxis': [1.0, 0.0, 0.0],
+        'uvVAxis': [0.0, 0.0, -1.0],
+      };
+      final input = scene()
+        ..['finishes'] = {'small': finish};
+      final prepared = await Isolate.run(() => prepareSceneArrays(input));
+      final presenterMeshes = prepared['presenterMeshes'] as Map;
+      expect((presenterMeshes['small'] as Map)['finish'], equals(finish));
+      expect((presenterMeshes['large'] as Map).containsKey('finish'), isFalse);
+
+      final packet = await prepareScenePacket(
+        input,
+        current: () => true,
+        yieldFrame: () async {},
+      );
+      expect((packet!.meshes['small'] as Map)['finish'], equals(finish));
+    },
+  );
 }

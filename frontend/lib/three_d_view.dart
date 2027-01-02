@@ -318,6 +318,7 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
   RenderSurfaceSize? _lastSentRenderSize;
   RenderQualityMode? _lastRequestedMode;
   RenderQualityMode? _lastEffectiveMode;
+  RenderQualityBudget? _lastEffectiveBudget;
   int _pendingCameraSubmitMicros = 0;
 
   /// Active 3D graphics quality and interaction-adaptation controller.
@@ -365,6 +366,7 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
         ));
     _lastRequestedMode = _qualityController.requestedMode;
     _lastEffectiveMode = _qualityController.effectiveMode;
+    _lastEffectiveBudget = _qualityController.effectiveBudget;
     _qualityController.addListener(_onQualityChanged);
     SchedulerBinding.instance.addTimingsCallback(_onFrameTimings);
     _ticker = createTicker(_tick);
@@ -391,16 +393,28 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
     if (!mounted) return;
     final nextRequested = _qualityController.requestedMode;
     final nextEffective = _qualityController.effectiveMode;
+    final nextBudget = _qualityController.effectiveBudget;
     final requestedChanged = nextRequested != _lastRequestedMode;
     final effectiveChanged = nextEffective != _lastEffectiveMode;
+    final shadingChanged =
+        _lastEffectiveBudget == null ||
+        nextBudget.directionalShadowsEnabled !=
+            _lastEffectiveBudget!.directionalShadowsEnabled ||
+        nextBudget.proceduralFinishDetail !=
+            _lastEffectiveBudget!.proceduralFinishDetail ||
+        nextBudget.specularEnabled != _lastEffectiveBudget!.specularEnabled;
     _lastRequestedMode = nextRequested;
     _lastEffectiveMode = nextEffective;
+    _lastEffectiveBudget = nextBudget;
     final sizeChanged =
         widget.active &&
         session != null &&
         _lastSentRenderSize != null &&
         _computeRenderSize() != _lastSentRenderSize;
-    if (sizeChanged && _hasScene) {
+    if ((sizeChanged || shadingChanged) &&
+        widget.active &&
+        session != null &&
+        _hasScene) {
       _sendCamera();
     }
     if (requestedChanged || effectiveChanged || sizeChanged) {
@@ -504,6 +518,7 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
           ));
       _lastRequestedMode = _qualityController.requestedMode;
       _lastEffectiveMode = _qualityController.effectiveMode;
+      _lastEffectiveBudget = _qualityController.effectiveBudget;
       _qualityController.addListener(_onQualityChanged);
       if (widget.active &&
           session != null &&
@@ -917,6 +932,7 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
   }
 
   Map<String, Object?> _cameraPacket(Camera3D target) {
+    final budget = _qualityController.effectiveBudget;
     final surfaceSize = _computeRenderSize();
     _lastSentRenderSize = surfaceSize;
     return {
@@ -924,6 +940,9 @@ class ThreeDViewState extends State<ThreeDView> with TickerProviderStateMixin {
       'matrix': target.matrix(_size.width / math.max(1, _size.height)),
       'width': surfaceSize.width,
       'height': surfaceSize.height,
+      'shadowsEnabled': budget.directionalShadowsEnabled,
+      'finishDetail': budget.proceduralFinishDetail.index,
+      'specularEnabled': budget.specularEnabled,
     };
   }
 

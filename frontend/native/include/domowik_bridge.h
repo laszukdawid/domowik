@@ -684,6 +684,9 @@ int32_t domowik_r3d_attach_target(uint64_t handle, void *texture,
                                   uint64_t *out_target);
 int32_t domowik_r3d_detach_target(uint64_t handle, uint64_t target);
 /* camera: 16 column-major floats; gl_depth nonzero = GL depth [-1, 1]. */
+int32_t domowik_r3d_set_render_options(uint64_t handle, int32_t shadows_enabled,
+                                       int32_t finish_detail,
+                                       int32_t specular_enabled);
 int32_t domowik_r3d_render(uint64_t handle, uint64_t target,
                            const float *camera, int32_t gl_depth);
 /* req: JSON {levelIds, ghostedIds?}. Success writes JSON {generation,

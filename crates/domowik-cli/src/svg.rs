@@ -15,12 +15,13 @@ use crate::label::{self, LabelWarning};
 use crate::plan_on_level;
 use crate::view_preset::{
     candidate_anchors_for_aabb, classify_construction, compact_asset_label, contours_bounds,
-    label_order_indices, passes_auto_label_threshold, prepare_level_assets, ClassifiedConstruction,
-    ExportViewOptions, ItemVisualStyle, LabelKind, LabelMode, LabelPlacer, PlacedLabelBox,
-    PlanItemCategory, PlanRect, PlanViewPreset, ResolvedPlanAsset,
+    label_order_indices, passes_auto_label_threshold, prepare_level_assets,
+    prepare_level_floor_paints, ClassifiedConstruction, ExportViewOptions, ItemVisualStyle,
+    LabelKind, LabelMode, LabelPlacer, PlacedLabelBox, PlanItemCategory, PlanRect, PlanViewPreset,
+    ResolvedPlanAsset,
 };
 use domowik_format::{
-    AssetRole, Document, FloorFinish, Hinge, Opening, OpeningKind, OpeningMechanism, Point, Side,
+    AssetRole, Document, Hinge, Opening, OpeningKind, OpeningMechanism, Point, Side,
 };
 use domowik_geometry::cuts::{level_drawn_region, level_has_openings, Aperture};
 use domowik_geometry::polygon::Polygon;
@@ -204,17 +205,23 @@ pub fn render_level_diagnostics(
     let (region, plan_rooms) = plan_on_level(doc, level_id);
     let projection = rooms::project_against(doc, level_id, region, plan_rooms);
 
-    // Rooms first, underneath: the floor a person would stand on.
-    for room in &domowik_geometry::architecture::cut_surfaces(
-        doc,
-        domowik_format::OpeningHost::LevelFloor(level_id),
-        &projection.faces,
-    ) {
-        let _ = writeln!(
-            svg,
-            r##"<path d="{d}" fill-rule="evenodd" fill="#ffffff"/>"##,
-            d = path_data(room)
-        );
+    // Rooms first, underneath: the floor a person would stand on (including
+    // any clipped floorFinishZones partitioned without overlap).
+    for floor in prepare_level_floor_paints(doc, level_id, &projection, false, true) {
+        let fill = format!("#{:02x}{:02x}{:02x}", floor.rgb.0, floor.rgb.1, floor.rgb.2);
+        if let Some(zone_id) = floor.zone_id {
+            let _ = writeln!(
+                svg,
+                r##"<path data-floor-zone="{zone_id}" d="{d}" fill-rule="evenodd" fill="{fill}"/>"##,
+                d = path_data(&floor.polygon)
+            );
+        } else {
+            let _ = writeln!(
+                svg,
+                r##"<path d="{d}" fill-rule="evenodd" fill="{fill}"/>"##,
+                d = path_data(&floor.polygon)
+            );
+        }
     }
 
     // Aperture tint first, BENEATH the wall mass: the wall mass below is the
@@ -651,29 +658,25 @@ pub fn render_level_with_options(
     let (region, plan_rooms) = plan_on_level(doc, level_id);
     let projection = rooms::project_against(doc, level_id, region, plan_rooms);
 
-    // 2. Room floors & resolved floor finish tints.
-    let floor_surfaces = domowik_geometry::architecture::cut_surfaces(
-        doc,
-        domowik_format::OpeningHost::LevelFloor(level_id),
-        &projection.faces,
-    );
-    for (idx, room) in floor_surfaces.iter().enumerate() {
-        let fill = if preset == PlanViewPreset::Architecture {
-            "#ffffff".to_owned()
+    // 2. Room floors & resolved floor finish tints (including clipped floorFinishZones).
+    let show_finishes = preset != PlanViewPreset::Architecture;
+    for floor in
+        prepare_level_floor_paints(doc, level_id, &projection, show_finishes, show_finishes)
+    {
+        let fill = format!("#{:02x}{:02x}{:02x}", floor.rgb.0, floor.rgb.1, floor.rgb.2);
+        if let Some(zone_id) = floor.zone_id {
+            let _ = writeln!(
+                svg,
+                r##"<path data-floor-zone="{zone_id}" d="{d}" fill-rule="evenodd" fill="{fill}"/>"##,
+                d = path_data(&floor.polygon)
+            );
         } else {
-            projection
-                .effective_record(idx)
-                .and_then(|id| doc.room_record(id))
-                .and_then(|rec| rec.floor_style_ref.as_deref())
-                .and_then(FloorFinish::resolve)
-                .map(|finish| blend_floor_tint(finish.color.0, 0.25))
-                .unwrap_or_else(|| "#ffffff".to_owned())
-        };
-        let _ = writeln!(
-            svg,
-            r##"<path d="{d}" fill-rule="evenodd" fill="{fill}"/>"##,
-            d = path_data(room)
-        );
+            let _ = writeln!(
+                svg,
+                r##"<path d="{d}" fill-rule="evenodd" fill="{fill}"/>"##,
+                d = path_data(&floor.polygon)
+            );
+        }
     }
 
     // 3. Floor-surface assets (rugs / floor coverings), beneath furniture and architecture.
@@ -946,11 +949,6 @@ pub fn render_level_with_options(
         construction_diagnostics,
         placed_labels: placer.into_placed(),
     }
-}
-
-fn blend_floor_tint([r, g, b]: [u8; 3], factor: f64) -> String {
-    let blend = |c: u8| -> u8 { ((255.0 * (1.0 - factor) + f64::from(c) * factor).round()) as u8 };
-    format!("#{:02x}{:02x}{:02x}", blend(r), blend(g), blend(b))
 }
 
 fn emit_svg_asset(svg: &mut String, asset: &ResolvedPlanAsset<'_>) {

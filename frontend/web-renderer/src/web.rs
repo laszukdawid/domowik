@@ -1,5 +1,37 @@
-use domowik_renderer::{gl_to_webgpu_depth, Instance, Renderer, MAX_EDGE};
+use domowik_renderer::{
+    gl_to_webgpu_depth, Instance, RenderOptions, Renderer, SurfaceFinish, SurfaceFinishPattern,
+    MAX_EDGE,
+};
 use wasm_bindgen::prelude::*;
+
+fn map_wire_finish(f: &domowik_scene_wire::SurfaceFinish) -> SurfaceFinish {
+    SurfaceFinish {
+        pattern: match f.pattern {
+            domowik_scene_wire::SurfaceFinishPattern::Solid => SurfaceFinishPattern::Solid,
+            domowik_scene_wire::SurfaceFinishPattern::CeramicTile => {
+                SurfaceFinishPattern::CeramicTile
+            }
+            domowik_scene_wire::SurfaceFinishPattern::MosaicLinear => {
+                SurfaceFinishPattern::MosaicLinear
+            }
+            domowik_scene_wire::SurfaceFinishPattern::GraniteSpeckled => {
+                SurfaceFinishPattern::GraniteSpeckled
+            }
+            domowik_scene_wire::SurfaceFinishPattern::WoodPlank => SurfaceFinishPattern::WoodPlank,
+        },
+        module_m: f.module_m,
+        grout_m: f.grout_m,
+        grout_color: f.grout_color,
+        secondary_color: f.secondary_color,
+        rotation_rad: f.rotation_rad,
+        roughness: f.roughness,
+        seed: f.seed,
+        floor_top_only: f.floor_top_only,
+        uv_origin: f.uv_origin,
+        uv_u_axis: f.uv_u_axis,
+        uv_v_axis: f.uv_v_axis,
+    }
+}
 
 /// One canvas, one device, one shared renderer.
 #[wasm_bindgen]
@@ -138,6 +170,13 @@ impl WebRenderer {
     #[wasm_bindgen(js_name = setScene)]
     pub fn set_scene(&mut self, frame: &[u8]) -> Result<String, JsError> {
         let frame = domowik_scene_wire::decode(frame).map_err(|e| JsError::new(&e))?;
+        let resident = self.renderer.resident_mesh_keys();
+        if let Err(missing) = frame.validate_resident_keys(&resident) {
+            return Err(JsError::new(&format!(
+                "instance references unknown mesh {}",
+                missing.join(", ")
+            )));
+        }
         let instances: Vec<Instance> = crate::instances(&frame)
             .into_iter()
             .map(|p| Instance {
@@ -148,20 +187,25 @@ impl WebRenderer {
                 transparent: p.transparent,
             })
             .collect();
-        let instance_only =
-            frame.header.extra.get("instanceOnly") == Some(&serde_json::Value::Bool(true));
+        let instance_only = frame.is_instance_only();
+        let finishes: Vec<(&str, SurfaceFinish)> = if instance_only {
+            Vec::new()
+        } else {
+            frame
+                .finishes
+                .iter()
+                .filter(|(k, _)| !frame.resident_meshes.contains(*k))
+                .map(|(k, f)| (k.as_str(), map_wire_finish(f)))
+                .collect()
+        };
         self.renderer
-            .set_scene_with_materials(
-                frame
-                    .meshes
-                    .iter()
-                    .filter(|_| !instance_only)
-                    .map(|(k, v)| (k.as_str(), v.as_slice())),
+            .set_scene_with_materials_and_finishes(
+                frame.incoming_meshes(),
                 &instances,
                 frame
                     .textures
                     .iter()
-                    .filter(|_| !instance_only)
+                    .filter(|(k, _)| !instance_only && !frame.resident_meshes.contains(*k))
                     .map(|(key, t)| {
                         (
                             key.as_str(),
@@ -177,11 +221,35 @@ impl WebRenderer {
                 frame
                     .materials
                     .iter()
-                    .filter(|_| !instance_only)
+                    .filter(|(k, _)| !instance_only && !frame.resident_meshes.contains(*k))
                     .map(|(key, bytes)| (key.as_str(), bytes.as_slice())),
+                finishes.iter().map(|(k, f)| (*k, f)),
             )
             .map_err(|e| JsError::new(&e))?;
         Ok(crate::scene_summary(&frame))
+    }
+
+    /// Updates quality/shading flags (`shadowsEnabled`, `finishDetail`, `specularEnabled`).
+    #[wasm_bindgen(js_name = setRenderOptions)]
+    pub fn set_render_options(
+        &mut self,
+        shadows_enabled: bool,
+        finish_detail: u8,
+        specular_enabled: bool,
+    ) {
+        self.renderer.set_render_options(RenderOptions {
+            shadows_enabled,
+            finish_detail: finish_detail.min(2),
+            specular_enabled,
+        });
+    }
+
+    /// Returns the JSON array of mesh keys currently resident on this GPU device,
+    /// enabling resident-resource omission (`PERF-05`) on subsequent scene frames.
+    #[wasm_bindgen(js_name = residentMeshes)]
+    pub fn resident_meshes(&self) -> String {
+        let keys: Vec<String> = self.renderer.resident_mesh_keys().into_iter().collect();
+        serde_json::to_string(&keys).unwrap_or_else(|_| "[]".to_owned())
     }
 
     /// Releases resident scene meshes, textures and depth targets and marks the
@@ -235,6 +303,8 @@ impl WebRenderer {
             "meshUploads": s.mesh_uploads,
             "instanceUploads": s.instance_uploads,
             "sceneUpdates": s.scene_updates,
+            "shadowPasses": s.shadow_passes,
+            "shadowMapDirty": s.shadow_map_dirty,
             "triangles": s.triangles,
             "drawCalls": s.draw_calls,
             "adapter": s.adapter,

@@ -9,7 +9,7 @@
 //! [`SceneChangeSet::full_rebuild_required`] to `true` so callers fall back
 //! cleanly to the full scene builder.
 
-use crate::{asset_pose, compute_origin_mm_for_set, should_emit_contact_shadow};
+use crate::{asset_pose, compute_origin_mm_for_set, resolve_contact_shadow_receiver};
 use domowik_format::{AssetAttachment, AssetInstance, Document, Wall};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
@@ -564,11 +564,11 @@ fn diff_staircases(prev: &Document, next: &Document, cs: &mut SceneChangeSet) {
 
 fn shadow_eligible_for_diff(doc: &Document, asset: &AssetInstance) -> Option<bool> {
     let level = doc.level(asset.level_id)?;
-    // `height_ratio = 1.0` is exact for shadow eligibility: `should_emit_contact_shadow`
-    // returns `false` unconditionally for Ceiling/FloorSurface/Rug/LampCeiling, and
-    // for Floor/Wall/unattached items neither elevation nor X/Z scale depends on `height_ratio`.
     let pose = asset_pose::placement_in_doc(doc, asset, [0.0, 0.0], level.elevation_mm, 1.0);
-    Some(should_emit_contact_shadow(asset, &pose, level.elevation_mm))
+    Some(
+        resolve_contact_shadow_receiver(doc, asset, &pose, [0.0, 0.0], level.elevation_mm, |_| 1.0)
+            .is_some(),
+    )
 }
 
 fn pose_values_are_finite(asset: &AssetInstance) -> bool {
@@ -708,6 +708,22 @@ fn diff_assets(prev: &Document, next: &Document, cs: &mut SceneChangeSet) {
     if same_order {
         for (old_a, new_a) in prev.asset_instances.iter().zip(&next.asset_instances) {
             classify_asset_pair(prev, next, old_a, new_a, cs);
+        }
+        // Moving a host surface underneath an unmoved elevated asset can flip
+        // that asset's receiver-aware contact shadow; fall back conservatively.
+        if !cs.full_rebuild_required && !cs.changed_poses.is_empty() {
+            let dirty: BTreeSet<Uuid> = cs.dirty_levels.iter().copied().collect();
+            for (old_a, new_a) in prev.asset_instances.iter().zip(&next.asset_instances) {
+                if old_a == new_a
+                    && dirty.contains(&new_a.level_id)
+                    && shadow_eligible_for_diff(prev, old_a)
+                        != shadow_eligible_for_diff(next, new_a)
+                {
+                    cs.changed_geometry.push(new_a.id);
+                    cs.full_rebuild_required = true;
+                    break;
+                }
+            }
         }
         return;
     }

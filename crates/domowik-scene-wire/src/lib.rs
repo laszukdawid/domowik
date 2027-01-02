@@ -89,6 +89,97 @@ pub const INSTANCE_FLOATS: usize = 29;
 /// Bytes per instance record.
 pub const INSTANCE_BYTES: usize = 8 + 4 * INSTANCE_FLOATS;
 
+/// Explicit procedural surface pattern vocabulary carried in DSW frame headers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SurfaceFinishPattern {
+    Solid,
+    CeramicTile,
+    MosaicLinear,
+    GraniteSpeckled,
+    WoodPlank,
+}
+
+/// Compact explicit procedural surface finish metadata for a single mesh.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SurfaceFinish {
+    pub pattern: SurfaceFinishPattern,
+    pub module_m: [f32; 2],
+    pub grout_m: f32,
+    pub grout_color: [f32; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_color: Option<[f32; 3]>,
+    pub rotation_rad: f32,
+    pub roughness: f32,
+    pub seed: u32,
+    pub floor_top_only: bool,
+    pub uv_origin: [f32; 3],
+    pub uv_u_axis: [f32; 3],
+    pub uv_v_axis: [f32; 3],
+}
+
+impl SurfaceFinish {
+    /// Validates finiteness and physical ranges of all procedural finish parameters.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.module_m.iter().all(|v| v.is_finite() && *v > 0.0) {
+            return Err("Invalid surface finish module dimensions".into());
+        }
+        if !self.grout_m.is_finite() || self.grout_m < 0.0 {
+            return Err("Invalid surface finish grout width".into());
+        }
+        if !self
+            .grout_color
+            .iter()
+            .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        {
+            return Err("Invalid surface finish grout colour".into());
+        }
+        if let Some(sec) = self.secondary_color {
+            if !sec.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)) {
+                return Err("Invalid surface finish secondary colour".into());
+            }
+        }
+        if !self.rotation_rad.is_finite() {
+            return Err("Invalid surface finish rotation".into());
+        }
+        if !self.roughness.is_finite() || !(0.0..=1.0).contains(&self.roughness) {
+            return Err("Invalid surface finish roughness".into());
+        }
+        if !self
+            .uv_origin
+            .iter()
+            .chain(&self.uv_u_axis)
+            .chain(&self.uv_v_axis)
+            .all(|v| v.is_finite())
+        {
+            return Err("Invalid surface finish UV basis".into());
+        }
+        Ok(())
+    }
+}
+
+/// Header descriptor attaching a [`SurfaceFinish`] to a named mesh.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FinishHeader {
+    pub mesh: String,
+    #[serde(flatten)]
+    pub finish: SurfaceFinish,
+}
+
+/// Optional encoding controls for [`encode_frame`].
+#[derive(Clone, Debug, Default)]
+pub struct EncodeOptions<'a> {
+    /// Mesh keys the receiver already holds resident. Matching meshes remain
+    /// listed in `header.meshes` (keeping instance indices valid) with
+    /// `mesh_floats == 0`, are recorded in `header.resident_meshes`, and have
+    /// their vertex, texture, material, and finish payloads omitted.
+    pub resident_meshes: Option<&'a BTreeSet<String>>,
+    /// Explicit procedural surface finishes keyed by mesh name.
+    pub finishes: Option<&'a BTreeMap<String, SurfaceFinish>>,
+}
+
 /// Scene-level facts, carried as JSON because they are small and varied.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -97,6 +188,12 @@ pub struct Header {
     pub textures: Vec<TextureHeader>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub materials: Vec<MaterialHeader>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub finishes: Vec<FinishHeader>,
+    /// Mesh keys whose binary payloads were omitted because the receiver
+    /// already holds them resident. Empty on full frames.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resident_meshes: Vec<String>,
     /// Plan millimetres of the world origin the geometry was rebased to.
     pub origin_mm: [f64; 2],
     /// Bounding-sphere centre in world metres.
@@ -131,12 +228,67 @@ pub struct Instance {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Frame {
     pub header: Header,
-    /// `(key, vertices)`, in header order.
+    /// `(key, vertices)`, in header order. Resident meshes carry empty vertex arrays.
     pub meshes: Vec<(String, Vec<f32>)>,
     pub instances: Vec<Instance>,
     pub textures: BTreeMap<String, Texture>,
     /// Optional packed per-vertex PBR material streams (`8 * vertex_count` bytes).
     pub materials: BTreeMap<String, Vec<u8>>,
+    /// Optional explicit procedural surface finishes keyed by mesh name.
+    pub finishes: BTreeMap<String, SurfaceFinish>,
+    /// Mesh keys omitted from this frame because the receiver holds them resident.
+    pub resident_meshes: BTreeSet<String>,
+}
+
+impl Frame {
+    /// True when the frame carries transform-only instance updates against a
+    /// matching `sceneToken` baseline (`extra.instanceOnly == true`).
+    pub fn is_instance_only(&self) -> bool {
+        self.header.extra.get("instanceOnly") == Some(&serde_json::Value::Bool(true))
+    }
+
+    /// Iterates only non-resident `(key, vertices)` pairs carrying geometry to
+    /// upload (skipping both `instanceOnly` frames and meshes omitted via
+    /// `resident_meshes`).
+    pub fn incoming_meshes(&self) -> impl Iterator<Item = (&str, &[f32])> {
+        let instance_only = self.is_instance_only();
+        self.meshes.iter().filter_map(move |(k, v)| {
+            if instance_only || self.resident_meshes.contains(k) {
+                None
+            } else {
+                Some((k.as_str(), v.as_slice()))
+            }
+        })
+    }
+
+    /// Validates that every mesh required to be resident on the receiver is
+    /// present in `available_resident`. Fails closed with the sorted list of
+    /// missing mesh keys so the caller can recover cleanly with a full frame.
+    pub fn validate_resident_keys(
+        &self,
+        available_resident: &BTreeSet<String>,
+    ) -> Result<(), Vec<String>> {
+        let mut missing = BTreeSet::new();
+        if self.is_instance_only() {
+            for inst in &self.instances {
+                let key = &self.meshes[inst.mesh as usize].0;
+                if !available_resident.contains(key) {
+                    missing.insert(key.clone());
+                }
+            }
+        } else {
+            for key in &self.resident_meshes {
+                if !available_resident.contains(key) {
+                    missing.insert(key.clone());
+                }
+            }
+        }
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(missing.into_iter().collect())
+        }
+    }
 }
 
 /// Encodes a frame. `header.meshes`, `header.mesh_floats` and
@@ -178,11 +330,36 @@ pub fn encode_textured<'a>(
 /// Old `DSW1`/`DSW2` readers explicitly reject `DSW3` rather than seeing
 /// trailing bytes or silently dropping PBR materials.
 pub fn encode_with_materials<'a>(
+    header: Header,
+    meshes: impl IntoIterator<Item = (&'a str, &'a [f32])>,
+    instances: &[Instance],
+    textures: &BTreeMap<String, Texture>,
+    materials: &BTreeMap<String, Vec<u8>>,
+) -> Result<Vec<u8>, String> {
+    encode_frame(
+        header,
+        meshes,
+        instances,
+        textures,
+        materials,
+        &EncodeOptions::default(),
+    )
+}
+
+/// Encodes a scene frame with optional textures, PBR materials, explicit
+/// procedural surface finishes, and resident-resource omission (`PERF-05`).
+///
+/// Any mesh key listed in `options.resident_meshes` stays indexed in
+/// `header.meshes` (with `mesh_floats == 0`) and is listed in
+/// `header.resident_meshes`, while its vertex, texture, material, and finish
+/// payloads are omitted from the wire bytes.
+pub fn encode_frame<'a>(
     mut header: Header,
     meshes: impl IntoIterator<Item = (&'a str, &'a [f32])>,
     instances: &[Instance],
     textures: &BTreeMap<String, Texture>,
     materials: &BTreeMap<String, Vec<u8>>,
+    options: &EncodeOptions<'_>,
 ) -> Result<Vec<u8>, String> {
     let meshes: Vec<(&str, &[f32])> = meshes.into_iter().collect();
     let mut seen_meshes = BTreeSet::new();
@@ -191,15 +368,27 @@ pub fn encode_with_materials<'a>(
             return Err(format!("Duplicate scene mesh key {k}"));
         }
     }
+    let is_resident = |key: &str| options.resident_meshes.is_some_and(|set| set.contains(key));
     header.textures.clear();
     header.materials.clear();
+    header.finishes.clear();
+    header.resident_meshes.clear();
+    for (key, _) in &meshes {
+        if is_resident(key) {
+            header.resident_meshes.push((*key).to_owned());
+        }
+    }
     let mut total_textures: usize = 0;
     let mut texture_payload_bytes: usize = 0;
+    let mut encoded_textures: Vec<&Texture> = Vec::new();
     for (key, t) in textures {
         let mesh = meshes
             .iter()
             .find(|(k, _)| *k == key)
             .ok_or("Texture references missing mesh")?;
+        if is_resident(key) {
+            continue;
+        }
         let size = texture_size(t.width, t.height, t.layers)?;
         total_textures = total_textures
             .checked_add(size)
@@ -228,13 +417,18 @@ pub fn encode_with_materials<'a>(
             layers: t.layers,
             coordinate_floats: t.coordinates.len() as u64,
         });
+        encoded_textures.push(t);
     }
     let mut total_materials: usize = 0;
+    let mut encoded_materials: Vec<&[u8]> = Vec::new();
     for (key, bytes) in materials {
         let mesh = meshes
             .iter()
             .find(|(k, _)| *k == key)
             .ok_or("Material references missing mesh")?;
+        if is_resident(key) {
+            continue;
+        }
         if mesh.1.len() % 30 != 0 {
             return Err("Invalid scene material mesh vertex layout".into());
         }
@@ -254,9 +448,28 @@ pub fn encode_with_materials<'a>(
             mesh: key.clone(),
             byte_length: bytes.len() as u64,
         });
+        encoded_materials.push(bytes.as_slice());
+    }
+    if let Some(finishes) = options.finishes {
+        for (key, finish) in finishes {
+            if !seen_meshes.contains(key.as_str()) {
+                return Err("Surface finish references missing mesh".into());
+            }
+            if is_resident(key) {
+                continue;
+            }
+            finish.validate()?;
+            header.finishes.push(FinishHeader {
+                mesh: key.clone(),
+                finish: finish.clone(),
+            });
+        }
     }
     header.meshes = meshes.iter().map(|(k, _)| (*k).to_owned()).collect();
-    header.mesh_floats = meshes.iter().map(|(_, v)| v.len() as u64).collect();
+    header.mesh_floats = meshes
+        .iter()
+        .map(|(k, v)| if is_resident(k) { 0 } else { v.len() as u64 })
+        .collect();
     header.instances = instances.len() as u64;
     if let Some(bad) = instances.iter().find(|i| i.mesh as usize >= meshes.len()) {
         return Err(format!("instance mesh index {} is out of range", bad.mesh));
@@ -264,7 +477,10 @@ pub fn encode_with_materials<'a>(
     let json = serde_json::to_vec(&header).map_err(|e| e.to_string())?;
     let json_len = u32::try_from(json.len()).map_err(|_| "scene header is too large")?;
     let mut floats: usize = 0;
-    for (_, v) in &meshes {
+    for (k, v) in &meshes {
+        if is_resident(k) {
+            continue;
+        }
         floats = floats
             .checked_add(v.len())
             .ok_or("scene geometry is too large")?;
@@ -283,9 +499,9 @@ pub fn encode_with_materials<'a>(
         .and_then(|n| n.checked_add(total_materials))
         .ok_or("scene frame is too large")?;
     let mut out = Vec::with_capacity(capacity);
-    let magic = if !materials.is_empty() {
+    let magic = if !header.materials.is_empty() {
         &MATERIAL_MAGIC
-    } else if !textures.is_empty() {
+    } else if !header.textures.is_empty() {
         &TEXTURED_MAGIC
     } else {
         &MAGIC
@@ -294,7 +510,10 @@ pub fn encode_with_materials<'a>(
     out.extend_from_slice(&json_len.to_le_bytes());
     out.extend_from_slice(&json);
     out.resize(out.len().next_multiple_of(4), 0);
-    for (_, vertices) in &meshes {
+    for (k, vertices) in &meshes {
+        if is_resident(k) {
+            continue;
+        }
         for v in *vertices {
             out.extend_from_slice(&v.to_le_bytes());
         }
@@ -306,13 +525,13 @@ pub fn encode_with_materials<'a>(
             out.extend_from_slice(&v.to_le_bytes());
         }
     }
-    for t in textures.values() {
+    for t in encoded_textures {
         for v in &t.coordinates {
             out.extend(v.to_le_bytes());
         }
         out.extend(&t.rgba);
     }
-    for m in materials.values() {
+    for m in encoded_materials {
         out.extend_from_slice(m);
     }
     Ok(out)
@@ -352,6 +571,18 @@ pub fn decode(bytes: &[u8]) -> Result<Frame, String> {
         let raw = at.take(count.checked_mul(4).ok_or("mesh is too large")?)?;
         meshes.push((key.clone(), floats(raw)?));
     }
+    let mut resident_meshes = BTreeSet::new();
+    for key in &header.resident_meshes {
+        let &mesh_idx = mesh_indices
+            .get(key.as_str())
+            .ok_or("Resident mesh reference not listed in header meshes")?;
+        if !meshes[mesh_idx].1.is_empty() {
+            return Err("Resident mesh must omit vertex payload (meshFloats must be 0)".into());
+        }
+        if !resident_meshes.insert(key.clone()) {
+            return Err(format!("Duplicate resident mesh key {key}"));
+        }
+    }
     let count = usize::try_from(header.instances).map_err(|_| "too many instances")?;
     let table = at.take(
         count
@@ -377,6 +608,9 @@ pub fn decode(bytes: &[u8]) -> Result<Frame, String> {
     let mut textures = BTreeMap::new();
     let mut total_textures: usize = 0;
     for t in &header.textures {
+        if resident_meshes.contains(&t.mesh) {
+            return Err("Resident mesh must not attach texture payload".into());
+        }
         let size = texture_size(t.width, t.height, t.layers)?;
         total_textures = total_textures
             .checked_add(size)
@@ -413,6 +647,9 @@ pub fn decode(bytes: &[u8]) -> Result<Frame, String> {
     let mut materials = BTreeMap::new();
     let mut total_materials: usize = 0;
     for m in &header.materials {
+        if resident_meshes.contains(&m.mesh) {
+            return Err("Resident mesh must not attach material payload".into());
+        }
         let &mesh_idx = mesh_indices
             .get(m.mesh.as_str())
             .ok_or("Material references missing mesh")?;
@@ -440,6 +677,19 @@ pub fn decode(bytes: &[u8]) -> Result<Frame, String> {
             return Err("Duplicate scene material".into());
         }
     }
+    let mut finishes = BTreeMap::new();
+    for f in &header.finishes {
+        if !mesh_indices.contains_key(f.mesh.as_str()) {
+            return Err("Surface finish references missing mesh".into());
+        }
+        if resident_meshes.contains(&f.mesh) {
+            return Err("Resident mesh must not attach surface finish payload".into());
+        }
+        f.finish.validate()?;
+        if finishes.insert(f.mesh.clone(), f.finish.clone()).is_some() {
+            return Err("Duplicate scene surface finish".into());
+        }
+    }
     if at.at != bytes.len() {
         return Err(format!(
             "{} trailing bytes after the scene frame",
@@ -452,6 +702,8 @@ pub fn decode(bytes: &[u8]) -> Result<Frame, String> {
         instances,
         textures,
         materials,
+        finishes,
+        resident_meshes,
     })
 }
 
@@ -834,5 +1086,235 @@ mod tests {
         crafted.extend_from_slice(&[0u8; 30 * 4]);
         crafted.extend_from_slice(&[0u8; 16]);
         assert!(decode(&crafted).unwrap_err().contains("disagrees"));
+    }
+
+    #[test]
+    fn resident_mesh_omission_shrinks_frame_and_validates_fail_closed() {
+        let (header, meshes, instances) = sample();
+        let texture = Texture {
+            width: 2,
+            height: 1,
+            layers: 1,
+            rgba: vec![200; 8],
+            coordinates: [0.25, 0.5, 0., 1., 1.].repeat(3),
+        };
+        let wall_mat = [245u8, 33, 0, 1, 0, 0, 0, 0].repeat(3);
+        let textures = BTreeMap::from([("wall".to_owned(), texture)]);
+        let materials = BTreeMap::from([("wall".to_owned(), wall_mat)]);
+
+        let full = encode_frame(
+            header.clone(),
+            meshes.iter().map(|(k, v)| (k.as_str(), v.as_slice())),
+            &instances,
+            &textures,
+            &materials,
+            &EncodeOptions::default(),
+        )
+        .unwrap();
+
+        // Omit "wall" as already resident on the receiver.
+        let resident = BTreeSet::from(["wall".to_owned()]);
+        let delta = encode_frame(
+            header.clone(),
+            meshes.iter().map(|(k, v)| (k.as_str(), v.as_slice())),
+            &instances,
+            &textures,
+            &materials,
+            &EncodeOptions {
+                resident_meshes: Some(&resident),
+                finishes: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            delta.len() < full.len(),
+            "resident omission must shrink frame ({} vs {})",
+            delta.len(),
+            full.len()
+        );
+        let decoded = decode(&delta).unwrap();
+        assert_eq!(decoded.resident_meshes, resident);
+        assert_eq!(decoded.instances, instances);
+        assert!(decoded.textures.is_empty());
+        assert!(decoded.materials.is_empty());
+        // Mesh table retains original indices, with 0 floats on the omitted entry.
+        assert_eq!(decoded.meshes[0], ("wall".to_owned(), vec![]));
+        assert_eq!(decoded.meshes[2], meshes[2]);
+        // incoming_meshes yields only non-resident payloads.
+        let incoming: Vec<&str> = decoded.incoming_meshes().map(|(k, _)| k).collect();
+        assert_eq!(incoming, vec!["empty", "sha256:ab"]);
+
+        // Fail-closed resident validation: succeeds when receiver holds "wall",
+        // rejects with missing keys after renderer reset (empty resident cache).
+        let empty_resident = BTreeSet::new();
+        assert!(decoded.validate_resident_keys(&resident).is_ok());
+        let missing = decoded.validate_resident_keys(&empty_resident).unwrap_err();
+        assert_eq!(missing, vec!["wall".to_owned()]);
+        // Full frame recovers cleanly even with an empty receiver cache.
+        let decoded_full = decode(&full).unwrap();
+        assert!(decoded_full.resident_meshes.is_empty());
+        assert!(decoded_full.validate_resident_keys(&empty_resident).is_ok());
+
+        // Extra resident keys not present in the current scene are ignored cleanly by encode_frame...
+        let extra_res = BTreeSet::from(["missing:mesh".to_owned()]);
+        let ignoring_extra = encode_frame(
+            header.clone(),
+            meshes.iter().map(|(k, v)| (k.as_str(), v.as_slice())),
+            &instances,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &EncodeOptions {
+                resident_meshes: Some(&extra_res),
+                finishes: None,
+            },
+        )
+        .unwrap();
+        assert!(decode(&ignoring_extra).unwrap().resident_meshes.is_empty());
+
+        // ...while a crafted frame whose header.residentMeshes references a missing mesh is refused by decode.
+        let missing_res_header = Header {
+            meshes: vec!["wall".into()],
+            mesh_floats: vec![30],
+            instances: 0,
+            resident_meshes: vec!["missing:mesh".into()],
+            ..Header::default()
+        };
+        let json = serde_json::to_vec(&missing_res_header).unwrap();
+        let mut missing_crafted = Vec::new();
+        missing_crafted.extend_from_slice(&MAGIC);
+        missing_crafted.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        missing_crafted.extend_from_slice(&json);
+        missing_crafted.resize(missing_crafted.len().next_multiple_of(4), 0);
+        missing_crafted.extend_from_slice(&[0u8; 30 * 4]);
+        assert!(decode(&missing_crafted)
+            .unwrap_err()
+            .contains("not listed in header meshes"));
+
+        // Decoder refuses crafted frame with non-zero floats on a resident mesh.
+        let bad_header = Header {
+            meshes: vec!["wall".into()],
+            mesh_floats: vec![30],
+            instances: 0,
+            resident_meshes: vec!["wall".into()],
+            ..Header::default()
+        };
+        let json = serde_json::to_vec(&bad_header).unwrap();
+        let mut crafted = Vec::new();
+        crafted.extend_from_slice(&MAGIC);
+        crafted.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        crafted.extend_from_slice(&json);
+        crafted.resize(crafted.len().next_multiple_of(4), 0);
+        crafted.extend_from_slice(&[0u8; 30 * 4]);
+        assert!(decode(&crafted)
+            .unwrap_err()
+            .contains("meshFloats must be 0"));
+
+        // Decoder refuses duplicate resident mesh keys.
+        let dup_header = Header {
+            meshes: vec!["wall".into()],
+            mesh_floats: vec![0],
+            instances: 0,
+            resident_meshes: vec!["wall".into(), "wall".into()],
+            ..Header::default()
+        };
+        let json = serde_json::to_vec(&dup_header).unwrap();
+        let mut dup_crafted = Vec::new();
+        dup_crafted.extend_from_slice(&MAGIC);
+        dup_crafted.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        dup_crafted.extend_from_slice(&json);
+        dup_crafted.resize(dup_crafted.len().next_multiple_of(4), 0);
+        assert!(decode(&dup_crafted).unwrap_err().contains("Duplicate"));
+    }
+
+    #[test]
+    fn surface_finish_round_trips_and_rejects_invalid_or_resident_attached_finishes() {
+        let (header, meshes, instances) = sample();
+        let finish = SurfaceFinish {
+            pattern: SurfaceFinishPattern::CeramicTile,
+            module_m: [0.6, 0.6],
+            grout_m: 0.003,
+            grout_color: [0.72, 0.70, 0.66],
+            secondary_color: Some([0.82, 0.79, 0.74]),
+            rotation_rad: 0.25,
+            roughness: 0.35,
+            seed: 42,
+            floor_top_only: true,
+            uv_origin: [0.0, 0.0, 0.0],
+            uv_u_axis: [1.0, 0.0, 0.0],
+            uv_v_axis: [0.0, 0.0, -1.0],
+        };
+        let finishes = BTreeMap::from([("wall".to_owned(), finish.clone())]);
+        let bytes = encode_frame(
+            header.clone(),
+            meshes.iter().map(|(k, v)| (k.as_str(), v.as_slice())),
+            &instances,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &EncodeOptions {
+                resident_meshes: None,
+                finishes: Some(&finishes),
+            },
+        )
+        .unwrap();
+        // Finishes travel in header JSON without breaking DSW1 magic when no textures/materials exist.
+        assert_eq!(&bytes[..4], &MAGIC);
+        let decoded = decode(&bytes).unwrap();
+        assert_eq!(decoded.finishes.get("wall"), Some(&finish));
+
+        // Omitting "wall" as resident also omits its surface finish cleanly.
+        let resident = BTreeSet::from(["wall".to_owned()]);
+        let omitted = encode_frame(
+            header.clone(),
+            meshes.iter().map(|(k, v)| (k.as_str(), v.as_slice())),
+            &instances,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &EncodeOptions {
+                resident_meshes: Some(&resident),
+                finishes: Some(&finishes),
+            },
+        )
+        .unwrap();
+        let decoded_omitted = decode(&omitted).unwrap();
+        assert!(decoded_omitted.finishes.is_empty());
+
+        // Invalid finish parameters (zero module, out-of-range roughness) are rejected.
+        let mut bad_finish = finish.clone();
+        bad_finish.module_m = [0.0, 0.6];
+        let bad_map = BTreeMap::from([("wall".to_owned(), bad_finish)]);
+        assert!(encode_frame(
+            header.clone(),
+            meshes.iter().map(|(k, v)| (k.as_str(), v.as_slice())),
+            &instances,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &EncodeOptions {
+                resident_meshes: None,
+                finishes: Some(&bad_map),
+            },
+        )
+        .is_err());
+
+        // Decoder rejects finish attached to a resident mesh.
+        let bad_header = Header {
+            meshes: vec!["wall".into()],
+            mesh_floats: vec![0],
+            instances: 0,
+            resident_meshes: vec!["wall".into()],
+            finishes: vec![FinishHeader {
+                mesh: "wall".into(),
+                finish,
+            }],
+            ..Header::default()
+        };
+        let json = serde_json::to_vec(&bad_header).unwrap();
+        let mut crafted = Vec::new();
+        crafted.extend_from_slice(&MAGIC);
+        crafted.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        crafted.extend_from_slice(&json);
+        crafted.resize(crafted.len().next_multiple_of(4), 0);
+        assert!(decode(&crafted)
+            .unwrap_err()
+            .contains("must not attach surface finish"));
     }
 }

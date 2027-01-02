@@ -27,9 +27,33 @@
 //! `domowik_plan_close` waits for it.
 
 use super::*;
-use domowik_renderer::{Instance, Renderer};
+use domowik_renderer::{Instance, RenderOptions, Renderer, SurfaceFinish, SurfaceFinishPattern};
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
+
+fn renderer_surface_finish(f: &domowik_scene::SurfaceFinishData) -> SurfaceFinish {
+    use domowik_format::finishes::SurfaceFinishPattern as FmtPat;
+    SurfaceFinish {
+        pattern: match f.pattern {
+            FmtPat::Solid => SurfaceFinishPattern::Solid,
+            FmtPat::CeramicTile => SurfaceFinishPattern::CeramicTile,
+            FmtPat::MosaicLinear => SurfaceFinishPattern::MosaicLinear,
+            FmtPat::GraniteSpeckled => SurfaceFinishPattern::GraniteSpeckled,
+            FmtPat::WoodPlank => SurfaceFinishPattern::WoodPlank,
+        },
+        module_m: f.module_m,
+        grout_m: f.grout_m,
+        grout_color: f.grout_color,
+        secondary_color: f.secondary_color,
+        rotation_rad: f.rotation_rad,
+        roughness: f.roughness,
+        seed: f.seed,
+        floor_top_only: f.floor_top_only,
+        uv_origin: f.uv_origin,
+        uv_u_axis: f.uv_u_axis,
+        uv_v_axis: f.uv_v_axis,
+    }
+}
 
 struct Target {
     texture: wgpu::Texture,
@@ -87,6 +111,8 @@ impl Entry {
             "meshUploads": s.mesh_uploads,
             "instanceUploads": s.instance_uploads,
             "sceneUpdates": s.scene_updates,
+            "shadowPasses": s.shadow_passes,
+            "shadowMapDirty": s.shadow_map_dirty,
             "triangles": s.triangles,
             "drawCalls": s.draw_calls,
             "renderSubmitUs": s.submit_us,
@@ -250,6 +276,29 @@ pub extern "C" fn domowik_r3d_detach_target(handle: u64, target: u64) -> i32 {
         } else {
             status::UNKNOWN_HANDLE
         }
+    })
+}
+
+/// Updates quality/shading toggles (`shadows_enabled`, `finish_detail`,
+/// `specular_enabled`) on the renderer without rebuilding geometry.
+#[no_mangle]
+pub extern "C" fn domowik_r3d_set_render_options(
+    handle: u64,
+    shadows_enabled: i32,
+    finish_detail: i32,
+    specular_enabled: i32,
+) -> i32 {
+    guard(|| {
+        let Some(r) = renderer(handle) else {
+            return status::UNKNOWN_HANDLE;
+        };
+        let mut gpu = r.gpu();
+        gpu.renderer.set_render_options(RenderOptions {
+            shadows_enabled: shadows_enabled != 0,
+            finish_detail: finish_detail.clamp(0, 2) as u8,
+            specular_enabled: specular_enabled != 0,
+        });
+        status::OK
     })
 }
 
@@ -427,10 +476,22 @@ pub unsafe extern "C" fn domowik_r3d_load_scene(
             let bytes = models.get(d)?.material_bytes.as_deref()?;
             Some((d.as_str(), bytes))
         });
-        if let Err(e) = gpu
-            .renderer
-            .set_scene_with_materials(meshes, &instances, textures, materials)
-        {
+        let finishes: Vec<(&str, SurfaceFinish)> = if scene.instance_only {
+            Vec::new()
+        } else {
+            scene
+                .finishes
+                .iter()
+                .map(|(k, f)| (k.as_str(), renderer_surface_finish(f)))
+                .collect()
+        };
+        if let Err(e) = gpu.renderer.set_scene_with_materials_and_finishes(
+            meshes,
+            &instances,
+            textures,
+            materials,
+            finishes.iter().map(|(k, f)| (*k, f)),
+        ) {
             return r.refuse(e);
         }
         gpu.generation = generation;
