@@ -89,6 +89,16 @@ pub fn set_asset_attachment(
     let asset = doc
         .asset_instance(asset_id)
         .ok_or("unknown asset instance")?;
+    if asset.supported_by_host().is_some()
+        && matches!(
+            attachment,
+            Some(AssetAttachment::Wall { .. } | AssetAttachment::Ceiling { .. })
+        )
+    {
+        return Err(
+            "cannot attach a supported asset to a wall or ceiling; detach its support first".into(),
+        );
+    }
     if let Some(ref att) = attachment {
         match att {
             AssetAttachment::Floor => {}
@@ -194,7 +204,9 @@ pub fn set_asset_attachment(
         }
     }
 
-    Ok(vec![Operation::set_fields(asset_id, fields)])
+    let mut ops = vec![Operation::set_fields(asset_id, fields)];
+    crate::support::append_support_propagation(doc, &mut ops, &[asset_id], None)?;
+    Ok(ops)
 }
 
 /// Sets or clears (`None`) an asset instance's semantic [`AssetRole`].

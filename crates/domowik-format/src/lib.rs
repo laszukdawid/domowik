@@ -23,8 +23,10 @@ pub mod layout;
 pub use layout::*;
 pub mod parametric;
 pub mod parametric_living;
+pub mod support;
 pub use parametric::*;
 pub use parametric_living::*;
+pub use support::*;
 
 /// Ceiling on any coordinate magnitude, in millimetres.
 ///
@@ -1408,6 +1410,8 @@ pub enum ValidationError {
     Layout { id: Uuid, reason: String },
     #[error("parametric {id}: {reason}")]
     Parametric { id: Uuid, reason: String },
+    #[error("support {id}: {reason}")]
+    Support { id: Uuid, reason: String },
     /// A materialized user plan, unlike an internal builder, needs a level.
     #[error("a plan must contain at least one level; create a level before saving")]
     NoLevels,
@@ -2497,6 +2501,7 @@ impl Document {
 
         self.validate_architecture(&mut errors);
         self.validate_layout(&mut errors);
+        self.validate_support(&mut errors);
         errors
     }
 
