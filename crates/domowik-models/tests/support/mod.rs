@@ -19,6 +19,7 @@ pub fn pack(j: &Value, bin: &[u8]) -> Vec<u8> {
     out
 }
 
+#[allow(dead_code)] // Used by texture tests and benchmarks, not every contract test.
 pub fn fixture(format: image::ImageFormat, draco: bool) -> (Value, Vec<u8>) {
     fixture_with_uv(format, draco, false)
 }

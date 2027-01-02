@@ -950,6 +950,7 @@ impl Decoder {
                     });
                     self.triangles.push(Triangle {
                         points: pts.map(|p| points[p]),
+                        normals: None,
                         color,
                         uv: uvs,
                         texture,

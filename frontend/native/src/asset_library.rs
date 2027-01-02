@@ -4445,7 +4445,10 @@ pub(crate) fn derive_scene(
                 .cloned()
         };
         if let Some(bytes) = bytes {
-            match domowik_models::mesh_with_budget(&bytes, 5000) {
+            match domowik_models::mesh_with_budget(
+                &bytes,
+                domowik_models::INTERACTIVE_TRIANGLE_BUDGET,
+            ) {
                 Ok(mesh) => {
                     let bounds = domowik_scene::pick::mesh_bounds(&mesh.vertices);
                     let mesh = std::sync::Arc::new(mesh);

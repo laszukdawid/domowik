@@ -163,6 +163,7 @@ pub(crate) fn decode(
                     }
                     triangles.push(Triangle {
                         points,
+                        normals: None,
                         color,
                         uv: [[0.; 2]; 3],
                         texture: None,

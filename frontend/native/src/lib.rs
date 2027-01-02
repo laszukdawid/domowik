@@ -600,7 +600,11 @@ impl Plan {
                             if let Some(bytes) = embedded.get(&entry.digest) {
                                 let usable =
                                     *decoded.entry(entry.digest.clone()).or_insert_with(|| {
-                                        domowik_models::mesh_with_budget(bytes, 5000).is_ok()
+                                        domowik_models::mesh_with_budget(
+                                            bytes,
+                                            domowik_models::VALIDATION_TRIANGLE_BUDGET,
+                                        )
+                                        .is_ok()
                                     });
                                 if usable {
                                     entry.state = ResolutionState::Resolved;
@@ -612,7 +616,11 @@ impl Plan {
                         if let Some(bytes) = embedded.get(&entry.digest) {
                             let usable =
                                 *decoded.entry(entry.digest.clone()).or_insert_with(|| {
-                                    domowik_models::mesh_with_budget(bytes, 5000).is_ok()
+                                    domowik_models::mesh_with_budget(
+                                        bytes,
+                                        domowik_models::VALIDATION_TRIANGLE_BUDGET,
+                                    )
+                                    .is_ok()
                                 });
                             if !usable {
                                 entry.state =
