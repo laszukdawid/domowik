@@ -28,6 +28,10 @@ use domowik_edit::room_placement::{
     RoomPlacementOptions, RoomPlacementReport, RoomPlacementRequest, WallAlign,
 };
 use domowik_edit::{FieldEdit, LevelFields, RoomFields};
+use domowik_format::finishes::{
+    room_floor_finish_zones, wall_finish_regions, FloorFinishZone, SurfaceFinishSpec,
+    WallFinishRegion, WallSide,
+};
 use domowik_format::{
     Entity, Hinge, Opening, OpeningKind, OpeningMechanism, Point, RoomRecord, Side, Wall,
 };
@@ -1393,6 +1397,352 @@ pub fn detach_supported_asset(
         translation_mm: child_after.transform.translation_mm,
         rotation_deg: child_after.transform.rotation_deg,
         elevation_mm: child_after.editor_elevation_mm().unwrap_or(0.0),
+    })
+}
+
+// --------------------------------------------------------------- finishes
+
+fn resolve_room_ref(doc: &domowik_format::Document, room: &str) -> Result<Uuid> {
+    match resolve_room(doc, room) {
+        Ok(id) => Ok(id),
+        Err(err) if err.kind == crate::error::ErrorKind::Usage => {
+            let matches: Vec<&RoomRecord> = doc
+                .room_records
+                .iter()
+                .filter(|r| r.name.as_deref() == Some(room))
+                .collect();
+            match matches.as_slice() {
+                [only] => Ok(only.id),
+                [] => Err(CommandError::not_found(format!(
+                    "no room record {room:?} in this plan"
+                ))),
+                many => Err(CommandError::ambiguous(
+                    format!("room {room:?} is ambiguous; use its short ID or UUID"),
+                    many.iter()
+                        .map(|r| crate::error::Candidate {
+                            id: r.id,
+                            label: r.name.clone().unwrap_or_else(|| refs::short_id(r.id)),
+                            level: doc.level(r.level_id).map(|l| l.name.clone()),
+                        })
+                        .collect(),
+                )),
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn resolve_sub_id(ids: &[Uuid], reference: &str, kind: &str, parent: &str) -> Result<Uuid> {
+    let trimmed = reference.trim();
+    if let Ok(uuid) = Uuid::parse_str(trimmed) {
+        if ids.contains(&uuid) {
+            return Ok(uuid);
+        }
+        return Err(CommandError::not_found(format!(
+            "no {kind} {uuid} on {parent}"
+        )));
+    }
+    let needle = trimmed
+        .strip_prefix('#')
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    let matches: Vec<Uuid> = ids
+        .iter()
+        .copied()
+        .filter(|&id| refs::short_id(id).eq_ignore_ascii_case(&needle))
+        .collect();
+    match matches.as_slice() {
+        [only] => Ok(*only),
+        [] => Err(CommandError::not_found(format!(
+            "no {kind} {reference:?} on {parent}"
+        ))),
+        many => Err(CommandError::ambiguous(
+            format!("{kind} {reference:?} is ambiguous on {parent}; use its full UUID"),
+            many.iter()
+                .map(|&id| crate::error::Candidate {
+                    id,
+                    label: refs::short_id(id),
+                    level: None,
+                })
+                .collect(),
+        )),
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FloorFinishZoneAdded {
+    pub batch_id: Uuid,
+    pub room_id: Uuid,
+    pub zone_id: Uuid,
+    pub short_id: String,
+}
+
+/// Adds a non-overlapping [`FloorFinishZone`] to a room record without altering
+/// room topology or area.
+pub fn add_floor_finish_zone(
+    plan: &mut Plan,
+    room: &str,
+    vertices_mm: Vec<[f64; 2]>,
+    finish: SurfaceFinishSpec,
+    id: Option<Uuid>,
+) -> Result<FloorFinishZoneAdded> {
+    let room_id = resolve_room_ref(plan.document(), room)?;
+    let zone = FloorFinishZone {
+        id: id.unwrap_or_else(Uuid::now_v7),
+        vertices_mm,
+        finish,
+    };
+    let zone_id = zone.id;
+    let ops = domowik_edit::finishes::add_floor_finish_zone(plan.document(), room_id, zone)
+        .map_err(CommandError::refused)?;
+    let batch_id = commit(plan, ops)?;
+    Ok(FloorFinishZoneAdded {
+        batch_id,
+        room_id,
+        zone_id,
+        short_id: refs::short_id(zone_id),
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FloorFinishZoneUpdated {
+    pub batch_id: Option<Uuid>,
+    pub room_id: Uuid,
+    pub zone_id: Uuid,
+    pub short_id: String,
+}
+
+/// Updates an existing [`FloorFinishZone`]'s polygon and/or finish spec.
+pub fn update_floor_finish_zone(
+    plan: &mut Plan,
+    room: &str,
+    zone: &str,
+    vertices_mm: Option<Vec<[f64; 2]>>,
+    finish: Option<SurfaceFinishSpec>,
+) -> Result<FloorFinishZoneUpdated> {
+    if vertices_mm.is_none() && finish.is_none() {
+        return Err(CommandError::usage(
+            "nothing to change; pass `verticesMm` and/or `finish`",
+        ));
+    }
+    let room_id = resolve_room_ref(plan.document(), room)?;
+    let record = plan
+        .document()
+        .room_record(room_id)
+        .ok_or_else(|| CommandError::not_found(format!("no room record {room_id}")))?;
+    let zones = room_floor_finish_zones(record).map_err(CommandError::refused)?;
+    let ids: Vec<Uuid> = zones.iter().map(|z| z.id).collect();
+    let zone_id = resolve_sub_id(&ids, zone, "floor finish zone", room)?;
+    let mut updated = zones
+        .into_iter()
+        .find(|z| z.id == zone_id)
+        .expect("resolved above");
+    if let Some(v) = vertices_mm {
+        updated.vertices_mm = v;
+    }
+    if let Some(f) = finish {
+        updated.finish = f;
+    }
+    let ops = domowik_edit::finishes::update_floor_finish_zone(plan.document(), room_id, updated)
+        .map_err(CommandError::refused)?;
+    let batch_id = if ops.is_empty() {
+        None
+    } else {
+        Some(commit(plan, ops)?)
+    };
+    Ok(FloorFinishZoneUpdated {
+        batch_id,
+        room_id,
+        zone_id,
+        short_id: refs::short_id(zone_id),
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FloorFinishZoneRemoved {
+    pub batch_id: Uuid,
+    pub room_id: Uuid,
+    pub zone_id: Uuid,
+    pub short_id: String,
+}
+
+/// Removes a [`FloorFinishZone`] from a room record.
+pub fn remove_floor_finish_zone(
+    plan: &mut Plan,
+    room: &str,
+    zone: &str,
+) -> Result<FloorFinishZoneRemoved> {
+    let room_id = resolve_room_ref(plan.document(), room)?;
+    let record = plan
+        .document()
+        .room_record(room_id)
+        .ok_or_else(|| CommandError::not_found(format!("no room record {room_id}")))?;
+    let zones = room_floor_finish_zones(record).map_err(CommandError::refused)?;
+    let ids: Vec<Uuid> = zones.iter().map(|z| z.id).collect();
+    let zone_id = resolve_sub_id(&ids, zone, "floor finish zone", room)?;
+    let ops = domowik_edit::finishes::remove_floor_finish_zone(plan.document(), room_id, zone_id)
+        .map_err(CommandError::refused)?;
+    let batch_id = commit(plan, ops)?;
+    Ok(FloorFinishZoneRemoved {
+        batch_id,
+        room_id,
+        zone_id,
+        short_id: refs::short_id(zone_id),
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WallFinishRegionAdded {
+    pub batch_id: Uuid,
+    pub wall_id: Uuid,
+    pub wall_label: String,
+    pub region_id: Uuid,
+    pub short_id: String,
+}
+
+/// Adds a [`WallFinishRegion`] to one oriented face of a wall.
+pub fn add_wall_finish_region(
+    plan: &mut Plan,
+    wall: &str,
+    region: WallFinishRegion,
+    label: &str,
+) -> Result<WallFinishRegionAdded> {
+    let wall_id = refs::resolve_wall(plan.document(), wall, label)?.id;
+    let wall_label = refs::wall_label(plan.document(), wall_id);
+    let region_id = region.id;
+    let ops = domowik_edit::finishes::add_wall_finish_region(plan.document(), wall_id, region)
+        .map_err(CommandError::refused)?;
+    let batch_id = commit(plan, ops)?;
+    Ok(WallFinishRegionAdded {
+        batch_id,
+        wall_id,
+        wall_label,
+        region_id,
+        short_id: refs::short_id(region_id),
+    })
+}
+
+/// Partial update fields for [`update_wall_finish_region`].
+#[derive(Debug, Clone, Default)]
+pub struct WallFinishRegionChanges {
+    pub side: Option<WallSide>,
+    pub start_mm: Option<f64>,
+    pub end_mm: Option<f64>,
+    pub bottom_mm: Option<f64>,
+    pub top_mm: Option<f64>,
+    pub finish: Option<SurfaceFinishSpec>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WallFinishRegionUpdated {
+    pub batch_id: Option<Uuid>,
+    pub wall_id: Uuid,
+    pub wall_label: String,
+    pub region_id: Uuid,
+    pub short_id: String,
+}
+
+/// Updates an existing [`WallFinishRegion`] on a wall.
+pub fn update_wall_finish_region(
+    plan: &mut Plan,
+    wall: &str,
+    region: &str,
+    changes: WallFinishRegionChanges,
+    label: &str,
+) -> Result<WallFinishRegionUpdated> {
+    if changes.side.is_none()
+        && changes.start_mm.is_none()
+        && changes.end_mm.is_none()
+        && changes.bottom_mm.is_none()
+        && changes.top_mm.is_none()
+        && changes.finish.is_none()
+    {
+        return Err(CommandError::usage(
+            "nothing to change; pass at least one of side, startMm, endMm, bottomMm, topMm, or finish",
+        ));
+    }
+    let host = refs::resolve_wall(plan.document(), wall, label)?;
+    let wall_id = host.id;
+    let wall_label = refs::wall_label(plan.document(), wall_id);
+    let regions = wall_finish_regions(host).map_err(CommandError::refused)?;
+    let ids: Vec<Uuid> = regions.iter().map(|r| r.id).collect();
+    let region_id = resolve_sub_id(&ids, region, "wall finish region", &wall_label)?;
+    let mut updated = regions
+        .into_iter()
+        .find(|r| r.id == region_id)
+        .expect("resolved above");
+    if let Some(s) = changes.side {
+        updated.side = s;
+    }
+    if let Some(v) = changes.start_mm {
+        updated.start_mm = v;
+    }
+    if let Some(v) = changes.end_mm {
+        updated.end_mm = v;
+    }
+    if let Some(v) = changes.bottom_mm {
+        updated.bottom_mm = v;
+    }
+    if let Some(v) = changes.top_mm {
+        updated.top_mm = v;
+    }
+    if let Some(f) = changes.finish {
+        updated.finish = f;
+    }
+    let ops = domowik_edit::finishes::update_wall_finish_region(plan.document(), wall_id, updated)
+        .map_err(CommandError::refused)?;
+    let batch_id = if ops.is_empty() {
+        None
+    } else {
+        Some(commit(plan, ops)?)
+    };
+    Ok(WallFinishRegionUpdated {
+        batch_id,
+        wall_id,
+        wall_label,
+        region_id,
+        short_id: refs::short_id(region_id),
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WallFinishRegionRemoved {
+    pub batch_id: Uuid,
+    pub wall_id: Uuid,
+    pub wall_label: String,
+    pub region_id: Uuid,
+    pub short_id: String,
+}
+
+/// Removes a [`WallFinishRegion`] from a wall.
+pub fn remove_wall_finish_region(
+    plan: &mut Plan,
+    wall: &str,
+    region: &str,
+    label: &str,
+) -> Result<WallFinishRegionRemoved> {
+    let host = refs::resolve_wall(plan.document(), wall, label)?;
+    let wall_id = host.id;
+    let wall_label = refs::wall_label(plan.document(), wall_id);
+    let regions = wall_finish_regions(host).map_err(CommandError::refused)?;
+    let ids: Vec<Uuid> = regions.iter().map(|r| r.id).collect();
+    let region_id = resolve_sub_id(&ids, region, "wall finish region", &wall_label)?;
+    let ops =
+        domowik_edit::finishes::remove_wall_finish_region(plan.document(), wall_id, region_id)
+            .map_err(CommandError::refused)?;
+    let batch_id = commit(plan, ops)?;
+    Ok(WallFinishRegionRemoved {
+        batch_id,
+        wall_id,
+        wall_label,
+        region_id,
+        short_id: refs::short_id(region_id),
     })
 }
 
