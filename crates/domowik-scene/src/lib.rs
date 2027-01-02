@@ -326,10 +326,16 @@ impl Builder {
         let gz = -delta * dy / len2;
         for (i, p) in surfaces.iter().enumerate() {
             let id = format!("{id}:{i}");
-            let color = if body.role == domowik_format::BodyRole::Guard {
-                [0.36, 0.4, 0.43, alpha]
-            } else {
-                [0.65, 0.56, 0.43, alpha]
+            let color = match domowik_format::appearance::construction_body_color(body)
+                .ok()
+                .flatten()
+            {
+                Some(c) => {
+                    let [r, g, b] = c.rgb();
+                    [r, g, b, alpha]
+                }
+                None if body.role == domowik_format::BodyRole::Guard => [0.36, 0.4, 0.43, alpha],
+                None => [0.65, 0.56, 0.43, alpha],
             };
             self.polygon(id.clone(), p, 0.0, body.thickness_mm, color)?;
             let key = format!("geometry:{id}");

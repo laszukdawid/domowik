@@ -156,3 +156,100 @@ fn standalone_sloped_bodies_and_their_hosted_openings_render_without_stairs() {
         .fold(0.0, f32::max);
     assert!((max - 1.1).abs() < 1e-5);
 }
+
+#[test]
+fn ceiling_relative_bulkhead_renders_at_expected_elevation_with_optional_finish_color() {
+    let mut d = Document::with_ground_floor();
+    d.levels[0].default_wall_height_mm = 2440.0;
+    d.levels[0].default_ceiling_height_mm = 2440.0;
+    let ground = d.levels[0].id;
+
+    let mut upper = Level::new("Upper");
+    upper.elevation_mm = 2800.0;
+    upper.default_wall_height_mm = 2440.0;
+    upper.default_ceiling_height_mm = 2440.0;
+    let upper_id = upper.id;
+    d.levels.push(upper);
+
+    let drywall = appearance::RgbColor::parse("#F2F0EB").unwrap();
+    let mut colored_unknown = serde_json::Map::new();
+    colored_unknown.insert("color".into(), serde_json::json!(drywall));
+    let colored_id = Uuid::now_v7();
+    d.construction_bodies.push(ConstructionBody {
+        id: colored_id,
+        level_id: ground,
+        name: "Kitchen bulkhead".into(),
+        role: BodyRole::Beam,
+        footprint: RectFootprint {
+            start_mm: [0.0, 3700.0],
+            end_mm: [3600.0, 3700.0],
+            width_mm: 600.0,
+        },
+        bottom_offsets_mm: [2140.0, 2140.0],
+        thickness_mm: 300.0,
+        unknown: colored_unknown,
+    });
+
+    let plain_id = Uuid::now_v7();
+    d.construction_bodies.push(ConstructionBody {
+        id: plain_id,
+        level_id: upper_id,
+        name: "Upper bulkhead".into(),
+        role: BodyRole::Beam,
+        footprint: RectFootprint {
+            start_mm: [0.0, 3700.0],
+            end_mm: [2000.0, 3700.0],
+            width_mm: 500.0,
+        },
+        bottom_offsets_mm: [2140.0, 2140.0],
+        thickness_mm: 300.0,
+        unknown: Default::default(),
+    });
+    assert!(d.validate_plan().is_empty());
+
+    let scene =
+        domowik_scene::build(&d, &[ground, upper_id], &BTreeSet::new(), &BTreeMap::new()).unwrap();
+    assert!(scene.diagnostics.is_empty());
+
+    let y_bounds = |body_id: Uuid| {
+        let key = format!("geometry:body:{body_id}:0");
+        let verts = &scene.meshes[&key];
+        assert!(verts.iter().all(|v| v.is_finite()));
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
+        for v in verts.as_chunks::<10>().0 {
+            lo = lo.min(v[1]);
+            hi = hi.max(v[1]);
+            let n = v[3].hypot(v[4]).hypot(v[5]);
+            assert!((n - 1.0).abs() < 1e-5);
+        }
+        (lo, hi)
+    };
+
+    let (ground_lo, ground_hi) = y_bounds(colored_id);
+    assert!((ground_lo - 2.14).abs() < 1e-5, "got {ground_lo}");
+    assert!((ground_hi - 2.44).abs() < 1e-5, "got {ground_hi}");
+
+    let (upper_lo, upper_hi) = y_bounds(plain_id);
+    assert!((upper_lo - 4.94).abs() < 1e-5, "got {upper_lo}");
+    assert!((upper_hi - 5.24).abs() < 1e-5, "got {upper_hi}");
+
+    let colored_node = scene
+        .nodes
+        .iter()
+        .find(|n| n.id == format!("body:{colored_id}:0"))
+        .unwrap();
+    let [r, g, b] = drywall.rgb();
+    assert_eq!(colored_node.color, [r, g, b, 1.0]);
+
+    let plain_node = scene
+        .nodes
+        .iter()
+        .find(|n| n.id == format!("body:{plain_id}:0"))
+        .unwrap();
+    assert_eq!(plain_node.color, [0.65, 0.56, 0.43, 1.0]);
+
+    let usdz = domowik_scene::usd::usdz(&d, &BTreeMap::new()).unwrap();
+    assert!(usdz.diagnostics.is_empty());
+    assert!(usdz.triangles > 0);
+}

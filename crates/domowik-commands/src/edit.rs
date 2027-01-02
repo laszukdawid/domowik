@@ -1076,6 +1076,96 @@ pub fn place_room_with_assets_and_options(
     })
 }
 
+// ------------------------------------------------------------- construction
+
+/// Parameters for authoring a ceiling-relative bulkhead / soffit preset.
+#[derive(Debug, Clone)]
+pub struct NewBulkhead<'a> {
+    pub name: &'a str,
+    pub level: Option<&'a str>,
+    pub footprint: domowik_format::RectFootprint,
+    pub drop_mm: f64,
+    pub ceiling_height_mm: Option<f64>,
+    pub color: Option<domowik_format::appearance::RgbColor>,
+}
+
+/// Summary returned after committing a ceiling-relative bulkhead body.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkheadAdded {
+    pub batch_id: Uuid,
+    pub body_id: Uuid,
+    pub short_id: String,
+    pub level_id: Uuid,
+    pub name: String,
+    pub bottom_offsets_mm: [f64; 2],
+    pub thickness_mm: f64,
+    pub ceiling_height_mm: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<domowik_format::appearance::RgbColor>,
+}
+
+fn resolve_level_ref(
+    doc: &domowik_format::Document,
+    level: Option<&str>,
+    label: &str,
+) -> Result<Uuid> {
+    match level {
+        Some(raw) => {
+            if let Ok(id) = Uuid::parse_str(raw) {
+                if doc.level(id).is_some() {
+                    return Ok(id);
+                }
+                return Err(CommandError::not_found(format!("no level {id} in {label}")));
+            }
+            resolve_level(doc, Some(raw), label)
+        }
+        None => resolve_level(doc, None, label),
+    }
+}
+
+/// Authors a ceiling-relative bulkhead / soffit as an ordinary `Beam`
+/// construction body and commits it as one atomic batch.
+pub fn add_bulkhead(plan: &mut Plan, input: NewBulkhead<'_>, label: &str) -> Result<BulkheadAdded> {
+    let level_id = resolve_level_ref(plan.document(), input.level, label)?;
+    let ceiling_height_mm = input.ceiling_height_mm.unwrap_or_else(|| {
+        plan.document()
+            .level(level_id)
+            .map(|l| l.default_ceiling_height_mm)
+            .unwrap_or(0.0)
+    });
+    let request = domowik_edit::architecture::BulkheadRequest {
+        level_id,
+        name: input.name.to_owned(),
+        footprint: input.footprint,
+        drop_mm: input.drop_mm,
+        ceiling_height_mm: input.ceiling_height_mm,
+        color: input.color,
+    };
+    let ops = domowik_edit::architecture::add_bulkhead_operations(plan.document(), &request)
+        .map_err(CommandError::usage)?;
+    let body_id = ops
+        .first()
+        .map(|op| op.entity_id)
+        .ok_or_else(|| CommandError::refused("bulkhead edit produced no operation"))?;
+    let batch_id = commit(plan, ops)?;
+    let body = plan
+        .document()
+        .construction_body(body_id)
+        .ok_or_else(|| CommandError::refused("created bulkhead missing from document"))?;
+    Ok(BulkheadAdded {
+        batch_id,
+        body_id: body.id,
+        short_id: refs::short_id(body.id),
+        level_id: body.level_id,
+        name: body.name.clone(),
+        bottom_offsets_mm: body.bottom_offsets_mm,
+        thickness_mm: body.thickness_mm,
+        ceiling_height_mm,
+        color: input.color,
+    })
+}
+
 // ------------------------------------------------------------- undo/redo
 
 #[derive(Debug, Clone, Serialize)]

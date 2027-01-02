@@ -281,6 +281,12 @@ openings. The schema labels and required features are unchanged. Older readers
 preserve these optional fields but display the legacy appearance. Synthetic
 tests cover validation, atomic undo/redo, replay and package compaction.
 
+A `constructionBody` may likewise carry optional `color` (`#RRGGBB`) in its
+flat field map for solid 3D finish rendering. Absence retains the view's
+default role finish; malformed values produce `invalid-appearance`. No schema
+version label or entity kind changes, and older readers preserve the field
+opaquely under §8 U2.
+
 ### 2.4 Authoritative, derived, and cached data
 
 The classification of BEHAVIOR-SPEC (R3.0.7, R4.0.5, §2.4, R5.2.1) binds:

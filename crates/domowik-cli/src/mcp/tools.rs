@@ -282,6 +282,7 @@ pub fn list_tools(has_default_plan: bool) -> Vec<Tool> {
                                         "opening.add", "opening.set", "opening.remove", "window_sill.set",
                                         "room.add", "room.set", "room.remove",
                                         "stair.add", "stair.from_room", "stair.set", "stair.remove",
+                                        "construction.add_bulkhead",
                                         "color.wall", "color.room", "color.door", "color.asset",
                                         "undo", "redo"
                                     ]

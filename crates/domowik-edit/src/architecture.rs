@@ -49,6 +49,98 @@ fn validate(doc: &Document) -> Result<(), String> {
     }
 }
 
+/// Request to author a ceiling-relative bulkhead / soffit as an ordinary
+/// horizontal [`ConstructionBody`] using [`BodyRole::Beam`].
+///
+/// The body spans vertically from `ceiling_height_mm - drop_mm` up to
+/// `ceiling_height_mm` (level-relative), so `bottom_offsets_mm` is
+/// `[ceiling_height_mm - drop_mm, ceiling_height_mm - drop_mm]` and
+/// `thickness_mm` is `drop_mm`. When `ceiling_height_mm` is omitted, the
+/// target level's `default_ceiling_height_mm` is used.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BulkheadRequest {
+    pub level_id: Uuid,
+    pub name: String,
+    pub footprint: RectFootprint,
+    pub drop_mm: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ceiling_height_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<appearance::RgbColor>,
+}
+
+/// Builds a ceiling-relative bulkhead [`ConstructionBody`] (`BodyRole::Beam`)
+/// without mutating `doc`.
+///
+/// Rejects missing levels, non-finite or non-positive drops, drops greater than
+/// or equal to the effective ceiling height, invalid ceiling heights, or
+/// invalid footprints.
+pub fn bulkhead_body(
+    doc: &Document,
+    request: &BulkheadRequest,
+) -> Result<ConstructionBody, String> {
+    let level = doc
+        .level(request.level_id)
+        .ok_or_else(|| "bulkhead target level does not exist".to_owned())?;
+    let ceiling_height_mm = request
+        .ceiling_height_mm
+        .unwrap_or(level.default_ceiling_height_mm);
+    if !ceiling_height_mm.is_finite()
+        || ceiling_height_mm <= 0.0
+        || ceiling_height_mm > DIMENSION_CAP_MM
+    {
+        return Err(format!(
+            "bulkhead ceiling height must be finite and in (0, {DIMENSION_CAP_MM}] mm"
+        ));
+    }
+    if !request.drop_mm.is_finite() || request.drop_mm <= 0.0 || request.drop_mm > DIMENSION_CAP_MM
+    {
+        return Err(format!(
+            "bulkhead drop must be finite and in (0, {DIMENSION_CAP_MM}] mm"
+        ));
+    }
+    if request.drop_mm >= ceiling_height_mm {
+        return Err(format!(
+            "bulkhead drop ({} mm) must be less than ceiling height ({} mm)",
+            request.drop_mm, ceiling_height_mm
+        ));
+    }
+    if !request.footprint.valid() {
+        return Err(
+            "bulkhead footprint must have distinct finite endpoints and positive bounded width"
+                .into(),
+        );
+    }
+    let bottom_offset_mm = ceiling_height_mm - request.drop_mm;
+    if !bottom_offset_mm.is_finite() || bottom_offset_mm <= 0.0 {
+        return Err("bulkhead bottom offset must be finite and above floor level".into());
+    }
+    let mut unknown = serde_json::Map::new();
+    if let Some(color) = request.color {
+        unknown.insert("color".into(), serde_json::json!(color));
+    }
+    Ok(ConstructionBody {
+        id: Uuid::now_v7(),
+        level_id: request.level_id,
+        name: request.name.clone(),
+        role: BodyRole::Beam,
+        footprint: request.footprint.clone(),
+        bottom_offsets_mm: [bottom_offset_mm, bottom_offset_mm],
+        thickness_mm: request.drop_mm,
+        unknown,
+    })
+}
+
+/// Author a ceiling-relative bulkhead / soffit in one validated atomic batch.
+pub fn add_bulkhead_operations(
+    doc: &Document,
+    request: &BulkheadRequest,
+) -> Result<Vec<Operation>, String> {
+    let body = bulkhead_body(doc, request)?;
+    create_operations(doc, vec![Entity::ConstructionBody(body)])
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StairRequest {

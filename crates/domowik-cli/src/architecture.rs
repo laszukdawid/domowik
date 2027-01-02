@@ -22,6 +22,7 @@ fn error(e: String) -> CliError {
     CliError::Usage(e)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn add_body(
     path: &Path,
     level_name: &str,
@@ -30,8 +31,14 @@ pub fn add_body(
     footprint: domowik_format::RectFootprint,
     bottom: [f64; 2],
     thickness: f64,
+    color: Option<&str>,
 ) -> Result<String> {
     let mut plan = Plan::open(path)?;
+    let mut unknown = serde_json::Map::new();
+    if let Some(raw) = color {
+        let parsed = domowik_format::appearance::RgbColor::parse(raw).map_err(CliError::Usage)?;
+        unknown.insert("color".into(), serde_json::json!(parsed));
+    }
     let body = domowik_format::ConstructionBody {
         id: Uuid::now_v7(),
         level_id: level(plan.document(), level_name)?,
@@ -40,7 +47,7 @@ pub fn add_body(
         footprint,
         bottom_offsets_mm: bottom,
         thickness_mm: thickness,
-        unknown: Default::default(),
+        unknown,
     };
     let id = body.id;
     let ops = architecture::create_operations(
@@ -52,6 +59,45 @@ pub fn add_body(
     Ok(format!(
         "Created construction body {name:?} #{}.",
         crate::refs::short_id(id)
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn add_bulkhead(
+    path: &Path,
+    level_name: Option<&str>,
+    name: &str,
+    footprint: domowik_format::RectFootprint,
+    drop_mm: f64,
+    ceiling_height_mm: Option<f64>,
+    color: Option<&str>,
+) -> Result<String> {
+    let mut plan = Plan::open(path)?;
+    let parsed_color = color
+        .map(domowik_format::appearance::RgbColor::parse)
+        .transpose()
+        .map_err(CliError::Usage)?;
+    let label = path.display().to_string();
+    let added = domowik_commands::edit::add_bulkhead(
+        &mut plan,
+        domowik_commands::edit::NewBulkhead {
+            name,
+            level: level_name,
+            footprint,
+            drop_mm,
+            ceiling_height_mm,
+            color: parsed_color,
+        },
+        &label,
+    )?;
+    plan.save()?;
+    Ok(format!(
+        "Created bulkhead {:?} #{} (bottom {:.1} mm, drop {:.1} mm, ceiling {:.1} mm).",
+        added.name,
+        added.short_id,
+        added.bottom_offsets_mm[0],
+        added.thickness_mm,
+        added.ceiling_height_mm,
     ))
 }
 

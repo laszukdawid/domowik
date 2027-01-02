@@ -34,10 +34,14 @@ endpoint levels, with UP on the lower and DOWN on the upper. Exterior stairs
 need not have an opening. Association does not transfer ownership of an opening:
 deleting a staircase never implicitly deletes an independently editable cut.
 
-Landings/platforms, columns and beams can be authored as bodies. Ramps can use
-sloped bodies and connections; full ramp, railing, roof and lift assembly tools,
-multi-flight stairs and automatic attachment constraints are future work, not
-implemented merely by naming these foundations.
+Landings/platforms, columns, beams and ceiling-relative bulkheads/soffits can
+be authored as bodies. The bulkhead preset computes level-relative
+`bottomOffsetsMm = [ceilingHeight - drop, ceilingHeight - drop]` and
+`thicknessMm = drop` on an ordinary `beam` body (using the level's default
+ceiling height unless overridden), without adding a new entity kind or schema
+variant. Ramps can use sloped bodies and connections; full ramp, railing, roof
+and lift assembly tools, multi-flight stairs and automatic attachment
+constraints are future work, not implemented merely by naming these foundations.
 
 ## Constraints and edits
 

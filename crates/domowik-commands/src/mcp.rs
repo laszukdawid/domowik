@@ -392,6 +392,9 @@ the plan untouched.\n\
 - `stair.set`: `{ \"type\": \"stair.set\", \"staircase\": \"Stairs\", \"name\"?, \"widthMm\"?, \"risers\"?, \"guardHeightMm\"?, \"startElevationMm\"?, \"endElevationMm\"? }`\n\
 - `stair.remove`: `{ \"type\": \"stair.remove\", \"staircase\": \"Stairs\" }`\n\
 \n\
+## Construction\n\
+- `construction.add_bulkhead`: `{ \"type\": \"construction.add_bulkhead\", \"name\": \"Kitchen bulkhead\", \"level\"?, \"startMm\": [0,0], \"endMm\": [3000,0], \"widthMm\": 600, \"dropMm\": 300, \"ceilingHeightMm\"?, \"color\"?: \"#F2F0EB\" }`\n\
+\n\
 ## Appearance & Colors\n\
 - `color.wall`: `{ \"type\": \"color.wall\", \"wall\": \"2000,0\", \"color\"?: \"#D8CDB7\", \"side\"?: \"left\"|\"right\", \"reset\"?: false }`\n\
 - `color.room`: `{ \"type\": \"color.room\", \"room\": \"Kitchen\", \"color\"?: \"#D8CDB7\", \"reset\"?: false }`\n\
@@ -697,6 +700,17 @@ pub enum BatchCommand {
     },
     #[serde(rename = "stair.remove")]
     StairRemove { staircase: String },
+    #[serde(rename = "construction.add_bulkhead")]
+    ConstructionAddBulkhead {
+        name: String,
+        level: Option<String>,
+        start_mm: [f64; 2],
+        end_mm: [f64; 2],
+        width_mm: f64,
+        drop_mm: f64,
+        ceiling_height_mm: Option<f64>,
+        color: Option<String>,
+    },
     #[serde(rename = "color.wall")]
     ColorWall {
         wall: String,
@@ -839,6 +853,13 @@ impl BatchCommand {
                 strings.extend(name.as_deref());
             }
             Self::StairRemove { staircase } => strings.push(staircase),
+            Self::ConstructionAddBulkhead {
+                name, level, color, ..
+            } => {
+                strings.push(name);
+                strings.extend(level.as_deref());
+                strings.extend(color.as_deref());
+            }
             Self::ColorWall {
                 wall, color, side, ..
             } => {
@@ -891,6 +912,7 @@ impl BatchCommand {
             Self::StairFromRoom { .. } => "stair.from_room",
             Self::StairSet { .. } => "stair.set",
             Self::StairRemove { .. } => "stair.remove",
+            Self::ConstructionAddBulkhead { .. } => "construction.add_bulkhead",
             Self::ColorWall { .. } => "color.wall",
             Self::ColorRoom { .. } => "color.room",
             Self::ColorDoor { .. } => "color.door",
@@ -1337,6 +1359,38 @@ pub fn execute_batch_command(
                 "staircaseId": stair_id,
                 "shortId": refs::short_id(stair_id),
             }))
+        }
+        BatchCommand::ConstructionAddBulkhead {
+            name,
+            level,
+            start_mm,
+            end_mm,
+            width_mm,
+            drop_mm,
+            ceiling_height_mm,
+            color,
+        } => {
+            let parsed_color = color
+                .as_deref()
+                .map(RgbColor::parse)
+                .transpose()
+                .map_err(CommandError::usage)?;
+            serde_json::to_value(edit::add_bulkhead(
+                plan,
+                edit::NewBulkhead {
+                    name: &name,
+                    level: level.as_deref(),
+                    footprint: domowik_format::RectFootprint {
+                        start_mm,
+                        end_mm,
+                        width_mm,
+                    },
+                    drop_mm,
+                    ceiling_height_mm,
+                    color: parsed_color,
+                },
+                plan_label,
+            )?)
         }
         BatchCommand::ColorWall {
             wall,
@@ -1910,5 +1964,78 @@ mod tests {
             "p.domo",
         )
         .is_err());
+    }
+
+    #[test]
+    fn batch_command_construction_add_bulkhead_computes_offsets_and_validates() {
+        let mut doc = Document::with_ground_floor();
+        doc.levels[0].default_wall_height_mm = 2440.0;
+        doc.levels[0].default_ceiling_height_mm = 2440.0;
+        let session = domowik_document::session::Session::open_snapshot(
+            Uuid::now_v7(),
+            doc,
+            &Default::default(),
+            &[],
+            vec![],
+        )
+        .unwrap();
+        let mut plan = Plan::unsaved(session);
+
+        let cmd: BatchCommand = serde_json::from_value(json!({
+            "type": "construction.add_bulkhead",
+            "name": "Kitchen bulkhead",
+            "startMm": [0.0, 3700.0],
+            "endMm": [3600.0, 3700.0],
+            "widthMm": 600.0,
+            "dropMm": 300.0,
+            "color": "#f2f0eb"
+        }))
+        .unwrap();
+        assert_eq!(cmd.command_type(), "construction.add_bulkhead");
+        let res = execute_batch_command(&mut plan, cmd, "bulkhead.domo").unwrap();
+        assert_eq!(res["bottomOffsetsMm"], json!([2140.0, 2140.0]));
+        assert_eq!(res["thicknessMm"], json!(300.0));
+        assert_eq!(res["ceilingHeightMm"], json!(2440.0));
+        assert_eq!(res["color"], json!("#F2F0EB"));
+        assert_eq!(plan.document().construction_bodies.len(), 1);
+        assert_eq!(
+            plan.document().construction_bodies[0].role,
+            domowik_format::BodyRole::Beam
+        );
+        let bytes = plan.encode().unwrap();
+        let reopened = Plan::open_bytes("bulkhead.domo", &bytes).unwrap();
+        assert_eq!(reopened.document(), plan.document());
+
+        for invalid in [
+            json!({
+                "type": "construction.add_bulkhead",
+                "name": "Zero drop",
+                "startMm": [0.0, 0.0],
+                "endMm": [1000.0, 0.0],
+                "widthMm": 600.0,
+                "dropMm": 0.0
+            }),
+            json!({
+                "type": "construction.add_bulkhead",
+                "name": "Full drop",
+                "startMm": [0.0, 0.0],
+                "endMm": [1000.0, 0.0],
+                "widthMm": 600.0,
+                "dropMm": 2440.0
+            }),
+            json!({
+                "type": "construction.add_bulkhead",
+                "name": "Bad color",
+                "startMm": [0.0, 0.0],
+                "endMm": [1000.0, 0.0],
+                "widthMm": 600.0,
+                "dropMm": 300.0,
+                "color": "white"
+            }),
+        ] {
+            let cmd: BatchCommand = serde_json::from_value(invalid).unwrap();
+            assert!(execute_batch_command(&mut plan, cmd, "bulkhead.domo").is_err());
+        }
+        assert_eq!(plan.document().construction_bodies.len(), 1);
     }
 }
