@@ -70,6 +70,24 @@ class PlanViewport {
   Offset toPlan(Offset px) =>
       Offset((px.dx - origin.dx) / zoom, (origin.dy - px.dy) / zoom);
 
+  /// Converts a plan-millimetre distance into logical pixels at current zoom.
+  double screenLength(double mm) => mm * zoom;
+
+  /// Converts a plan-space area (mm²) into screen-space logical px².
+  double screenArea(double areaMm2) => areaMm2 * zoom * zoom;
+
+  /// Projects an axis-aligned plan-mm rectangle (+Y up) to screen space (+Y down).
+  Rect planRectToScreen(Rect planRect) {
+    final topLeft = toScreen(Offset(planRect.left, planRect.bottom));
+    final bottomRight = toScreen(Offset(planRect.right, planRect.top));
+    return Rect.fromLTRB(
+      math.min(topLeft.dx, bottomRight.dx),
+      math.min(topLeft.dy, bottomRight.dy),
+      math.max(topLeft.dx, bottomRight.dx),
+      math.max(topLeft.dy, bottomRight.dy),
+    );
+  }
+
   PlanViewport pan(Offset delta) {
     final next = origin + delta;
     if (!next.dx.isFinite || !next.dy.isFinite) return this;

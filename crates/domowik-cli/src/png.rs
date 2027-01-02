@@ -52,17 +52,23 @@
 
 use crate::label::{self, LabelWarning};
 use crate::refs;
+use crate::view_preset::{
+    candidate_anchors_for_aabb, classify_construction, compact_asset_label, contours_bounds,
+    label_order_indices, passes_auto_label_threshold, prepare_level_assets, ClassifiedConstruction,
+    ExportViewOptions, ItemVisualStyle, LabelKind, LabelMode, LabelPlacer, PlacedLabelBox,
+    PlanItemCategory, PlanRect, PlanViewPreset, ResolvedPlanAsset,
+};
 use crate::{plan_on_level, CliError};
 use domowik_format::layout::{resolve_asset_dimensions, resolve_asset_pose_with_dims};
 use domowik_format::{
-    AssetInstance, AssetRole, Document, OpeningKind, OpeningMechanism, Point, Side,
+    AssetInstance, AssetRole, Document, FloorFinish, OpeningKind, OpeningMechanism, Point, Side,
 };
 use domowik_geometry::cuts::{level_drawn_region, level_has_openings, Aperture};
 use domowik_geometry::polygon::Polygon;
 use domowik_geometry::rooms;
 use domowik_geometry::walls;
 use std::collections::{BTreeMap, HashMap};
-use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, StrokeDash, Transform};
 use uuid::Uuid;
 
 /// Margin around the drawing, in millimetres. Matches the SVG export.
@@ -104,6 +110,10 @@ fn rgb((r, g, b): (u8, u8, u8)) -> Color {
     Color::from_rgba8(r, g, b, 255)
 }
 
+fn rgba((r, g, b): (u8, u8, u8), a: u8) -> Color {
+    Color::from_rgba8(r, g, b, a)
+}
+
 /// What a render produced, so the caller can report it rather than guess.
 #[derive(Debug)]
 pub struct Raster {
@@ -127,6 +137,8 @@ pub struct Raster {
     pub label_warnings: Vec<LabelWarning>,
     /// Architectural assemblies omitted from an invalid document, in order.
     pub construction_diagnostics: Vec<String>,
+    /// Bounding boxes of all labels emitted into this raster, in plan mm.
+    pub placed_labels: Vec<PlacedLabelBox>,
 }
 
 /// Renders `level_id` to a PNG at `scale` pixels per millimetre.
@@ -154,29 +166,65 @@ pub fn render_level_with_assets(
     scale: f64,
     assets: &BTreeMap<String, Vec<u8>>,
 ) -> Result<Raster, CliError> {
-    render(doc, level_id, scale, assets, false)
+    render_level_with_options(
+        doc,
+        level_id,
+        scale,
+        assets,
+        false,
+        &ExportViewOptions::default(),
+    )
 }
 
 /// [`render_level_with_assets`] plus the review overlay (issue 0103): each
 /// wall's label, short ID and length, each opening's label and width, and a
 /// 1 m scale bar — what an agent comparing a draft with measurements and
-/// photos needs to read off the image.
+/// photos needs to read off the image. Defaults to the furnished preset with
+/// collision-free auto labels unless overridden via [`render_level_with_options`].
 pub fn render_level_review(
     doc: &Document,
     level_id: Uuid,
     scale: f64,
     assets: &BTreeMap<String, Vec<u8>>,
 ) -> Result<Raster, CliError> {
-    render(doc, level_id, scale, assets, true)
+    render_level_with_options(
+        doc,
+        level_id,
+        scale,
+        assets,
+        true,
+        &ExportViewOptions::default(),
+    )
 }
 
-fn render(
+/// Renders `level_id` to PNG honoring view presets, elevation ranges, dashed
+/// overhead outlines, draw priority, and deterministic collision-free labels.
+///
+/// When `options.is_legacy_plain(review)` is `true`, delegates verbatim to the
+/// legacy plain rasterizer so existing default PNG output stays pixel- and
+/// byte-identical.
+pub fn render_level_with_options(
     doc: &Document,
     level_id: Uuid,
     scale: f64,
     assets: &BTreeMap<String, Vec<u8>>,
     review: bool,
+    options: &ExportViewOptions,
 ) -> Result<Raster, CliError> {
+    options.validate().map_err(CliError::Usage)?;
+    if options.is_legacy_plain(review) {
+        return render_legacy(doc, level_id, scale, assets);
+    }
+    render_with_preset(doc, level_id, scale, assets, review, options)
+}
+
+fn render_legacy(
+    doc: &Document,
+    level_id: Uuid,
+    scale: f64,
+    assets: &BTreeMap<String, Vec<u8>>,
+) -> Result<Raster, CliError> {
+    let review = false;
     if !scale.is_finite() || scale <= 0.0 {
         return Err(CliError::Usage(format!(
             "scale must be a positive number of pixels per millimetre, got {scale}"
@@ -694,18 +742,27 @@ fn render(
         }
     }
 
-    if review {
-        paint_review(
-            &mut pixmap,
-            doc,
-            level_id,
-            assets,
-            &mut dim_cache,
-            scale,
-            &to_px,
-            min,
-            margin,
-        )?;
+    let mut placed_labels = Vec::new();
+    for placed in &labels.placed {
+        let all_contours: Vec<Vec<[f64; 2]>> = placed
+            .lines
+            .iter()
+            .flat_map(|l| l.contours.iter().cloned())
+            .collect();
+        if let Some(bounds_mm) = contours_bounds(&all_contours) {
+            let text = placed
+                .lines
+                .iter()
+                .map(|l| l.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            placed_labels.push(PlacedLabelBox {
+                kind: LabelKind::Room,
+                entity_id: Some(placed.record),
+                text,
+                bounds_mm,
+            });
+        }
     }
 
     let png = pixmap
@@ -719,7 +776,1046 @@ fn render(
         origin_mm: [ox, oy],
         label_warnings: labels.warnings,
         construction_diagnostics,
+        placed_labels,
     })
+}
+
+fn render_with_preset(
+    doc: &Document,
+    level_id: Uuid,
+    scale: f64,
+    assets: &BTreeMap<String, Vec<u8>>,
+    review: bool,
+    options: &ExportViewOptions,
+) -> Result<Raster, CliError> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(CliError::Usage(format!(
+            "scale must be a positive number of pixels per millimetre, got {scale}"
+        )));
+    }
+
+    let preset = options
+        .effective_preset(review)
+        .unwrap_or(PlanViewPreset::Furnished);
+    let label_mode = options.effective_labels(review).unwrap_or(LabelMode::Auto);
+    let custom_range = options.effective_custom_range();
+
+    let mut dim_cache: HashMap<String, Option<[f64; 3]>> = HashMap::new();
+    let prepared_assets =
+        prepare_level_assets(doc, level_id, assets, &mut dim_cache, preset, custom_range);
+
+    let mut bounds = doc.bounds();
+    for (a, b) in background_extents(doc, level_id, assets) {
+        bounds = Some(match bounds {
+            Some((cur_min, cur_max)) => (
+                Point::new(cur_min.x.min(a.x), cur_min.y.min(a.y)),
+                Point::new(cur_max.x.max(b.x), cur_max.y.max(b.y)),
+            ),
+            None => (a, b),
+        });
+    }
+    for asset in &prepared_assets {
+        bounds = Some(match bounds {
+            Some((cur_min, cur_max)) => (
+                Point::new(
+                    cur_min.x.min(asset.aabb.min_x),
+                    cur_min.y.min(asset.aabb.min_y),
+                ),
+                Point::new(
+                    cur_max.x.max(asset.aabb.max_x),
+                    cur_max.y.max(asset.aabb.max_y),
+                ),
+            ),
+            None => (
+                Point::new(asset.aabb.min_x, asset.aabb.min_y),
+                Point::new(asset.aabb.max_x, asset.aabb.max_y),
+            ),
+        });
+    }
+    let (min, max) = bounds.unwrap_or((Point::new(0.0, 0.0), Point::new(1000.0, 1000.0)));
+
+    let (extent_w, extent_h) = (max.x - min.x, max.y - min.y);
+    let margin_at = |s: f64| {
+        if review {
+            MARGIN_MM + REVIEW_PAD_PX / s
+        } else {
+            MARGIN_MM
+        }
+    };
+    let mut fitted = clamp_scale(
+        scale,
+        extent_w + 2.0 * margin_at(scale),
+        extent_h + 2.0 * margin_at(scale),
+    );
+    for _ in 0..8 {
+        let m = margin_at(fitted);
+        let next = clamp_scale(scale, extent_w + 2.0 * m, extent_h + 2.0 * m);
+        if next >= fitted {
+            break;
+        }
+        fitted = next;
+    }
+    let (scale, margin) = (fitted, margin_at(fitted));
+    let plan_w = extent_w + 2.0 * margin;
+    let plan_h = extent_h + 2.0 * margin;
+
+    let width = ((plan_w * scale).floor() as u32).max(1);
+    let height = ((plan_h * scale).floor() as u32).max(1);
+    debug_assert!(width <= MAX_DIMENSION && height <= MAX_DIMENSION);
+    debug_assert!(u64::from(width) * u64::from(height) <= MAX_PIXELS);
+    let mut pixmap = Pixmap::new(width, height)
+        .ok_or_else(|| CliError::Failure(format!("could not allocate a {width}x{height} image")))?;
+    pixmap.fill(rgb(BACKGROUND));
+
+    let ox = min.x - margin;
+    let oy = max.y + margin;
+    let to_px =
+        |p: Point| -> (f32, f32) { (((p.x - ox) * scale) as f32, ((oy - p.y) * scale) as f32) };
+    let canvas_bounds = PlanRect::new(ox, oy - plan_h, ox + plan_w, oy);
+
+    // 1. Background images first, under everything.
+    if let Some(level) = doc.level(level_id) {
+        let mut images = level.background_images.clone();
+        images.sort_by_key(|b| b.stack_ordinal);
+        for image in images {
+            let Some(bytes) = assets.get(&image.digest) else {
+                continue;
+            };
+            let Some(source) = Pixmap::decode_png(bytes).ok() else {
+                continue;
+            };
+            let mm_per_px = image.anchor.scale_uniform;
+            if !mm_per_px.is_finite() || mm_per_px <= 0.0 {
+                continue;
+            }
+            let (tx, ty) = (
+                image.anchor.translation_mm[0],
+                image.anchor.translation_mm[1],
+            );
+            let theta = image.anchor.rotation_deg;
+            if !theta.is_finite() {
+                continue;
+            }
+            let (px, py) = to_px(Point::new(tx, ty));
+            let k = (mm_per_px * scale) as f32;
+            let transform = Transform::from_translate(px, py)
+                .pre_rotate(-theta as f32)
+                .pre_scale(k, k);
+            let pix_paint = tiny_skia::PixmapPaint::default();
+            pixmap.draw_pixmap(0, 0, source.as_ref(), &pix_paint, transform, None);
+        }
+    }
+
+    let (region, faces) = plan_on_level(doc, level_id);
+    let projection = rooms::project_against(doc, level_id, region, faces);
+    let mut paint = Paint {
+        anti_alias: true,
+        ..Paint::default()
+    };
+
+    // 2. Room floors & resolved floor finishes.
+    let floor_surfaces = domowik_geometry::architecture::cut_surfaces(
+        doc,
+        domowik_format::OpeningHost::LevelFloor(level_id),
+        &projection.faces,
+    );
+    for (idx, room) in floor_surfaces.iter().enumerate() {
+        let fill = if preset == PlanViewPreset::Architecture {
+            ROOM_FILL
+        } else {
+            projection
+                .effective_record(idx)
+                .and_then(|id| doc.room_record(id))
+                .and_then(|rec| rec.floor_style_ref.as_deref())
+                .and_then(FloorFinish::resolve)
+                .map(|finish| blend_rgb_with_white(finish.color.0, 0.25))
+                .unwrap_or(ROOM_FILL)
+        };
+        if let Some(path) = polygon_path(room, &to_px) {
+            paint.set_color(rgb(fill));
+            pixmap.fill_path(
+                &path,
+                &paint,
+                FillRule::EvenOdd,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    // 3. Floor-surface assets (rugs / mats).
+    for asset in prepared_assets.iter().filter(|a| a.draw_priority < 20) {
+        paint_classified_asset(&mut pixmap, asset, scale, &to_px);
+    }
+
+    // 4. Low architectural features (low bodies and stairs).
+    let (raw_construction, construction_diagnostics) =
+        domowik_geometry::architecture::plan_reporting(doc, level_id);
+    let construction = classify_construction(doc, raw_construction, preset, custom_range);
+    for item in construction.iter().filter(|c| !c.is_overhead) {
+        paint_classified_construction(&mut pixmap, item, scale, &to_px);
+    }
+
+    // 5. Aperture tints, wall mass, wall paints, and door sills/leaves.
+    for wall in doc.walls_on_level(level_id) {
+        let host = walls::WallSolid::new(wall.start(), wall.end(), wall.thickness_mm);
+        for opening in doc.openings_on_wall(wall.id) {
+            let Some(rect) = Aperture::of(opening, 0, &host).and_then(|a| a.footprint(&host))
+            else {
+                continue;
+            };
+            let Some(path) = ring_path(&rect, &to_px) else {
+                continue;
+            };
+            paint.set_color(rgb(match opening.kind {
+                OpeningKind::Door => BACKGROUND,
+                OpeningKind::Window => WINDOW_FILL,
+            }));
+            pixmap.fill_path(
+                &path,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    let wall_stroke = Stroke {
+        width: (4.0 * scale) as f32,
+        ..Stroke::default()
+    };
+    let cut;
+    let drawn = if level_has_openings(doc, level_id) {
+        cut = level_drawn_region(doc, level_id);
+        &cut
+    } else {
+        &projection.occupied
+    };
+    for component in drawn {
+        if let Some(path) = polygon_path(component, &to_px) {
+            paint.set_color(rgb(WALL_FILL));
+            pixmap.fill_path(
+                &path,
+                &paint,
+                FillRule::EvenOdd,
+                Transform::identity(),
+                None,
+            );
+            if wall_stroke.width > 0.0 {
+                paint.set_color(rgb(WALL_STROKE));
+                pixmap.stroke_path(&path, &paint, &wall_stroke, Transform::identity(), None);
+            }
+        }
+    }
+
+    let wall_paints = domowik_geometry::cuts::wall_paints(doc, level_id);
+    if !wall_paints.is_empty() {
+        let mut mask = tiny_skia::Mask::new(pixmap.width(), pixmap.height())
+            .ok_or_else(|| CliError::Failure("wall color mask allocation failed".into()))?;
+        for component in drawn {
+            if let Some(path) = polygon_path(component, &to_px) {
+                mask.fill_path(&path, FillRule::EvenOdd, false, Transform::identity());
+            }
+        }
+        for part in wall_paints {
+            let p = Polygon {
+                outer: part.outer.into_iter().map(Point::from).collect(),
+                holes: vec![],
+            };
+            if let Some(path) = polygon_path(&p, &to_px) {
+                let [r, g, b] =
+                    part.color
+                        .map(|c| c.0)
+                        .unwrap_or([WALL_FILL.0, WALL_FILL.1, WALL_FILL.2]);
+                paint.set_color(rgb((r, g, b)));
+                pixmap.fill_path(
+                    &path,
+                    &paint,
+                    FillRule::EvenOdd,
+                    Transform::identity(),
+                    Some(&mask),
+                );
+            }
+        }
+        for component in drawn {
+            if let Some(path) = polygon_path(component, &to_px) {
+                paint.set_color(rgb(WALL_STROKE));
+                pixmap.stroke_path(&path, &paint, &wall_stroke, Transform::identity(), None);
+            }
+        }
+    }
+
+    for wall in doc.walls_on_level(level_id) {
+        for opening in doc.openings_on_wall(wall.id) {
+            if opening.kind != OpeningKind::Door {
+                continue;
+            }
+            let Some((s0, s1)) = opening.span(wall.length_mm()) else {
+                continue;
+            };
+            let a = lerp(wall.start(), wall.end(), s0.clamp(0.0, 1.0));
+            let b = lerp(wall.start(), wall.end(), s1.clamp(0.0, 1.0));
+            let mut sill = PathBuilder::new();
+            let (ax, ay) = to_px(a);
+            let (bx, by) = to_px(b);
+            sill.move_to(ax, ay);
+            sill.line_to(bx, by);
+            if let Some(line) = sill.finish() {
+                paint.set_color(rgb(DOOR_SILL));
+                pixmap.stroke_path(
+                    &line,
+                    &paint,
+                    &Stroke {
+                        width: (24.0 * scale) as f32,
+                        ..Stroke::default()
+                    },
+                    Transform::identity(),
+                    None,
+                );
+            }
+            let color = domowik_format::appearance::door_plan_color(opening)
+                .ok()
+                .flatten()
+                .map(|c| c.0.into())
+                .unwrap_or(DOOR_SILL);
+            paint.set_color(rgb(color));
+            match opening.effective_mechanism() {
+                OpeningMechanism::DoorSliding => {
+                    let axis = (b.x - a.x, b.y - a.y);
+                    let len = axis.0.hypot(axis.1);
+                    if len > 0.0 {
+                        let n = (-axis.1 / len, axis.0 / len);
+                        let off = wall.thickness_mm * 0.5 + 30.0;
+                        let p0 = to_px(Point::new(a.x + n.0 * off, a.y + n.1 * off));
+                        let p1 = to_px(Point::new(b.x + n.0 * off, b.y + n.1 * off));
+                        let mut bar = PathBuilder::new();
+                        bar.move_to(p0.0, p0.1);
+                        bar.line_to(p1.0, p1.1);
+                        if let Some(line) = bar.finish() {
+                            pixmap.stroke_path(
+                                &line,
+                                &paint,
+                                &Stroke {
+                                    width: (26.0 * scale) as f32,
+                                    ..Stroke::default()
+                                },
+                                Transform::identity(),
+                                None,
+                            );
+                        }
+                    }
+                }
+                OpeningMechanism::DoorGarage => {
+                    let axis = (b.x - a.x, b.y - a.y);
+                    let len = axis.0.hypot(axis.1);
+                    if len > 0.0 {
+                        let n = (-axis.1 / len, axis.0 / len);
+                        let half = (wall.thickness_mm * 0.22).max(28.0);
+                        let sign = match opening.opens_toward {
+                            Side::Left => 1.0,
+                            Side::Right => -1.0,
+                        };
+                        let track = (len * 0.14).clamp(160.0, 320.0) * sign;
+                        let mut pb = PathBuilder::new();
+                        for d in [-half, half] {
+                            let p0 = to_px(Point::new(a.x + n.0 * d, a.y + n.1 * d));
+                            let p1 = to_px(Point::new(b.x + n.0 * d, b.y + n.1 * d));
+                            pb.move_to(p0.0, p0.1);
+                            pb.line_to(p1.0, p1.1);
+                        }
+                        for end in [a, b] {
+                            let c0 = to_px(Point::new(end.x - n.0 * half, end.y - n.1 * half));
+                            let c1 = to_px(Point::new(end.x + n.0 * half, end.y + n.1 * half));
+                            pb.move_to(c0.0, c0.1);
+                            pb.line_to(c1.0, c1.1);
+                            let t0 = to_px(end);
+                            let t1 = to_px(Point::new(end.x + n.0 * track, end.y + n.1 * track));
+                            pb.move_to(t0.0, t0.1);
+                            pb.line_to(t1.0, t1.1);
+                        }
+                        if let Some(lines) = pb.finish() {
+                            pixmap.stroke_path(
+                                &lines,
+                                &paint,
+                                &Stroke {
+                                    width: (24.0 * scale) as f32,
+                                    ..Stroke::default()
+                                },
+                                Transform::identity(),
+                                None,
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    let (hinge, tip) = domowik_geometry::walls::leaf_endpoints(opening, a, b);
+                    let mut leaf = PathBuilder::new();
+                    let (hx, hy) = to_px(hinge);
+                    let (tx, ty) = to_px(tip);
+                    leaf.move_to(hx, hy);
+                    leaf.line_to(tx, ty);
+                    if let Some(line) = leaf.finish() {
+                        pixmap.stroke_path(
+                            &line,
+                            &paint,
+                            &Stroke {
+                                width: (30.0 * scale) as f32,
+                                ..Stroke::default()
+                            },
+                            Transform::identity(),
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. Floor furniture, cabinetry, countertops, appliances, and floor fixtures.
+    for asset in prepared_assets
+        .iter()
+        .filter(|a| a.draw_priority >= 20 && a.draw_priority < 70)
+    {
+        paint_classified_asset(&mut pixmap, asset, scale, &to_px);
+    }
+
+    // 7. Overhead architectural bodies (bulkheads / soffits) and overhead assets
+    //    (upper cabinets 1200–2100 mm, ceiling fixtures 2100+ mm).
+    for item in construction.iter().filter(|c| c.is_overhead) {
+        paint_classified_construction(&mut pixmap, item, scale, &to_px);
+    }
+    for asset in prepared_assets.iter().filter(|a| a.draw_priority >= 70) {
+        paint_classified_asset(&mut pixmap, asset, scale, &to_px);
+    }
+
+    // 8. Collision-managed labels last, on top of everything.
+    let mut label_warnings = Vec::new();
+    let pad_mm = (4.0 / scale.max(0.01)).clamp(20.0, 60.0);
+    let mut placer = LabelPlacer::new(Some(canvas_bounds), pad_mm);
+    let annotator = label::Annotator::new()?;
+
+    if review {
+        // Draw the 1 m scale bar in the bottom margin regardless of label mode.
+        let y = min.y - margin * 0.6;
+        let (x0, y0) = to_px(Point::new(min.x, y));
+        let (x1, _) = to_px(Point::new(min.x + 1000.0, y));
+        let thickness = (3.0f32).max((2.0 * scale) as f32);
+        if let Some(rect) = tiny_skia::Rect::from_xywh(x0, y0 - thickness / 2.0, x1 - x0, thickness)
+        {
+            let mut bar_paint = Paint::default();
+            bar_paint.set_color(rgb(LABEL_INK));
+            pixmap.fill_rect(rect, &bar_paint, Transform::identity(), None);
+        }
+    }
+
+    if label_mode != LabelMode::None {
+        let force = label_mode == LabelMode::All;
+
+        // Reserve & paint room labels first (BEHAVIOR-SPEC R5.3.3).
+        let room_labels = label::labels_for(doc, &projection)?;
+        label_warnings = room_labels.warnings;
+        paint.set_color(rgb(LABEL_INK));
+        for placed in &room_labels.placed {
+            let all_contours: Vec<Vec<[f64; 2]>> = placed
+                .lines
+                .iter()
+                .flat_map(|l| l.contours.iter().cloned())
+                .collect();
+            if let Some(bounds_mm) = contours_bounds(&all_contours) {
+                let text = placed
+                    .lines
+                    .iter()
+                    .map(|l| l.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                placer.reserve(PlacedLabelBox {
+                    kind: LabelKind::Room,
+                    entity_id: Some(placed.record),
+                    text,
+                    bounds_mm,
+                });
+            }
+            for line in &placed.lines {
+                fill_contours(&mut pixmap, &line.contours, LABEL_INK, &to_px);
+            }
+        }
+
+        // Reserve & paint stair direction labels next.
+        for item in &construction {
+            if item.item.direction.is_empty() {
+                continue;
+            }
+            if let Some((contours, _)) = annotator.text(
+                item.item.direction,
+                120.0,
+                item.item.label_mm[0],
+                item.item.label_mm[1] + 80.0,
+            ) {
+                if let Some(bounds_mm) = contours_bounds(&contours) {
+                    placer.reserve(PlacedLabelBox {
+                        kind: LabelKind::Stair,
+                        entity_id: Some(item.item.id),
+                        text: item.item.direction.to_owned(),
+                        bounds_mm,
+                    });
+                }
+                fill_contours(&mut pixmap, &contours, (0x24, 0x3b, 0x53), &to_px);
+            }
+        }
+
+        // Review dimensions (1 m scale bar label, walls, openings).
+        if review {
+            let em = REVIEW_EM_PX / scale;
+            let gap = 0.4 * em;
+            let y = min.y - margin * 0.6;
+            if let Some((contours, _)) = annotator.text("1 m", em, min.x + 500.0, y + gap) {
+                if let Some(bounds_mm) = contours_bounds(&contours) {
+                    placer.reserve(PlacedLabelBox {
+                        kind: LabelKind::ScaleBar,
+                        entity_id: None,
+                        text: "1 m".into(),
+                        bounds_mm,
+                    });
+                }
+                fill_contours(&mut pixmap, &contours, LABEL_INK, &to_px);
+            }
+
+            let numbering = refs::Numbering::new(doc);
+            for wall in doc.walls.iter().filter(|w| w.level_id == level_id) {
+                let (a, b) = (wall.start(), wall.end());
+                let len = wall.length_mm();
+                if len <= 0.0 {
+                    continue;
+                }
+                let t = ((b.x - a.x) / len, (b.y - a.y) / len);
+                let n = (-t.1, t.0);
+                let text = format!(
+                    "W{} {} · {:.0}",
+                    numbering.wall(wall.id),
+                    refs::short_id(wall.id),
+                    len
+                );
+                let mid = Point::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0);
+                place_review_beside(
+                    &mut pixmap,
+                    &annotator,
+                    &mut placer,
+                    LabelKind::Wall,
+                    Some(wall.id),
+                    &text,
+                    em,
+                    mid,
+                    t,
+                    n,
+                    wall.thickness_mm / 2.0 + gap,
+                    REVIEW_WALL_INK,
+                    force,
+                    &to_px,
+                );
+                for opening in doc.openings_on_wall(wall.id) {
+                    let centre =
+                        Point::new(a.x + (b.x - a.x) * opening.u, a.y + (b.y - a.y) * opening.u);
+                    let text = format!(
+                        "{}{} {:.0}",
+                        refs::opening_letter(opening.kind),
+                        numbering.opening(opening.id),
+                        opening.width_mm
+                    );
+                    place_review_beside(
+                        &mut pixmap,
+                        &annotator,
+                        &mut placer,
+                        LabelKind::Opening,
+                        Some(opening.id),
+                        &text,
+                        em * 0.9,
+                        centre,
+                        t,
+                        (-n.0, -n.1),
+                        wall.thickness_mm / 2.0 + gap,
+                        REVIEW_OPENING_INK,
+                        force,
+                        &to_px,
+                    );
+                }
+            }
+        }
+
+        // Collision-managed asset labels in deterministic priority order.
+        let asset_em = if review {
+            (REVIEW_EM_PX * 0.78 / scale).clamp(40.0, 140.0)
+        } else {
+            (10.5 / scale.max(0.01)).clamp(55.0, 110.0)
+        };
+        let cap = annotator.cap_height(asset_em);
+        let label_h = (cap + 0.35 * asset_em).max(asset_em);
+        let gap_mm = 0.45 * asset_em;
+
+        for idx in label_order_indices(&prepared_assets) {
+            let asset = &prepared_assets[idx];
+            if !force && !passes_auto_label_threshold(asset, scale) {
+                continue;
+            }
+            if force && matches!(asset.style, ItemVisualStyle::DimmedReference) {
+                continue;
+            }
+            let Some(text) = compact_asset_label(asset.inst, review) else {
+                continue;
+            };
+            let Some(label_w) = annotator.width(&text, asset_em) else {
+                continue;
+            };
+            let candidates = candidate_anchors_for_aabb(asset.aabb, label_w, label_h, gap_mm);
+            let Some(placed) = placer.try_place(
+                LabelKind::Asset,
+                Some(asset.inst.id),
+                text.clone(),
+                label_w,
+                label_h,
+                &candidates,
+                force,
+            ) else {
+                continue;
+            };
+            let [cx, cy] = placed.bounds_mm.center();
+            if let Some((contours, _)) = annotator.text(&text, asset_em, cx, cy - cap * 0.5) {
+                let ink = match asset.style {
+                    ItemVisualStyle::DashedOverhead => (0x45, 0x5a, 0x6e),
+                    ItemVisualStyle::EmphasizedElevated => (0x1b, 0x43, 0x61),
+                    ItemVisualStyle::EmphasizedCeiling => (0x3f, 0x32, 0x6b),
+                    _ => REVIEW_FURNITURE_INK,
+                };
+                fill_contours(&mut pixmap, &contours, ink, &to_px);
+            }
+        }
+    }
+
+    let png = pixmap
+        .encode_png()
+        .map_err(|e| CliError::Failure(format!("could not encode PNG: {e}")))?;
+    Ok(Raster {
+        png,
+        width,
+        height,
+        scale,
+        origin_mm: [ox, oy],
+        label_warnings,
+        construction_diagnostics,
+        placed_labels: placer.into_placed(),
+    })
+}
+
+fn blend_rgb_with_white([r, g, b]: [u8; 3], factor: f64) -> (u8, u8, u8) {
+    let blend = |c: u8| -> u8 { ((255.0 * (1.0 - factor) + f64::from(c) * factor).round()) as u8 };
+    (blend(r), blend(g), blend(b))
+}
+
+fn paint_classified_asset(
+    pixmap: &mut Pixmap,
+    asset: &ResolvedPlanAsset<'_>,
+    scale: f64,
+    to_px: &impl Fn(Point) -> (f32, f32),
+) {
+    let [w, d] = asset.footprint_mm;
+    let center = asset.center_mm;
+    let rot_deg = asset.rotation_deg;
+    let hw = w * 0.5;
+    let hd = d * 0.5;
+    let symbol = asset
+        .inst
+        .parametric()
+        .map(domowik_models::parametric::plan_symbol);
+    let ring: Vec<Point> = match symbol.as_ref().and_then(|s| s.outline.as_ref()) {
+        Some(poly) if poly.len() >= 3 => poly
+            .iter()
+            .map(|p| rotate_local(center, p[0] * w, p[1] * d, rot_deg))
+            .collect(),
+        _ => vec![
+            rotate_local(center, -hw, -hd, rot_deg),
+            rotate_local(center, hw, -hd, rot_deg),
+            rotate_local(center, hw, hd, rot_deg),
+            rotate_local(center, -hw, hd, rot_deg),
+        ],
+    };
+
+    let is_ceiling_lamp = matches!(asset.inst.role, Some(AssetRole::LampCeiling));
+    let base_w = (1.5_f32).max((14.0 * scale) as f32);
+    let (fill_color, stroke_color, stroke_w, dashed) = match asset.style {
+        ItemVisualStyle::Hidden => return,
+        ItemVisualStyle::Solid => {
+            if asset.category == PlanItemCategory::FloorFinish {
+                (
+                    Some(rgb((0xed, 0xe6, 0xda))),
+                    rgb((0x9d, 0x92, 0x82)),
+                    (1.2_f32).max((10.0 * scale) as f32),
+                    false,
+                )
+            } else {
+                (
+                    Some(rgb(FURNITURE_FILL)),
+                    rgb(FURNITURE_STROKE),
+                    base_w,
+                    false,
+                )
+            }
+        }
+        ItemVisualStyle::Countertop => (
+            Some(rgba((0xf0, 0xec, 0xe4), 200)),
+            rgb((0x7a, 0x70, 0x62)),
+            (1.2_f32).max((12.0 * scale) as f32),
+            false,
+        ),
+        ItemVisualStyle::Appliance => {
+            if asset.category == PlanItemCategory::TechnicalFixture {
+                (
+                    Some(rgb(FIXTURE_FILL)),
+                    rgb((0x4c, 0x64, 0x75)),
+                    (1.2_f32).max((12.0 * scale) as f32),
+                    false,
+                )
+            } else {
+                (
+                    Some(rgb((0xd8, 0xe2, 0xe8))),
+                    rgb((0x45, 0x58, 0x66)),
+                    base_w,
+                    false,
+                )
+            }
+        }
+        ItemVisualStyle::DashedOverhead => (
+            None,
+            rgb((0x5b, 0x6f, 0x82)),
+            (1.4_f32).max((12.0 * scale) as f32),
+            true,
+        ),
+        ItemVisualStyle::EmphasizedElevated => (
+            Some(rgb((0xd5, 0xe4, 0xee))),
+            rgb((0x24, 0x55, 0x7a)),
+            (2.0_f32).max((18.0 * scale) as f32),
+            false,
+        ),
+        ItemVisualStyle::EmphasizedCeiling => {
+            if is_ceiling_lamp {
+                (
+                    Some(rgb((0xf5, 0xe6, 0xc8))),
+                    rgb((0x9a, 0x65, 0x10)),
+                    (2.0_f32).max((18.0 * scale) as f32),
+                    false,
+                )
+            } else {
+                (
+                    Some(rgb((0xe8, 0xdf, 0xf2))),
+                    rgb((0x4a, 0x3d, 0x7a)),
+                    (2.0_f32).max((18.0 * scale) as f32),
+                    false,
+                )
+            }
+        }
+        ItemVisualStyle::DimmedReference => (
+            None,
+            rgba((0xb5, 0xaf, 0xa4), 140),
+            (1.0_f32).max((8.0 * scale) as f32),
+            false,
+        ),
+    };
+
+    let dash = if dashed {
+        StrokeDash::new(
+            vec![
+                (60.0 * scale).max(4.0) as f32,
+                (45.0 * scale).max(3.0) as f32,
+            ],
+            0.0,
+        )
+    } else {
+        None
+    };
+
+    let mut paint = Paint {
+        anti_alias: true,
+        ..Paint::default()
+    };
+    if let Some(path) = ring_path(&ring, to_px) {
+        if let Some(fc) = fill_color {
+            paint.set_color(fc);
+            pixmap.fill_path(
+                &path,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+        paint.set_color(stroke_color);
+        pixmap.stroke_path(
+            &path,
+            &paint,
+            &Stroke {
+                width: stroke_w,
+                dash: dash.clone(),
+                ..Stroke::default()
+            },
+            Transform::identity(),
+            None,
+        );
+    }
+
+    if is_ceiling_lamp {
+        let mut cross = PathBuilder::new();
+        for (a, b) in [
+            (
+                rotate_local(center, -hw * 0.65, -hd * 0.65, rot_deg),
+                rotate_local(center, hw * 0.65, hd * 0.65, rot_deg),
+            ),
+            (
+                rotate_local(center, -hw * 0.65, hd * 0.65, rot_deg),
+                rotate_local(center, hw * 0.65, -hd * 0.65, rot_deg),
+            ),
+        ] {
+            let (x0, y0) = to_px(a);
+            let (x1, y1) = to_px(b);
+            cross.move_to(x0, y0);
+            cross.line_to(x1, y1);
+        }
+        if let Some(path) = cross.finish() {
+            paint.set_color(stroke_color);
+            pixmap.stroke_path(
+                &path,
+                &paint,
+                &Stroke {
+                    width: (stroke_w * 0.85).max(1.0),
+                    dash,
+                    ..Stroke::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        }
+        return;
+    }
+
+    if matches!(asset.style, ItemVisualStyle::DimmedReference) {
+        return;
+    }
+
+    if let Some(symbol) = symbol {
+        for [a, b] in symbol.lines {
+            let p0 = rotate_local(center, a[0] * w, a[1] * d, rot_deg);
+            let p1 = rotate_local(center, b[0] * w, b[1] * d, rot_deg);
+            let mut seg = PathBuilder::new();
+            let (x0, y0) = to_px(p0);
+            let (x1, y1) = to_px(p1);
+            seg.move_to(x0, y0);
+            seg.line_to(x1, y1);
+            if let Some(line) = seg.finish() {
+                paint.set_color(stroke_color);
+                pixmap.stroke_path(
+                    &line,
+                    &paint,
+                    &Stroke {
+                        width: (stroke_w * 0.85).max(1.0),
+                        dash: dash.clone(),
+                        ..Stroke::default()
+                    },
+                    Transform::identity(),
+                    None,
+                );
+            }
+        }
+    } else if !matches!(
+        asset.category,
+        PlanItemCategory::FloorFinish | PlanItemCategory::Countertop
+    ) {
+        let front_mid = rotate_local(center, 0.0, hd, rot_deg);
+        let tick_inner = rotate_local(center, 0.0, hd - (d * 0.25).min(150.0), rot_deg);
+        let mut tick = PathBuilder::new();
+        let (x0, y0) = to_px(tick_inner);
+        let (x1, y1) = to_px(front_mid);
+        tick.move_to(x0, y0);
+        tick.line_to(x1, y1);
+        if let Some(line) = tick.finish() {
+            paint.set_color(stroke_color);
+            pixmap.stroke_path(
+                &line,
+                &paint,
+                &Stroke {
+                    width: stroke_w,
+                    dash,
+                    ..Stroke::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+}
+
+fn paint_classified_construction(
+    pixmap: &mut Pixmap,
+    entry: &ClassifiedConstruction,
+    scale: f64,
+    to_px: &impl Fn(Point) -> (f32, f32),
+) {
+    let item = &entry.item;
+    let p = Polygon {
+        outer: item.outline_mm.iter().copied().map(Point::from).collect(),
+        holes: item
+            .holes_mm
+            .iter()
+            .map(|h| h.iter().copied().map(Point::from).collect())
+            .collect(),
+    };
+    let (fill_color, stroke_color, stroke_w, dashed) = match entry.style {
+        ItemVisualStyle::Hidden => return,
+        ItemVisualStyle::DashedOverhead => (
+            None,
+            rgb((0x5b, 0x6f, 0x82)),
+            (1.4_f32).max((12.0 * scale) as f32),
+            true,
+        ),
+        ItemVisualStyle::EmphasizedElevated => (
+            Some(rgb((0xd5, 0xe4, 0xee))),
+            rgb((0x24, 0x55, 0x7a)),
+            (1.8_f32).max((16.0 * scale) as f32),
+            false,
+        ),
+        ItemVisualStyle::EmphasizedCeiling => (
+            Some(rgb((0xdc, 0xe8, 0xf5))),
+            rgb((0x24, 0x55, 0x7a)),
+            (2.0_f32).max((18.0 * scale) as f32),
+            false,
+        ),
+        ItemVisualStyle::DimmedReference => (
+            None,
+            rgba((0x9a, 0xa4, 0xad), 140),
+            (1.0_f32).max((8.0 * scale) as f32),
+            false,
+        ),
+        _ => (
+            Some(rgb((0xe6, 0xdf, 0xd2))),
+            rgb((0x40, 0x53, 0x63)),
+            (1.0_f32).max((12.0 * scale) as f32),
+            false,
+        ),
+    };
+    let dash = if dashed {
+        StrokeDash::new(
+            vec![
+                (60.0 * scale).max(4.0) as f32,
+                (45.0 * scale).max(3.0) as f32,
+            ],
+            0.0,
+        )
+    } else {
+        None
+    };
+
+    let mut paint = Paint {
+        anti_alias: true,
+        ..Paint::default()
+    };
+    if let Some(path) = polygon_path(&p, to_px) {
+        if let Some(fc) = fill_color {
+            paint.set_color(fc);
+            pixmap.fill_path(
+                &path,
+                &paint,
+                FillRule::EvenOdd,
+                Transform::identity(),
+                None,
+            );
+        }
+        paint.set_color(stroke_color);
+        pixmap.stroke_path(
+            &path,
+            &paint,
+            &Stroke {
+                width: stroke_w,
+                dash: dash.clone(),
+                ..Stroke::default()
+            },
+            Transform::identity(),
+            None,
+        );
+    }
+    paint.set_color(stroke_color);
+    for [a, b] in &item.segments_mm {
+        let (ax, ay) = to_px((*a).into());
+        let (bx, by) = to_px((*b).into());
+        let mut pb = PathBuilder::new();
+        pb.move_to(ax, ay);
+        pb.line_to(bx, by);
+        if let Some(path) = pb.finish() {
+            pixmap.stroke_path(
+                &path,
+                &paint,
+                &Stroke {
+                    width: stroke_w,
+                    dash: dash.clone(),
+                    ..Stroke::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_review_beside(
+    pixmap: &mut Pixmap,
+    annotator: &label::Annotator,
+    placer: &mut LabelPlacer,
+    kind: LabelKind,
+    entity_id: Option<Uuid>,
+    text: &str,
+    em: f64,
+    anchor: Point,
+    tangent: (f64, f64),
+    n: (f64, f64),
+    clearance: f64,
+    ink: (u8, u8, u8),
+    force: bool,
+    to_px: &impl Fn(Point) -> (f32, f32),
+) {
+    let Some(width) = annotator.width(text, em) else {
+        return;
+    };
+    let cap = annotator.cap_height(em);
+    let label_h = (cap + 0.35 * em).max(em);
+    let reach = clearance + (n.0.abs() * width + n.1.abs() * label_h) * 0.5;
+    let step = width * 0.65 + em;
+    let candidates = [
+        [anchor.x + n.0 * reach, anchor.y + n.1 * reach],
+        [
+            anchor.x + n.0 * reach + tangent.0 * step,
+            anchor.y + n.1 * reach + tangent.1 * step,
+        ],
+        [
+            anchor.x + n.0 * reach - tangent.0 * step,
+            anchor.y + n.1 * reach - tangent.1 * step,
+        ],
+        [
+            anchor.x + n.0 * (reach + label_h * 1.15),
+            anchor.y + n.1 * (reach + label_h * 1.15),
+        ],
+    ];
+    let Some(placed) = placer.try_place(
+        kind,
+        entity_id,
+        text.to_owned(),
+        width,
+        label_h,
+        &candidates,
+        force,
+    ) else {
+        return;
+    };
+    let [cx, cy] = placed.bounds_mm.center();
+    if let Some((contours, _)) = annotator.text(text, em, cx, cy - cap * 0.5) {
+        fill_contours(pixmap, &contours, ink, to_px);
+    }
 }
 
 /// BEHAVIOR-SPEC §2.5's anchor transform, written as the specification writes
@@ -1123,137 +2219,6 @@ fn fill_contours(
             None,
         );
     }
-}
-
-/// Draws `text` so that its box is centred on `centre` pushed away from
-/// `anchor` along the unit normal `n` by `clearance` plus half the box.
-#[allow(clippy::too_many_arguments)]
-fn label_beside(
-    pixmap: &mut Pixmap,
-    annotator: &label::Annotator,
-    text: &str,
-    em: f64,
-    anchor: Point,
-    n: (f64, f64),
-    clearance: f64,
-    ink: (u8, u8, u8),
-    to_px: &impl Fn(Point) -> (f32, f32),
-) {
-    let Some(width) = annotator.width(text, em) else {
-        return;
-    };
-    let cap = annotator.cap_height(em);
-    let reach = clearance + (n.0.abs() * width + n.1.abs() * cap) / 2.0;
-    let centre = Point::new(anchor.x + n.0 * reach, anchor.y + n.1 * reach);
-    if let Some((contours, _)) = annotator.text(text, em, centre.x, centre.y - cap / 2.0) {
-        fill_contours(pixmap, &contours, ink, to_px);
-    }
-}
-
-/// The review overlay. Labels sit at a constant on-screen size; walls are
-/// labelled on their left (counter-clockwise) side, openings on the right,
-/// so the two never stack on the same spot.
-#[allow(clippy::too_many_arguments)]
-fn paint_review(
-    pixmap: &mut Pixmap,
-    doc: &Document,
-    level_id: Uuid,
-    assets: &BTreeMap<String, Vec<u8>>,
-    dim_cache: &mut HashMap<String, Option<[f64; 3]>>,
-    scale: f64,
-    to_px: &impl Fn(Point) -> (f32, f32),
-    min: Point,
-    margin: f64,
-) -> Result<(), CliError> {
-    let annotator = label::Annotator::new()?;
-    let numbering = refs::Numbering::new(doc);
-    let em = REVIEW_EM_PX / scale;
-    let gap = 0.4 * em;
-    for wall in doc.walls.iter().filter(|w| w.level_id == level_id) {
-        let (a, b) = (wall.start(), wall.end());
-        let len = wall.length_mm();
-        if len <= 0.0 {
-            continue;
-        }
-        let n = (-(b.y - a.y) / len, (b.x - a.x) / len);
-        let text = format!(
-            "W{} {} · {:.0}",
-            numbering.wall(wall.id),
-            refs::short_id(wall.id),
-            len
-        );
-        let mid = Point::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0);
-        label_beside(
-            pixmap,
-            &annotator,
-            &text,
-            em,
-            mid,
-            n,
-            wall.thickness_mm / 2.0 + gap,
-            REVIEW_WALL_INK,
-            to_px,
-        );
-        for opening in doc.openings_on_wall(wall.id) {
-            let centre = Point::new(a.x + (b.x - a.x) * opening.u, a.y + (b.y - a.y) * opening.u);
-            let text = format!(
-                "{}{} {:.0}",
-                refs::opening_letter(opening.kind),
-                numbering.opening(opening.id),
-                opening.width_mm
-            );
-            label_beside(
-                pixmap,
-                &annotator,
-                &text,
-                em * 0.9,
-                centre,
-                (-n.0, -n.1),
-                wall.thickness_mm / 2.0 + gap,
-                REVIEW_OPENING_INK,
-                to_px,
-            );
-        }
-    }
-
-    // Furniture/appliance review labels centered on each placed footprint.
-    let furn_em = em * 0.78;
-    let furn_cap = annotator.cap_height(furn_em);
-    for inst in doc
-        .asset_instances
-        .iter()
-        .filter(|a| a.level_id == level_id)
-    {
-        let (center, _, _, _) = resolved_asset_2d_pose_cached(doc, inst, assets, dim_cache);
-        if !center[0].is_finite() || !center[1].is_finite() {
-            continue;
-        }
-        let short = refs::short_id(inst.id);
-        let text = match inst.display_name.as_deref().map(str::trim) {
-            Some(name) if !name.is_empty() => format!("{name} {short}"),
-            _ => short,
-        };
-        if let Some((contours, _)) =
-            annotator.text(&text, furn_em, center[0], center[1] - furn_cap / 2.0)
-        {
-            fill_contours(pixmap, &contours, REVIEW_FURNITURE_INK, to_px);
-        }
-    }
-
-    // A 1 m bar in the bottom margin, left-aligned with the plan.
-    let y = min.y - margin * 0.6;
-    let (x0, y0) = to_px(Point::new(min.x, y));
-    let (x1, _) = to_px(Point::new(min.x + 1000.0, y));
-    let thickness = (3.0f32).max((2.0 * scale) as f32);
-    if let Some(rect) = tiny_skia::Rect::from_xywh(x0, y0 - thickness / 2.0, x1 - x0, thickness) {
-        let mut paint = Paint::default();
-        paint.set_color(rgb(LABEL_INK));
-        pixmap.fill_rect(rect, &paint, Transform::identity(), None);
-    }
-    if let Some((contours, _)) = annotator.text("1 m", em, min.x + 500.0, y + gap) {
-        fill_contours(pixmap, &contours, LABEL_INK, to_px);
-    }
-    Ok(())
 }
 
 #[cfg(test)]

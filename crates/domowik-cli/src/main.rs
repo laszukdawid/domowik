@@ -39,6 +39,70 @@ impl From<OpeningArg> for OpeningKind {
     }
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ViewPresetArg {
+    Architecture,
+    Furnished,
+    Kitchen,
+    Overhead,
+    Detailed,
+    Custom,
+}
+
+impl From<ViewPresetArg> for domowik_cli::view_preset::PlanViewPreset {
+    fn from(a: ViewPresetArg) -> Self {
+        match a {
+            ViewPresetArg::Architecture => Self::Architecture,
+            ViewPresetArg::Furnished => Self::Furnished,
+            ViewPresetArg::Kitchen => Self::Kitchen,
+            ViewPresetArg::Overhead => Self::Overhead,
+            ViewPresetArg::Detailed => Self::Detailed,
+            ViewPresetArg::Custom => Self::Custom,
+        }
+    }
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum LabelModeArg {
+    Auto,
+    All,
+    None,
+}
+
+impl From<LabelModeArg> for domowik_cli::view_preset::LabelMode {
+    fn from(a: LabelModeArg) -> Self {
+        match a {
+            LabelModeArg::Auto => Self::Auto,
+            LabelModeArg::All => Self::All,
+            LabelModeArg::None => Self::None,
+        }
+    }
+}
+
+fn build_export_view_options(
+    view: Option<ViewPresetArg>,
+    labels: Option<LabelModeArg>,
+    min_elevation: Option<f64>,
+    max_elevation: Option<f64>,
+) -> Result<domowik_cli::view_preset::ExportViewOptions, CliError> {
+    let custom_range = match (min_elevation, max_elevation) {
+        (None, None) => None,
+        (min, max) => {
+            let min_mm = min.unwrap_or(0.0);
+            let range = domowik_cli::view_preset::ElevationRange::new(min_mm, max)
+                .map_err(CliError::Usage)?;
+            Some(range)
+        }
+    };
+    let options = domowik_cli::view_preset::ExportViewOptions {
+        preset: view.map(Into::into),
+        labels: labels.map(Into::into),
+        custom_range,
+    };
+    options.validate().map_err(CliError::Usage)?;
+    Ok(options)
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// List or change solid wall and placed-model colors without modifying models.
@@ -447,6 +511,7 @@ enum Command {
     },
 
     /// Render a level to PNG.
+    #[command(allow_negative_numbers = true)]
     ExportPng {
         /// Plan file.
         path: PathBuf,
@@ -459,9 +524,23 @@ enum Command {
         #[arg(long, default_value_t = 0.2)]
         scale: f64,
         /// Annotate for review: wall labels, short IDs and lengths, opening
-        /// labels and widths, and a 1 m scale bar.
+        /// labels and widths, and a 1 m scale bar (defaults to `--view
+        /// furnished --labels auto`).
         #[arg(long)]
         review: bool,
+        /// Height-aware 2D visibility preset (architecture, furnished,
+        /// kitchen, overhead, detailed, custom).
+        #[arg(long, value_enum)]
+        view: Option<ViewPresetArg>,
+        /// Label placement mode: auto (collision-free), all, or none.
+        #[arg(long, value_enum)]
+        labels: Option<LabelModeArg>,
+        /// Custom cut-plane lower elevation bound in mm (requires `--view custom` or omitted `--view`).
+        #[arg(long, allow_hyphen_values = true)]
+        min_elevation: Option<f64>,
+        /// Custom cut-plane upper elevation bound in mm (open-ended when omitted).
+        #[arg(long, allow_hyphen_values = true)]
+        max_elevation: Option<f64>,
     },
 
     /// Write a copy of a plan under a package profile.
@@ -541,6 +620,7 @@ enum Command {
     Room(RoomCommand),
 
     /// Render a level to SVG.
+    #[command(allow_negative_numbers = true)]
     ExportSvg {
         path: PathBuf,
         /// Output .svg path
@@ -548,6 +628,19 @@ enum Command {
         /// Level to render (defaults to the first)
         #[arg(long)]
         level: Option<String>,
+        /// Height-aware 2D visibility preset (architecture, furnished,
+        /// kitchen, overhead, detailed, custom).
+        #[arg(long, value_enum)]
+        view: Option<ViewPresetArg>,
+        /// Label placement mode: auto (collision-free), all, or none.
+        #[arg(long, value_enum)]
+        labels: Option<LabelModeArg>,
+        /// Custom cut-plane lower elevation bound in mm (requires `--view custom` or omitted `--view`).
+        #[arg(long, allow_hyphen_values = true)]
+        min_elevation: Option<f64>,
+        /// Custom cut-plane upper elevation bound in mm (open-ended when omitted).
+        #[arg(long, allow_hyphen_values = true)]
+        max_elevation: Option<f64>,
     },
 
     /// Export every level as a 3D .usdz scene for USD viewers.
@@ -1790,7 +1883,22 @@ fn main() -> ExitCode {
             level,
             scale,
             review,
-        } => domowik_cli::cmd_export_png(path, out, level.as_deref(), *scale, *review),
+            view,
+            labels,
+            min_elevation,
+            max_elevation,
+        } => build_export_view_options(*view, *labels, *min_elevation, *max_elevation).and_then(
+            |options| {
+                domowik_cli::cmd_export_png_with_options(
+                    path,
+                    out,
+                    level.as_deref(),
+                    *scale,
+                    *review,
+                    &options,
+                )
+            },
+        ),
         Command::Pack {
             path,
             out,
@@ -1906,9 +2014,19 @@ fn main() -> ExitCode {
             ),
             RoomCommand::Remove { path, room } => domowik_cli::cmd_room_remove(path, room),
         },
-        Command::ExportSvg { path, out, level } => {
-            domowik_cli::cmd_export_svg(path, out, level.as_deref())
-        }
+        Command::ExportSvg {
+            path,
+            out,
+            level,
+            view,
+            labels,
+            min_elevation,
+            max_elevation,
+        } => build_export_view_options(*view, *labels, *min_elevation, *max_elevation).and_then(
+            |options| {
+                domowik_cli::cmd_export_svg_with_options(path, out, level.as_deref(), &options)
+            },
+        ),
         Command::ExportUsdz { path, out } => domowik_cli::cmd_export_usdz(path, out),
         Command::PlaceRoom {
             path,

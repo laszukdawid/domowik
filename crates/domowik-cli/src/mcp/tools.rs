@@ -227,7 +227,9 @@ pub fn list_tools(has_default_plan: bool) -> Vec<Tool> {
                 json!({
                     "level": { "type": "string", "description": "Level name (default first level)." },
                     "review": { "type": "boolean", "description": "Include review labels and scale bar (default true)." },
-                    "scale": { "type": "number", "description": "Pixels per mm (default 0.1)." }
+                    "scale": { "type": "number", "description": "Pixels per mm (default 0.1)." },
+                    "view": { "type": "string", "enum": ["architecture", "furnished", "kitchen", "overhead", "detailed", "custom"], "description": "Optional height-aware 2D visibility preset." },
+                    "labels": { "type": "string", "enum": ["auto", "all", "none"], "description": "Optional label placement mode (auto = collision-free)." }
                 }),
                 &[],
             ),
@@ -359,7 +361,9 @@ pub fn list_tools(has_default_plan: bool) -> Vec<Tool> {
                     "out_path": { "type": "string", "description": "Destination file path." },
                     "level": { "type": "string", "description": "Level name (svg/png)." },
                     "review": { "type": "boolean", "description": "Review overlay (png only, default false)." },
-                    "scale": { "type": "number", "description": "Pixels per mm (png only, default 0.1)." }
+                    "scale": { "type": "number", "description": "Pixels per mm (png only, default 0.1)." },
+                    "view": { "type": "string", "enum": ["architecture", "furnished", "kitchen", "overhead", "detailed", "custom"], "description": "Optional height-aware 2D visibility preset (svg/png)." },
+                    "labels": { "type": "string", "enum": ["auto", "all", "none"], "description": "Optional label placement mode (svg/png)." }
                 }),
                 &["format", "out_path"],
             ),
@@ -632,10 +636,44 @@ struct PlanRenderPngArgs {
     review: bool,
     #[serde(default = "default_png_scale")]
     scale: f64,
+    #[serde(default)]
+    view: Option<String>,
+    #[serde(default)]
+    labels: Option<String>,
+}
+
+fn parse_mcp_view_options(
+    view: Option<&str>,
+    labels: Option<&str>,
+) -> Result<crate::view_preset::ExportViewOptions, DispatchError> {
+    let preset = match view {
+        Some(raw) => Some(
+            crate::view_preset::PlanViewPreset::parse(raw).ok_or_else(|| {
+                DispatchError::InvalidArguments(format!(
+                    "unknown view preset {raw:?}; expected architecture, furnished, kitchen, overhead, detailed, or custom"
+                ))
+            })?,
+        ),
+        None => None,
+    };
+    let label_mode = match labels {
+        Some(raw) => Some(crate::view_preset::LabelMode::parse(raw).ok_or_else(|| {
+            DispatchError::InvalidArguments(format!(
+                "unknown label mode {raw:?}; expected auto, all, or none"
+            ))
+        })?),
+        None => None,
+    };
+    Ok(crate::view_preset::ExportViewOptions {
+        preset,
+        labels: label_mode,
+        custom_range: None,
+    })
 }
 
 fn tool_plan_render_png(config: &McpConfig, args: Value) -> Result<CallToolResult, DispatchError> {
     let a: PlanRenderPngArgs = parse_args(args)?;
+    let options = parse_mcp_view_options(a.view.as_deref(), a.labels.as_deref())?;
     let path = match resolve_plan_path(config, a.path.as_deref()) {
         Ok(p) => p,
         Err(r) => return Ok(r),
@@ -655,11 +693,8 @@ fn tool_plan_render_png(config: &McpConfig, args: Value) -> Result<CallToolResul
         Err(e) => return Ok(cli_err_result(e)),
     };
 
-    let raster = if a.review {
-        png::render_level_review(doc, level_id, a.scale, &pkg.assets)
-    } else {
-        png::render_level_with_assets(doc, level_id, a.scale, &pkg.assets)
-    };
+    let raster =
+        png::render_level_with_options(doc, level_id, a.scale, &pkg.assets, a.review, &options);
     let raster = match raster {
         Ok(r) => r,
         Err(e) => return Ok(cli_err_result(e)),
@@ -2786,6 +2821,10 @@ struct PlanExportArgs {
     review: bool,
     #[serde(default = "default_png_scale")]
     scale: f64,
+    #[serde(default)]
+    view: Option<String>,
+    #[serde(default)]
+    labels: Option<String>,
 }
 
 /// Refuses when `out_path` points to the same file as `source_path` (directly,
@@ -2887,6 +2926,7 @@ fn sibling_temp_path(
 
 fn tool_plan_export(config: &McpConfig, args: Value) -> Result<CallToolResult, DispatchError> {
     let a: PlanExportArgs = parse_args(args)?;
+    let options = parse_mcp_view_options(a.view.as_deref(), a.labels.as_deref())?;
     let path = match resolve_plan_path(config, a.path.as_deref()) {
         Ok(p) => p,
         Err(r) => return Ok(r),
@@ -2903,8 +2943,15 @@ fn tool_plan_export(config: &McpConfig, args: Value) -> Result<CallToolResult, D
         Err(r) => return Ok(r),
     };
     let result = match a.format.as_str() {
-        "svg" => crate::cmd_export_svg(&path, &tmp, a.level.as_deref()),
-        "png" => crate::cmd_export_png(&path, &tmp, a.level.as_deref(), a.scale, a.review),
+        "svg" => crate::cmd_export_svg_with_options(&path, &tmp, a.level.as_deref(), &options),
+        "png" => crate::cmd_export_png_with_options(
+            &path,
+            &tmp,
+            a.level.as_deref(),
+            a.scale,
+            a.review,
+            &options,
+        ),
         "usdz" => crate::cmd_export_usdz(&path, &tmp),
         other => {
             return Err(DispatchError::InvalidArguments(format!(
