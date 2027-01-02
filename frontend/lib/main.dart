@@ -67,6 +67,7 @@ import 'level_properties_form.dart';
 import 'opening_properties_form.dart';
 import 'wall_properties_form.dart';
 import 'solid_colors_dialog.dart';
+import 'asset_hydration.dart';
 import 'asset_library.dart';
 import 'asset_rotation.dart';
 import 'room_placement.dart';
@@ -395,7 +396,10 @@ class PlanPageState extends State<PlanPage>
   late final FileDialogs _fileDialogs =
       widget.fileDialogs ?? defaultFileDialogs();
   late final FileWorkflowController _fileWorkflow = FileWorkflowController(
-    isDirty: () => _dirty || (_session?.isDirty ?? false),
+    isDirty: () =>
+        _dirty ||
+        (_session?.isDirty ?? false) ||
+        _pendingMeasuredProxies.isNotEmpty,
     askToLeave: _askToLeave,
     save: _saveFile,
     saveCopy: _saveLocalRecoveryCopy,
@@ -521,8 +525,203 @@ class PlanPageState extends State<PlanPage>
   Map<String, String> _modelPreviewErrors = const {};
   final Set<(int, String)> _previewPending = {};
   bool _previewWorkerRunning = false;
-  List<AssetFootprint> get _activeAssets =>
-      _assetInstances.where((a) => a.levelId == _levelId).toList();
+
+  /// Deduplicated, generation-safe async asset hydration queue (PERF-04).
+  final AssetHydrationQueue _assetHydration = AssetHydrationQueue(
+    maxConcurrent: 2,
+  );
+
+  /// Read-only access to the editor's async asset hydration queue for
+  /// diagnostics and widget tests.
+  AssetHydrationQueue get assetHydration => _assetHydration;
+
+  /// Editable measured proxies placed immediately while their catalog GLBs
+  /// download/import asynchronously, keyed by ephemeral proxy instance ID.
+  final Map<String, MeasuredProxyAsset> _pendingMeasuredProxies = {};
+
+  /// Rust-backed placeholder instances placed by an early RoomFragment commit
+  /// while background model downloads for that fragment are still in flight.
+  final Map<int, List<({String instanceId, String name, String? digest})>>
+  _pendingRoomCommitHydrations = {};
+  String? _activeRoomHydrationKey;
+
+  List<AssetFootprint> get _activeAssets => [
+    ..._assetInstances.where((a) => a.levelId == _levelId),
+    for (final proxy in _pendingMeasuredProxies.values)
+      if (proxy.levelId == _levelId) proxy.toAssetFootprint(),
+  ];
+
+  bool _isEditableMeasuredProxy(String entityId) =>
+      _pendingMeasuredProxies.containsKey(entityId) ||
+      _assetHydration.isInstancePendingProxy(entityId);
+
+  bool _isProxyActivelyBeingEdited(String proxyId) =>
+      (_mode == _DragMode.asset && _dragWall == proxyId) ||
+      _poseAssetId == proxyId;
+
+  void _remapSelectionId(String oldId, String newId) {
+    final snap = _selection.snapshot;
+    if (!snap.ids.contains(oldId)) return;
+    final nextIds = <String>{
+      for (final id in snap.ids) id == oldId ? newId : id,
+    };
+    final nextPrimary = snap.primary == oldId ? newId : snap.primary;
+    _selection.restoreSelection(SelectionSnapshot(nextIds, nextPrimary));
+  }
+
+  /// Starts or deduplicates asynchronous download + core import for a catalog
+  /// model, hydrating any placed [MeasuredProxyAsset]s in-place once ready.
+  Future<VisualResourceState> _enqueueCatalogModelHydration(
+    CatalogModel entry, {
+    String? instanceId,
+    required bool affectsSave,
+  }) {
+    final handle = _handle;
+    final catalogClient = _catalogClient;
+    if (handle == 0 || catalogClient == null) {
+      return Future<VisualResourceState>.value(VisualResourceState.failed);
+    }
+    return _assetHydration.enqueue<Uint8List>(
+      key: entry.digest,
+      label: entry.name,
+      planHandle: handle,
+      instanceId: instanceId,
+      affectsSave: affectsSave,
+      load: (token) async {
+        final bytes = await catalogClient.download(entry);
+        return bytes;
+      },
+      onLoaded: (bytes, instanceIds, token) {
+        if (!mounted || token.isCancelled || _handle != handle) {
+          return VisualResourceState.proxy;
+        }
+        final core = _bridge;
+        if (core == null) return VisualResourceState.failed;
+        final alreadyEmbedded = _embeddedModels.any(
+          (m) => m.digest == entry.digest,
+        );
+        if (!alreadyEmbedded) {
+          final reply = core.importModel(
+            handle,
+            'Domowik catalog (Apache-2.0)/${entry.name}.glb',
+            bytes,
+          );
+          if (!reply.succeeded) {
+            throw CoreException(reply.code, _lastError(core));
+          }
+          final imported = jsonDecode(reply.text!) as Map<String, Object?>;
+          if (imported['digest'] != entry.digest) {
+            throw StateError('Imported catalog digest changed');
+          }
+        }
+        _refresh();
+        final readyProxies = [
+          for (final proxy in _pendingMeasuredProxies.values)
+            if (proxy.digest == entry.digest) proxy,
+        ];
+        var committedAny = false;
+        for (final proxy in readyProxies) {
+          if (_isProxyActivelyBeingEdited(proxy.id)) {
+            proxy.readyToCommit = true;
+            continue;
+          }
+          if (_commitHydratedCatalogProxy(proxy)) {
+            committedAny = true;
+          }
+        }
+        if (committedAny) {
+          _refresh();
+        }
+        return VisualResourceState.interactive;
+      },
+      onFailed: (error, instanceIds, token) {
+        if (!mounted || token.isCancelled || _handle != handle) return;
+        setState(
+          () => _setStatus(
+            instanceIds.isEmpty
+                ? 'Could not add ${entry.name} from the catalog. Try again.'
+                : 'Could not load ${entry.name} from the catalog. Select it to retry.',
+            isError: true,
+          ),
+        );
+      },
+    );
+  }
+
+  /// Commits a hydrated [MeasuredProxyAsset] into the authoritative Rust plan
+  /// in a single undoable batch at its latest user-edited pose, preserving all
+  /// moves/rotations/dimension edits made while loading with zero extra undo
+  /// entries.
+  bool _commitHydratedCatalogProxy(MeasuredProxyAsset proxy) {
+    final core = _bridge;
+    if (core == null || _handle == 0) return false;
+    final catalog = proxy.catalog;
+    Map<String, Object?> buildRequest({required bool wallSnap}) => {
+      'kind': 'place',
+      'levelId': proxy.levelId,
+      'digest': proxy.digest,
+      'positionMm': [
+        roundPositionMm(proxy.position.dx),
+        roundPositionMm(proxy.position.dy),
+      ],
+      'rotationDeg': proxy.rotationDeg,
+      if (proxy.dimensionsEdited)
+        'dimensionsMm': [proxy.widthMm, proxy.depthMm],
+      if (proxy.elevationMm != 0.0) 'elevationMm': proxy.elevationMm,
+      if (catalog.role != null) 'role': catalog.role,
+      if (wallSnap && catalog.defaultAttachment == 'wall')
+        'snapToWallElevationMm': (catalog.defaultElevationMm ?? 1100).toDouble()
+      else if (catalog.defaultAttachment == 'ceiling')
+        'attachment': const {'kind': 'ceiling', 'dropMm': 0.0}
+      else if (catalog.defaultAttachment == 'floorSurface')
+        'attachment': const {'kind': 'floorSurface', 'thicknessMm': 10.0},
+    };
+    var reply = core.assets(_handle, jsonEncode(buildRequest(wallSnap: true)));
+    if (!reply.succeeded && catalog.defaultAttachment == 'wall') {
+      // If the user dragged a wall-mounted proxy away from a wall while
+      // loading, fall back to open floor placement rather than discarding it.
+      reply = core.assets(_handle, jsonEncode(buildRequest(wallSnap: false)));
+    }
+    if (!reply.succeeded || reply.text == null) {
+      return false;
+    }
+    final result = jsonDecode(reply.text!) as Map<String, Object?>;
+    final realId = result['instanceId'] as String?;
+    if (realId == null) return false;
+    _pendingMeasuredProxies.remove(proxy.id);
+    _remapSelectionId(proxy.id, realId);
+    if (_poseAssetId == proxy.id) {
+      _poseAssetId = realId;
+    }
+    _setStatus('Placed ${proxy.name}', isError: false);
+    return true;
+  }
+
+  /// Flushes any pending proxies whose model finished loading while the user
+  /// was actively dragging or posing them.
+  void _flushReadyProxies() {
+    if (_pendingMeasuredProxies.isEmpty) return;
+    final ready = [
+      for (final proxy in _pendingMeasuredProxies.values)
+        if (proxy.readyToCommit && !_isProxyActivelyBeingEdited(proxy.id))
+          proxy,
+    ];
+    if (ready.isEmpty) return;
+    var committedAny = false;
+    for (final proxy in ready) {
+      if (_commitHydratedCatalogProxy(proxy)) {
+        committedAny = true;
+      }
+    }
+    if (committedAny) {
+      _refresh();
+    }
+  }
+
+  void _onAssetHydrationChanged() {
+    if (mounted) setState(() {});
+  }
+
   Map<String, List<(Wall, bool)>> _joins = const {};
   Derived _derived = Derived.empty;
   final SelectionController _selection = SelectionController();
@@ -659,6 +858,7 @@ class PlanPageState extends State<PlanPage>
   @override
   void initState() {
     super.initState();
+    _assetHydration.addListener(_onAssetHydrationChanged);
     _inspectorTabs = TabController(length: 2, vsync: this)
       ..addListener(_inspectorTabChanged);
     _roomCommitPulseController =
@@ -1298,6 +1498,10 @@ class PlanPageState extends State<PlanPage>
 
   @override
   void dispose() {
+    _assetHydration.removeListener(_onAssetHydrationChanged);
+    _assetHydration.dispose();
+    _pendingMeasuredProxies.clear();
+    _pendingRoomCommitHydrations.clear();
     _catalogClient?.close();
     _modelDropSub?.dispose();
     _modelDropSub = null;
@@ -1939,6 +2143,14 @@ class PlanPageState extends State<PlanPage>
         selected = AssetChoice(
           LibraryModel(name: entry.name, digest: entry.digest, catalog: entry),
         );
+      } else if (_catalogClient != null &&
+          hasTrustworthyModelDimensions(entry.dimensionsMm)) {
+        // Nonblocking arm: measured catalog models arm immediately and
+        // prefetch/import asynchronously so placement never stalls the UI.
+        selected = AssetChoice(
+          LibraryModel(name: entry.name, digest: entry.digest, catalog: entry),
+        );
+        unawaited(_enqueueCatalogModelHydration(entry, affectsSave: false));
       } else {
         final imported = await _fileAction(() async {
           _setStatus('Downloading ${entry.name}…', isError: false);
@@ -2403,43 +2615,58 @@ class PlanPageState extends State<PlanPage>
     if (!mounted || _handle != handle || choice == null) return;
     var selected = choice;
     if (choice.model.catalog case final entry?) {
-      final imported = await _fileAction(() async {
-        _setStatus('Downloading ${entry.name}…', isError: false);
-        try {
-          final bytes = await _catalogClient!.download(entry);
-          if (!mounted || _handle != handle) return false;
-          final core = _bridge!;
-          final reply = core.importModel(
-            handle,
-            'Domowik catalog (Apache-2.0)/${entry.name}.glb',
-            bytes,
-          );
-          if (!reply.succeeded)
-            throw CoreException(reply.code, _lastError(core));
-          final result = jsonDecode(reply.text!) as Map<String, Object?>;
-          if (result['digest'] != entry.digest)
-            throw StateError('Imported catalog digest changed');
-          _refresh();
-          selected = AssetChoice(
-            LibraryModel(
-              name: entry.name,
-              digest: entry.digest,
-              catalog: entry,
-            ),
-          );
-          return true;
-        } catch (_) {
-          if (mounted)
-            setState(
-              () => _setStatus(
-                'Could not add ${entry.name} from the catalog. Reopen Furniture to retry.',
-                isError: true,
+      final alreadyEmbedded = _embeddedModels.any(
+        (m) => m.digest == entry.digest,
+      );
+      if (alreadyEmbedded) {
+        selected = AssetChoice(
+          LibraryModel(name: entry.name, digest: entry.digest, catalog: entry),
+        );
+      } else if (_catalogClient != null &&
+          hasTrustworthyModelDimensions(entry.dimensionsMm)) {
+        selected = AssetChoice(
+          LibraryModel(name: entry.name, digest: entry.digest, catalog: entry),
+        );
+        unawaited(_enqueueCatalogModelHydration(entry, affectsSave: false));
+      } else {
+        final imported = await _fileAction(() async {
+          _setStatus('Downloading ${entry.name}…', isError: false);
+          try {
+            final bytes = await _catalogClient!.download(entry);
+            if (!mounted || _handle != handle) return false;
+            final core = _bridge!;
+            final reply = core.importModel(
+              handle,
+              'Domowik catalog (Apache-2.0)/${entry.name}.glb',
+              bytes,
+            );
+            if (!reply.succeeded)
+              throw CoreException(reply.code, _lastError(core));
+            final result = jsonDecode(reply.text!) as Map<String, Object?>;
+            if (result['digest'] != entry.digest)
+              throw StateError('Imported catalog digest changed');
+            _refresh();
+            selected = AssetChoice(
+              LibraryModel(
+                name: entry.name,
+                digest: entry.digest,
+                catalog: entry,
               ),
             );
-          return false;
-        }
-      });
-      if (!imported || !mounted || _handle != handle) return;
+            return true;
+          } catch (_) {
+            if (mounted)
+              setState(
+                () => _setStatus(
+                  'Could not add ${entry.name} from the catalog. Reopen Furniture to retry.',
+                  isError: true,
+                ),
+              );
+            return false;
+          }
+        });
+        if (!imported || !mounted || _handle != handle) return;
+      }
     }
     setState(() {
       _startCardDismissedForPlan = true;
@@ -2757,7 +2984,12 @@ class PlanPageState extends State<PlanPage>
     _roomCommitPulseController.forward(from: 0.0);
   }
 
-  void _clearRoomPlacement() {
+  void _clearRoomPlacement({bool committed = false}) {
+    final activeKey = _activeRoomHydrationKey;
+    _activeRoomHydrationKey = null;
+    if (!committed && activeKey != null) {
+      _assetHydration.cancel(activeKey);
+    }
     _roomPlacementGen++;
     _clearRoomCommitPulse();
     _roomFragment = null;
@@ -2818,16 +3050,16 @@ class PlanPageState extends State<PlanPage>
         return;
       }
       final (fileName, bytes) = picked;
-      final fragment = await _withRoomModels(
-        RoomFragmentSource.parseBytes(fileName, bytes),
-      );
+      final fragment = RoomFragmentSource.parseBytes(fileName, bytes);
       if (!mounted ||
           gen != _roomPlacementGen ||
           _handle != handle ||
           _levelId != levelId) {
         return;
       }
-      _beginRoomPlacement(fragment);
+      if (_beginRoomPlacement(fragment)) {
+        _startRoomFragmentModelHydration(fragment);
+      }
     } on FormatException catch (e) {
       if (mounted &&
           gen == _roomPlacementGen &&
@@ -2847,6 +3079,119 @@ class PlanPageState extends State<PlanPage>
           () => _setStatus('Could not import room fragment: $e', isError: true),
         );
       }
+    }
+  }
+
+  /// Hydrates a RoomFragment's external item models asynchronously after
+  /// interactive preview has already started so local geometry previews
+  /// immediately without blocking on catalog/hosted network downloads.
+  void _startRoomFragmentModelHydration(
+    RoomFragmentSource fragment, {
+    (HostedRoomDraftClient, AccountSession, String)? draft,
+  }) {
+    final handle = _handle;
+    final roomGen = _roomPlacementGen;
+    if (handle == 0 || fragment.itemCount == 0) return;
+    final key = 'room-fragment:$roomGen';
+    _activeRoomHydrationKey = key;
+    unawaited(
+      _assetHydration.enqueue<RoomFragmentSource>(
+        key: key,
+        label: fragment.name,
+        planHandle: handle,
+        affectsSave: false,
+        load: (token) => _withRoomModels(fragment, draft: draft),
+        onLoaded: (hydrated, instanceIds, token) {
+          if (!mounted || token.isCancelled || _handle != handle) {
+            return VisualResourceState.proxy;
+          }
+          if (_placing == 'room' && _roomPlacementGen == roomGen) {
+            setState(() {
+              _roomFragment = hydrated;
+            });
+            return VisualResourceState.interactive;
+          }
+          final pendingCommitted = _pendingRoomCommitHydrations.remove(roomGen);
+          if (pendingCommitted != null &&
+              pendingCommitted.isNotEmpty &&
+              hydrated.models.isNotEmpty) {
+            _hydrateCommittedRoomPlaceholders(
+              handle: handle,
+              hydrated: hydrated,
+              placeholders: pendingCommitted,
+            );
+          }
+          return VisualResourceState.interactive;
+        },
+      ),
+    );
+  }
+
+  /// Hydrates placeholder boxes that landed from an early RoomFragment commit
+  /// once the fragment's background model fetches finish.
+  void _hydrateCommittedRoomPlaceholders({
+    required int handle,
+    required RoomFragmentSource hydrated,
+    required List<({String instanceId, String name, String? digest})>
+    placeholders,
+  }) {
+    final core = _bridge;
+    if (core == null || _handle != handle) return;
+    final importedDigests = <String>{
+      for (final m in _embeddedModels)
+        if (m.digest != null) m.digest!,
+    };
+    var changed = false;
+    for (final entry in hydrated.models.entries) {
+      if (importedDigests.contains(entry.key)) continue;
+      final itemName = placeholders
+          .where((p) => p.digest == entry.key)
+          .firstOrNull
+          ?.name;
+      final reply = core.importModel(
+        handle,
+        '${itemName ?? 'Room item'}.glb',
+        entry.value,
+      );
+      if (reply.succeeded) {
+        importedDigests.add(entry.key);
+        changed = true;
+      }
+    }
+    for (final item in placeholders) {
+      var digest = item.digest;
+      if (digest == null && hydrated.json['items'] is List) {
+        for (final raw in hydrated.json['items'] as List) {
+          if (raw is Map &&
+              raw['name'] == item.name &&
+              raw['digest'] is String &&
+              raw['digest'] != placeholderModelDigest) {
+            digest = raw['digest'] as String;
+            break;
+          }
+        }
+      }
+      if (digest == null || !importedDigests.contains(digest)) continue;
+      final current = _assetInstances
+          .where((a) => a.id == item.instanceId && a.isPlaceholder)
+          .firstOrNull;
+      if (current == null) continue;
+      final reply = core.assets(
+        handle,
+        jsonEncode({
+          'kind': 'replaceSource',
+          'instanceId': item.instanceId,
+          'targetKind': 'model',
+          'digest': digest,
+          'sizing': 'keepCurrent',
+        }),
+      );
+      if (reply.succeeded) {
+        changed = true;
+      }
+    }
+    if (changed) {
+      _refresh();
     }
   }
 
@@ -3098,6 +3443,7 @@ class PlanPageState extends State<PlanPage>
         _dragFrom != null &&
         _dragTo != null &&
         _dragWall != null) {
+      if (_pendingMeasuredProxies.containsKey(_dragWall)) return null;
       final dragged = _activeAssets.where((a) => a.id == _dragWall).firstOrNull;
       if (dragged != null) {
         final target = dragged.position + (_dragTo! - _dragFrom!);
@@ -3138,7 +3484,9 @@ class PlanPageState extends State<PlanPage>
     }
 
     final selectedId = _selected;
-    if (selectedId == null) return null;
+    if (selectedId == null || _pendingMeasuredProxies.containsKey(selectedId)) {
+      return null;
+    }
     final asset = _activeAssets.where((a) => a.id == selectedId).firstOrNull;
     if (asset == null) return null;
     final key =
@@ -3232,6 +3580,13 @@ class PlanPageState extends State<PlanPage>
     if (core == null || levelId == null || !preview.valid) return;
     final existingRoomIds = _derived.roomRecords.map((r) => r.id).toSet();
     final existingOpeningIds = _derived.openings.map((o) => o.id).toSet();
+    final existingAssetIds = _assetInstances.map((a) => a.id).toSet();
+    final roomGen = _roomPlacementGen;
+    final activeHydrationKey = _activeRoomHydrationKey;
+    final hydrationStillPending =
+        activeHydrationKey != null &&
+        _assetHydration.stateForKey(activeHydrationKey) ==
+            VisualResourceState.proxy;
     final reply = core.edit(
       _handle,
       jsonEncode({
@@ -3257,8 +3612,47 @@ class PlanPageState extends State<PlanPage>
       });
       return;
     }
-    _clearRoomPlacement();
+    _clearRoomPlacement(committed: hydrationStillPending);
     _refresh();
+    if (hydrationStillPending) {
+      final rawItems = fragment.json['items'] is List
+          ? (fragment.json['items'] as List)
+          : const [];
+      final newPlaceholders = _assetInstances
+          .where((a) => !existingAssetIds.contains(a.id) && a.isPlaceholder)
+          .toList();
+      if (newPlaceholders.isNotEmpty) {
+        final tracked = <({String instanceId, String name, String? digest})>[];
+        for (final inst in newPlaceholders) {
+          String? expectedDigest;
+          for (final raw in rawItems) {
+            if (raw is Map &&
+                raw['name'] == inst.name &&
+                raw['digest'] is String &&
+                raw['digest'] != placeholderModelDigest) {
+              expectedDigest = raw['digest'] as String;
+              break;
+            }
+          }
+          tracked.add((
+            instanceId: inst.id,
+            name: inst.name,
+            digest: expectedDigest,
+          ));
+          unawaited(
+            _assetHydration.enqueue<RoomFragmentSource>(
+              key: activeHydrationKey,
+              label: fragment.name,
+              planHandle: _handle,
+              instanceId: inst.id,
+              affectsSave: true,
+              load: (_) async => fragment,
+            ),
+          );
+        }
+        _pendingRoomCommitHydrations[roomGen] = tracked;
+      }
+    }
     final newRecordId = _derived.roomRecords
         .where((r) => !existingRoomIds.contains(r.id))
         .firstOrNull
@@ -3297,6 +3691,9 @@ class PlanPageState extends State<PlanPage>
       _setStatus(
         boxes == 0
             ? preview.commitStatusSummary
+            : hydrationStillPending
+            ? '${preview.commitStatusSummary} · loading $boxes item '
+                  '${boxes == 1 ? 'model' : 'models'}…'
             : '${preview.commitStatusSummary} · $boxes item '
                   '${boxes == 1 ? 'model' : 'models'} unavailable, shown as boxes',
         isError: false,
@@ -3512,16 +3909,14 @@ class PlanPageState extends State<PlanPage>
                   final bytes = Uint8List.fromList(
                     utf8.encode(jsonEncode(detail.fragment)),
                   );
-                  final fragment = await _withRoomModels(
-                    RoomFragmentSource.parseBytes(
-                      '${detail.summary.name}.domo-room.json',
-                      bytes,
-                    ),
-                    draft: (client, session, room.id),
+                  final fragment = RoomFragmentSource.parseBytes(
+                    '${detail.summary.name}.domo-room.json',
+                    bytes,
                   );
                   if (!dialogContext.mounted) return;
                   if (ModalRoute.of(dialogContext)?.isCurrent == true) {
-                    Navigator.of(dialogContext).pop(fragment);
+                    Navigator.of(dialogContext)
+                        .pop((fragment, (client, session, room.id)));
                   }
                 } catch (e) {
                   if (!dialogContext.mounted) return;
@@ -3569,8 +3964,17 @@ class PlanPageState extends State<PlanPage>
     }
     if (result == 'local') {
       await _importRoomFragment();
+    } else if (result case (
+      final RoomFragmentSource fragment,
+      final (HostedRoomDraftClient, AccountSession, String) draft,
+    )) {
+      if (_beginRoomPlacement(fragment)) {
+        _startRoomFragmentModelHydration(fragment, draft: draft);
+      }
     } else if (result is RoomFragmentSource) {
-      _beginRoomPlacement(result);
+      if (_beginRoomPlacement(result)) {
+        _startRoomFragmentModelHydration(result);
+      }
     }
   }
 
@@ -4781,6 +5185,58 @@ class PlanPageState extends State<PlanPage>
       });
     }
     final catalog = choice.model.catalog;
+    if (catalog != null &&
+        !_embeddedModels.any((m) => m.digest == catalog.digest)) {
+      final levelId = _levelId;
+      if (placement3d == null &&
+          levelId != null &&
+          _catalogClient != null &&
+          hasTrustworthyModelDimensions(catalog.dimensionsMm)) {
+        // Place an immediately selectable & movable measured proxy (<50 ms)
+        // while the catalog GLB finishes downloading/importing asynchronously.
+        final proxy = MeasuredProxyAsset(
+          id: _mintId(),
+          levelId: levelId,
+          catalog: catalog,
+          position: Offset(roundPositionMm(at.dx), roundPositionMm(at.dy)),
+          widthMm: catalog.dimensionsMm[0].toDouble(),
+          depthMm: catalog.dimensionsMm[1].toDouble(),
+          heightMm: catalog.dimensionsMm[2].toDouble(),
+          rotationDeg: _assetPlaceRotationDeg,
+        );
+        _pendingMeasuredProxies[proxy.id] = proxy;
+        _showSelectionInspector();
+        setState(() {
+          _selection.selectForDrag(proxy.id);
+          _placing = null;
+          _assetChoice = null;
+          _resetAssetPlacementOptions();
+          _setStatus(
+            'Placed ${catalog.name} · loading 3D model…',
+            isError: false,
+          );
+        });
+        unawaited(
+          _enqueueCatalogModelHydration(
+            catalog,
+            instanceId: proxy.id,
+            affectsSave: true,
+          ),
+        );
+        return true;
+      }
+      // 3D raycast placement or unmeasured model: finish awaiting prefetch
+      // before committing so Rust receives verified embedded bytes.
+      final state = await _enqueueCatalogModelHydration(
+        catalog,
+        affectsSave: true,
+      );
+      if (!mounted ||
+          state == VisualResourceState.failed ||
+          !_embeddedModels.any((m) => m.digest == catalog.digest)) {
+        return false;
+      }
+    }
     final request = <String, Object?>{
       'kind': 'place',
       'levelId': _levelId,
@@ -4791,6 +5247,8 @@ class PlanPageState extends State<PlanPage>
         'sourceDirectory': choice.model.sourceDirectory,
       if (choice.model.digest != null) 'digest': choice.model.digest,
       if (catalog?.role != null) 'role': catalog!.role,
+      if (placement3d == null && _assetPlaceRotationDeg != 0.0)
+        'rotationDeg': _assetPlaceRotationDeg,
       if (placement3d != null)
         'placement3d': placement3d
       else ...{
@@ -4855,6 +5313,26 @@ class PlanPageState extends State<PlanPage>
     // Single-item drags, dialog edits and resize pass-throughs all commit at
     // the editor's whole-millimetre placement resolution (roundPositionMm).
     final at = Offset(roundPositionMm(raw.dx), roundPositionMm(raw.dy));
+    final pendingProxy = _pendingMeasuredProxies[asset.id];
+    if (pendingProxy != null) {
+      setState(() {
+        pendingProxy.position = at;
+        if (values != null) {
+          final wChanged = (values[2] - pendingProxy.widthMm).abs() > 0.01;
+          final dChanged = (values[3] - pendingProxy.depthMm).abs() > 0.01;
+          final hChanged = (values[5] - pendingProxy.heightMm).abs() > 0.01;
+          pendingProxy.widthMm = values[2];
+          pendingProxy.depthMm = values[3];
+          pendingProxy.rotationDeg = ((values[4] % 360.0) + 360.0) % 360.0;
+          pendingProxy.heightMm = values[5];
+          if (wChanged || dChanged || hChanged) {
+            pendingProxy.dimensionsEdited = true;
+          }
+        }
+      });
+      _flushReadyProxies();
+      return;
+    }
     if (asset.isParametric && values != null) {
       final spec = Map<String, Object?>.from(asset.parametric!);
       final wChanged = (values[2] - asset.widthMm).abs() > 0.01;
@@ -5469,6 +5947,7 @@ class PlanPageState extends State<PlanPage>
     final from = _dragFrom, to = _dragTo;
     if (from == null || to == null || !_dragClassified) return null;
     if (_mode == _DragMode.asset) {
+      if (_pendingMeasuredProxies.containsKey(_dragWall)) return null;
       final asset = _activeAssets.where((a) => a.id == _dragWall).firstOrNull;
       if (asset == null) return null;
       // Match _setAsset's whole-millimetre commit so 3D shows the result.
@@ -5478,7 +5957,10 @@ class PlanPageState extends State<PlanPage>
     }
     if (_mode == _DragMode.group) {
       final ids = _selection.ids;
-      final assets = {for (final a in _activeAssets) a.id};
+      final assets = {
+        for (final a in _activeAssets)
+          if (!_pendingMeasuredProxies.containsKey(a.id)) a.id,
+      };
       if (ids.isEmpty || !ids.every(assets.contains)) return null;
       return (ids.toList(), to - from);
     }
@@ -5521,6 +6003,20 @@ class PlanPageState extends State<PlanPage>
   void _sendAssetPosePreview(List<double> values) {
     final id = _poseAssetId;
     if (id == null) return;
+    final pendingProxy = _pendingMeasuredProxies[id];
+    if (pendingProxy != null) {
+      setState(() {
+        pendingProxy.position = Offset(
+          roundPositionMm(values[0]),
+          roundPositionMm(values[1]),
+        );
+        pendingProxy.elevationMm = roundPositionMm(values[2]);
+        pendingProxy.rotationXDeg = values[3];
+        pendingProxy.rotationYDeg = values[4];
+        pendingProxy.rotationDeg = ((values[5] % 360.0) + 360.0) % 360.0;
+      });
+      return;
+    }
     final result = _assetRequest({
       'kind': 'pose',
       'instanceId': id,
@@ -5548,6 +6044,24 @@ class PlanPageState extends State<PlanPage>
     _pendingPose = null;
     final id = _poseAssetId, initial = _poseInitial;
     if (id == null || initial == null) return;
+    final pendingProxy = _pendingMeasuredProxies[id];
+    if (pendingProxy != null) {
+      setState(() {
+        pendingProxy.position = Offset(
+          roundPositionMm(values[0]),
+          roundPositionMm(values[1]),
+        );
+        pendingProxy.elevationMm = roundPositionMm(values[2]);
+        pendingProxy.rotationXDeg = values[3];
+        pendingProxy.rotationYDeg = values[4];
+        pendingProxy.rotationDeg = ((values[5] % 360.0) + 360.0) % 360.0;
+        _poseAssetId = null;
+        _poseInitial = null;
+        _poseDraft = null;
+      });
+      _flushReadyProxies();
+      return;
+    }
     if (List.generate(6, (i) => values[i] == initial[i]).every((v) => v)) {
       _cancelAssetPose();
       return;
@@ -5604,7 +6118,26 @@ class PlanPageState extends State<PlanPage>
   void _cancelAssetPose() {
     if (_assetRotationDrag != null) _cancelDrag();
     _pendingPose = null;
-    if (_poseAssetId == null) return;
+    final id = _poseAssetId;
+    if (id == null) return;
+    final pendingProxy = _pendingMeasuredProxies[id];
+    if (pendingProxy != null) {
+      final initial = _poseInitial;
+      setState(() {
+        if (initial != null) {
+          pendingProxy.position = Offset(initial[0], initial[1]);
+          pendingProxy.elevationMm = initial[2];
+          pendingProxy.rotationXDeg = initial[3];
+          pendingProxy.rotationYDeg = initial[4];
+          pendingProxy.rotationDeg = initial[5];
+        }
+        _poseAssetId = null;
+        _poseInitial = null;
+        _poseDraft = null;
+      });
+      _flushReadyProxies();
+      return;
+    }
     _assetRequest({'kind': 'clearPosePreview'});
     _poseAssetId = null;
     _poseInitial = null;
@@ -5685,8 +6218,12 @@ class PlanPageState extends State<PlanPage>
                 error = 'Visible model preview cache is full';
               }
             }
-            if (image != null)
+            if (image != null) {
               _modelPreviews = {..._modelPreviews, asset.previewKey: image!};
+              if (asset.digest case final digest?) {
+                _assetHydration.markDetailed(digest);
+              }
+            }
           }
           // A failure from before an asset change may no longer hold; the
           // next pass retries against the new content.
@@ -6837,7 +7374,9 @@ class PlanPageState extends State<PlanPage>
   bool get _effectiveInspectorOpen => _inspectorPinned ?? _hasSelection;
 
   bool get _isPlanCompletelyEmpty {
-    if (_assetInstances.isNotEmpty) return false;
+    if (_assetInstances.isNotEmpty || _pendingMeasuredProxies.isNotEmpty) {
+      return false;
+    }
     if (_totalStaircaseCount > 0 || _totalConstructionBodyCount > 0) {
       return false;
     }
@@ -7297,12 +7836,9 @@ class PlanPageState extends State<PlanPage>
       final bytes = Uint8List.fromList(
         utf8.encode(jsonEncode(detail.fragment)),
       );
-      final fragment = await _withRoomModels(
-        RoomFragmentSource.parseBytes(
-          '${detail.summary.name}.domo-room.json',
-          bytes,
-        ),
-        draft: (roomClient, session, draftId),
+      final fragment = RoomFragmentSource.parseBytes(
+        '${detail.summary.name}.domo-room.json',
+        bytes,
       );
       if (!destinationStillMatches()) {
         return false;
@@ -7319,11 +7855,18 @@ class PlanPageState extends State<PlanPage>
           }
         }
       }
-      return _beginRoomPlacement(
+      final started = _beginRoomPlacement(
         fragment,
         statusMessage: 'Click anywhere to place ${detail.summary.name}',
         hintDoorwayId: effectiveHintDoorwayId,
       );
+      if (started) {
+        _startRoomFragmentModelHydration(
+          fragment,
+          draft: (roomClient, session, draftId),
+        );
+      }
+      return started;
     } on Object catch (error) {
       if (!mounted || gen != _roomPlacementGen) return false;
       final detail = error is AccountException
@@ -9500,15 +10043,20 @@ class PlanPageState extends State<PlanPage>
       final base = linkedNow
           ? 'saved online and linked to property'
           : 'saved online';
+      final pendingHydrationNote = _pendingHydrationSaveNote;
       final suffix = [
         if (linkError != null) 'could not link to property ($linkError)',
         if (!result.localDocumentClean)
           'edits made while saving are not saved yet',
+        if (pendingHydrationNote != null) pendingHydrationNote,
       ].join('; ');
       setState(
         () => _setStatus(
           suffix.isEmpty ? base : '$base; $suffix',
-          isError: !result.localDocumentClean || linkError != null,
+          isError:
+              !result.localDocumentClean ||
+              linkError != null ||
+              _assetHydration.hasFailedForSave,
         ),
       );
       _refresh();
@@ -9768,7 +10316,13 @@ class PlanPageState extends State<PlanPage>
         if (result.succeeded) {
           _dirty = false;
           _customPlanTitle = null;
-          _setStatus('saved to ${target.name}', isError: false);
+          final pendingNote = _pendingHydrationSaveNote;
+          _setStatus(
+            pendingNote == null
+                ? 'saved to ${target.name}'
+                : 'saved to ${target.name}; $pendingNote',
+            isError: _assetHydration.hasFailedForSave,
+          );
         } else if (result.unconfirmed) {
           // Not a save: leaving would discard the only certain copy.
           _setStatus(
@@ -9817,8 +10371,24 @@ class PlanPageState extends State<PlanPage>
     return true;
   }
 
+  /// Honest save suffix when placed proxy models are still loading or failed
+  /// to hydrate at the moment the user saves.
+  String? get _pendingHydrationSaveNote {
+    if (!_assetHydration.hasPendingForSave) return null;
+    if (_assetHydration.hasInFlightForSave) {
+      final n = _assetHydration.pendingCount;
+      return '$n ${n == 1 ? 'model is' : 'models are'} still loading; save again once ready to embed';
+    }
+    final failed = _assetHydration.failedCount;
+    return '$failed ${failed == 1 ? 'model' : 'models'} failed to load; retry and save again to embed';
+  }
+
   /// Shared UI baseline after the session successfully replaces a plan.
   void _resetForPlanReplacement() {
+    _assetHydration.beginPlan(_handle);
+    _pendingMeasuredProxies.clear();
+    _pendingRoomCommitHydrations.clear();
+    _activeRoomHydrationKey = null;
     _assetItemController.reset();
     _customPlanTitle = null;
     _activePlanPropertyLookupFailed = false;
@@ -10011,9 +10581,10 @@ class PlanPageState extends State<PlanPage>
         ),
       );
     }
+    final hasUnsaved = _dirty || _pendingMeasuredProxies.isNotEmpty;
     final dialogs = _fileDialogs;
     if (dialogs is UnsavedChangesGuard) {
-      (dialogs as UnsavedChangesGuard).setUnsavedChanges(_dirty);
+      (dialogs as UnsavedChangesGuard).setUnsavedChanges(hasUnsaved);
     }
     if (_bridge == null) {
       // The browser fetches and compiles the core asynchronously.
@@ -10036,10 +10607,10 @@ class PlanPageState extends State<PlanPage>
         isOnline: _hostedPlan != null,
         liveSyncControl: _hostedLiveSyncControl(),
         fileName: _hostedPlan == null
-            ? '${_customPlanTitle ?? _filePath?.split('/').last ?? 'Untitled plan'}${_dirty ? ' • Unsaved' : ''}'
+            ? '${_customPlanTitle ?? _filePath?.split('/').last ?? 'Untitled plan'}${hasUnsaved ? ' • Unsaved' : ''}'
             : '${_hostedPlan!.title}${_hostedSaveBlocked
                   ? ' • Not saved online'
-                  : _dirty
+                  : hasUnsaved
                   ? ' • Unsaved'
                   : ''}',
         editableTitle: _currentPlanTitle,
@@ -12187,7 +12758,13 @@ class PlanPageState extends State<PlanPage>
       }
       return _DragMode.opening;
     }
-    if (hit.kind == 'placeholder-box') return _DragMode.selectOnly;
+    if (hit.kind == 'placeholder-box') {
+      if (_isEditableMeasuredProxy(hit.entityId)) {
+        _dragWall = hit.entityId;
+        return _DragMode.asset;
+      }
+      return _DragMode.selectOnly;
+    }
     if (hit.kind == 'staircase') return _DragMode.group;
     if (hit.kind == 'asset-footprint') {
       _dragWall = hit.entityId;
@@ -12247,17 +12824,37 @@ class PlanPageState extends State<PlanPage>
         'visibleLayers': _visibleLayers.toList(),
       }) as List<Object?>?;
       if (assetHits == null) return null;
-      return [...(jsonDecode(reply.text!) as List<Object?>), ...assetHits].map((
-        entry,
-      ) {
-        final hit = entry as Map<String, Object?>;
-        final point = (hit['closestMm'] as List<Object?>).cast<num>();
-        return _PlanHit(
-          hit['class'] as String,
-          hit['entityId'] as String,
-          Offset(point[0].toDouble(), point[1].toDouble()),
-        );
-      }).toList();
+      final hits = [...(jsonDecode(reply.text!) as List<Object?>), ...assetHits]
+          .map((entry) {
+            final hit = entry as Map<String, Object?>;
+            final point = (hit['closestMm'] as List<Object?>).cast<num>();
+            return _PlanHit(
+              hit['class'] as String,
+              hit['entityId'] as String,
+              Offset(point[0].toDouble(), point[1].toDouble()),
+            );
+          })
+          .toList();
+      if (_pendingMeasuredProxies.isNotEmpty) {
+        final hitRadiusMm = radiusPx / _view.zoom;
+        for (final proxy in _pendingMeasuredProxies.values) {
+          if (proxy.levelId != level || !_visibleLayers.contains(proxy.layer)) {
+            continue;
+          }
+          final closest = hitTestOrientedProxy(
+            pointMm: at,
+            radiusMm: hitRadiusMm,
+            centerMm: proxy.position,
+            widthMm: proxy.widthMm,
+            depthMm: proxy.depthMm,
+            rotationDeg: proxy.rotationDeg,
+          );
+          if (closest != null) {
+            hits.add(_PlanHit('placeholder-box', proxy.id, closest));
+          }
+        }
+      }
+      return hits;
     }
   }
 
@@ -12281,7 +12878,27 @@ class PlanPageState extends State<PlanPage>
       return null;
     }
     final response = jsonDecode(reply.text!) as Map<String, Object?>;
-    return (response['entityIds'] as List<Object?>).cast<String>();
+    final ids = (response['entityIds'] as List<Object?>).cast<String>();
+    if (_pendingMeasuredProxies.isNotEmpty) {
+      final rect = Rect.fromPoints(a, b);
+      final out = List<String>.of(ids);
+      for (final proxy in _pendingMeasuredProxies.values) {
+        if (proxy.levelId != level || !_visibleLayers.contains(proxy.layer)) {
+          continue;
+        }
+        if (proxyIntersectsRect(
+          rectMm: rect,
+          centerMm: proxy.position,
+          widthMm: proxy.widthMm,
+          depthMm: proxy.depthMm,
+          rotationDeg: proxy.rotationDeg,
+        )) {
+          out.add(proxy.id);
+        }
+      }
+      return out;
+    }
+    return ids;
   }
 
   /// R6.5.1: classification uses screen displacement, never plan-space length.
@@ -12987,6 +13604,7 @@ class PlanPageState extends State<PlanPage>
         if (asset != null && from != null && to != null && from != to) {
           _setAsset(asset, position: asset.position + to - from);
         }
+        _flushReadyProxies();
         return;
       case _DragMode.pan:
         if (_placing == 'room' && _roomFragment != null) {
@@ -13021,11 +13639,31 @@ class PlanPageState extends State<PlanPage>
       case _DragMode.group:
         if (from != null && to != null && from != to) {
           final delta = to - from;
-          _gesture({
-            'kind': 'translateSelection',
-            'entityIds': _selection.ids.toList(),
-            'delta': [delta.dx, delta.dy],
-          }, 'move selection');
+          final realIds = <String>[];
+          var movedProxies = false;
+          for (final id in _selection.ids) {
+            final proxy = _pendingMeasuredProxies[id];
+            if (proxy != null) {
+              proxy.position = Offset(
+                roundPositionMm(proxy.position.dx + delta.dx),
+                roundPositionMm(proxy.position.dy + delta.dy),
+              );
+              movedProxies = true;
+            } else {
+              realIds.add(id);
+            }
+          }
+          if (movedProxies) {
+            setState(() {});
+            _flushReadyProxies();
+          }
+          if (realIds.isNotEmpty) {
+            _gesture({
+              'kind': 'translateSelection',
+              'entityIds': realIds,
+              'delta': [delta.dx, delta.dy],
+            }, 'move selection');
+          }
         }
         return;
       case _DragMode.opening:
@@ -13140,15 +13778,17 @@ class PlanPageState extends State<PlanPage>
     if (choice == null || at == null || !_finite(at)) return null;
     final pDims = choice.model.parametricDimensionsMm;
     final dims = choice.model.catalog?.dimensionsMm;
-    final double? widthMm = (pDims != null && pDims.length >= 2)
-        ? pDims[0]
-        : (dims != null && dims.length >= 2)
-        ? dims[0].toDouble()
+    final hasValidParametric = hasTrustworthyModelDimensions(pDims);
+    final hasValidCatalog = hasTrustworthyModelDimensions(dims);
+    final double? widthMm = hasValidParametric
+        ? pDims![0]
+        : hasValidCatalog
+        ? dims![0].toDouble()
         : null;
-    final double? depthMm = (pDims != null && pDims.length >= 2)
-        ? pDims[1]
-        : (dims != null && dims.length >= 2)
-        ? dims[1].toDouble()
+    final double? depthMm = hasValidParametric
+        ? pDims![1]
+        : hasValidCatalog
+        ? dims![1].toDouble()
         : null;
     return AssetPlacementPreview(
       centerMm: Offset(roundPositionMm(at.dx), roundPositionMm(at.dy)),
@@ -13461,6 +14101,22 @@ class PlanPageState extends State<PlanPage>
 
   void _deleteSelected() {
     final id = _selected;
+    if (id != null && _pendingMeasuredProxies.containsKey(id)) {
+      setState(() {
+        final removed = _pendingMeasuredProxies.remove(id);
+        if (_poseAssetId == id) {
+          _poseAssetId = null;
+          _poseInitial = null;
+          _poseDraft = null;
+        }
+        _selection.clear();
+        if (removed != null) {
+          _assetHydration.detachInstance(id, cancelIfOrphaned: true);
+          _setStatus('Removed ${removed.name}', isError: false);
+        }
+      });
+      return;
+    }
     if (_activeAssets.any((a) => a.id == id)) {
       _assetMutation({'kind': 'delete', 'instanceId': id}, 'Delete model');
       return;
@@ -13507,7 +14163,13 @@ class PlanPageState extends State<PlanPage>
   /// the selection's primary when it is part of the captured set.
   void _copySelection({required bool cut}) {
     final selected = _selection.ids;
-    final assets = _activeAssets.where((a) => selected.contains(a.id)).toList();
+    final assets = _activeAssets
+        .where(
+          (a) =>
+              selected.contains(a.id) &&
+              !_pendingMeasuredProxies.containsKey(a.id),
+        )
+        .toList();
     if (assets.isEmpty) {
       setState(
         () => _setStatus(
@@ -13724,7 +14386,10 @@ class PlanPageState extends State<PlanPage>
   }
 
   Widget? _buildSelectedAssetItemCard(AssetFootprint asset) {
-    if (!_canShowAssetItemCard) return null;
+    if (!_canShowAssetItemCard ||
+        _pendingMeasuredProxies.containsKey(asset.id)) {
+      return null;
+    }
     final client = _propertyPlannerClient!;
     final session = _accountSession!;
     final planId = _hostedPlan!.id;
@@ -13779,7 +14444,10 @@ class PlanPageState extends State<PlanPage>
     final selectedAsset = _activeAssets
         .where((a) => a.id == _selected)
         .firstOrNull;
-    if (selectedAsset == null) return null;
+    if (selectedAsset == null ||
+        _pendingMeasuredProxies.containsKey(selectedAsset.id)) {
+      return null;
+    }
     final client = _propertyPlannerClient!;
     final session = _accountSession!;
     final planId = _hostedPlan!.id;
@@ -14508,7 +15176,45 @@ class PlanPageState extends State<PlanPage>
               icon: const Icon(Icons.threed_rotation, size: 18),
               label: const Text('Position and rotate in 3D'),
             ),
-          if (selectedAsset.isPlaceholder)
+          if (_pendingMeasuredProxies[selectedAsset.id] case final proxy?) ...[
+            Builder(
+              builder: (_) {
+                final hydration = _assetHydration.entryForKey(proxy.digest);
+                final isFailed = hydration?.state == VisualResourceState.failed;
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      isFailed
+                          ? 'Model download failed · Move or resize freely, or retry.'
+                          : 'Loading 3D model… · Move or rotate this measured proxy now.',
+                      key: const ValueKey('pending-proxy-status'),
+                      style: theme.textTheme.bodySmall,
+                    ),
+                    if (isFailed) ...[
+                      const SizedBox(height: 6),
+                      OutlinedButton.icon(
+                        key: const ValueKey('retry-asset-hydration'),
+                        onPressed: () {
+                          unawaited(
+                            _assetHydration.retry(proxy.digest) ??
+                                _enqueueCatalogModelHydration(
+                                  proxy.catalog,
+                                  instanceId: proxy.id,
+                                  affectsSave: true,
+                                ),
+                          );
+                        },
+                        icon: const Icon(Icons.refresh, size: 18),
+                        label: const Text('Retry download'),
+                      ),
+                    ],
+                  ],
+                );
+              },
+            ),
+          ] else if (selectedAsset.isPlaceholder)
             Text(
               'Placeholder box · Use Replace model… to attach a 3D model or switch to parametric furniture.',
               style: theme.textTheme.bodySmall,
@@ -14571,7 +15277,9 @@ class PlanPageState extends State<PlanPage>
             ),
             OutlinedButton.icon(
               key: const ValueKey('edit-asset-colors'),
-              onPressed: _poseAssetId != null
+              onPressed:
+                  _poseAssetId != null ||
+                      _pendingMeasuredProxies.containsKey(selectedAsset.id)
                   ? null
                   : () => _editAssetColors(selectedAsset),
               icon: const Icon(Icons.palette_outlined, size: 18),
@@ -14587,7 +15295,9 @@ class PlanPageState extends State<PlanPage>
             ),
             OutlinedButton.icon(
               key: const ValueKey('replace-asset-model'),
-              onPressed: _poseAssetId != null
+              onPressed:
+                  _poseAssetId != null ||
+                      _pendingMeasuredProxies.containsKey(selectedAsset.id)
                   ? null
                   : () => _replaceAsset(selectedAsset),
               icon: const Icon(Icons.swap_horiz, size: 18),

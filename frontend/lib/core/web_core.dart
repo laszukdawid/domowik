@@ -1,5 +1,5 @@
 // [DomowikCore] over a WebAssembly instance: the browser build (issue 0088,
-// ADR 0012).
+// ADR 0012, PERF-04).
 //
 // The module is the same Rust bridge the native builds link, compiled for
 // `wasm32-wasip1`, exporting the same C ABI. This file is its host:
@@ -10,14 +10,19 @@
 // - It allocates request memory inside the module (`domowik_web_alloc`),
 //   copies requests in and responses out, and releases every core buffer by
 //   its token before returning, exactly as the FFI host does.
-// - Everything runs on the page's one thread. Calls are synchronous; there is
-//   nothing to cancel, and "background" asset work runs inline.
+// - Heavy read-only asset work (`assetsInBackground`: thumbnail/preview
+//   rasterization, GLB size/materials inspection, model preparation, and scene
+//   Float32Array packing) is offloaded to a dedicated browser Web Worker
+//   (`asset_worker.js`) using transferable `ArrayBuffer`s — requiring no
+//   `SharedArrayBuffer` or COOP/COEP headers — with graceful inline fallback
+//   when Workers are unavailable or fail to initialize.
 //
 // A Rust panic cannot unwind on this target: it prints its message to stderr
 // and traps. The instance is then unusable, so the core records the message
 // as [failure] and refuses every later call. Native builds contain panics;
 // the browser build does not, and says so.
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
@@ -61,6 +66,20 @@ extension type _Memory(JSObject _) implements JSObject {
   external JSArrayBuffer get buffer;
 }
 
+@JS('Worker')
+extension type _Worker._(JSObject _) implements JSObject {
+  external factory _Worker(JSString scriptUrl);
+  external void postMessage(JSAny? message, [JSArray<JSAny?> transfer]);
+  external void terminate();
+  external set onmessage(JSFunction? handler);
+  external set onerror(JSFunction? handler);
+}
+
+@JS('URL')
+extension type _JsUrl._(JSObject _) implements JSObject {
+  external factory _JsUrl(JSString url, JSString base);
+}
+
 @JS('BigInt')
 external JSBigInt _bigInt(JSNumber value);
 
@@ -84,28 +103,84 @@ const int _success = 0;
 const int _badf = 8;
 const int _nosys = 52;
 
+// Worker read-only asset kinds that execute cleanly in the dedicated worker's
+// shadow WASM core without mutating the main thread's authoritative Plan.
+const Set<String> _workerAssetKinds = {
+  'thumbnail',
+  'preview',
+  'size',
+  'materials',
+};
+
+/// Maximum number of concurrent pending requests held in the Dart-side worker
+/// bridge before shedding to inline fallback.
+const int _maxPendingWorkerJobs = 64;
+
 /// Thrown by `proc_exit`, which the bridge never calls on purpose.
 class _ProcExit {
   const _ProcExit(this.code);
   final int code;
 }
 
+class _WorkerJob {
+  _WorkerJob({required this.id, required this.handle, required this.completer});
+
+  final int id;
+  final int handle;
+  final Completer<Object?> completer;
+}
+
+class _WorkerUnavailable implements Exception {
+  const _WorkerUnavailable(this.reason);
+  final String reason;
+}
+
 class WebCore implements DomowikCore {
-  WebCore._();
+  WebCore._(this._workerUrl);
 
   /// Compiles and instantiates [wasm], a `wasm32-wasip1` build of the bridge.
-  static Future<WebCore> instantiate(Uint8List wasm) async {
-    final core = WebCore._();
+  ///
+  /// The optional [workerUrl] overrides the relative path to `asset_worker.js`
+  /// (defaults to `'asset_worker.js'`). When [enableWorker] is false, all
+  /// background asset requests run via the inline fallback.
+  static Future<WebCore> instantiate(
+    Uint8List wasm, {
+    String workerUrl = 'asset_worker.js',
+    bool enableWorker = true,
+  }) async {
+    final core = WebCore._(workerUrl);
+    core._workerDisabled = !enableWorker;
     final result = await _instantiate(wasm.toJS, core._imports()).toDart;
     core._exports = result.instance.getProperty<JSObject>('exports'.toJS);
     core._memory = core._exports.getProperty<_Memory>('memory'.toJS);
+    if (enableWorker) {
+      // Keep a copy only until the worker receives its transferable buffer on
+      // lazy initialization (or until the worker is disabled).
+      core._wasmBytes = Uint8List.fromList(wasm);
+    }
     return core;
   }
 
+  final String _workerUrl;
   late final JSObject _exports;
   late final _Memory _memory;
   final StringBuffer _stderr = StringBuffer();
   String? _failure;
+
+  // Dedicated browser Asset Worker state (lazy-initialized).
+  Uint8List? _wasmBytes;
+  _Worker? _worker;
+  Completer<bool>? _workerReady;
+  bool _workerInitialized = false;
+  bool _workerDisabled = false;
+  int _nextJobId = 1;
+  final Map<int, _WorkerJob> _pendingJobs = <int, _WorkerJob>{};
+  final Set<String> _workerSyncedDigests = <String>{};
+  final Map<int, String> _workerPlanRevision = <int, String>{};
+
+  /// True when the dedicated browser Asset Worker is initialized and active.
+  bool get isWorkerActive =>
+      !_workerDisabled && _worker != null && _workerInitialized;
 
   @override
   String? get failure => _failure;
@@ -237,6 +312,385 @@ class WebCore implements DomowikCore {
   }
 
   // ---------------------------------------------------------------------------
+  // Dedicated Asset Worker bridge (zero SharedArrayBuffer / COOP)
+  // ---------------------------------------------------------------------------
+
+  String _resolveWorkerUrl() {
+    try {
+      if (globalContext.has('document')) {
+        final doc = globalContext.getProperty<JSObject>('document'.toJS);
+        if (doc.has('baseURI')) {
+          final base = doc.getProperty<JSString>('baseURI'.toJS).toDart;
+          if (base.isNotEmpty) {
+            final resolved = _JsUrl(_workerUrl.toJS, base.toJS);
+            return resolved.callMethod<JSString>('toString'.toJS).toDart;
+          }
+        }
+      }
+    } catch (_) {
+      // Fall back to relative script path if URL/document is unavailable.
+    }
+    return _workerUrl;
+  }
+
+  JSArrayBuffer _ownedTransferBuffer(Uint8List data) {
+    final copy = Uint8List.fromList(data);
+    return copy.buffer.toJS;
+  }
+
+  Future<bool> _ensureWorkerReady() async {
+    if (_workerDisabled || _failure != null) return false;
+    final existing = _workerReady;
+    if (existing != null) return existing.future;
+    if (!globalContext.has('Worker')) {
+      _disableWorker('Web Workers unavailable');
+      return false;
+    }
+    final wasmBytes = _wasmBytes;
+    if (wasmBytes == null) {
+      _disableWorker('WASM bytes unavailable');
+      return false;
+    }
+    final completer = Completer<bool>();
+    _workerReady = completer;
+    try {
+      final worker = _Worker(_resolveWorkerUrl().toJS);
+      _worker = worker;
+      worker.onmessage = ((JSObject event) {
+        _onWorkerMessage(event);
+      }).toJS;
+      worker.onerror = ((JSAny? _) {
+        _disableWorker('asset worker failed to load or threw');
+      }).toJS;
+      final wasmBuf = _ownedTransferBuffer(wasmBytes);
+      _wasmBytes = null;
+      final msg = JSObject()
+        ..setProperty('type'.toJS, 'init'.toJS)
+        ..setProperty('wasmBytes'.toJS, wasmBuf);
+      worker.postMessage(msg, <JSAny?>[wasmBuf].toJS);
+      return await completer.future.timeout(
+        const Duration(seconds: 5),
+        onTimeout: () {
+          _disableWorker('asset worker init timed out');
+          return false;
+        },
+      );
+    } catch (error) {
+      _disableWorker('could not spawn asset worker: $error');
+      return false;
+    }
+  }
+
+  void _disableWorker(String reason) {
+    _workerDisabled = true;
+    _workerInitialized = false;
+    _wasmBytes = null;
+    final worker = _worker;
+    _worker = null;
+    if (worker != null) {
+      try {
+        worker.onmessage = null;
+        worker.onerror = null;
+        worker.terminate();
+      } catch (_) {}
+    }
+    final ready = _workerReady;
+    if (ready != null && !ready.isCompleted) {
+      ready.complete(false);
+    }
+    if (_pendingJobs.isNotEmpty) {
+      final jobs = _pendingJobs.values.toList();
+      _pendingJobs.clear();
+      for (final job in jobs) {
+        if (!job.completer.isCompleted) {
+          job.completer.completeError(_WorkerUnavailable(reason));
+        }
+      }
+    }
+    _workerSyncedDigests.clear();
+    _workerPlanRevision.clear();
+  }
+
+  void _onWorkerMessage(JSObject event) {
+    final data = event.getProperty<JSAny?>('data'.toJS);
+    if (data == null || !data.isA<JSObject>()) return;
+    final msg = data as JSObject;
+    final type = msg.getProperty<JSString?>('type'.toJS)?.toDart;
+    if (type == 'ready') {
+      _workerInitialized = true;
+      final ready = _workerReady;
+      if (ready != null && !ready.isCompleted) ready.complete(true);
+      return;
+    }
+    if (type == 'initError') {
+      final error =
+          msg.getProperty<JSString?>('error'.toJS)?.toDart ?? 'init failed';
+      _disableWorker(error);
+      return;
+    }
+    final id = msg.getProperty<JSNumber?>('id'.toJS)?.toDartInt;
+    if (id == null) return;
+    final job = _pendingJobs.remove(id);
+    if (job == null || job.completer.isCompleted) return;
+    final succeeded = msg.getProperty<JSBoolean?>('ok'.toJS)?.toDart ?? false;
+    if (type == 'sceneResult') {
+      if (!succeeded) {
+        final error =
+            msg.getProperty<JSString?>('error'.toJS)?.toDart ??
+            'scene worker error';
+        job.completer.completeError(_WorkerUnavailable(error));
+        return;
+      }
+      try {
+        final envelope = msg.getProperty<JSObject>('envelope'.toJS);
+        job.completer.complete(_decodeSceneEnvelope(envelope));
+      } catch (error) {
+        job.completer.completeError(_WorkerUnavailable('$error'));
+      }
+      return;
+    }
+    if (type == 'result') {
+      if (!succeeded) {
+        final code =
+            msg.getProperty<JSNumber?>('code'.toJS)?.toDartInt ?? rejected;
+        final error = msg.getProperty<JSString?>('error'.toJS)?.toDart;
+        if (code == panicContained) {
+          _disableWorker(error ?? 'worker trapped');
+          job.completer.completeError(
+            _WorkerUnavailable(error ?? 'worker trapped'),
+          );
+          return;
+        }
+        job.completer.completeError(CoreException(code, error));
+        return;
+      }
+      final rawBuf = msg.getProperty<JSArrayBuffer>('responseBytes'.toJS);
+      final bytes = rawBuf.toDart.asUint8List();
+      job.completer.complete(jsonDecode(utf8.decode(bytes)));
+    }
+  }
+
+  Map<String, Object?> _decodeSceneEnvelope(JSObject envelope) {
+    final metaJson = envelope.getProperty<JSString>('metaJson'.toJS).toDart;
+    final scene = Map<String, Object?>.from(
+      jsonDecode(metaJson) as Map<String, Object?>,
+    );
+    final meshKeys = envelope
+        .getProperty<JSArray<JSString>>('meshKeys'.toJS)
+        .toDart;
+    final meshArrays = envelope
+        .getProperty<JSArray<JSFloat32Array>>('meshArrays'.toJS)
+        .toDart;
+    final meshes = <String, Object?>{};
+    final presenterMeshes = <String, Object?>{};
+    for (var i = 0; i < meshKeys.length; i++) {
+      final key = meshKeys[i].toDart;
+      final floats = meshArrays[i].toDart;
+      meshes[key] = floats;
+      presenterMeshes[key] = <String, Object?>{'vertices': floats};
+    }
+    if (scene['instanceOnly'] != true) {
+      scene['meshes'] = meshes;
+    }
+    scene['presenterMeshes'] = presenterMeshes;
+
+    final nodeMeshes = envelope
+        .getProperty<JSArray<JSString>>('nodeMeshes'.toJS)
+        .toDart;
+    final nodeTransparents = envelope
+        .getProperty<JSArray<JSBoolean>>('nodeTransparents'.toJS)
+        .toDart;
+    final nodeMatrices = envelope
+        .getProperty<JSArray<JSFloat32Array>>('nodeMatrices'.toJS)
+        .toDart;
+    final nodeNormalMatrices = envelope
+        .getProperty<JSArray<JSFloat32Array>>('nodeNormalMatrices'.toJS)
+        .toDart;
+    final nodeColors = envelope
+        .getProperty<JSArray<JSFloat32Array>>('nodeColors'.toJS)
+        .toDart;
+    scene['nodes'] = <Map<String, Object?>>[
+      for (var i = 0; i < nodeMeshes.length; i++)
+        <String, Object?>{
+          'mesh': nodeMeshes[i].toDart,
+          'transparent': nodeTransparents[i].toDart,
+          'matrix': nodeMatrices[i].toDart,
+          'normalMatrix': nodeNormalMatrices[i].toDart,
+          'color': nodeColors[i].toDart,
+        },
+    ];
+    return scene;
+  }
+
+  void _syncModelToWorker(String name, String digest, Uint8List bytes) {
+    final worker = _worker;
+    if (_workerDisabled || worker == null || !_workerInitialized) {
+      return;
+    }
+    if (_workerSyncedDigests.contains(digest)) return;
+    _workerSyncedDigests.add(digest);
+    final buf = _ownedTransferBuffer(bytes);
+    final msg = JSObject()
+      ..setProperty('type'.toJS, 'syncModel'.toJS)
+      ..setProperty('name'.toJS, name.toJS)
+      ..setProperty('digest'.toJS, digest.toJS)
+      ..setProperty('bytes'.toJS, buf);
+    worker.postMessage(msg, <JSAny?>[buf].toJS);
+  }
+
+  bool _syncPlanToWorker(int handle) {
+    final worker = _worker;
+    if (_workerDisabled || worker == null) return false;
+    final stateReply = state(handle);
+    if (!stateReply.succeeded || stateReply.text == null) return false;
+    final parsed = jsonDecode(stateReply.text!) as Map<String, Object?>;
+    final revisionKey =
+        '${parsed['document_revision']}:${parsed['asset_revision'] ?? 0}';
+    if (_workerPlanRevision[handle] == revisionKey) return true;
+    final encoded = encode(handle);
+    if (encoded.code != ok || encoded.bytes == null) return false;
+    final buf = _ownedTransferBuffer(encoded.bytes!);
+    final msg = JSObject()
+      ..setProperty('type'.toJS, 'syncPlan'.toJS)
+      ..setProperty('handle'.toJS, handle.toJS)
+      ..setProperty('revision'.toJS, revisionKey.toJS)
+      ..setProperty('bytes'.toJS, buf);
+    worker.postMessage(msg, <JSAny?>[buf].toJS);
+    _workerPlanRevision[handle] = revisionKey;
+    return true;
+  }
+
+  /// Cancels any queued background asset requests in the browser worker for [handle].
+  void cancelBackgroundAssetsForPlan(int handle) {
+    final worker = _worker;
+    if (worker != null && !_workerDisabled) {
+      final msg = JSObject()
+        ..setProperty('type'.toJS, 'cancelPlan'.toJS)
+        ..setProperty('handle'.toJS, handle.toJS);
+      worker.postMessage(msg);
+    }
+    final matchingIds = [
+      for (final entry in _pendingJobs.entries)
+        if (entry.value.handle == handle) entry.key,
+    ];
+    for (final id in matchingIds) {
+      final job = _pendingJobs.remove(id);
+      if (job != null && !job.completer.isCompleted) {
+        job.completer.completeError(const CoreException(canceled, 'canceled'));
+      }
+    }
+  }
+
+  /// Offloads model validation and dimension inspection onto the browser Asset
+  /// Worker via a transferable `ArrayBuffer`, returning `{digest, name, size}`
+  /// when the worker is available or null when falling back to main-thread import.
+  Future<Map<String, Object?>?> prepareModelInBackground(
+    String name,
+    Uint8List bytes, {
+    String? digest,
+  }) async {
+    if (!await _ensureWorkerReady()) return null;
+    final worker = _worker;
+    if (worker == null || _pendingJobs.length >= _maxPendingWorkerJobs) {
+      return null;
+    }
+    final id = _nextJobId++;
+    final completer = Completer<Object?>();
+    _pendingJobs[id] = _WorkerJob(id: id, handle: 0, completer: completer);
+    final buf = _ownedTransferBuffer(bytes);
+    final msg = JSObject()
+      ..setProperty('type'.toJS, 'prepareModel'.toJS)
+      ..setProperty('id'.toJS, id.toJS)
+      ..setProperty('name'.toJS, name.toJS)
+      ..setProperty('bytes'.toJS, buf);
+    if (digest != null) {
+      msg.setProperty('digest'.toJS, digest.toJS);
+    }
+    worker.postMessage(msg, <JSAny?>[buf].toJS);
+    try {
+      final result = await completer.future;
+      if (result is Map<String, Object?>) {
+        final importedDigest = result['digest'] as String?;
+        if (importedDigest != null) {
+          _workerSyncedDigests.add(importedDigest);
+        }
+        return result;
+      }
+      return null;
+    } on _WorkerUnavailable {
+      return null;
+    }
+  }
+
+  /// Terminates the dedicated browser Asset Worker if running.
+  void disposeWorker() {
+    _disableWorker('disposed');
+  }
+
+  Future<Object?> _runWorkerAssets(
+    int handle,
+    Map<String, Object?> request,
+  ) async {
+    if (!await _ensureWorkerReady()) {
+      throw const _WorkerUnavailable('worker unavailable');
+    }
+    final worker = _worker;
+    if (worker == null || _pendingJobs.length >= _maxPendingWorkerJobs) {
+      throw const _WorkerUnavailable('worker busy or unavailable');
+    }
+    final hasSpec = request['spec'] != null;
+    final digest = request['digest'] as String?;
+    final hasInstance = request['instanceId'] != null;
+    final usePlanHandle =
+        !hasSpec &&
+        (hasInstance ||
+            digest == null ||
+            !_workerSyncedDigests.contains(digest));
+    if (usePlanHandle && !_syncPlanToWorker(handle)) {
+      throw const _WorkerUnavailable('could not sync plan snapshot');
+    }
+    final id = _nextJobId++;
+    final completer = Completer<Object?>();
+    _pendingJobs[id] = _WorkerJob(id: id, handle: handle, completer: completer);
+    final reqBytes = Uint8List.fromList(utf8.encode(jsonEncode(request)));
+    final reqBuf = reqBytes.buffer.toJS;
+    final msg = JSObject()
+      ..setProperty('type'.toJS, 'assets'.toJS)
+      ..setProperty('id'.toJS, id.toJS)
+      ..setProperty('handle'.toJS, handle.toJS)
+      ..setProperty('usePlanHandle'.toJS, usePlanHandle.toJS)
+      ..setProperty('requestBytes'.toJS, reqBuf);
+    worker.postMessage(msg, <JSAny?>[reqBuf].toJS);
+    return completer.future;
+  }
+
+  Future<Object?> _prepareSceneInWorker(
+    int handle,
+    Uint8List sceneJsonBytes,
+  ) async {
+    if (!await _ensureWorkerReady()) return null;
+    final worker = _worker;
+    if (worker == null || _pendingJobs.length >= _maxPendingWorkerJobs) {
+      return null;
+    }
+    final id = _nextJobId++;
+    final completer = Completer<Object?>();
+    _pendingJobs[id] = _WorkerJob(id: id, handle: handle, completer: completer);
+    final buf = _ownedTransferBuffer(sceneJsonBytes);
+    final msg = JSObject()
+      ..setProperty('type'.toJS, 'prepareSceneArrays'.toJS)
+      ..setProperty('id'.toJS, id.toJS)
+      ..setProperty('handle'.toJS, handle.toJS)
+      ..setProperty('sceneJsonBytes'.toJS, buf);
+    worker.postMessage(msg, <JSAny?>[buf].toJS);
+    try {
+      return await completer.future;
+    } on _WorkerUnavailable {
+      return null;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
   // DomowikCore
   // ---------------------------------------------------------------------------
 
@@ -294,7 +748,18 @@ class WebCore implements DomowikCore {
       _status('domowik_plan_mark_saved', [_big(handle), _big(revision)]);
 
   @override
-  int close(int handle) => _status('domowik_plan_close', [_big(handle)]);
+  int close(int handle) {
+    _workerPlanRevision.remove(handle);
+    final worker = _worker;
+    if (worker != null && !_workerDisabled) {
+      final msg = JSObject()
+        ..setProperty('type'.toJS, 'closeHandle'.toJS)
+        ..setProperty('handle'.toJS, handle.toJS);
+      worker.postMessage(msg);
+    }
+    cancelBackgroundAssetsForPlan(handle);
+    return _status('domowik_plan_close', [_big(handle)]);
+  }
 
   @override
   CoreReply execute(int handle, String request) =>
@@ -424,13 +889,25 @@ class WebCore implements DomowikCore {
     try {
       final dataPtr = _copyIn(bytes);
       try {
-        return _withBuf('domowik_plan_import_model', [
+        final reply = _withBuf('domowik_plan_import_model', [
           _big(handle),
           namePtr.toJS,
           _big(nameBytes.length),
           dataPtr.toJS,
           _big(bytes.length),
         ]);
+        if (reply.succeeded && reply.text != null) {
+          try {
+            final parsed = jsonDecode(reply.text!) as Map<String, Object?>;
+            final digest = parsed['digest'] as String?;
+            if (digest != null) {
+              _syncModelToWorker(name, digest, bytes);
+            }
+          } catch (_) {
+            // Worker mirror is best-effort; authoritative import succeeded.
+          }
+        }
+        return reply;
       } finally {
         if (_failure == null) _free(dataPtr, bytes.length);
       }
@@ -444,8 +921,37 @@ class WebCore implements DomowikCore {
     int handle,
     Map<String, Object?> request,
   ) async {
-    // One thread: yield to the event loop first so the UI can paint the
-    // "working" state, then run inline.
+    final kind = request['kind'] as String?;
+    // Heavy read-only model/preview decodes execute on the dedicated browser
+    // Asset Worker via transferable ArrayBuffers when available.
+    if (kind != null && _workerAssetKinds.contains(kind)) {
+      try {
+        return await _runWorkerAssets(handle, request);
+      } on _WorkerUnavailable {
+        // Fall through gracefully to inline execution when Workers are
+        // unavailable (e.g. headless test harnesses without asset_worker.js).
+      }
+    }
+    if (kind == 'scene') {
+      // Scene derivation updates the main-thread Plan's `view_scene` and
+      // `sceneToken` (needed by synchronous `pick3d`/`placement3d`/`mesh`),
+      // then offloads heavy JSON parsing and Float32Array packing onto the
+      // dedicated worker via transferable ArrayBuffers when available.
+      await Future<void>.delayed(Duration.zero);
+      final raw = _request(
+        'domowik_plan_assets',
+        handle,
+        jsonEncode(request),
+        binary: true,
+      );
+      if (!raw.succeeded) throw CoreException(raw.code, lastError(handle));
+      final bytes = raw.bytes!;
+      final packed = await _prepareSceneInWorker(handle, bytes);
+      if (packed != null) return packed;
+      return jsonDecode(utf8.decode(bytes));
+    }
+    // Mutating requests (`place`, `placeParametric`, `clearPlacementPreview`)
+    // and `mesh` reads must run against the authoritative main-thread Plan.
     await Future<void>.delayed(Duration.zero);
     final reply = assets(handle, jsonEncode(request));
     if (!reply.succeeded) throw CoreException(reply.code, lastError(handle));
