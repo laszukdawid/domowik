@@ -238,5 +238,197 @@ int main(int argc,char** argv) {
     g_assert_cmpfloat(std::abs(persp[1]-2.f),<=,1e-3f);
     g_assert_cmpfloat(std::abs(persp[2]-5.f),<=,1e-3f);
   });
+  g_test_add_func("/scene/finish-decode-and-cache-invalidation",[]{
+    const float vertices[30]={};
+    auto make_finish=[](const char* pattern,double roughness,double mod_x){
+      auto* f=fl_value_new_map();
+      fl_value_set_string_take(f,"pattern",fl_value_new_string(pattern));
+      const double mod[2]={mod_x,0.6};
+      fl_value_set_string_take(f,"moduleM",fl_value_new_float_list(mod,2));
+      fl_value_set_string_take(f,"groutM",fl_value_new_float(0.003));
+      const double grout[3]={0.72,0.70,0.66};
+      fl_value_set_string_take(f,"groutColor",fl_value_new_float_list(grout,3));
+      fl_value_set_string_take(f,"rotationRad",fl_value_new_float(0.0));
+      fl_value_set_string_take(f,"roughness",fl_value_new_float(roughness));
+      fl_value_set_string_take(f,"seed",fl_value_new_int(42));
+      fl_value_set_string_take(f,"floorTopOnly",fl_value_new_bool(true));
+      const double orig[3]={0,0,0},u[3]={1,0,0},v[3]={0,0,-1};
+      fl_value_set_string_take(f,"uvOrigin",fl_value_new_float_list(orig,3));
+      fl_value_set_string_take(f,"uvUAxis",fl_value_new_float_list(u,3));
+      fl_value_set_string_take(f,"uvVAxis",fl_value_new_float_list(v,3));
+      return f;
+    };
+    auto make_mesh=[&](FlValue* finish){
+      auto* m=fl_value_new_map();
+      fl_value_set_string_take(m,"vertices",fl_value_new_float32_list(vertices,30));
+      if(finish)fl_value_set_string_take(m,"finish",finish);
+      return m;
+    };
+    g_autoptr(FlValue) m_tile=make_mesh(make_finish("ceramic-tile",0.35,0.6));
+    g_autoptr(FlValue) m_wood=make_mesh(make_finish("wood-plank",0.48,0.18));
+    g_autoptr(FlValue) m_plain=make_mesh(nullptr);
+    Mesh tile,wood,plain;
+    g_assert_true(decode_mesh(m_tile,tile));
+    g_assert_true(decode_mesh(m_wood,wood));
+    g_assert_true(decode_mesh(m_plain,plain));
+    g_assert_cmpint(tile.finish.pattern,==,2);
+    g_assert_cmpint(wood.finish.pattern,==,5);
+    g_assert_cmpint(plain.finish.pattern,==,0);
+    g_assert_true(same_mesh(tile,tile));
+    g_assert_false(same_mesh(tile,wood));
+    g_assert_false(same_mesh(tile,plain));
+
+    // Invalid pattern or out-of-range roughness/module is rejected cleanly.
+    g_autoptr(FlValue) m_bad_pat=make_mesh(make_finish("unknown-pattern",0.5,0.6));
+    g_autoptr(FlValue) m_bad_rough=make_mesh(make_finish("ceramic-tile",1.5,0.6));
+    g_autoptr(FlValue) m_bad_mod=make_mesh(make_finish("ceramic-tile",0.5,0.0));
+    Mesh bad;
+    g_assert_false(decode_mesh(m_bad_pat,bad));
+    g_assert_false(decode_mesh(m_bad_rough,bad));
+    g_assert_false(decode_mesh(m_bad_mod,bad));
+
+    // Transparent pass ordering places finish floor zones ahead of contact shadows.
+    g_assert_cmpint(transparent_pass_rank("geometry:finish:floor:l0:z0"),==,0);
+    g_assert_cmpint(transparent_pass_rank("builtin:contact_shadow"),==,1);
+    g_assert_cmpint(transparent_pass_rank("builtin:door_glass"),==,2);
+  });
+  g_test_add_func("/scene/render-options-decoding",[]{
+    Renderer renderer;
+    const auto snapshot=snapshot_meshes(&renderer);
+    g_autoptr(FlValue) args=packet();
+    fl_value_set_string_take(args,"shadowsEnabled",fl_value_new_bool(true));
+    fl_value_set_string_take(args,"finishDetail",fl_value_new_int(2));
+    fl_value_set_string_take(args,"specularEnabled",fl_value_new_bool(false));
+    PreparedScene prepared;std::string error;
+    g_assert_true(prepare_scene(args,snapshot,prepared,error));
+    g_assert_true(prepared.has_render_options);
+    g_assert_true(prepared.shadows_enabled);
+    g_assert_cmpint(prepared.finish_detail,==,2);
+    g_assert_false(prepared.specular_enabled);
+  });
+  g_test_add_func("/scene/gl/persistent-vaos-and-shadows",[]{
+    if(!g_getenv("DOMOWIK_TEST_GL")){g_test_skip("Run with DOMOWIK_TEST_GL=1 under Xvfb");return;}
+    g_assert_true(gtk_init_check(nullptr,nullptr));
+    auto* window=gtk_window_new(GTK_WINDOW_TOPLEVEL);auto* area=gtk_gl_area_new();
+    gtk_gl_area_set_required_version(GTK_GL_AREA(area),3,2);
+    gtk_container_add(GTK_CONTAINER(window),area);gtk_widget_show_all(window);
+    gtk_gl_area_make_current(GTK_GL_AREA(area));
+    g_assert_null(gtk_gl_area_get_error(GTK_GL_AREA(area)));
+    auto* texture=reinterpret_cast<DomowikSceneTexture*>(g_object_new(domowik_scene_texture_get_type(),nullptr));
+    auto* r=texture->renderer;r->requested_width=r->requested_height=64;
+    r->camera=kIdentityMat4;
+
+    auto make_quad=[](float y,float size){
+      std::vector<float> verts;
+      for(auto p:{std::array<float,3>{-size,y,-size},{size,y,-size},{size,y,size},
+                  {-size,y,-size},{size,y,size},{-size,y,size}}){
+        verts.insert(verts.end(),p.begin(),p.end());
+        verts.insert(verts.end(),{0.f,1.f,0.f,1.f,1.f,1.f,1.f});
+      }
+      return verts;
+    };
+    auto make_instance=[](float tx,float ty,float tz){
+      return std::vector<float>{
+        1,0,0,0, 0,1,0,0, 0,0,1,0, tx,ty,tz,1,
+        1,0,0, 0,1,0, 0,0,1,
+        0.82f,0.74f,0.62f,1.f
+      };
+    };
+
+    // Build a procedural ceramic-tile floor quad + opaque shadow caster quad above it.
+    auto floor_mesh=std::make_shared<Mesh>(make_quad(0.f,0.8f));
+    floor_mesh->finish.pattern=2; // ceramic-tile
+    floor_mesh->finish.module_m={0.4f,0.4f};
+    floor_mesh->finish.grout_m=0.008f;
+    floor_mesh->finish.grout_color={0.55f,0.52f,0.48f};
+    floor_mesh->finish.roughness=0.35f;
+    floor_mesh->finish.floor_top_only=true;
+    auto caster_mesh=std::make_shared<Mesh>(make_quad(0.4f,0.25f));
+
+    r->meshes.emplace("geometry:finish:floor:l0:z0",floor_mesh);
+    r->meshes.emplace("caster",caster_mesh);
+    r->groups={
+      Group{"geometry:finish:floor:l0:z0",false,make_instance(0.f,0.f,0.f),0,0},
+      Group{"caster",false,make_instance(0.f,0.f,0.f),0,0},
+    };
+    update_shadow_caster_state(r);
+    r->requested_shadows_enabled=false;
+    r->requested_finish_detail=0; // Fast simplified finish
+    r->requested_specular_enabled=false;
+    r->scene_dirty=true;
+
+    uint32_t target,name,width,height;GError* error=nullptr;
+    g_assert_true(populate(FL_TEXTURE_GL(texture),&target,&name,&width,&height,&error));
+    g_assert_no_error(error);
+    g_assert_cmpuint(r->vao_allocations,==,2);
+    g_assert_cmpuint(r->shadow_passes,==,0); // Fast/Standard never renders shadow pass
+    g_assert_cmpuint(glGetError(),==,GL_NO_ERROR);
+
+    // Enable Realistic settled mode (shadows + enhanced finish): renders shadow pass ONCE.
+    r->requested_shadows_enabled=true;
+    r->requested_finish_detail=2;
+    r->requested_specular_enabled=true;
+    g_assert_true(populate(FL_TEXTURE_GL(texture),&target,&name,&width,&height,&error));
+    g_assert_no_error(error);
+    g_assert_cmpuint(r->shadow_passes,==,1);
+    g_assert_false(r->shadow_dirty);
+    g_assert_cmpuint(r->vao_allocations,==,2); // no VAO realloc on camera/options change
+    g_assert_cmpuint(glGetError(),==,GL_NO_ERROR);
+
+    // Camera-only orbit frames MUST NOT rebuild shadow map or reallocate VAOs.
+    for(int i=0;i<5;++i){
+      r->camera[12]=0.05f*static_cast<float>(i+1);
+      g_assert_true(populate(FL_TEXTURE_GL(texture),&target,&name,&width,&height,&error));
+      g_assert_no_error(error);
+    }
+    g_assert_cmpuint(r->shadow_passes,==,1);
+    g_assert_cmpuint(r->vao_allocations,==,2);
+
+    // In-place caster transform update: reuses persistent VAO via glBufferSubData
+    // and invalidates shadow map cleanly -> shadow_passes increments to 2.
+    const uint64_t uploads_before=r->instance_uploads;
+    const uint64_t subdata_before=r->instance_subdata_updates;
+    r->groups[1].instances=make_instance(0.2f,0.f,0.f);
+    update_shadow_caster_state(r);
+    r->scene_dirty=true;
+    g_assert_true(populate(FL_TEXTURE_GL(texture),&target,&name,&width,&height,&error));
+    g_assert_no_error(error);
+    g_assert_cmpuint(r->vao_allocations,==,2); // persistent VAO reused!
+    g_assert_cmpuint(r->instance_subdata_updates,==,subdata_before+1);
+    g_assert_cmpuint(r->instance_uploads,==,uploads_before+1); // unchanged floor skipped!
+    g_assert_cmpuint(r->shadow_passes,==,2);
+
+    // Geometric capacity growth (1 -> 3 instances) grows VBO cleanly WITHOUT reallocating VAO.
+    std::vector<float> three=make_instance(0.2f,0.f,0.f);
+    const auto second=make_instance(-0.2f,0.f,0.f);
+    const auto third=make_instance(0.f,0.f,0.2f);
+    three.insert(three.end(),second.begin(),second.end());
+    three.insert(three.end(),third.begin(),third.end());
+    r->groups[1].instances=std::move(three);
+    update_shadow_caster_state(r);
+    r->scene_dirty=true;
+    g_assert_true(populate(FL_TEXTURE_GL(texture),&target,&name,&width,&height,&error));
+    g_assert_no_error(error);
+    g_assert_cmpuint(r->vao_allocations,==,2);
+    g_assert_cmpuint(r->shadow_passes,==,3);
+    g_assert_cmpuint(glGetError(),==,GL_NO_ERROR);
+
+    // Subsequent update within grown capacity (2 instances) uses glBufferSubData!
+    const uint64_t subdata_after_grow=r->instance_subdata_updates;
+    std::vector<float> two=make_instance(0.15f,0.f,0.f);
+    two.insert(two.end(),second.begin(),second.end());
+    r->groups[1].instances=std::move(two);
+    update_shadow_caster_state(r);
+    r->scene_dirty=true;
+    g_assert_true(populate(FL_TEXTURE_GL(texture),&target,&name,&width,&height,&error));
+    g_assert_no_error(error);
+    g_assert_cmpuint(r->vao_allocations,==,2);
+    g_assert_cmpuint(r->instance_subdata_updates,==,subdata_after_grow+1);
+    g_assert_cmpuint(glGetError(),==,GL_NO_ERROR);
+
+    clear_gpu(r);g_object_unref(texture);
+    {std::lock_guard<std::mutex> lock(retired_mutex);for(auto* old:retired)delete old;retired.clear();}
+    gtk_widget_destroy(window);
+  });
   return g_test_run();
 }

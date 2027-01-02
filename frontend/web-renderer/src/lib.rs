@@ -242,4 +242,83 @@ mod tests {
         assert_eq!(mapped[0].mesh, "textured_pbr");
         assert_eq!(mapped[1].mesh, "untextured_chrome");
     }
+
+    #[test]
+    fn resident_omitted_frame_and_surface_finish_round_trip_with_fail_closed_validation() {
+        use domowik_scene_wire::{
+            encode_frame, EncodeOptions, SurfaceFinish, SurfaceFinishPattern,
+        };
+        use std::collections::BTreeSet;
+
+        let tri: Vec<f32> = vec![0.0; 30];
+        let floor_finish = SurfaceFinish {
+            pattern: SurfaceFinishPattern::WoodPlank,
+            module_m: [0.18, 1.2],
+            grout_m: 0.002,
+            grout_color: [0.22, 0.16, 0.11],
+            secondary_color: None,
+            rotation_rad: 0.0,
+            roughness: 0.45,
+            seed: 7,
+            floor_top_only: true,
+            uv_origin: [0.0, 0.0, 0.0],
+            uv_u_axis: [1.0, 0.0, 0.0],
+            uv_v_axis: [0.0, 0.0, -1.0],
+        };
+        let finishes = BTreeMap::from([(
+            "geometry:finish:floor:l0:z0".to_owned(),
+            floor_finish.clone(),
+        )]);
+        let resident = BTreeSet::from(["sha256:sofa".to_owned()]);
+        let wire_instances = vec![
+            Instance {
+                mesh: 0,
+                transparent: false,
+                matrix: [1.0; 16],
+                normal_matrix: [1.0; 9],
+                color: [0.65, 0.48, 0.32, 1.0],
+            },
+            Instance {
+                mesh: 1,
+                transparent: false,
+                matrix: [1.0; 16],
+                normal_matrix: [1.0; 9],
+                color: [1.0; 4],
+            },
+        ];
+        let bytes = encode_frame(
+            Header::default(),
+            [
+                ("geometry:finish:floor:l0:z0", tri.as_slice()),
+                ("sha256:sofa", tri.as_slice()),
+            ],
+            &wire_instances,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &EncodeOptions {
+                resident_meshes: Some(&resident),
+                finishes: Some(&finishes),
+            },
+        )
+        .unwrap();
+        let frame = decode(&bytes).unwrap();
+        assert_eq!(
+            frame.finishes.get("geometry:finish:floor:l0:z0"),
+            Some(&floor_finish)
+        );
+        assert!(frame.resident_meshes.contains("sha256:sofa"));
+        let incoming: Vec<&str> = frame.incoming_meshes().map(|(k, _)| k).collect();
+        assert_eq!(incoming, vec!["geometry:finish:floor:l0:z0"]);
+        // Fail-closed validation catches missing resident mesh (e.g. after WebGPU reset).
+        let empty_resident = BTreeSet::new();
+        assert!(frame.validate_resident_keys(&resident).is_ok());
+        assert_eq!(
+            frame.validate_resident_keys(&empty_resident).unwrap_err(),
+            vec!["sha256:sofa".to_owned()]
+        );
+        let mapped = instances(&frame);
+        assert_eq!(mapped.len(), 2);
+        assert_eq!(mapped[0].mesh, "geometry:finish:floor:l0:z0");
+        assert_eq!(mapped[1].mesh, "sha256:sofa");
+    }
 }

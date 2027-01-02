@@ -781,6 +781,90 @@ void main() {
         await tester.pumpAndSettle();
       },
     );
+
+    testWidgets(
+      'ThreeDView forwards shadowsEnabled, finishDetail, and specularEnabled across modes and settle',
+      (tester) async {
+        final cameraPackets = <Map<Object?, Object?>>[];
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          ThreeDViewState.channel,
+          (call) async {
+            if (call.method == 'create') {
+              return {'textureId': 91, 'session': 4};
+            }
+            if (call.method == 'camera' || call.method == 'scene') {
+              cameraPackets.add(
+                Map<Object?, Object?>.from(call.arguments as Map),
+              );
+            }
+            return null;
+          },
+        );
+        addTearDown(
+          () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+            ThreeDViewState.channel,
+            null,
+          ),
+        );
+
+        final controller = RenderQualityController(
+          requestedMode: RenderQualityMode.standard,
+        );
+        addTearDown(controller.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: ThreeDView(
+                core: const _SceneCore(),
+                handle: 1,
+                revision: 1,
+                levelIds: const ['level'],
+                ghostedIds: const [],
+                floorElevationMm: 0,
+                active: true,
+                qualityController: controller,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Standard mode: shadows OFF, filtered finish detail (1), specular ON.
+        expect(cameraPackets, isNotEmpty);
+        expect(cameraPackets.last['shadowsEnabled'], isFalse);
+        expect(cameraPackets.last['finishDetail'], 1);
+        expect(cameraPackets.last['specularEnabled'], isTrue);
+
+        // Switch to Fast: shadows OFF, simplified finish (0), specular OFF.
+        controller.setRequestedMode(RenderQualityMode.fast);
+        await tester.pump();
+        expect(cameraPackets.last['shadowsEnabled'], isFalse);
+        expect(cameraPackets.last['finishDetail'], 0);
+        expect(cameraPackets.last['specularEnabled'], isFalse);
+
+        // Switch to Realistic (settled): shadows ON, enhanced finish (2), specular ON.
+        controller.setRequestedMode(RenderQualityMode.realistic);
+        await tester.pump();
+        expect(cameraPackets.last['shadowsEnabled'], isTrue);
+        expect(cameraPackets.last['finishDetail'], 2);
+        expect(cameraPackets.last['specularEnabled'], isTrue);
+
+        // Orbit drag in Realistic disables shadows immediately during interaction.
+        await tester.drag(find.byType(Texture), const Offset(50, 10));
+        await tester.pump();
+        expect(cameraPackets.last['shadowsEnabled'], isFalse);
+        expect(cameraPackets.last['finishDetail'], 1);
+
+        // Settling after 350ms re-enables shadows automatically without needing a resize.
+        await tester.pump(const Duration(milliseconds: 360));
+        expect(cameraPackets.last['shadowsEnabled'], isTrue);
+        expect(cameraPackets.last['finishDetail'], 2);
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pumpAndSettle();
+      },
+    );
   });
 
   group('Safe 2D enforcement and .domo isolation', () {

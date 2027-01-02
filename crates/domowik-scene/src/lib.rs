@@ -7,7 +7,7 @@
 
 use domowik_format::{Document, Point, Side};
 use domowik_geometry::{polygon::Polygon, walls};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
@@ -29,8 +29,10 @@ pub const VERTEX_FLOATS: usize = 10;
 pub const WALL_MESH: &str = "builtin:wall";
 /// Built-in mesh key for soft planar floor contact shadows under floor-standing assets.
 pub const CONTACT_SHADOW_MESH: &str = "builtin:contact_shadow";
-/// Vertical lift of contact shadows above the host level floor slab, in metres.
+/// Vertical lift of contact shadows above the supporting floor or host surface, in metres.
 pub const CONTACT_SHADOW_LIFT_M: f64 = 0.0015;
+/// Outward normal offset for wall finish region quads above the host wall face, in millimetres.
+pub const WALL_FINISH_OFFSET_MM: f64 = 0.5;
 /// Peak opacity multiplier for contact shadow nodes (multiplied by level alpha and vertex alpha).
 pub const CONTACT_SHADOW_ALPHA: f32 = 0.28;
 
@@ -40,6 +42,7 @@ const DEFAULT_WALL_COLOR: domowik_format::appearance::RgbColor =
     domowik_format::appearance::RgbColor([232, 220, 196]);
 /// Display-space floor finish when no resolved room floor style is stored.
 const DEFAULT_FLOOR_RGB: [f32; 3] = [0.72, 0.67, 0.57];
+const DEFAULT_FLOOR_HEX: &str = "#B8AB91";
 /// Display-space window sill finish when no explicit sill colour is stored.
 const DEFAULT_SILL_RGB: [f32; 3] = [0.93, 0.92, 0.89];
 /// Display-space ceiling finish when ceilings are enabled.
@@ -52,7 +55,143 @@ pub struct BuildOptions {
     pub show_ceilings: bool,
 }
 
-fn room_floor_rgb(doc: &Document, level_id: Uuid, room: &Polygon) -> [f32; 3] {
+/// Explicit procedural surface finish descriptor attached to floor finish
+/// zones and wall finish regions, replacing colour heuristics without
+/// overloading negative texture-layer sentinels (`-2`/`-3`).
+///
+/// Surface-local coordinates in metres are defined deterministically from
+/// mesh-local vertex positions via [`Self::uv_at`]:
+/// - Floor finish zones: plan-space XZ in metres (`u = x`, `v = -z`).
+/// - Wall finish regions: wall-local `(along_wall_m, height_m)` in metres.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SurfaceFinishData {
+    pub pattern: domowik_format::finishes::SurfaceFinishPattern,
+    /// Physical `[width_m, height_m]` of a tile, plank, mosaic strip, or
+    /// mineral speckle scale, in metres (finite and positive).
+    pub module_m: [f32; 2],
+    /// Joint / grout / bevel seam width in metres (`>= 0.0`).
+    pub grout_m: f32,
+    /// Display-space sRGB `[r, g, b]` in `[0.0, 1.0]` for grout/joints.
+    pub grout_color: [f32; 3],
+    /// Optional secondary display-space sRGB `[r, g, b]` for multi-tone
+    /// patterns (`granite-speckled`, `wood-plank`, `mosaic-linear`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_color: Option<[f32; 3]>,
+    /// Pattern orientation in radians counter-clockwise.
+    pub rotation_rad: f32,
+    /// Surface roughness in `[0.04, 1.0]`.
+    pub roughness: f32,
+    /// Deterministic visual variation seed.
+    pub seed: u32,
+    /// True for floor slabs (apply procedural pattern only on the upward top
+    /// cap while keeping vertical slab edges solid); false for wall quads.
+    pub floor_top_only: bool,
+    /// Mesh-space UV origin in metres.
+    pub uv_origin: [f32; 3],
+    /// Unit mesh-space U axis (metres per unit U).
+    pub uv_u_axis: [f32; 3],
+    /// Unit mesh-space V axis (metres per unit V).
+    pub uv_v_axis: [f32; 3],
+}
+
+impl SurfaceFinishData {
+    /// Builds renderer-neutral finish metadata from an authoritative
+    /// [`domowik_format::finishes::SurfaceFinishSpec`] and planar UV basis.
+    pub fn from_spec(
+        spec: &domowik_format::finishes::SurfaceFinishSpec,
+        floor_top_only: bool,
+        uv_origin: [f32; 3],
+        uv_u_axis: [f32; 3],
+        uv_v_axis: [f32; 3],
+    ) -> Result<(Self, [f32; 3]), String> {
+        use domowik_format::finishes::SurfaceFinishPattern;
+        spec.validate()?;
+        let base_rgb = spec.base_rgb()?.rgb();
+        let default_module_m = match spec.pattern {
+            SurfaceFinishPattern::Solid => [1.0_f32, 1.0],
+            SurfaceFinishPattern::CeramicTile => [0.60, 0.60],
+            SurfaceFinishPattern::MosaicLinear => [0.15, 0.05],
+            SurfaceFinishPattern::GraniteSpeckled => [0.06, 0.06],
+            SurfaceFinishPattern::WoodPlank => [1.20, 0.18],
+        };
+        let module_m = match spec.module_mm {
+            Some([w, h]) => [
+                ((w / 1000.0) as f32).max(1e-3),
+                ((h / 1000.0) as f32).max(1e-3),
+            ],
+            None => default_module_m,
+        };
+        let default_grout_m = match spec.pattern {
+            SurfaceFinishPattern::Solid | SurfaceFinishPattern::GraniteSpeckled => 0.0_f32,
+            SurfaceFinishPattern::CeramicTile => 0.003,
+            SurfaceFinishPattern::MosaicLinear => 0.002,
+            SurfaceFinishPattern::WoodPlank => 0.0015,
+        };
+        let grout_m = spec
+            .grout_mm
+            .map(|g| ((g / 1000.0) as f32).max(0.0))
+            .unwrap_or(default_grout_m);
+        let grout_color = match spec.grout_rgb()? {
+            Some(c) => c.rgb(),
+            None => {
+                let scale = if spec.pattern == SurfaceFinishPattern::WoodPlank {
+                    0.62
+                } else {
+                    0.78
+                };
+                base_rgb.map(|c| (c * scale).clamp(0.0, 1.0))
+            }
+        };
+        let secondary_color = spec.palette_rgb()?.first().map(|c| c.rgb());
+        let default_roughness = match spec.pattern {
+            SurfaceFinishPattern::Solid => 0.78_f32,
+            SurfaceFinishPattern::CeramicTile => 0.34,
+            SurfaceFinishPattern::MosaicLinear => 0.28,
+            SurfaceFinishPattern::GraniteSpeckled => 0.50,
+            SurfaceFinishPattern::WoodPlank => 0.54,
+        };
+        let roughness = spec
+            .roughness
+            .map(|r| (r as f32).clamp(0.04, 1.0))
+            .unwrap_or(default_roughness);
+        Ok((
+            Self {
+                pattern: spec.pattern,
+                module_m,
+                grout_m,
+                grout_color,
+                secondary_color,
+                rotation_rad: spec.rotation_deg.to_radians() as f32,
+                roughness,
+                seed: spec.seed,
+                floor_top_only,
+                uv_origin,
+                uv_u_axis,
+                uv_v_axis,
+            },
+            base_rgb,
+        ))
+    }
+
+    /// Evaluates the surface-local `(u_m, v_m)` coordinate in metres for a
+    /// mesh-local vertex position.
+    pub fn uv_at(&self, pos: [f32; 3]) -> [f32; 2] {
+        let dx = pos[0] - self.uv_origin[0];
+        let dy = pos[1] - self.uv_origin[1];
+        let dz = pos[2] - self.uv_origin[2];
+        [
+            dx * self.uv_u_axis[0] + dy * self.uv_u_axis[1] + dz * self.uv_u_axis[2],
+            dx * self.uv_v_axis[0] + dy * self.uv_v_axis[1] + dz * self.uv_v_axis[2],
+        ]
+    }
+}
+
+fn room_record_for_polygon<'a>(
+    doc: &'a Document,
+    level_id: Uuid,
+    room: &Polygon,
+) -> Option<&'a domowik_format::RoomRecord> {
     use domowik_geometry::arrangement::{classify_point, Containment};
     let mut records: Vec<_> = doc.room_records_on_level(level_id).collect();
     records.sort_by_key(|r| r.id);
@@ -64,15 +203,36 @@ fn room_floor_rgb(doc: &Document, level_id: Uuid, room: &Polygon) -> [f32; 3] {
                 .iter()
                 .all(|hole| classify_point(seed, hole) == Containment::Outside)
         {
-            if let Some(style_ref) = record.floor_style_ref.as_deref() {
-                if let Some(finish) = domowik_format::layout::FloorFinish::resolve(style_ref) {
-                    return finish.color.rgb();
-                }
+            return Some(record);
+        }
+    }
+    None
+}
+
+fn room_floor_rgb(doc: &Document, level_id: Uuid, room: &Polygon) -> [f32; 3] {
+    if let Some(record) = room_record_for_polygon(doc, level_id, room) {
+        if let Some(style_ref) = record.floor_style_ref.as_deref() {
+            if let Some(finish) = domowik_format::layout::FloorFinish::resolve(style_ref) {
+                return finish.color.rgb();
             }
-            break;
         }
     }
     DEFAULT_FLOOR_RGB
+}
+
+fn room_base_finish_spec(
+    record: &domowik_format::RoomRecord,
+) -> domowik_format::finishes::SurfaceFinishSpec {
+    use domowik_format::finishes::SurfaceFinishSpec;
+    if let Some(style_ref) = record.floor_style_ref.as_deref() {
+        if let Some(spec) = SurfaceFinishSpec::from_preset(style_ref) {
+            return spec;
+        }
+        if let Some(finish) = domowik_format::layout::FloorFinish::resolve(style_ref) {
+            return SurfaceFinishSpec::from_floor_finish(finish);
+        }
+    }
+    SurfaceFinishSpec::solid(DEFAULT_FLOOR_HEX)
 }
 
 fn wall_faces_default(alpha: f32) -> [f32; 4] {
@@ -104,6 +264,11 @@ pub struct Scene {
     pub radius: f32,
     pub nodes: Vec<Node>,
     pub meshes: BTreeMap<String, Vec<f32>>,
+    /// Explicit procedural surface finishes keyed by mesh name for disjoint
+    /// `floorFinishZones` slabs and opening-cut `wallFinishRegions` quads.
+    /// Absent for legacy scenes so serialization stays byte-identical.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub finishes: BTreeMap<String, SurfaceFinishData>,
     pub required_models: Vec<String>,
     pub diagnostics: Vec<String>,
 }
@@ -239,6 +404,162 @@ pub fn contact_shadow() -> Vec<f32> {
     out
 }
 
+/// Resolved supporting surface for an asset's planar contact shadow.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContactShadowReceiver {
+    /// World-space elevation of the receiving floor or host top surface, in metres.
+    pub elevation_m: f64,
+    /// True when the shadow rests on an elevated supporting asset's top surface
+    /// rather than the host level's floor slab.
+    pub on_host_surface: bool,
+}
+
+fn contact_shadow_excluded(
+    asset: &domowik_format::AssetInstance,
+    pose: &asset_pose::Placement,
+) -> bool {
+    use domowik_format::{AssetAttachment, AssetRole};
+    if matches!(
+        asset.attachment,
+        Some(AssetAttachment::FloorSurface { .. } | AssetAttachment::Ceiling { .. })
+    ) {
+        return true;
+    }
+    if matches!(asset.role, Some(AssetRole::Rug | AssetRole::LampCeiling)) {
+        return true;
+    }
+    if let Some(AssetAttachment::Wall { elevation_mm, .. }) = asset.attachment {
+        if elevation_mm > 25.0 {
+            return true;
+        }
+    }
+    !pose.position_m[1].is_finite()
+        || !pose.scale_m[0].is_finite()
+        || !pose.scale_m[2].is_finite()
+        || pose.scale_m[0] <= 0.0
+        || pose.scale_m[2] <= 0.0
+}
+
+/// Resolves whether a placed asset should receive a planar contact shadow and
+/// the exact world-space elevation of its supporting surface:
+///
+/// 1. Explicit `supportedBy` attachment: projects onto the supporting host's
+///    top surface (`host_top_y`), never onto the distant floor below.
+/// 2. Floor-resting asset (within ±50 mm of `level_elevation_mm`): projects
+///    onto the host level floor slab.
+/// 3. Elevated floor placement (`attachment` is `None` or `Floor`) resting on
+///    another asset's top surface on the same level (within `[-20, +50]` mm
+///    vertically and within the host's oriented XZ footprint): projects onto
+///    that supporting host's top surface.
+/// 4. Floating/midair, rug, ceiling, or wall-mounted (>25 mm) assets: `None`.
+pub fn resolve_contact_shadow_receiver(
+    doc: &Document,
+    asset: &domowik_format::AssetInstance,
+    pose: &asset_pose::Placement,
+    origin_mm: [f64; 2],
+    level_elevation_mm: f64,
+    height_ratio_for: impl Fn(&domowik_format::AssetInstance) -> f64,
+) -> Option<ContactShadowReceiver> {
+    use domowik_format::{AssetAttachment, AssetRole};
+    if contact_shadow_excluded(asset, pose) {
+        return None;
+    }
+    let host_pose_and_top =
+        |host: &domowik_format::AssetInstance| -> Option<(asset_pose::Placement, f64)> {
+            let ratio = height_ratio_for(host);
+            let safe_ratio = if ratio.is_finite() && ratio > 0.0 {
+                ratio
+            } else {
+                1.0
+            };
+            let hp =
+                asset_pose::placement_in_doc(doc, host, origin_mm, level_elevation_mm, safe_ratio);
+            let top_m = hp.position_m[1] + hp.scale_m[1] * safe_ratio;
+            if top_m.is_finite() && hp.scale_m[0].is_finite() && hp.scale_m[2].is_finite() {
+                Some((hp, top_m))
+            } else {
+                None
+            }
+        };
+
+    // 1. Explicit horizontal support attachment (`supportedBy`).
+    if let Ok(Some(support)) = asset.support_attachment() {
+        let host = doc.asset_instance(support.host_asset_id)?;
+        if host.level_id != asset.level_id {
+            return None;
+        }
+        let (_, host_top_m) = host_pose_and_top(host)?;
+        let gap_m = pose.position_m[1] - host_top_m;
+        return (gap_m.is_finite() && (-0.02..=0.05).contains(&gap_m)).then_some(
+            ContactShadowReceiver {
+                elevation_m: host_top_m,
+                on_host_surface: true,
+            },
+        );
+    }
+
+    // 2. Ordinary floor-resting asset.
+    let floor_y_m = level_elevation_mm / 1000.0;
+    let above_floor_m = pose.position_m[1] - floor_y_m;
+    if above_floor_m.abs() <= 0.05 {
+        return Some(ContactShadowReceiver {
+            elevation_m: floor_y_m,
+            on_host_surface: false,
+        });
+    }
+
+    // 3. Elevated floor placement resting on a supporting host top surface.
+    if matches!(asset.attachment, None | Some(AssetAttachment::Floor)) && above_floor_m > 0.05 {
+        let mut best: Option<(f64, Uuid, f64)> = None;
+        for cand in doc.asset_instances_on_level(asset.level_id) {
+            if cand.id == asset.id
+                || matches!(
+                    cand.attachment,
+                    Some(AssetAttachment::FloorSurface { .. } | AssetAttachment::Ceiling { .. })
+                )
+                || matches!(cand.role, Some(AssetRole::Rug | AssetRole::LampCeiling))
+            {
+                continue;
+            }
+            let Some((cp, cand_top_m)) = host_pose_and_top(cand) else {
+                continue;
+            };
+            let gap_m = pose.position_m[1] - cand_top_m;
+            if !gap_m.is_finite() || !(-0.02..=0.05).contains(&gap_m) {
+                continue;
+            }
+            let dx = pose.position_m[0] - cp.position_m[0];
+            let dz = pose.position_m[2] - cp.position_m[2];
+            let (s, c) = cp.angles_deg[2].rem_euclid(360.0).to_radians().sin_cos();
+            let local_x = dx * c - dz * s;
+            let local_z = dx * s + dz * c;
+            if local_x.abs() <= cp.scale_m[0] * 0.5 + 0.02
+                && local_z.abs() <= cp.scale_m[2] * 0.5 + 0.02
+            {
+                let dist = gap_m.abs();
+                let better = match best {
+                    None => true,
+                    Some((best_dist, best_id, _)) => {
+                        dist < best_dist - 1e-6
+                            || ((dist - best_dist).abs() <= 1e-6 && cand.id < best_id)
+                    }
+                };
+                if better {
+                    best = Some((dist, cand.id, cand_top_m));
+                }
+            }
+        }
+        if let Some((_, _, host_top_m)) = best {
+            return Some(ContactShadowReceiver {
+                elevation_m: host_top_m,
+                on_host_surface: true,
+            });
+        }
+    }
+
+    None
+}
+
 /// Returns whether a placed asset should receive a planar floor contact shadow.
 ///
 /// Skips floor-covering rugs (`FloorSurface` / `AssetRole::Rug`), ceiling fixtures,
@@ -248,29 +569,35 @@ pub fn should_emit_contact_shadow(
     pose: &asset_pose::Placement,
     level_elevation_mm: f64,
 ) -> bool {
-    use domowik_format::{AssetAttachment, AssetRole};
-    if matches!(
-        asset.attachment,
-        Some(AssetAttachment::FloorSurface { .. } | AssetAttachment::Ceiling { .. })
-    ) {
+    if contact_shadow_excluded(asset, pose) {
         return false;
-    }
-    if matches!(asset.role, Some(AssetRole::Rug | AssetRole::LampCeiling)) {
-        return false;
-    }
-    if let Some(AssetAttachment::Wall { elevation_mm, .. }) = asset.attachment {
-        if elevation_mm > 25.0 {
-            return false;
-        }
     }
     let above_floor_m = pose.position_m[1] - level_elevation_mm / 1000.0;
-    if !above_floor_m.is_finite() || above_floor_m.abs() > 0.05 {
-        return false;
-    }
-    pose.scale_m[0].is_finite()
-        && pose.scale_m[2].is_finite()
-        && pose.scale_m[0] > 0.0
-        && pose.scale_m[2] > 0.0
+    above_floor_m.abs() <= 0.05
+}
+
+/// Model and normal matrices for an asset's planar contact shadow on a resolved
+/// [`ContactShadowReceiver`] surface (`receiver.elevation_m + CONTACT_SHADOW_LIFT_M`).
+pub fn contact_shadow_matrices_for_receiver(
+    pose: &asset_pose::Placement,
+    receiver: ContactShadowReceiver,
+) -> ([f32; 16], [f32; 9]) {
+    let w = pose.scale_m[0];
+    let d = pose.scale_m[2];
+    let pad = if receiver.on_host_surface {
+        (w.min(d) * 0.16).clamp(0.015, 0.10)
+    } else {
+        (w.min(d) * 0.16).clamp(0.045, 0.16)
+    };
+    matrix(
+        [
+            pose.position_m[0],
+            receiver.elevation_m + CONTACT_SHADOW_LIFT_M,
+            pose.position_m[2],
+        ],
+        [w + 2.0 * pad, 1.0, d + 2.0 * pad],
+        pose.angles_deg[2],
+    )
 }
 
 /// Model and normal matrices for an asset's planar floor contact shadow at
@@ -280,17 +607,12 @@ pub fn contact_shadow_matrices(
     pose: &asset_pose::Placement,
     level_elevation_mm: f64,
 ) -> ([f32; 16], [f32; 9]) {
-    let w = pose.scale_m[0];
-    let d = pose.scale_m[2];
-    let pad = (w.min(d) * 0.16).clamp(0.045, 0.16);
-    matrix(
-        [
-            pose.position_m[0],
-            level_elevation_mm / 1000.0 + CONTACT_SHADOW_LIFT_M,
-            pose.position_m[2],
-        ],
-        [w + 2.0 * pad, 1.0, d + 2.0 * pad],
-        pose.angles_deg[2],
+    contact_shadow_matrices_for_receiver(
+        pose,
+        ContactShadowReceiver {
+            elevation_m: level_elevation_mm / 1000.0,
+            on_host_surface: false,
+        },
     )
 }
 
@@ -767,6 +1089,181 @@ impl Builder {
         self.node(id, key, [0.; 3], [1.; 3], 0., color, 0.);
         Ok(())
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_polygon(
+        &mut self,
+        node_id: String,
+        mesh_key: String,
+        p: &Polygon,
+        bottom: f64,
+        height: f64,
+        color: [f32; 4],
+        finish: SurfaceFinishData,
+    ) -> Result<(), String> {
+        if p.outer.len() < 3 {
+            return Ok(());
+        }
+        let mut coords = Vec::new();
+        let mut holes = Vec::new();
+        for (i, ring) in std::iter::once(&p.outer).chain(p.holes.iter()).enumerate() {
+            if i > 0 {
+                holes.push(coords.len() / 2);
+            }
+            for &v in ring {
+                let v = self.point(v, bottom);
+                coords.extend([v[0], v[2]]);
+                self.see(v);
+            }
+        }
+        if coords.len() > 200000 {
+            return Err("Floor polygon exceeds scene vertex budget".into());
+        }
+        let triangles = earcutr::earcut(&coords, &holes, 2).map_err(|e| e.to_string())?;
+        let mut vertices = Vec::new();
+        for y in [bottom / 1000., (bottom + height) / 1000.] {
+            let sign = if y == bottom / 1000. { -1. } else { 1. };
+            let cap_indices: Vec<_> = triangles
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .flat_map(|t| if sign > 0. { [t[2], t[1], t[0]] } else { *t })
+                .collect();
+            for &i in &cap_indices {
+                vertices.extend([
+                    coords[i * 2] as f32,
+                    y as f32,
+                    coords[i * 2 + 1] as f32,
+                    0.,
+                    sign,
+                    0.,
+                    1.,
+                    1.,
+                    1.,
+                    1.,
+                ]);
+            }
+        }
+        for ring in std::iter::once(&p.outer).chain(p.holes.iter()) {
+            for i in 0..ring.len() {
+                let a = self.point(ring[i], bottom);
+                let b = self.point(ring[(i + 1) % ring.len()], bottom);
+                let len = (b[0] - a[0]).hypot(b[2] - a[2]);
+                if len == 0. {
+                    continue;
+                }
+                let normal = [
+                    ((b[2] - a[2]) / len) as f32,
+                    0.,
+                    (-(b[0] - a[0]) / len) as f32,
+                ];
+                for (v, up) in [
+                    (a, false),
+                    (b, false),
+                    (b, true),
+                    (a, false),
+                    (b, true),
+                    (a, true),
+                ] {
+                    vertices.extend([
+                        v[0] as f32,
+                        (v[1] + if up { height / 1000. } else { 0. }) as f32,
+                        v[2] as f32,
+                    ]);
+                    vertices.extend(normal);
+                    vertices.extend([1.; 4]);
+                }
+            }
+        }
+        self.scene.meshes.insert(mesh_key.clone(), vertices);
+        self.scene.finishes.insert(mesh_key.clone(), finish);
+        self.node(node_id, mesh_key, [0.; 3], [1.; 3], 0., color, 0.);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wall_finish_region_quads(
+        &mut self,
+        wall: &domowik_format::Wall,
+        level_elevation_mm: f64,
+        region: &domowik_format::finishes::WallFinishRegion,
+        rects: &[domowik_format::finishes::WallSurfaceRect],
+        alpha: f32,
+    ) -> Result<(), String> {
+        let a = wall.start();
+        let z = wall.end();
+        let length = (z.x - a.x).hypot(z.y - a.y);
+        if length <= 0.0 || rects.is_empty() {
+            return Ok(());
+        }
+        let tx = (z.x - a.x) / length;
+        let ty = (z.y - a.y) / length;
+        let left_n = (-ty, tx);
+        let half = wall.thickness_mm / 2.0;
+        let (eta, face_n_plan) = match region.side {
+            Side::Left => (half + WALL_FINISH_OFFSET_MM, left_n),
+            Side::Right => (-half - WALL_FINISH_OFFSET_MM, (-left_n.0, -left_n.1)),
+        };
+        let world_normal = [face_n_plan.0 as f32, 0.0, -face_n_plan.1 as f32];
+        let uv_origin = self.point(a, level_elevation_mm).map(|v| v as f32);
+        let uv_u_axis = [tx as f32, 0.0, -ty as f32];
+        let uv_v_axis = [0.0, 1.0, 0.0];
+        let (finish_data, base_rgb) =
+            SurfaceFinishData::from_spec(&region.finish, false, uv_origin, uv_u_axis, uv_v_axis)?;
+        let origin_mm = self.scene.origin_mm;
+        let corner = |s_mm: f64, z_mm: f64| -> [f64; 3] {
+            let x = a.x + tx * s_mm + left_n.0 * eta;
+            let y = a.y + ty * s_mm + left_n.1 * eta;
+            [
+                (x - origin_mm[0]) / 1000.0,
+                (level_elevation_mm + z_mm) / 1000.0,
+                -(y - origin_mm[1]) / 1000.0,
+            ]
+        };
+        let mut vertices = Vec::with_capacity(rects.len() * 6 * VERTEX_FLOATS);
+        for rect in rects {
+            let s0 = rect.start_mm.clamp(0.0, length);
+            let s1 = rect.end_mm.clamp(0.0, length);
+            let z0 = rect.bottom_mm.clamp(0.0, wall.height_mm);
+            let z1 = rect.top_mm.clamp(0.0, wall.height_mm);
+            if s1 <= s0 || z1 <= z0 {
+                continue;
+            }
+            let p00 = corner(s0, z0);
+            let p10 = corner(s1, z0);
+            let p11 = corner(s1, z1);
+            let p01 = corner(s0, z1);
+            for p in [p00, p10, p11, p01] {
+                self.see(p);
+            }
+            let quad_verts = match region.side {
+                Side::Left => [p00, p01, p11, p00, p11, p10],
+                Side::Right => [p00, p10, p11, p00, p11, p01],
+            };
+            for p in quad_verts {
+                vertices.extend([p[0] as f32, p[1] as f32, p[2] as f32]);
+                vertices.extend(world_normal);
+                vertices.extend([1.0_f32; 4]);
+            }
+        }
+        if vertices.is_empty() {
+            return Ok(());
+        }
+        let node_id = format!("wall:{}:finish:{}", wall.id, region.id);
+        let mesh_key = format!("geometry:finish:wall:{}:{}", wall.id, region.id);
+        self.scene.meshes.insert(mesh_key.clone(), vertices);
+        self.scene.finishes.insert(mesh_key.clone(), finish_data);
+        self.node(
+            node_id,
+            mesh_key,
+            [0.; 3],
+            [1.; 3],
+            0.,
+            [base_rgb[0], base_rgb[1], base_rgb[2], alpha],
+            0.,
+        );
+        Ok(())
+    }
 }
 
 /// Build only when a document/visibility revision changes. Model `height_ratio`
@@ -1043,6 +1540,7 @@ pub fn build_indexed(
             radius: 5.,
             nodes: vec![],
             meshes: BTreeMap::from([("builtin:cube".into(), cube())]),
+            finishes: BTreeMap::new(),
             required_models: vec![],
             diagnostics: vec![],
         },
@@ -1062,27 +1560,94 @@ pub fn build_indexed(
         let rooms = floors
             .get(&level.id)
             .ok_or_else(|| format!("no floor geometry supplied for level {}", level.id))?;
-        for (i, room) in rooms.iter().enumerate() {
-            let [fr, fg, fb] = room_floor_rgb(doc, level.id, room);
-            for (part, p) in domowik_geometry::architecture::cut_surfaces(
-                doc,
-                domowik_format::OpeningHost::LevelFloor(level.id),
-                std::slice::from_ref(room),
-            )
+        let floor_openings: Vec<domowik_format::finishes::FinishPolygon> = doc
+            .hosted_openings
             .iter()
-            .enumerate()
-            {
-                b.polygon(
-                    if part == 0 {
-                        format!("floor:{}:{i}", level.id)
-                    } else {
-                        format!("floor:{}:{i}:{part}", level.id)
-                    },
-                    p,
-                    level.elevation_mm - level.floor_thickness_mm,
-                    level.floor_thickness_mm.max(1.),
-                    [fr, fg, fb, alpha],
-                )?;
+            .filter(|o| {
+                o.host == domowik_format::OpeningHost::LevelFloor(level.id) && o.footprint.valid()
+            })
+            .map(|o| domowik_format::finishes::FinishPolygon::new(o.footprint.corners().to_vec()))
+            .collect();
+        for (i, room) in rooms.iter().enumerate() {
+            let record = room_record_for_polygon(doc, level.id, room);
+            let zones = match record {
+                Some(rec) => domowik_format::finishes::room_floor_finish_zones(rec)?,
+                None => Vec::new(),
+            };
+            if zones.is_empty() {
+                let [fr, fg, fb] = room_floor_rgb(doc, level.id, room);
+                for (part, p) in domowik_geometry::architecture::cut_surfaces(
+                    doc,
+                    domowik_format::OpeningHost::LevelFloor(level.id),
+                    std::slice::from_ref(room),
+                )
+                .iter()
+                .enumerate()
+                {
+                    b.polygon(
+                        if part == 0 {
+                            format!("floor:{}:{i}", level.id)
+                        } else {
+                            format!("floor:{}:{i}:{part}", level.id)
+                        },
+                        p,
+                        level.elevation_mm - level.floor_thickness_mm,
+                        level.floor_thickness_mm.max(1.),
+                        [fr, fg, fb, alpha],
+                    )?;
+                }
+            } else {
+                let room_fp = domowik_format::finishes::FinishPolygon {
+                    outer: room.outer.iter().map(|p| [p.x, p.y]).collect(),
+                    holes: room
+                        .holes
+                        .iter()
+                        .map(|h| h.iter().map(|p| [p.x, p.y]).collect())
+                        .collect(),
+                };
+                let partitions = domowik_format::finishes::partition_room_floor_finishes(
+                    &room_fp,
+                    &floor_openings,
+                    &zones,
+                );
+                let base_spec = record.map(room_base_finish_spec).unwrap_or_else(|| {
+                    domowik_format::finishes::SurfaceFinishSpec::solid(DEFAULT_FLOOR_HEX)
+                });
+                for partition in partitions {
+                    let spec = partition.finish.as_ref().unwrap_or(&base_spec);
+                    let (finish_data, base_rgb) = SurfaceFinishData::from_spec(
+                        spec,
+                        true,
+                        [0.0, 0.0, 0.0],
+                        [1.0, 0.0, 0.0],
+                        [0.0, 0.0, -1.0],
+                    )?;
+                    for (part, fp) in partition.polygons.iter().enumerate() {
+                        let poly = Polygon {
+                            outer: fp.outer.iter().copied().map(Point::from).collect(),
+                            holes: fp
+                                .holes
+                                .iter()
+                                .map(|h| h.iter().copied().map(Point::from).collect())
+                                .collect(),
+                        };
+                        let suffix = match (partition.zone_id, part) {
+                            (Some(zid), 0) => format!("{}:{i}:zone:{zid}", level.id),
+                            (Some(zid), p) => format!("{}:{i}:zone:{zid}:{p}", level.id),
+                            (None, 0) => format!("{}:{i}:base", level.id),
+                            (None, p) => format!("{}:{i}:base:{p}", level.id),
+                        };
+                        b.finish_polygon(
+                            format!("floor:{suffix}"),
+                            format!("geometry:finish:floor:{suffix}"),
+                            &poly,
+                            level.elevation_mm - level.floor_thickness_mm,
+                            level.floor_thickness_mm.max(1.),
+                            [base_rgb[0], base_rgb[1], base_rgb[2], alpha],
+                            finish_data.clone(),
+                        )?;
+                    }
+                }
             }
             if options.show_ceilings && level.default_ceiling_height_mm > 0.0 {
                 let [cr, cg, cb] = DEFAULT_CEILING_RGB;
@@ -1307,6 +1872,15 @@ pub fn build_indexed(
                     );
                 }
             }
+            let wall_regions = domowik_format::finishes::wall_finish_regions(w)?;
+            for region in wall_regions {
+                let rects = domowik_format::finishes::wall_finish_region_rectangles_on_wall(
+                    &region,
+                    w,
+                    &doc.openings,
+                );
+                b.wall_finish_region_quads(w, level.elevation_mm, &region, &rects, alpha)?;
+            }
         }
         for (i, join) in solids.joins.iter().enumerate() {
             let members: Vec<_> = join
@@ -1372,6 +1946,17 @@ pub fn build_indexed(
                 }
             }
         }
+        let height_ratio_for = |inst: &domowik_format::AssetInstance| -> f64 {
+            let mesh_key = instance_mesh_overrides
+                .get(&inst.id)
+                .cloned()
+                .or_else(|| asset_base_mesh_key(inst));
+            mesh_key
+                .as_deref()
+                .and_then(|k| models.get(k))
+                .map(|&m| if m > 0. { m } else { 0.001 })
+                .unwrap_or(1.0)
+        };
         let mut pending_shadows: Vec<(Uuid, Node)> = Vec::new();
         for a in doc.asset_instances_on_level(level.id) {
             let is_placeholder = a.is_placeholder();
@@ -1436,8 +2021,15 @@ pub fn build_indexed(
                 color,
                 height_ratio,
             );
-            if should_emit_contact_shadow(a, &pose, level.elevation_mm) {
-                let (matrix, normal_matrix) = contact_shadow_matrices(&pose, level.elevation_mm);
+            if let Some(receiver) = resolve_contact_shadow_receiver(
+                doc,
+                a,
+                &pose,
+                b.scene.origin_mm,
+                level.elevation_mm,
+                height_ratio_for,
+            ) {
+                let (matrix, normal_matrix) = contact_shadow_matrices_for_receiver(&pose, receiver);
                 pending_shadows.push((
                     a.id,
                     Node {
@@ -1630,16 +2222,29 @@ pub fn apply_incremental_poses_to_nodes(
         );
         let tx = compute_asset_node_transform(&pose, slot.height_ratio)
             .ok_or(IncrementalFallback::InvalidTransform)?;
-        let wants_shadow = should_emit_contact_shadow(asset, &pose, level.elevation_mm);
-        let shadow = match (slot.shadow_node_index, wants_shadow) {
-            (Some(shadow_idx), true) => {
+        let receiver = resolve_contact_shadow_receiver(
+            doc,
+            asset,
+            &pose,
+            origin_mm,
+            level.elevation_mm,
+            |host| {
+                index
+                    .asset_slots
+                    .get(&host.id)
+                    .map(|s| s.height_ratio)
+                    .unwrap_or(1.0)
+            },
+        );
+        let shadow = match (slot.shadow_node_index, receiver) {
+            (Some(shadow_idx), Some(recv)) => {
                 if shadow_idx >= nodes.len() {
                     return Err(IncrementalFallback::MissingSlot);
                 }
-                let (m, nm) = contact_shadow_matrices(&pose, level.elevation_mm);
+                let (m, nm) = contact_shadow_matrices_for_receiver(&pose, recv);
                 Some((shadow_idx, m, nm))
             }
-            (None, false) => None,
+            (None, None) => None,
             // Contact shadow added or removed: conservatively require full rebuild.
             _ => return Err(IncrementalFallback::ShadowTopologyChanged),
         };

@@ -1,6 +1,64 @@
 //! Bounded embedded base-colour images. UV origin is the glTF image's top left.
-use serde::Serialize;
+use serde::{Serialize, Serializer};
+use std::ops::Deref;
 use std::sync::Arc;
+
+/// Reference-counted immutable byte buffer for decoded GPU texture arrays.
+///
+/// Cloning is O(1) with zero pixel copies so material colour variants on the
+/// same model share one pixel allocation instead of multiplying memory against
+/// the caller's 128 MiB cache budget.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedBytes(Arc<[u8]>);
+
+impl SharedBytes {
+    /// Creates a shared byte buffer from an owned `Vec<u8>`.
+    pub fn from_vec(bytes: Vec<u8>) -> Self {
+        Self(Arc::from(bytes))
+    }
+
+    /// True when both handles alias the exact same underlying allocation.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Stable allocation identity for deduplicating shared texture memory in
+    /// bounded cache accounting.
+    pub fn ptr_id(&self) -> usize {
+        Arc::as_ptr(&self.0) as *const u8 as usize
+    }
+
+    /// Copies the bytes into a fresh `Vec<u8>`.
+    pub fn to_vec(&self) -> Vec<u8> {
+        self.0.to_vec()
+    }
+}
+
+impl Deref for SharedBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<[u8]> for SharedBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl From<Vec<u8>> for SharedBytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::from_vec(bytes)
+    }
+}
+
+impl Serialize for SharedBytes {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.as_ref().serialize(serializer)
+    }
+}
 
 pub(crate) const MAX_EDGE: u32 = 2048;
 const MAX_SOURCE_EDGE: u32 = 4096;
@@ -32,7 +90,7 @@ pub struct ModelTexture {
     pub width: u32,
     pub height: u32,
     pub layers: u32,
-    pub rgba: Vec<u8>,
+    pub rgba: SharedBytes,
     pub coordinates: Vec<f32>,
 }
 
@@ -171,7 +229,7 @@ pub(crate) fn array(
         width,
         height,
         layers: images.len() as u32,
-        rgba,
+        rgba: SharedBytes::from_vec(rgba),
         coordinates,
     }))
 }

@@ -52,11 +52,16 @@ Future<PreparedScenePacket?> prepareScenePacket(
   }
 
   Iterable<void> convert() sync* {
+    final finishes = scene['finishes'] as Map<String, Object?>?;
     if (scene['instanceOnly'] != true) {
       for (final entry in (scene['meshes'] as Map<String, Object?>).entries) {
         yield* floats(
           entry.value as List,
-          (v) => meshes[entry.key] = {'vertices': v},
+          (v) => meshes[entry.key] = <String, Object?>{
+            'vertices': v,
+            if (finishes != null && finishes[entry.key] != null)
+              'finish': finishes[entry.key],
+          },
         );
         yield null;
       }

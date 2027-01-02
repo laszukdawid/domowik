@@ -90,11 +90,56 @@ fn update_pose_node_with_ratio(
     Some(tx)
 }
 
+/// Total retained CPU cache bytes across `models`, deduplicating shared
+/// [`domowik_models::texture::SharedBytes`] pixel buffers so colour variants on
+/// the same textured model do not double-charge their texture pixels against
+/// the 128 MiB cache budget (`PERF-05`).
+#[cfg(test)]
+fn scene_models_cache_bytes(models: &SceneModels) -> usize {
+    let mut seen_textures = HashSet::new();
+    let mut total = 0usize;
+    for m in models.values() {
+        total = total.saturating_add(m.cache_bytes_without_texture_pixels());
+        if let Some((ptr_id, len)) = m.texture_pixel_allocation() {
+            if seen_textures.insert(ptr_id) {
+                total = total.saturating_add(len);
+            }
+        }
+    }
+    total
+}
+
+/// Like [`scene_models_cache_bytes`], projecting the deduplicated cache footprint
+/// after adding `candidate`.
+fn scene_models_cache_bytes_with(
+    models: &SceneModels,
+    candidate: &domowik_models::ModelMesh,
+) -> usize {
+    let mut seen_textures = HashSet::new();
+    let mut total = 0usize;
+    for m in models.values() {
+        total = total.saturating_add(m.cache_bytes_without_texture_pixels());
+        if let Some((ptr_id, len)) = m.texture_pixel_allocation() {
+            if seen_textures.insert(ptr_id) {
+                total = total.saturating_add(len);
+            }
+        }
+    }
+    total = total.saturating_add(candidate.cache_bytes_without_texture_pixels());
+    if let Some((ptr_id, len)) = candidate.texture_pixel_allocation() {
+        if seen_textures.insert(ptr_id) {
+            total = total.saturating_add(len);
+        }
+    }
+    total
+}
+
 fn update_shadow_node_with_ratio(
     doc: &Document,
     asset: &AssetInstance,
     origin: [f64; 2],
     height_ratio: f64,
+    slots: &BTreeMap<Uuid, domowik_scene::AssetSceneSlot>,
     node: &mut domowik_scene::Node,
 ) {
     let Some(level) = doc.level(asset.level_id) else {
@@ -107,8 +152,20 @@ fn update_shadow_node_with_ratio(
         level.elevation_mm,
         height_ratio,
     );
+    let receiver = domowik_scene::resolve_contact_shadow_receiver(
+        doc,
+        asset,
+        &p,
+        origin,
+        level.elevation_mm,
+        |host| slots.get(&host.id).map(|s| s.height_ratio).unwrap_or(1.0),
+    )
+    .unwrap_or(domowik_scene::ContactShadowReceiver {
+        elevation_m: level.elevation_mm / 1000.0,
+        on_host_surface: false,
+    });
     (node.matrix, node.normal_matrix) =
-        domowik_scene::contact_shadow_matrices(&p, level.elevation_mm);
+        domowik_scene::contact_shadow_matrices_for_receiver(&p, receiver);
 }
 
 fn placement_ghost_node(
@@ -231,6 +288,7 @@ fn cached_pose_scene(
         diagnostics,
         nodes,
         meshes,
+        finishes: BTreeMap::new(),
         required_models: vec![],
     })
 }
@@ -392,6 +450,7 @@ fn try_incremental_committed_scene(
         diagnostics,
         nodes,
         meshes,
+        finishes: BTreeMap::new(),
         required_models: vec![],
     })
 }
@@ -448,6 +507,7 @@ fn presented_nodes<'a>(
                     preview,
                     cache.origin,
                     slot.height_ratio,
+                    &cache.incremental_index.asset_slots,
                     shadow_node,
                 );
             }
@@ -4651,23 +4711,15 @@ pub(crate) fn derive_scene(
                             models.remove(&evicted);
                         }
                     }
-                    let mut total = locked
-                        .scene_models
-                        .values()
-                        .map(|m| m.cache_bytes())
-                        .sum::<usize>();
-                    if is_committed && total + mesh.cache_bytes() > MODEL_CACHE_LIMIT_BYTES {
+                    let mut total = scene_models_cache_bytes_with(&locked.scene_models, &mesh);
+                    if is_committed && total > MODEL_CACHE_LIMIT_BYTES {
                         // Committed document assets always reclaim space from transient previews.
                         for evicted in evict_unused_preview_models(&mut locked, None, false) {
                             models.remove(&evicted);
                         }
-                        total = locked
-                            .scene_models
-                            .values()
-                            .map(|m| m.cache_bytes())
-                            .sum::<usize>();
+                        total = scene_models_cache_bytes_with(&locked.scene_models, &mesh);
                     }
-                    if total + mesh.cache_bytes() <= MODEL_CACHE_LIMIT_BYTES {
+                    if total <= MODEL_CACHE_LIMIT_BYTES {
                         locked.scene_model_decodes += 1;
                         locked.scene_models.insert(digest.clone(), mesh.clone());
                         if let Some(bounds) = bounds {
@@ -4712,8 +4764,7 @@ pub(crate) fn derive_scene(
                 let mesh = std::sync::Arc::new(mesh);
                 let mut locked = plan.lock().unwrap_or_else(|e| e.into_inner());
                 if locked.content_revision() != revision {
-                    let current_frame_bytes: usize = models.values().map(|m| m.cache_bytes()).sum();
-                    if current_frame_bytes + mesh.cache_bytes() <= MODEL_CACHE_LIMIT_BYTES {
+                    if scene_models_cache_bytes_with(&models, &mesh) <= MODEL_CACHE_LIMIT_BYTES {
                         if let Some(b) = bounds {
                             frame_extra_bounds.insert(key.clone(), b);
                         }
@@ -4745,22 +4796,14 @@ pub(crate) fn derive_scene(
                         models.remove(&evicted);
                     }
                 }
-                let mut total = locked
-                    .scene_models
-                    .values()
-                    .map(|m| m.cache_bytes())
-                    .sum::<usize>();
-                if is_committed && total + mesh.cache_bytes() > MODEL_CACHE_LIMIT_BYTES {
+                let mut total = scene_models_cache_bytes_with(&locked.scene_models, &mesh);
+                if is_committed && total > MODEL_CACHE_LIMIT_BYTES {
                     for evicted in evict_unused_preview_models(&mut locked, None, false) {
                         models.remove(&evicted);
                     }
-                    total = locked
-                        .scene_models
-                        .values()
-                        .map(|m| m.cache_bytes())
-                        .sum::<usize>();
+                    total = scene_models_cache_bytes_with(&locked.scene_models, &mesh);
                 }
-                if total + mesh.cache_bytes() <= MODEL_CACHE_LIMIT_BYTES {
+                if total <= MODEL_CACHE_LIMIT_BYTES {
                     if is_committed {
                         locked.scene_preview_models.remove(&key);
                         locked.scene_preview_over_budget.remove(&key);
@@ -4834,20 +4877,18 @@ pub(crate) fn derive_scene(
                 mesh_overrides.insert(asset.id, key);
                 continue;
             }
-            let mut total: usize = locked.scene_models.values().map(|m| m.cache_bytes()).sum();
-            let size = mesh.cache_bytes();
-            if total + size > MODEL_CACHE_LIMIT_BYTES && !locked.scene_preview_models.is_empty() {
+            // Texture pixels are reference-counted (SharedBytes) across variants
+            // and dropped when all faces receive solid overrides (`PERF-05`),
+            // so distinct palettes on the same model never clone texture bytes
+            // against the 128 MiB cache budget.
+            let mut total = scene_models_cache_bytes_with(&locked.scene_models, &mesh);
+            if total > MODEL_CACHE_LIMIT_BYTES && !locked.scene_preview_models.is_empty() {
                 for evicted in evict_unused_preview_models(&mut locked, None, false) {
                     models.remove(&evicted);
                 }
-                total = locked.scene_models.values().map(|m| m.cache_bytes()).sum();
+                total = scene_models_cache_bytes_with(&locked.scene_models, &mesh);
             }
-            // Known limit, kept for simplicity: each variant copies its model's
-            // texture, so many distinct palettes in use at once on large
-            // textured models can still exceed the budget. Sharing texture
-            // pixels between variants would lift it; plans are not that heavy.
-            // The Linux presenter has the same limit for its GPU textures.
-            if total + size > MODEL_CACHE_LIMIT_BYTES {
+            if total > MODEL_CACHE_LIMIT_BYTES {
                 return Err("Decoded 3D colour cache exceeds 128 MiB".into());
             }
             if let Some(bounds) = locked.scene_model_bounds.get(&base_key).copied() {
@@ -4923,7 +4964,8 @@ pub(crate) fn derive_scene(
                         if let Some(&doc_idx) = asset_doc_index.get(&id) {
                             doc.asset_instances[doc_idx] = asset.clone();
                         }
-                        if let Some(slot) = incremental_index.asset_slots.get_mut(&id) {
+                        let slot_copy = incremental_index.asset_slots.get(&id).copied();
+                        if let Some(slot) = slot_copy {
                             if let Some(node) = nodes.get_mut(slot.node_index) {
                                 if let Some(tx) = update_pose_node_with_ratio(
                                     committed_doc,
@@ -4932,7 +4974,11 @@ pub(crate) fn derive_scene(
                                     slot.height_ratio,
                                     node,
                                 ) {
-                                    slot.world_bounds = (tx.bounds_low, tx.bounds_high);
+                                    if let Some(slot_mut) =
+                                        incremental_index.asset_slots.get_mut(&id)
+                                    {
+                                        slot_mut.world_bounds = (tx.bounds_low, tx.bounds_high);
+                                    }
                                 }
                             }
                             if let Some(shadow_idx) = slot.shadow_node_index {
@@ -4942,6 +4988,7 @@ pub(crate) fn derive_scene(
                                         asset,
                                         scene.origin_mm,
                                         slot.height_ratio,
+                                        &incremental_index.asset_slots,
                                         shadow_node,
                                     );
                                 }
@@ -10826,6 +10873,358 @@ def Mesh "Lamp" {
         drop(lease);
         assert_eq!(domowik_plan_close(h), status::OK);
     }
+
+    #[test]
+    fn scene_frame_known_mesh_digests_omits_immutable_models_and_keeps_mutable_geometry() {
+        let (h, level) = create();
+        // Closed room so mutable geometry:floor and builtin:wall are present.
+        for (start, end) in [
+            ([0.0, 0.0], [4000.0, 0.0]),
+            ([4000.0, 0.0], [4000.0, 4000.0]),
+            ([4000.0, 4000.0], [0.0, 4000.0]),
+            ([0.0, 4000.0], [0.0, 0.0]),
+        ] {
+            let edit = serde_json::to_vec(&json!({
+                "kind": "addWall",
+                "levelId": level,
+                "start": start,
+                "end": end,
+                "thicknessMm": 200.0,
+                "heightMm": 2500.0,
+            }))
+            .unwrap();
+            let mut out = DomowikBuf {
+                data: std::ptr::null_mut(),
+                len: 0,
+                token: 0,
+            };
+            assert_eq!(
+                unsafe { domowik_plan_edit(h, edit.as_ptr(), edit.len() as u64, &mut out) },
+                status::OK
+            );
+            assert_eq!(domowik_buffer_free(out.token), status::OK);
+        }
+
+        // Import and place a textured GLB so texture + mesh bytes are substantial.
+        let mut png_bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            64,
+            64,
+            image::Rgba([180, 140, 100, 255]),
+        ))
+        .write_to(&mut png_bytes, image::ImageFormat::Png)
+        .unwrap();
+        let png = png_bytes.into_inner();
+        let positions: [[f32; 3]; 4] = [
+            [-0.4, 0.0, -0.4],
+            [0.4, 0.0, -0.4],
+            [0.4, 0.8, 0.4],
+            [-0.4, 0.8, 0.4],
+        ];
+        let uvs: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
+        let pos_bytes: Vec<u8> = positions
+            .iter()
+            .flatten()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let uv_bytes: Vec<u8> = uvs.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+        let idx_bytes: Vec<u8> = indices.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut bin = Vec::new();
+        let mut views = Vec::new();
+        let mut push = |data: &[u8]| {
+            bin.resize(bin.len().next_multiple_of(4), 0);
+            let id = views.len();
+            views.push(json!({"buffer": 0, "byteOffset": bin.len(), "byteLength": data.len()}));
+            bin.extend_from_slice(data);
+            id
+        };
+        let v_pos = push(&pos_bytes);
+        let v_uv = push(&uv_bytes);
+        let v_idx = push(&idx_bytes);
+        let v_img = push(&png);
+        let glb = crate::texture_fixture::pack(
+            &json!({
+                "asset": {"version": "2.0"},
+                "buffers": [{"byteLength": bin.len()}],
+                "bufferViews": views,
+                "accessors": [
+                    {"bufferView": v_pos, "componentType": 5126, "count": 4, "type": "VEC3"},
+                    {"bufferView": v_uv, "componentType": 5126, "count": 4, "type": "VEC2"},
+                    {"bufferView": v_idx, "componentType": 5123, "count": 6, "type": "SCALAR"},
+                ],
+                "images": [{"bufferView": v_img, "mimeType": "image/png"}],
+                "textures": [{"source": 0}],
+                "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
+                "meshes": [{"primitives": [{
+                    "attributes": {"POSITION": 0, "TEXCOORD_0": 1},
+                    "indices": 2,
+                    "material": 0
+                }]}],
+                "nodes": [{"mesh": 0}],
+                "scenes": [{"nodes": [0]}],
+                "scene": 0,
+            }),
+            &bin,
+        );
+        let digest = import(h, "crate.glb", &glb).unwrap()["digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        request(
+            h,
+            json!({
+                "kind": "place",
+                "digest": digest,
+                "levelId": level,
+                "positionMm": [2000.0, 2000.0],
+            }),
+        )
+        .unwrap();
+
+        // 1. Initial full frame ships model vertices + texture + floor geometry.
+        let full = scene_frame_of(h, json!({"levelIds": [level]})).unwrap();
+        assert!(full.resident_meshes.is_empty());
+        assert!(full.textures.contains_key(&digest));
+        let floor_key = full
+            .meshes
+            .iter()
+            .find(|(k, _)| k.starts_with("geometry:floor:"))
+            .map(|(k, _)| k.clone())
+            .expect("floor geometry mesh present");
+
+        // 2. Second request passing ALL resident keys (including mutable geometry:floor)
+        //    MUST omit the immutable model & builtins, while STILL shipping mutable geometry:floor!
+        let known: Vec<String> = full.meshes.iter().map(|(k, _)| k.clone()).collect();
+        let delta = scene_frame_of(
+            h,
+            json!({
+                "levelIds": [level],
+                "knownMeshDigests": known,
+            }),
+        )
+        .unwrap();
+        assert!(
+            delta.resident_meshes.contains(&digest),
+            "immutable model must be omitted via resident_meshes"
+        );
+        assert!(
+            delta.resident_meshes.contains(domowik_scene::WALL_MESH),
+            "immutable builtin:wall must be omitted"
+        );
+        assert!(
+            !delta.resident_meshes.contains(&floor_key),
+            "mutable geometry:* mesh must NEVER be omitted via knownMeshDigests"
+        );
+        assert!(
+            !delta.textures.contains_key(&digest),
+            "resident model texture bytes must be omitted"
+        );
+        let floor_verts = delta
+            .meshes
+            .iter()
+            .find(|(k, _)| k == &floor_key)
+            .map(|(_, v)| v.len())
+            .unwrap();
+        assert!(
+            floor_verts > 0,
+            "mutable floor mesh must still carry full vertices"
+        );
+        let model_verts = delta
+            .meshes
+            .iter()
+            .find(|(k, _)| k == &digest)
+            .map(|(_, v)| v.len())
+            .unwrap();
+        assert_eq!(model_verts, 0, "omitted resident model carries 0 floats");
+
+        assert_eq!(domowik_plan_close(h), status::OK);
+    }
+
+    #[test]
+    fn textured_model_color_variants_share_texture_bytes_without_inflating_cache_budget() {
+        let (h, level) = create();
+        // Two-material textured GLB: slot 0 ("top") + slot 1 ("legs") sharing one 256×256 texture (~256 KiB).
+        let mut png_bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            256,
+            256,
+            image::Rgba([200, 180, 150, 255]),
+        ))
+        .write_to(&mut png_bytes, image::ImageFormat::Png)
+        .unwrap();
+        let png = png_bytes.into_inner();
+        let positions: [[f32; 3]; 8] = [
+            [-0.5, 0.7, -0.5],
+            [0.5, 0.7, -0.5],
+            [0.5, 0.7, 0.5],
+            [-0.5, 0.7, 0.5],
+            [-0.4, 0.0, -0.4],
+            [0.4, 0.0, -0.4],
+            [0.4, 0.7, 0.4],
+            [-0.4, 0.7, 0.4],
+        ];
+        let uvs: [[f32; 2]; 8] = [
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [1.0, 1.0],
+            [0.0, 1.0],
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [1.0, 1.0],
+            [0.0, 1.0],
+        ];
+        let idx0: [u16; 6] = [0, 1, 2, 0, 2, 3];
+        let idx1: [u16; 6] = [4, 5, 6, 4, 6, 7];
+        let pos_bytes: Vec<u8> = positions
+            .iter()
+            .flatten()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let uv_bytes: Vec<u8> = uvs.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+        let idx0_bytes: Vec<u8> = idx0.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let idx1_bytes: Vec<u8> = idx1.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut bin = Vec::new();
+        let mut views = Vec::new();
+        let mut push = |data: &[u8]| {
+            bin.resize(bin.len().next_multiple_of(4), 0);
+            let id = views.len();
+            views.push(json!({"buffer": 0, "byteOffset": bin.len(), "byteLength": data.len()}));
+            bin.extend_from_slice(data);
+            id
+        };
+        let v_pos = push(&pos_bytes);
+        let v_uv = push(&uv_bytes);
+        let v_idx0 = push(&idx0_bytes);
+        let v_idx1 = push(&idx1_bytes);
+        let v_img = push(&png);
+        let glb = crate::texture_fixture::pack(
+            &json!({
+                "asset": {"version": "2.0"},
+                "buffers": [{"byteLength": bin.len()}],
+                "bufferViews": views,
+                "accessors": [
+                    {"bufferView": v_pos, "componentType": 5126, "count": 8, "type": "VEC3"},
+                    {"bufferView": v_uv, "componentType": 5126, "count": 8, "type": "VEC2"},
+                    {"bufferView": v_idx0, "componentType": 5123, "count": 6, "type": "SCALAR"},
+                    {"bufferView": v_idx1, "componentType": 5123, "count": 6, "type": "SCALAR"},
+                ],
+                "images": [{"bufferView": v_img, "mimeType": "image/png"}],
+                "textures": [{"source": 0}],
+                "materials": [
+                    {"name": "top", "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}},
+                    {"name": "legs", "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}},
+                ],
+                "meshes": [{"primitives": [
+                    {"attributes": {"POSITION": 0, "TEXCOORD_0": 1}, "indices": 2, "material": 0},
+                    {"attributes": {"POSITION": 0, "TEXCOORD_0": 1}, "indices": 3, "material": 1},
+                ]}],
+                "nodes": [{"mesh": 0}],
+                "scenes": [{"nodes": [0]}],
+                "scene": 0,
+            }),
+            &bin,
+        );
+        let digest = import(h, "table.glb", &glb).unwrap()["digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Place 4 instances with distinct colours on slot 0 (leaving slot 1 textured)
+        // plus 1 instance overriding BOTH slots (which should drop its texture entirely).
+        let mut ids = Vec::new();
+        for (i, hex) in ["#CC4433", "#3388CC", "#44AA55", "#DDAA22"]
+            .iter()
+            .enumerate()
+        {
+            let id = request(
+                h,
+                json!({
+                    "kind": "place",
+                    "digest": digest,
+                    "levelId": level,
+                    "positionMm": [1000.0 + i as f64 * 1200.0, 1000.0],
+                }),
+            )
+            .unwrap()["instanceId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            request(
+                h,
+                json!({
+                    "kind": "colors",
+                    "instanceId": id,
+                    "materialColors": {"gltf:0": hex},
+                }),
+            )
+            .unwrap();
+            ids.push(id);
+        }
+        let all_override_id = request(
+            h,
+            json!({
+                "kind": "place",
+                "digest": digest,
+                "levelId": level,
+                "positionMm": [1000.0, 3000.0],
+            }),
+        )
+        .unwrap()["instanceId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        request(
+            h,
+            json!({
+                "kind": "colors",
+                "instanceId": all_override_id,
+                "materialColors": {"gltf:0": "#222222", "gltf:1": "#EEEEEE"},
+            }),
+        )
+        .unwrap();
+
+        let _ = request(h, json!({"kind": "scene", "levelIds": [level]})).unwrap();
+        {
+            let (plan_arc, _lease) = resolve(h).unwrap();
+            let locked = plan_arc.lock().unwrap();
+            let base = locked.scene_models.get(&digest).expect("base model cached");
+            let base_tex = base.texture.as_ref().expect("base has texture");
+            assert_eq!(base_tex.rgba.len(), 256 * 256 * 4);
+
+            // Every partially-recolored variant must share the EXACT same Arc<[u8]> pixels
+            // as the base model (zero texture pixel clones), and the fully-overridden variant
+            // drops its texture completely.
+            let mut shared_count = 0usize;
+            let mut dropped_count = 0usize;
+            for (k, m) in &locked.scene_models {
+                if k == &digest {
+                    continue;
+                }
+                match m.texture.as_ref() {
+                    Some(t) => {
+                        assert!(
+                            t.rgba.ptr_eq(&base_tex.rgba),
+                            "variant {k} cloned texture pixels instead of sharing Arc<[u8]>"
+                        );
+                        shared_count += 1;
+                    }
+                    None => dropped_count += 1,
+                }
+            }
+            assert_eq!(shared_count, 4);
+            assert_eq!(dropped_count, 1);
+
+            // Deduplicated cache accounting charges the 256 KiB texture ONCE, not 5x!
+            let total_bytes = scene_models_cache_bytes(&locked.scene_models);
+            assert!(
+                total_bytes < 2 * base_tex.rgba.len(),
+                "expected deduplicated texture accounting (< 2x one texture), got {total_bytes}"
+            );
+        }
+
+        assert_eq!(domowik_plan_close(h), status::OK);
+    }
 }
 
 /// Embeds an uploaded model file in the plan's library (ABI 16, issue 0088).
@@ -10887,6 +11286,11 @@ struct SceneFrameRequest {
     pose_only: bool,
     #[serde(default)]
     scene_token: Option<u64>,
+    /// Optional manifest of immutable mesh digests/keys the receiver already
+    /// holds resident on GPU (`PERF-05`). Unchanged immutable meshes and their
+    /// textures/materials are omitted from the encoded DSW frame.
+    #[serde(default)]
+    known_mesh_digests: Vec<String>,
 }
 
 /// Derives the visible levels' 3D scene as one `domowik-scene-wire` frame
@@ -10947,20 +11351,65 @@ pub unsafe extern "C" fn domowik_plan_scene_frame(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .scene_model_decodes;
-        match scene_frame(&scene, &models, decodes) {
+        match scene_frame_with_known(&scene, &models, decodes, &request.known_mesh_digests) {
             Ok(bytes) => release(bytes, out),
             Err(e) => fail(&plan, status::REJECTED, e),
         }
     })
 }
 
-/// Encodes `scene` with its resolved models. Mesh order is the scene's own
-/// meshes (sorted keys) then required models in scene order; a required model
-/// that did not decode is omitted, as the native presenter omits it.
+fn wire_surface_finish(f: &domowik_scene::SurfaceFinishData) -> domowik_scene_wire::SurfaceFinish {
+    use domowik_format::finishes::SurfaceFinishPattern as FmtPat;
+    use domowik_scene_wire::SurfaceFinishPattern as WirePat;
+    domowik_scene_wire::SurfaceFinish {
+        pattern: match f.pattern {
+            FmtPat::Solid => WirePat::Solid,
+            FmtPat::CeramicTile => WirePat::CeramicTile,
+            FmtPat::MosaicLinear => WirePat::MosaicLinear,
+            FmtPat::GraniteSpeckled => WirePat::GraniteSpeckled,
+            FmtPat::WoodPlank => WirePat::WoodPlank,
+        },
+        module_m: f.module_m,
+        grout_m: f.grout_m,
+        grout_color: f.grout_color,
+        secondary_color: f.secondary_color,
+        rotation_rad: f.rotation_rad,
+        roughness: f.roughness,
+        seed: f.seed,
+        floor_top_only: f.floor_top_only,
+        uv_origin: f.uv_origin,
+        uv_u_axis: f.uv_u_axis,
+        uv_v_axis: f.uv_v_axis,
+    }
+}
+
+fn is_immutable_mesh_key(key: &str, required_models: &HashSet<&str>) -> bool {
+    required_models.contains(key)
+        || matches!(
+            key,
+            "builtin:cube" | domowik_scene::WALL_MESH | domowik_scene::CONTACT_SHADOW_MESH
+        )
+}
+
+/// Encodes `scene` with its resolved models (full frame, no resident omission).
+#[allow(dead_code)]
 pub(crate) fn scene_frame(
     scene: &domowik_scene::Scene,
     models: &SceneModels,
     model_decodes: u64,
+) -> Result<Vec<u8>, String> {
+    scene_frame_with_known(scene, models, model_decodes, &[])
+}
+
+/// Encodes `scene` with its resolved models, optionally omitting immutable
+/// resident mesh/texture/material payloads listed in `known_mesh_digests`.
+/// Mutable derived scene geometry (`geometry:*`) is never omitted via
+/// `known_mesh_digests` (it omits only on `scene.instance_only == true`).
+pub(crate) fn scene_frame_with_known(
+    scene: &domowik_scene::Scene,
+    models: &SceneModels,
+    model_decodes: u64,
+    known_mesh_digests: &[String],
 ) -> Result<Vec<u8>, String> {
     let meshes: Vec<(&str, &[f32])> = scene
         .meshes
@@ -10978,6 +11427,18 @@ pub(crate) fn scene_frame(
         .enumerate()
         .map(|(i, (k, _))| (*k, i as u32))
         .collect();
+    let required_set: HashSet<&str> = scene.required_models.iter().map(String::as_str).collect();
+    let resident_meshes: std::collections::BTreeSet<String> = if scene.instance_only {
+        std::collections::BTreeSet::new()
+    } else {
+        known_mesh_digests
+            .iter()
+            .filter(|k| {
+                index.contains_key(k.as_str()) && is_immutable_mesh_key(k.as_str(), &required_set)
+            })
+            .cloned()
+            .collect()
+    };
     let instances: Vec<domowik_scene_wire::Instance> = scene
         .nodes
         .iter()
@@ -10991,17 +11452,21 @@ pub(crate) fn scene_frame(
             })
         })
         .collect();
+    let mut extra = serde_json::Map::from_iter([
+        ("modelDecodes".into(), json!(model_decodes)),
+        ("instanceOnly".into(), json!(scene.instance_only)),
+        ("sceneToken".into(), json!(scene.scene_token)),
+        ("poseVersion".into(), json!(scene.pose_version)),
+    ]);
+    if !resident_meshes.is_empty() {
+        extra.insert("omittedResidentMeshes".into(), json!(resident_meshes.len()));
+    }
     let header = domowik_scene_wire::Header {
         origin_mm: scene.origin_mm,
         center: scene.center,
         radius: scene.radius,
         diagnostics: scene.diagnostics.clone(),
-        extra: serde_json::Map::from_iter([
-            ("modelDecodes".into(), json!(model_decodes)),
-            ("instanceOnly".into(), json!(scene.instance_only)),
-            ("sceneToken".into(), json!(scene.scene_token)),
-            ("poseVersion".into(), json!(scene.pose_version)),
-        ]),
+        extra,
         ..Default::default()
     };
     let textures = if scene.instance_only {
@@ -11009,7 +11474,9 @@ pub(crate) fn scene_frame(
     } else {
         models
             .iter()
-            .filter(|(d, _)| index.contains_key(d.as_str()))
+            .filter(|(d, _)| {
+                index.contains_key(d.as_str()) && !resident_meshes.contains(d.as_str())
+            })
             .filter_map(|(d, m)| {
                 m.texture.as_ref().map(|t| {
                     (
@@ -11018,7 +11485,7 @@ pub(crate) fn scene_frame(
                             width: t.width,
                             height: t.height,
                             layers: t.layers,
-                            rgba: t.rgba.clone(),
+                            rgba: t.rgba.to_vec(),
                             coordinates: t.coordinates.clone(),
                         },
                     )
@@ -11031,7 +11498,9 @@ pub(crate) fn scene_frame(
     } else {
         models
             .iter()
-            .filter(|(d, _)| index.contains_key(d.as_str()))
+            .filter(|(d, _)| {
+                index.contains_key(d.as_str()) && !resident_meshes.contains(d.as_str())
+            })
             .filter_map(|(d, m)| {
                 m.material_bytes
                     .as_ref()
@@ -11039,5 +11508,21 @@ pub(crate) fn scene_frame(
             })
             .collect()
     };
-    domowik_scene_wire::encode_with_materials(header, meshes, &instances, &textures, &materials)
+    let finishes: BTreeMap<String, domowik_scene_wire::SurfaceFinish> = if scene.instance_only {
+        BTreeMap::new()
+    } else {
+        scene
+            .finishes
+            .iter()
+            .filter(|(k, _)| {
+                index.contains_key(k.as_str()) && !resident_meshes.contains(k.as_str())
+            })
+            .map(|(k, f)| (k.clone(), wire_surface_finish(f)))
+            .collect()
+    };
+    let options = domowik_scene_wire::EncodeOptions {
+        resident_meshes: (!resident_meshes.is_empty()).then_some(&resident_meshes),
+        finishes: (!finishes.is_empty()).then_some(&finishes),
+    };
+    domowik_scene_wire::encode_frame(header, meshes, &instances, &textures, &materials, &options)
 }

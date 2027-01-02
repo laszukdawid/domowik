@@ -150,9 +150,9 @@ pub fn preview(bytes: &[u8], colors: &MaterialColors) -> Result<Preview, String>
 
 impl ModelMesh {
     /// Retained CPU payload size for the caller's bounded cache (allocator
-    /// overhead excluded). Includes material membership and labels as well as
-    /// vertices and embedded texture/UV arrays.
-    pub fn cache_bytes(&self) -> usize {
+    /// overhead excluded), excluding shared RGBA texture pixel storage so
+    /// callers can deduplicate shared texture buffers across colour variants.
+    pub fn cache_bytes_without_texture_pixels(&self) -> usize {
         self.vertices.len() * 4
             + self.triangle_materials.len() * std::mem::size_of::<usize>()
             + self
@@ -160,16 +160,31 @@ impl ModelMesh {
                 .iter()
                 .map(|m| std::mem::size_of::<ModelMaterial>() + m.key.len() + m.name.len())
                 .sum::<usize>()
-            + self
-                .texture
-                .as_ref()
-                .map_or(0, |t| t.rgba.len() + t.coordinates.len() * 4)
+            + self.texture.as_ref().map_or(0, |t| t.coordinates.len() * 4)
             + self.material_bytes.as_ref().map_or(0, Vec::len)
     }
 
+    /// Allocation identity and byte size of this mesh's shared texture pixel
+    /// buffer, if any, for deduplicated cache budget accounting.
+    pub fn texture_pixel_allocation(&self) -> Option<(usize, usize)> {
+        self.texture
+            .as_ref()
+            .map(|t| (t.rgba.ptr_id(), t.rgba.len()))
+    }
+
+    /// Retained CPU payload size for the caller's bounded cache (allocator
+    /// overhead excluded). Includes material membership and labels as well as
+    /// vertices and embedded texture/UV arrays.
+    pub fn cache_bytes(&self) -> usize {
+        self.cache_bytes_without_texture_pixels()
+            + self.texture.as_ref().map_or(0, |t| t.rgba.len())
+    }
+
     /// Reuses decoded geometry and material membership without another decode or
-    /// LOD pass. Caller caches by model digest + canonical palette. The returned
-    /// mesh owns its arrays; no mutation of shared meshes or GPU state occurs.
+    /// LOD pass. Caller caches by model digest + canonical palette. Shared
+    /// texture pixels are reference-counted (O(1), zero pixel copy), and when
+    /// every textured face is overridden with a solid colour the unused texture
+    /// array is dropped altogether.
     pub fn recolored(&self, colors: &MaterialColors) -> Self {
         let mut mesh = self.clone();
         let has_default_slot = self.materials.iter().any(|m| m.key == "default");
@@ -194,6 +209,17 @@ impl ModelMesh {
                         uv[2] = -1.;
                     }
                 }
+            }
+        }
+        if let Some(texture) = &mesh.texture {
+            let any_textured = texture
+                .coordinates
+                .as_chunks::<5>()
+                .0
+                .iter()
+                .any(|uv| uv[2] >= 0.0);
+            if !any_textured {
+                mesh.texture = None;
             }
         }
         mesh

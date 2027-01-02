@@ -69,6 +69,12 @@ extension type _RendererClass(JSObject _) implements JSObject {
 
 extension type _Renderer(JSObject _) implements JSObject {
   external JSString setScene(JSUint8Array frame);
+  external void setRenderOptions(
+    bool shadowsEnabled,
+    int finishDetail,
+    bool specularEnabled,
+  );
+  external JSString residentMeshes();
   external void render(JSFloat32Array camera, int width, int height);
   external void reset();
   external JSString stats();
@@ -177,15 +183,30 @@ class WebScenePresenter implements ScenePresenter {
         final args = arguments as Map;
         final session = _session(args);
         final plan = args['plan'] as int;
-        final reply = core.sceneFrame(
+        final poseOnly = args['poseOnly'] == true;
+        final knownMeshDigests = poseOnly
+            ? const <String>[]
+            : (jsonDecode(session.renderer.residentMeshes().toDart) as List)
+                  .cast<String>();
+        CoreReply fetchFrame({
+          required bool usePoseOnly,
+          required Object? token,
+          required List<String> known,
+        }) => core.sceneFrame(
           plan,
           jsonEncode({
             'levelIds': args['levelIds'],
             'ghostedIds': args['ghostedIds'],
             'selectedIds': args['selectedIds'] ?? const [],
-            'poseOnly': args['poseOnly'] ?? false,
-            'sceneToken': args['sceneToken'],
+            'poseOnly': usePoseOnly,
+            'sceneToken': token,
+            if (known.isNotEmpty) 'knownMeshDigests': known,
           }),
+        );
+        final reply = fetchFrame(
+          usePoseOnly: poseOnly,
+          token: args['sceneToken'],
+          known: knownMeshDigests,
         );
         if (!reply.succeeded) {
           throw PlatformException(
@@ -193,11 +214,32 @@ class WebScenePresenter implements ScenePresenter {
             message: core.lastError(plan),
           );
         }
-        final String summary;
+        String summary;
         try {
           summary = session.renderer.setScene(reply.bytes!.toJS).toDart;
         } catch (error) {
-          throw PlatformException(code: 'scene', message: '$error');
+          if (knownMeshDigests.isNotEmpty) {
+            // Fail-closed recovery: renderer lost a resident resource, so
+            // immediately request one full frame without resident omissions.
+            final fullReply = fetchFrame(
+              usePoseOnly: false,
+              token: null,
+              known: const [],
+            );
+            if (!fullReply.succeeded) {
+              throw PlatformException(
+                code: 'scene-${fullReply.code}',
+                message: core.lastError(plan),
+              );
+            }
+            try {
+              summary = session.renderer.setScene(fullReply.bytes!.toJS).toDart;
+            } catch (retryError) {
+              throw PlatformException(code: 'scene', message: '$retryError');
+            }
+          } else {
+            throw PlatformException(code: 'scene', message: '$error');
+          }
         }
         return {
           ...jsonDecode(summary) as Map<String, Object?>,
@@ -219,6 +261,9 @@ class WebScenePresenter implements ScenePresenter {
           if (session.canvas.height != height) session.canvas.height = height;
           session.canvasResizes++;
         }
+        final shadowsEnabled = args['shadowsEnabled'] == true;
+        final finishDetail = ((args['finishDetail'] as int?) ?? 1).clamp(0, 2);
+        final specularEnabled = args['specularEnabled'] != false;
         final matrix = Float32List.fromList(
           (args['matrix'] as List)
               .cast<num>()
@@ -226,6 +271,11 @@ class WebScenePresenter implements ScenePresenter {
               .toList(),
         );
         try {
+          session.renderer.setRenderOptions(
+            shadowsEnabled,
+            finishDetail,
+            specularEnabled,
+          );
           session.renderer.render(matrix.toJS, width, height);
         } catch (error) {
           final msg = '$error';
